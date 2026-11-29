@@ -6,21 +6,35 @@ import json
 import os
 import sys
 
+import httpx
+import openai
+import pytest  # noqa: F401 -- selects isolated project settings before Django setup
+
+_sync, _async = openai.OpenAI, openai.AsyncOpenAI
+
+
+def forbidden(*args, **kwargs):
+    raise AssertionError("OpenAI client constructed during Django setup")
+
+
+openai.OpenAI = forbidden
+openai.AsyncOpenAI = forbidden
+
 import django
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "ergonaut.settings")
 django.setup()
 
-import httpx  # noqa: E402
-import openai  # noqa: E402
 from django.conf import settings  # noqa: E402
 
 seen: list[str] = []
+requests: list[str] = []
 
 
 def handler(request: httpx.Request) -> httpx.Response:
     seen.append(request.headers["authorization"].removeprefix("Bearer "))
     path = request.url.path
+    requests.append(path)
     if path.endswith("/embeddings"):
         body = {
             "object": "list",
@@ -41,9 +55,30 @@ def handler(request: httpx.Request) -> httpx.Response:
     return httpx.Response(200, json=body)
 
 
-_sync, _async = openai.OpenAI, openai.AsyncOpenAI
-openai.OpenAI = lambda **kw: _sync(**kw, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
-openai.AsyncOpenAI = lambda **kw: _async(**kw, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+constructed = []
+
+
+def check_arguments(kwargs):
+    selector = os.environ.get("ERGONAUT_OPENAI_API_KEY_ENV")
+    if selector:
+        expected = os.environ.get(selector)
+        assert expected, "SDK constructed with missing selected key"
+        assert kwargs.get("api_key") == expected
+    constructed.append(True)
+
+
+def sync_client(**kwargs):
+    check_arguments(kwargs)
+    return _sync(**kwargs, http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+
+
+def async_client(**kwargs):
+    check_arguments(kwargs)
+    return _async(**kwargs, http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+
+
+openai.OpenAI = sync_client
+openai.AsyncOpenAI = async_client
 
 from django_ergo.conversation import spend_guard  # noqa: E402
 
@@ -69,19 +104,21 @@ def attempt(name, fn):
         out["errors"][name] = str(exc)
 
 
-async def main():
+async def chat():
     engine = OpenAIAPIEngine(dict(api_settings.CONVERSATION_ENGINE_CONFIG))
     await engine.client.chat.completions.create(model="m", messages=[])
+
+
+async def transcription():
     await openai_transcription(b"x", "audio/wav", "a.wav")
 
 
-def run():
-    get_embedding_provider().generate_embedding("x")
-    asyncio.run(main())
-
-
-attempt("all", run)
-out["used"] = sorted(set(seen))
+attempt("embedding", lambda: get_embedding_provider().generate_embedding("x"))
+attempt("chat", lambda: asyncio.run(chat()))
+attempt("transcription", lambda: asyncio.run(transcription()))
+out["used"] = seen
+out["requests"] = requests
+out["constructed"] = len(constructed)
 out["transcriber"] = bool(settings.DJANGO_ERGO["AUDIO_TRANSCRIBER"])
 if "--preflight" in sys.argv:
     # The bridges, preflight and /api/voice all read voice_openai_key().
