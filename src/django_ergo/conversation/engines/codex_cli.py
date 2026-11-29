@@ -578,6 +578,7 @@ class CodexCLIEngine(OpenAIAPIEngine):
     """
 
     transport_type = "cli"
+    selects_host_openai_key = False  # ChatGPT login, not an API key
     # A CLI run (or the private pool's own ledger) can't send under a public
     # pool's per-request spend guard (conversation.spend_guard).
     spend_adapter = None

@@ -33,7 +33,11 @@ def main():
             capture_output=True,
         )
         secret = json.loads(result.stdout)
-        key_name = os.environ.get("VOICE_OPENAI_API_KEY_ENV") or "OPENAI_API_KEY"
+        key_name = (
+            os.environ.get("VOICE_OPENAI_API_KEY_ENV")
+            or os.environ.get("ERGONAUT_OPENAI_API_KEY_ENV")
+            or "OPENAI_API_KEY"
+        )
         os.environ[key_name] = base64.b64decode(secret["data"][key_name], validate=True).decode()
         for name in ("LIVEKIT_URL", "LIVEKIT_API_KEY", "LIVEKIT_API_SECRET"):
             os.environ[name] = livekit[name]
