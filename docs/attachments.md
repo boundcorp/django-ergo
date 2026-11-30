@@ -76,6 +76,11 @@ is limited to 50,000 characters; a single longer line is cut explicitly.
 Ranged reads are available for files up to `max_bytes`; larger uploads retain
 the legacy bounded preview. Short, un-ranged text keeps its existing format.
 
+Listings and write results carry the file's `sha256` and `version`. A
+replace re-reads the row under a database lock, so concurrent writers (the
+bot's tools and the page writer) are serialised: the version advances by
+exactly one per write, and metadata another writer stored is kept.
+
 While the skill is loaded, each turn's context lists the chat's files; while
 it isn't, the skill list shows how many there are, so the bot knows to load
 it when someone uploads something. The bot writes only into its own chat
