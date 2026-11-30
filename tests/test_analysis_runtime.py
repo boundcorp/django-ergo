@@ -12,6 +12,7 @@ import pytest
 
 from django_ergo.analysis.client import ControllerClient
 from django_ergo.analysis.controller import Controller
+from django_ergo.analysis.kubernetes import TERMINATION_FINALIZER
 from django_ergo.analysis.kubernetes import KubernetesRuntime
 from django_ergo.analysis.protocol import MAX_REQUEST
 from django_ergo.analysis.protocol import ProtocolError
@@ -672,8 +673,8 @@ def test_completed_transfer_and_poll_during_finalizer_conflict(
         original_release(job)
 
     monkeypatch.setattr(runtime, "release_job", conflict_once)
-    with pytest.raises(ApiException):
-        controller.dispatch({**body, "action": "status"})
+    # A transient finalizer fault is logged but never fails the client's poll.
+    assert controller.dispatch({**body, "action": "status"})["state"] == "reaping"
     row = controller.db.execute(
         "SELECT * FROM jobs WHERE id=?", (body["job"],)
     ).fetchone()
@@ -706,3 +707,63 @@ def test_diagnostics_are_bounded_and_do_not_emit_guest_exception_text(broker, ca
         "request_other", ValueError("private token and file contents")
     )
     assert "private token" not in caplog.text
+
+
+def test_release_job_retries_stale_resource_version_and_never_crosses_uid():
+    from kubernetes.client.exceptions import ApiException
+
+    def pod(version, uid_="uid-1"):
+        return SimpleNamespace(
+            metadata=SimpleNamespace(
+                finalizers=[TERMINATION_FINALIZER, "other/finalizer"],
+                uid=uid_,
+                resource_version=version,
+            )
+        )
+
+    versions = iter(["1", "2", "3"])
+    patches = []
+
+    def patch(name, namespace, ops, **kwargs):
+        patches.append(ops)
+        if len(patches) < 3:
+            raise ApiException(status=422, reason="test failed private.csv")
+
+    core = SimpleNamespace(
+        read_namespaced_pod=lambda *a, **k: pod(next(versions)),
+        patch_namespaced_pod=patch,
+    )
+    runtime = KubernetesRuntime(
+        core=core,
+        namespace="analysis",
+        image="registry/runner@sha256:" + "a" * 64,
+        storage_class="hard-quota",
+        runtime_class="gvisor",
+    )
+    runtime.release_job(uid())
+    assert [p[1]["value"] for p in patches] == ["1", "2", "3"]
+    assert all(p[0]["value"] == "uid-1" for p in patches)
+    assert patches[-1][2]["value"] == ["other/finalizer"]
+
+    # Bounded: persistent invalid/conflict still surfaces; other statuses never retry.
+    patches.clear()
+    core.read_namespaced_pod = lambda *a, **k: pod("9")
+    core.patch_namespaced_pod = lambda *a, **k: (
+        patches.append(1),
+        (_ for _ in ()).throw(ApiException(status=409)),
+    )
+    with pytest.raises(ApiException):
+        runtime.release_job(uid())
+    assert len(patches) == 3
+    patches.clear()
+    core.patch_namespaced_pod = lambda *a, **k: (
+        patches.append(1),
+        (_ for _ in ()).throw(ApiException(status=403)),
+    )
+    with pytest.raises(ApiException):
+        runtime.release_job(uid())
+    assert len(patches) == 1
+    core.read_namespaced_pod = lambda *a, **k: (_ for _ in ()).throw(
+        ApiException(status=404)
+    )
+    runtime.release_job(uid())  # already gone

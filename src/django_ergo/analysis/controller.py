@@ -152,7 +152,17 @@ class Controller:
             "action",
         } <= set(body):
             raise ProtocolError("Malformed request")
-        self.reconcile()
+        try:
+            self.reconcile()
+        except sqlite3.Error:
+            raise
+        except Exception:  # noqa: BLE001 — already classified by reconcile()
+            self._request_reconcile_failed = True
+            # A runtime/API fault while reaping must not turn status, release or
+            # submit into a hard failure: fences stay retained because a job is
+            # only ever released after its termination evidence commits, so the
+            # request is evaluated against the conservative ledger and reconcile
+            # retries on the next request or server tick.
         workspace = self.workspace(body)
         if workspace is None:
             return {"state": "retired"}
