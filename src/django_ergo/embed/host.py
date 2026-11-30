@@ -82,6 +82,18 @@ class EngineUnavailable(Exception):
     """Raise from an engine when the host cannot supply it (no credential...)."""
 
 
+class EngineFailure(Exception):
+    """Raise from an engine to fail the turn with a fixed, client-safe code.
+
+    ``code`` must be a key of ``worker.FAILURES``; anything else is reported
+    as ``engine_error``. The message is never stored or logged.
+    """
+
+    def __init__(self, code: str = "engine_error"):
+        super().__init__(code)
+        self.code = code
+
+
 class TurnControl:
     """Handed to the engine; polling it keeps the lease and reports stops."""
 
@@ -144,8 +156,8 @@ def get_host() -> EmbedHost:
 def resolve_scope(host: EmbedHost, principal) -> Scope:
     try:
         scope = host.scope(principal)
-    except Exception:
-        logger.exception("embed host scope hook failed")
+    except Exception as exc:
+        logger.error("embed host scope hook failed: %s", type(exc).__name__)
         scope = None
     if scope is None or not scope.tenant or not scope.owner:
         raise NotFound
@@ -155,8 +167,8 @@ def resolve_scope(host: EmbedHost, principal) -> Scope:
 def check(host: EmbedHost, principal, action: str, conversation) -> None:
     try:
         allowed = host.authorize(principal, action, conversation)
-    except Exception:
-        logger.exception("embed host authorize hook failed")
+    except Exception as exc:
+        logger.error("embed host authorize hook failed: %s", type(exc).__name__)
         allowed = False
     if allowed is not True:
         raise NotFound

@@ -30,8 +30,8 @@ def _endpoint(fn):
             return JsonResponse(fn(request, principal, *args, **kwargs))
         except EmbedError as exc:
             return JsonResponse({"error": exc.code}, status=exc.status)
-        except Exception:
-            logger.exception("embed view failed")
+        except Exception as exc:
+            logger.error("embed view failed: %s", type(exc).__name__)
             return JsonResponse({"error": "server_error"}, status=500)
 
     wrapper.__name__ = fn.__name__

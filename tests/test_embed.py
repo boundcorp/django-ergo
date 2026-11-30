@@ -436,3 +436,146 @@ def test_concurrent_deliveries_claim_once():
     [t.join() for t in threads]
     assert sorted(results) == ["completed"] + ["skipped"] * 5
     assert len(embed_host.CALLS) == 1
+
+
+# --- hardening: logging, malformed input, runtime_ref, lease ------------------
+
+
+def test_hook_exception_text_is_never_logged(caplog, monkeypatch):
+    caplog.set_level("DEBUG")
+
+    def boom(*a, **k):
+        raise RuntimeError("sk-HOOK-SECRET")
+
+    with monkeypatch.context() as m:
+        m.setattr(embed_host.Host, "scope", boom)
+        with pytest.raises(NotFound):
+            service.create_conversation(ALICE, engine_ref="fake")
+    with monkeypatch.context() as m:
+        m.setattr(embed_host.Host, "authorize", boom)
+        with pytest.raises(NotFound):
+            service.create_conversation(ALICE, engine_ref="fake")
+    cid = make()
+    monkeypatch.setattr(embed_host.Host, "enqueue", boom)
+    submit(cid)
+    assert "RuntimeError" in caplog.text
+    assert "sk-HOOK-SECRET" not in caplog.text
+    assert not [r for r in caplog.records if r.exc_info]
+
+
+def test_view_exception_text_is_never_logged(client, monkeypatch, caplog):
+    caplog.set_level("DEBUG")
+
+    def boom(*a, **k):
+        raise RuntimeError("sk-VIEW-SECRET")
+
+    monkeypatch.setattr(service, "create_conversation", boom)
+    r = client.post(
+        "/embed/conversations/",
+        data="{}",
+        content_type="application/json",
+        headers={"X-Principal": ALICE},
+    )
+    assert r.status_code == 500
+    assert "sk-VIEW-SECRET" not in caplog.text + r.content.decode()
+    assert not [x for x in caplog.records if x.exc_info]
+
+
+@pytest.mark.parametrize("bad", ["nope", "123", "", "x" * 40, 5, None])
+def test_malformed_ids_are_not_found_not_errors(bad):
+    cid = make()
+    turn = submit(cid)
+    with pytest.raises(NotFound):
+        service.history(ALICE, bad)
+    with pytest.raises(NotFound):
+        service.turn_status(ALICE, cid, bad)
+    with pytest.raises(NotFound):
+        service.request_stop(ALICE, cid, bad)
+    with pytest.raises(NotFound):
+        service.submit_turn(ALICE, bad, "hi")
+    assert turn["id"]
+
+
+@pytest.mark.parametrize("key", [5, ["a"], {"a": 1}, "bad key!", "k" * 200, b"x"])
+def test_non_string_or_malformed_idempotency_keys_are_invalid(key):
+    cid = make()
+    with pytest.raises(InvalidRequest):
+        service.submit_turn(ALICE, cid, "hi", idempotency_key=key)
+    assert not EmbedTurn.objects.exists()
+
+
+def test_views_return_4xx_for_malformed_input(client):
+    hdr = {"headers": {"X-Principal": ALICE}}
+    cid = make()
+    r = client.post(
+        f"/embed/conversations/{cid}/turns/",
+        data='{"message": "hi", "idempotency_key": 5}',
+        content_type="application/json",
+        **hdr,
+    )
+    assert r.status_code == 400
+    r = client.post(
+        f"/embed/conversations/{cid}/turns/",
+        data='{"message": "hi", "idempotency_key": ["x"]}',
+        content_type="application/json",
+        **hdr,
+    )
+    assert r.status_code == 400
+    r = client.get("/embed/conversations/not-a-uuid/history/", **hdr)
+    assert r.status_code in (400, 404)
+    r = client.get(f"/embed/conversations/{cid}/turns/not-a-uuid/", **hdr)
+    assert r.status_code in (400, 404)
+
+
+def test_caller_cannot_choose_a_runtime_ref():
+    with pytest.raises(InvalidRequest):
+        service.create_conversation(
+            ALICE, engine_ref="fake", runtime_ref="11111111-1111-1111-1111-111111111111"
+        )
+    assert not EmbedConversation.objects.exists()
+    cid = service.create_conversation(ALICE, engine_ref="fake", runtime_ref="")["id"]
+    assert EmbedConversation.objects.get(pk=cid).runtime_ref == ""
+
+
+@pytest.mark.django_db(transaction=True)
+def test_lease_is_renewed_during_one_long_engine_call(settings, monkeypatch):
+    """No engine yield, no should_stop poll: the lease must still outlive it."""
+    import time
+
+    settings.ERGO_EMBED = {"LEASE_SECONDS": 1, "HEARTBEAT_SECONDS": 0.1}
+    seen = {}
+
+    def slow(request, control):
+        time.sleep(2.5)  # > 2x the lease, with no should_stop() call
+        seen["recover"] = worker.recover_stale()
+        seen["live"] = EmbedTurn.objects.get(pk=request.turn_id).status
+        return "slow reply"
+
+    monkeypatch.setattr(embed_host.Host, "engines", lambda self: {"fake": slow})
+    turn = submit(make())
+    before = threading.active_count()
+    assert worker.run_turn(turn["id"]) == "completed"
+    assert seen["recover"] == {"requeued": 0, "failed": 0, "stopped": 0}
+    assert seen["live"] == "running"
+    assert EmbedMessage.objects.get(role="assistant").text == "slow reply"
+    assert threading.active_count() <= before  # heartbeat thread is gone
+    assert EmbedTurn.objects.get(pk=turn["id"]).lease_expires_at is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_recovered_turn_fences_out_the_old_workers_writes(settings, monkeypatch):
+    settings.ERGO_EMBED = {"LEASE_SECONDS": 60}
+
+    def raced(request, control):
+        # another worker took over (what recover_stale + a new claim does)
+        EmbedTurn.objects.filter(pk=request.turn_id).update(
+            attempts=99, claimed_by="other"
+        )
+        return "stale reply"
+
+    monkeypatch.setattr(embed_host.Host, "engines", lambda self: {"fake": raced})
+    turn = submit(make())
+    assert worker.run_turn(turn["id"]) == "skipped"
+    assert not EmbedMessage.objects.filter(role="assistant").exists()
+    row = EmbedTurn.objects.get(pk=turn["id"])
+    assert row.status == "running" and row.claimed_by == "other"

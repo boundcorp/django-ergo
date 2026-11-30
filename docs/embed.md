@@ -110,16 +110,32 @@ Rules the service enforces:
   It resolves credentials itself when called (settings, a secret manager) and
   raises `EngineUnavailable` if it has none: the turn fails with a generic
   `engine_unavailable`. There is no fallback to another provider or a CLI.
-- `control.should_stop()` renews the lease and reports a stop; engines should
-  poll it between model rounds.
+- `control.should_stop()` reports a stop (and renews the lease); engines
+  should poll it between model rounds. The lease is also renewed by a
+  heartbeat thread, so a single long provider call does not need to poll.
 - `legacy_runtime.api_engine(engine_type=..., config=..., user=...)` accepts
-  only API engines (`claude`, `openai`, `google`, `fireworks`; never a CLI
-  transport), builds the engine with host-resolved config, and creates the
-  `ConversationSession` with **empty metadata** (the stock `SessionManager`
-  would persist the engine config there).
+  only API engines (`claude`, `openai`, `google`; never a CLI transport, and
+  not `fireworks`, whose engine reads only the process environment). `config`
+  must return a dict with an explicit non-empty `api_key` and only the keys in
+  `legacy_runtime.ALLOWED_CONFIG`; a missing key, `api_key_env`, pool selectors
+  or unknown keys raise `EngineUnavailable` before any engine is built, so the
+  provider SDK can never fall back to `OPENAI_API_KEY`/`ANTHROPIC_API_KEY`, a
+  host-wide key selector or another provider.
+- The adapter creates the `ConversationSession` with metadata holding only the
+  embed conversation id (the stock `SessionManager` would persist the engine
+  config). A stored session is reused only if it belongs to the host-resolved
+  user, this engine type, `api` transport and this embed conversation;
+  otherwise the turn fails `engine_unavailable` and nothing is read or changed.
+  `create_conversation` rejects a caller-supplied `runtime_ref`; it is only
+  ever set by the worker from the engine result.
+- A turn that hits a tool approval fails as `approval_required` (nothing is
+  approved or run, and no partial reply is stored as complete).
 - Failures are stored as a fixed code (`engine_error`, `engine_unavailable`,
-  `not_configured`, `worker_lost`) with a generic message. Exception text is
-  never stored or returned; only the exception type is logged.
+  `not_configured`, `approval_required`, `worker_lost`) with a generic message.
+  Exception text is never stored, returned or logged: hook, enqueue, view and
+  engine failures log only the exception type.
+- Malformed ids and non-string or malformed idempotency keys return 404/400,
+  never 500.
 
 ## API
 
@@ -169,12 +185,16 @@ stopped ◀── stop_requested (worker finishes it as stopped)
   the worker finishes it as `stopped`, keeping any text as a message flagged
   `partial`. A stop racing completion wins. Stop after a terminal state is a
   no-op returning the final state.
-- **Crash recovery**: a running turn holds a lease (`LEASE_SECONDS`, renewed by
-  `should_stop()`). `worker.recover_stale()` (run it every minute from cron,
+- **Crash recovery**: a running turn holds a lease (`LEASE_SECONDS`, renewed every
+  `HEARTBEAT_SECONDS`, default a third of the lease, by one daemon thread per
+  running turn that is joined when the turn ends, and by `should_stop()`). `worker.recover_stale()` (run it every minute from cron,
   Celery beat or a Django-Q schedule) re-queues turns whose lease expired, up
   to `MAX_ATTEMPTS`, then fails them as `worker_lost`; a stale
   `stop_requested` becomes `stopped`. A worker whose claim was recovered cannot
-  overwrite the result (writes are conditional on `claimed_by` and attempt).
+  overwrite the result (writes are conditional on `claimed_by` and attempt). If
+  the heartbeat stops (process killed) the lease expires and recovery may run
+  the engine again: that is the at-least-once case below. A live worker never
+  loses its lease to a slow engine call.
 - **Delivery semantics are at-least-once.** Duplicate deliveries are harmless,
   but a crash after an engine produced side effects and before the result was
   saved means the engine runs again on recovery. Engines with external side
@@ -196,8 +216,8 @@ Any other runner (management command, thread pool, cron) can call
 
 ## Not included
 
-SSE streaming, tool approvals in the embed contract (the legacy adapter skips
-`PendingApproval`), attachments, knowledge bases, rate limiting and per-tenant
+SSE streaming, tool approvals in the embed contract (the legacy adapter fails
+the turn as `approval_required`), attachments, knowledge bases, rate limiting and per-tenant
 spend limits (hosts apply their own), and the `@ergo/chat-ui` wiring (the
 frontend package is already merged; a host adapter over the endpoints above is
 a follow-up).

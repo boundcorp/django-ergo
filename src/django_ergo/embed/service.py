@@ -12,6 +12,7 @@ import logging
 import re
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.db import IntegrityError
 from django.db import transaction
 from django.db.models import Max
@@ -66,7 +67,12 @@ def _get_conversation(host, principal, conversation_id, action, *, lock=False):
         qs = qs.select_for_update()
     try:
         conversation = qs.get(pk=conversation_id)
-    except (EmbedConversation.DoesNotExist, ValueError, TypeError) as exc:
+    except (
+        EmbedConversation.DoesNotExist,
+        ValidationError,
+        ValueError,
+        TypeError,
+    ) as exc:
         raise NotFound from exc
     check(host, principal, action, conversation)
     return conversation
@@ -89,9 +95,16 @@ def turn_view(turn: EmbedTurn) -> dict:
 
 
 def create_conversation(principal, *, engine_ref: str, runtime_ref: str = "") -> dict:
+    """``runtime_ref`` is accepted for compatibility but must be empty.
+
+    The runtime pointer is set only by the worker from the engine's own result;
+    a caller-chosen value could attach another user's runtime session.
+    """
     host = get_host()
     scope = resolve_scope(host, principal)
     check(host, principal, "create", None)
+    if runtime_ref:
+        raise InvalidRequest("runtime_ref cannot be chosen by the caller")
     # Only a ref into the host allowlist is stored; there is no kwargs field.
     if not isinstance(engine_ref, str) or not REF.match(engine_ref):
         raise InvalidRequest("invalid engine_ref")
@@ -101,7 +114,7 @@ def create_conversation(principal, *, engine_ref: str, runtime_ref: str = "") ->
         tenant=scope.tenant,
         owner=scope.owner,
         engine_ref=engine_ref,
-        runtime_ref=str(runtime_ref or "")[:64],
+        runtime_ref="",
     )
     return {"id": str(conversation.id), "engine_ref": engine_ref}
 
@@ -115,7 +128,11 @@ def submit_turn(
         raise InvalidRequest("message is required")
     if len(message) > _limit("MAX_MESSAGE_CHARS", 8000):
         raise InvalidRequest("message too long")
-    if idempotency_key and not KEY.match(idempotency_key):
+    if idempotency_key is None:
+        idempotency_key = ""
+    if not isinstance(idempotency_key, str) or (
+        idempotency_key and not KEY.match(idempotency_key)
+    ):
         raise InvalidRequest("invalid idempotency key")
     with transaction.atomic():
         conversation = _get_conversation(
@@ -168,8 +185,11 @@ def enqueue_turn(host, turn_id: str) -> None:
     """Best effort: a failed hand-off leaves the turn queued for the sweep."""
     try:
         host.enqueue(turn_id)
-    except Exception:
-        logger.exception("embed enqueue failed; turn stays queued for dispatch_queued")
+    except Exception as exc:
+        logger.error(
+            "embed enqueue failed (%s); turn stays queued for dispatch_queued",
+            type(exc).__name__,
+        )
 
 
 def turn_status(principal, conversation_id, turn_id) -> dict:
@@ -177,7 +197,7 @@ def turn_status(principal, conversation_id, turn_id) -> dict:
     conversation = _get_conversation(host, principal, conversation_id, "status")
     try:
         turn = conversation.turns.get(pk=turn_id)
-    except (EmbedTurn.DoesNotExist, ValueError, TypeError) as exc:
+    except (EmbedTurn.DoesNotExist, ValidationError, ValueError, TypeError) as exc:
         raise NotFound from exc
     return turn_view(turn)
 
@@ -231,7 +251,7 @@ def request_stop(principal, conversation_id, turn_id) -> dict:
         conversation = _get_conversation(host, principal, conversation_id, "stop")
         try:
             turn = conversation.turns.get(pk=turn_id)
-        except (EmbedTurn.DoesNotExist, ValueError, TypeError) as exc:
+        except (EmbedTurn.DoesNotExist, ValidationError, ValueError, TypeError) as exc:
             raise NotFound from exc
         now = timezone.now()
         turns = EmbedTurn.objects.filter(pk=turn.pk)
