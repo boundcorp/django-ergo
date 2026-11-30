@@ -43,6 +43,7 @@ from django.core.files.base import File
 
 from django_ergo.conversation.inference_policy import assert_public_endpoint
 from django_ergo.conversation.inference_policy import effective_openai_base_url
+from django_ergo.conversation.text_window import split_lines
 from django_ergo.settings import api_settings
 
 if TYPE_CHECKING:
@@ -372,35 +373,6 @@ def save_session_file(  # noqa: PLR0913
     return row
 
 
-def _refuse(message: str, category: str, **fields) -> NoReturn:
-    """Raise a categorized ``ToolError``; nothing was changed."""
-    from django_ergo.conversation.tool_dispatch import ToolError
-
-    raise ToolError(message, category=category, state_changed="no", **fields)
-
-
-def check_version(filename, actual_sha, version, expected_sha256, expected_version):
-    """Refuse (changing nothing) unless the caller's last-seen sha256 prefix and
-    version match the current ones. Returns ``(actual_sha, version)``."""
-    expected = (expected_sha256 or "").strip().lower()
-    if expected and len(expected) < 12:  # noqa: PLR2004
-        _refuse(
-            "expected_sha256 must be at least 12 hex characters", "invalid_argument"
-        )
-    stale = (expected and not actual_sha.startswith(expected)) or (
-        expected_version is not None and int(expected_version) != version
-    )
-    if stale:
-        _refuse(
-            f"{filename} changed since you read it; nothing was changed.",
-            "stale_version",
-            next_action="Re-read the file (or the range) and retry with its current sha256.",
-            current_sha256=actual_sha,
-            current_version=version,
-        )
-    return actual_sha, version
-
-
 def delete_on_rollback(storage, name: str) -> None:
     """Delete the stored file ``name`` if the current transaction (or a
     savepoint it was written inside) rolls back; keep it once it commits.
@@ -448,70 +420,6 @@ def delete_on_rollback(storage, name: str) -> None:
 
     conn.rollback = rollback
     conn.savepoint_rollback = savepoint_rollback
-
-
-def replace_session_file(
-    row: ConversationAttachment,
-    data: bytes,
-    *,
-    expected_sha256: str = "",
-    expected_version: int | None = None,
-    metadata: dict | None = None,
-) -> ConversationAttachment:
-    """Overwrite a file's bytes, keeping its id; counts versions in metadata.
-
-    The row is re-read ``FOR UPDATE`` and the new bytes are stored inside the
-    transaction, so concurrent replaces are serialised: the version advances by
-    exactly one per write and keys another writer put in ``metadata`` survive.
-    ``expected_sha256`` / ``expected_version`` are optional preconditions (stale
-    -> ``stale_version``, nothing written). ``metadata`` keys are merged into the
-    locked row's. The old file is deleted only after the transaction commits.
-    Returns the locked row and refreshes ``row`` in place."""
-    from django.db import transaction
-
-    from django_ergo.conversation.models import ConversationAttachment
-
-    with transaction.atomic():
-        locked = (
-            ConversationAttachment.objects.select_for_update().filter(pk=row.pk).first()
-        )
-        if locked is None:
-            _refuse(f"No file {row.pk}", "not_found")
-        if locked.private_export_id:
-            _refuse(
-                "Private export snapshots are immutable; create a new file instead.",
-                "permission_denied",
-            )
-        version = int((locked.metadata or {}).get("version", 1))
-        if expected_sha256 or expected_version is not None:
-            current = locked.sha256
-            if not current and locked.file:
-                with locked.file.open("rb") as handle:
-                    current = hashlib.sha256(handle.read()).hexdigest()
-            check_version(
-                locked.filename, current, version, expected_sha256, expected_version
-            )
-        old = locked.file.name if locked.file else ""
-        _store(locked, data)
-        new = locked.file.name
-        storage = locked.file.storage
-        locked.metadata = {
-            **(locked.metadata or {}),
-            **(metadata or {}),
-            "version": version + 1,
-        }
-        try:
-            locked.save()
-        except BaseException:
-            storage.delete(new)
-            raise
-        # An outer atomic() may still roll back after this returns.
-        delete_on_rollback(storage, new)
-        if old and old != new:
-            transaction.on_commit(lambda: storage.delete(old))
-    for name in ("file", "size", "sha256", "metadata", "updated_at"):
-        setattr(row, name, getattr(locked, name))
-    return locked
 
 
 # -- guarded text edits ---------------------------------------------------------
@@ -572,35 +480,46 @@ def _locked_text(session_id, attachment_id, *, max_bytes):
     return row, data, text
 
 
-def _check_precondition(row, data, expected_sha256, expected_version):
-    """Compare against the bytes just read under the lock, not the stored hash."""
-    actual = hashlib.sha256(data).hexdigest()
-    version = int((row.metadata or {}).get("version", 1))
+def check_version(filename, actual_sha, version, expected_sha256, expected_version):
+    """Refuse (changing nothing) unless the caller's last-seen sha256 prefix and
+    version match the current ones. Returns ``(actual_sha, version)``."""
     expected = (expected_sha256 or "").strip().lower()
     if expected and len(expected) < 12:  # noqa: PLR2004
         _refuse(
             "expected_sha256 must be at least 12 hex characters", "invalid_argument"
         )
-    stale = (expected and not actual.startswith(expected)) or (
+    stale = (expected and not actual_sha.startswith(expected)) or (
         expected_version is not None and int(expected_version) != version
     )
     if stale:
         _refuse(
-            f"{row.filename} changed since you read it; nothing was changed.",
+            f"{filename} changed since you read it; nothing was changed.",
             "stale_version",
             next_action="Re-read the file (or the range) and retry with its current sha256.",
-            current_sha256=actual,
+            current_sha256=actual_sha,
             current_version=version,
         )
-    return actual, version
+    return actual_sha, version
+
+
+def _check_precondition(row, data, expected_sha256, expected_version):
+    """Compare against the bytes just read under the lock, not the stored hash."""
+    return check_version(
+        row.filename,
+        hashlib.sha256(data).hexdigest(),
+        int((row.metadata or {}).get("version", 1)),
+        expected_sha256,
+        expected_version,
+    )
 
 
 def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
-def _write_locked(row, data: bytes, version: int):
-    """Store ``data`` on the locked row. The old file goes only after commit."""
+def _write_locked(row, data: bytes, version: int, metadata: dict | None = None):
+    """Store ``data`` on the locked row. The old file goes only after commit.
+    ``metadata`` keys are merged over the locked row's, never over a stale copy."""
     from django.db import transaction
 
     old = row.file.name if row.file else ""
@@ -609,7 +528,7 @@ def _write_locked(row, data: bytes, version: int):
     storage = row.file.storage
     row.size = len(data)
     row.sha256 = hashlib.sha256(data).hexdigest()
-    row.metadata = {**(row.metadata or {}), "version": version}
+    row.metadata = {**(row.metadata or {}), **(metadata or {}), "version": version}
     try:
         row.save(update_fields=["file", "size", "sha256", "metadata", "updated_at"])
     except BaseException:
@@ -621,7 +540,7 @@ def _write_locked(row, data: bytes, version: int):
 
 
 def _receipt(row, previous_sha, new_text, first_line, last_line, **extra):
-    lines = new_text.splitlines()
+    lines = split_lines(new_text)
     shown = [
         f"{n}: {lines[n - 1][:PREVIEW_LINE_CHARS]}"
         for n in range(first_line, min(last_line, first_line + PREVIEW_LINES - 1) + 1)
@@ -768,7 +687,7 @@ def append_session_text(  # noqa: PLR0913
         first_line = _line_of(result, len(text + glue))
         _write_locked(row, encoded, version + 1)
         receipt = _receipt(
-            row, previous, result, first_line, len(result.splitlines()), appended=True
+            row, previous, result, first_line, len(split_lines(result)), appended=True
         )
         if key:
             row.metadata = {
@@ -780,6 +699,54 @@ def append_session_text(  # noqa: PLR0913
             }
             row.save(update_fields=["metadata"])
         return receipt
+
+
+def replace_session_file(
+    row: ConversationAttachment,
+    data: bytes,
+    *,
+    expected_sha256: str = "",
+    expected_version: int | None = None,
+    metadata: dict | None = None,
+) -> ConversationAttachment:
+    """Overwrite a file's bytes, keeping its id, under the same row lock and
+    version counter as ``edit_session_text`` and ``append_session_text``.
+
+    The row is re-read ``FOR UPDATE``, so a concurrent edit, append or replace
+    is serialised with this one: the version always advances by exactly one
+    per write, and keys another writer stored in ``metadata`` (such as the
+    append idempotency keys) are kept. ``expected_sha256`` and
+    ``expected_version`` are optional preconditions (stale -> ``stale_version``,
+    nothing written). ``metadata`` keys are merged in the same write.
+    Returns the fresh locked row, and refreshes ``row`` in place too."""
+    from django.db import transaction
+
+    from django_ergo.conversation.models import ConversationAttachment
+
+    with transaction.atomic():
+        locked = (
+            ConversationAttachment.objects.select_for_update().filter(pk=row.pk).first()
+        )
+        if locked is None:
+            _refuse(f"No file {row.pk}", "not_found")
+        if locked.private_export_id:
+            _refuse(
+                "Private export snapshots are immutable; create a new file instead.",
+                "permission_denied",
+            )
+        version = int((locked.metadata or {}).get("version", 1))
+        if expected_sha256 or expected_version is not None:
+            current = locked.sha256
+            if not current and locked.file:
+                with locked.file.open("rb") as handle:
+                    current = hashlib.sha256(handle.read()).hexdigest()
+            check_version(
+                locked.filename, current, version, expected_sha256, expected_version
+            )
+        _write_locked(locked, data, version + 1, metadata)
+    for name in ("file", "size", "sha256", "metadata", "updated_at"):
+        setattr(row, name, getattr(locked, name))
+    return locked
 
 
 def _store(row: ConversationAttachment, data: bytes | File) -> None:

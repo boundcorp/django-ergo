@@ -54,6 +54,7 @@ files, so the model knows when something was uploaded.
 
 from __future__ import annotations
 
+import hashlib
 import posixpath
 import re
 import uuid
@@ -69,6 +70,7 @@ from django_ergo.bots.tools import BotTool
 from django_ergo.bots.tools import FunctionToolkit
 from django_ergo.bots.tools import bot_tool
 from django_ergo.conversation.attachments import append_session_text
+from django_ergo.conversation.attachments import check_version
 from django_ergo.conversation.attachments import edit_session_text
 from django_ergo.conversation.attachments import is_text
 from django_ergo.conversation.attachments import model_readable
@@ -76,6 +78,8 @@ from django_ergo.conversation.attachments import read_text
 from django_ergo.conversation.attachments import replace_session_file
 from django_ergo.conversation.attachments import save_session_file
 from django_ergo.conversation.context import TextContextSource
+from django_ergo.conversation.text_window import DEFAULT_MAX_CHARS
+from django_ergo.conversation.text_window import read_chunk
 from django_ergo.conversation.text_window import read_window
 from django_ergo.conversation.video import is_video
 from django_ergo.plugins._common import fetch_file
@@ -260,40 +264,82 @@ class AttachmentsPlugin(BotPlugin):
             rows = rows.filter(archived_at__isnull=True)
         return [describe_row(r) for r in rows.order_by("-updated_at")[:MAX_LISTED]]
 
-    def read(
+    def read(  # noqa: PLR0913
         self,
         ctx: ToolContext,
         attachment_id: str,
         session_id: str = "",
         start_line: int | None = None,
         end_line: int | None = None,
+        start_byte: int | None = None,
+        expected_sha256: str = "",
+        expected_version: int | None = None,
     ) -> str:
         row = self.file_for(ctx, attachment_id, session_id)
         if is_text(row.media_type) and row.file:
-            with row.file.open("rb") as handle:
-                data = handle.read(self.max_bytes + 1)
-            if len(data) > self.max_bytes:
-                if start_line is not None or end_line is not None:
-                    msg = f"File exceeds the {self.max_bytes}-byte ranged read limit"
-                    raise ValueError(msg)
-                # Preserve the legacy bounded preview for larger uploads.
-                content = read_text(row)
-            else:
-                content = data.decode("utf-8", errors="replace")
-                content = read_window(
-                    content,
-                    row.filename,
-                    start_line=start_line,
-                    end_line=end_line,
-                    sha256=row.sha256,
-                    version=(row.metadata or {}).get("version", 1),
-                )
+            content = self._read_text_window(
+                row, start_line, end_line, start_byte, expected_sha256, expected_version
+            )
         else:
+            if start_line is not None or end_line is not None or start_byte is not None:
+                msg = f"{row.filename} is not a text file; it has no lines or bytes to range over"
+                raise ValueError(msg)
             content = read_text(row)
         text = f"# {row.filename} ({row.media_type})\n\n{content}"
         if not is_text(row.media_type):
             text += "\n\nThis isn't a text file; use ergo_attachments_look to see what's in it."
         return text
+
+    def _read_text_window(  # noqa: PLR0913
+        self, row, start_line, end_line, start_byte, expected_sha256, expected_version
+    ) -> str:
+        """Bounded read: at most ``max_bytes`` in memory for a line-addressed
+        read, at most one window's bytes for a byte-addressed read of a larger
+        file. The continuation footer names the exact next ``start_byte``."""
+        version = int((row.metadata or {}).get("version", 1))
+        size = row.size if row.size is not None else row.file.size
+        ranged = start_line is not None or end_line is not None
+        if size > self.max_bytes and ranged:
+            msg = (
+                f"File exceeds the {self.max_bytes}-byte ranged read limit; "
+                "page through it with start_byte"
+            )
+            raise ValueError(msg)
+        if size <= self.max_bytes:
+            with row.file.open("rb") as handle:
+                data = handle.read(self.max_bytes + 1)
+            if len(data) > self.max_bytes:  # grew since the row was read
+                size = len(data)
+            else:
+                sha = row.sha256 or hashlib.sha256(data).hexdigest()
+                check_version(
+                    row.filename, sha, version, expected_sha256, expected_version
+                )
+                return read_window(
+                    data,
+                    row.filename,
+                    start_line=start_line,
+                    end_line=end_line,
+                    start_byte=start_byte,
+                    sha256=sha,
+                    version=version,
+                )
+        start = start_byte or 0
+        # A window is at most MAX chars; four bytes bound a character.
+        with row.file.open("rb") as handle:
+            handle.seek(start)
+            data = handle.read(DEFAULT_MAX_CHARS * 4)
+        check_version(
+            row.filename, row.sha256, version, expected_sha256, expected_version
+        )
+        return read_chunk(
+            data,
+            row.filename,
+            start_byte=start,
+            total=size,
+            sha256=row.sha256,
+            version=version,
+        )
 
     def create(
         self, ctx: ToolContext, filename: str, content: str, media_type: str = ""
@@ -771,7 +817,10 @@ class AttachmentsPlugin(BotPlugin):
             description=(
                 "Read a file: its text, or a description of an image, audio clip or "
                 "binary file. By id, or by filename in this chat or another (session_id). "
-                "Text is capped at 50,000 characters; use line ranges to continue."
+                "Text is capped at 50,000 characters. A cut-off read ends with the exact "
+                "start_byte to continue from (UTF-8 byte offset; also works inside a very "
+                "long line and on files too big for line ranges); pass the sha256 or "
+                "version you were given as expected_* to be told if the file changed."
             ),
             parameters={
                 "attachment_id": {
@@ -784,17 +833,41 @@ class AttachmentsPlugin(BotPlugin):
                 },
                 "start_line": {"type": "integer", "description": "First line, 1-based"},
                 "end_line": {"type": "integer", "description": "Last line, inclusive"},
+                "start_byte": {
+                    "type": "integer",
+                    "description": "0-based UTF-8 byte offset to start at (from a truncation footer); not with start_line/end_line",
+                },
+                "expected_sha256": {
+                    "type": "string",
+                    "description": "sha256 (12+ hex chars) from the earlier window; refuses if the file changed",
+                },
+                "expected_version": {
+                    "type": "integer",
+                    "description": "Alternative to expected_sha256",
+                },
             },
             required=["attachment_id"],
         )
-        def read(
+        def read(  # noqa: PLR0913
             ctx: ToolContext,
             attachment_id: str,
             session_id: str = "",
             start_line: int | None = None,
             end_line: int | None = None,
+            start_byte: int | None = None,
+            expected_sha256: str = "",
+            expected_version: int | None = None,
         ) -> str:
-            return plugin.read(ctx, attachment_id, session_id, start_line, end_line)
+            return plugin.read(
+                ctx,
+                attachment_id,
+                session_id,
+                start_line,
+                end_line,
+                start_byte,
+                expected_sha256,
+                expected_version,
+            )
 
         @bot_tool(
             name="ergo_attachments_create",
@@ -837,8 +910,9 @@ class AttachmentsPlugin(BotPlugin):
             takes_context=True,
             description=(
                 "Replace the whole contents of a text file in this chat session. "
-                "Pass expected_sha256 (or expected_version) from your last read or "
-                "list to refuse, changing nothing, if the file changed since."
+                "Prefer ergo_attachments_edit or _append for partial changes. Pass "
+                "expected_sha256 (or expected_version) from your last read to refuse "
+                "instead of overwriting a newer version."
             ),
             parameters={
                 "attachment_id": {
