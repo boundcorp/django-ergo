@@ -428,6 +428,13 @@ def completion_delivery(recipient, sender, in_reply_to, metadata):
     Actionable events on active threads are never suppressed. On resolved threads,
     untyped bot reports/events become attributed records; requests need intent.
     """
+    if sender is None:
+        # Queued pre-provenance worker/schedule/PR events are system messages
+        # too. Use the same identity adapter as history and model delivery.
+        author, provenance = thread_message_identity(ThreadMessage(metadata=metadata))
+        if provenance:
+            metadata.setdefault("message_author", author)
+            metadata.setdefault("message_provenance", provenance)
     if not archival.explicitly_resolved(recipient):
         return
     if metadata.get("reply_mode") == "record":
@@ -495,13 +502,38 @@ def _record_message(message, recipient):
     _record_handoff("delivered", message)
 
 
+def lock_delivery_sessions(sender, recipient, in_reply_to, metadata):
+    """Lock both ends of a request in PK order, before either end is locked.
+
+    Resolution inspects outgoing requests under the sender lock. Reports and
+    replies don't await an answer, so need only the recipient lock, and remain
+    legal after their sender resolves (including its final report).
+    """
+    request = sender is not None and not (
+        in_reply_to or metadata.get("report") or metadata.get("reply_mode") == "record"
+    )
+    ids = {recipient.pk}
+    if request:
+        ids.add(sender.pk)
+    locked = {
+        row.pk: row
+        for row in ConversationSession.objects.filter(pk__in=ids)
+        .order_by("pk")
+        .select_for_update(no_key=True)
+    }
+    if request and archival.explicitly_resolved(locked[sender.pk]):
+        msg = (
+            "This sender is explicitly resolved; reopen it before requesting more work."
+        )
+        raise ValueError(msg)
+    return locked[recipient.pk]
+
+
 @transaction.atomic
 def _store_message(  # noqa: PLR0913
     sender, recipient, text, in_reply_to, depth, metadata, registry, request_key=""
 ):
-    recipient = ConversationSession.objects.select_for_update(no_key=True).get(
-        pk=recipient.pk
-    )
+    recipient = lock_delivery_sessions(sender, recipient, in_reply_to, metadata)
     completion_delivery(recipient, sender, in_reply_to, metadata)
     message = ThreadMessage.objects.create(
         request_key=request_key or None,

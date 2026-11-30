@@ -1204,6 +1204,11 @@ intent="new_work", request_key="<stable-request-id>")` forwards the exact
 current authenticated user message, author, origin and shared files. The
 forward preserves approval words as text; authenticated approval remains scoped
 to the individual tool call and is never transferred to the new task.
+When `ergo_thread_send(intent="new_work")` runs in a turn answering an
+authenticated user message, it automatically uses this same forward envelope
+instead of the model-written `message`: exact user text, author, origin and
+files are mandatory. In turns answering bots or events, send creates a
+bot-authored task with bot attribution.
 
 New-work destination creation and message enqueue share a transaction. A
 nullable database uniqueness key on `(sender_session, request_key)` and a
@@ -1223,6 +1228,13 @@ stays history-only. Actionable events still run on active threads; verified
 workers still running on a legacy closed thread, or finishing after its known
 resolution time, can reopen it so their result or question is not lost.
 Direct user replies through the app or Telegram continue to reopen threads.
+The same identity adapter recognizes queued legacy worker, schedule and PR
+events before deciding whether a senderless delivery is a direct user reply.
+Outgoing requests and resolution serialize under the sender lifecycle lock as
+well as the recipient lock, acquired in session-id order. A resolved sender
+must reopen before requesting more work; its final reports and replies remain
+allowed. History sequence allocation uses a non-key row lock, so opposing
+record deliveries serialize without blocking each other's foreign-key checks.
 
 The `reply_mode` argument controls delivery and automatic replies:
 

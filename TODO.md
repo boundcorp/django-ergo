@@ -278,4 +278,4 @@ Still to do:
 
 - Added model-free `ergo_thread_send(reply_mode="record")` reports and quiet task-thread returns; browser session holders no longer inflate active worker counts.
 
-- [x] Protect explicit thread completion from delayed reports; route distinct outcomes into owned top-level tasks with typed, uniquely keyed sends/forwards.
+- [x] Protect explicit thread completion from delayed reports; route distinct outcomes into owned top-level tasks with typed, uniquely keyed sends/forwards; preserve authenticated new-work envelopes and serialize both incoming and outgoing requests against resolution.

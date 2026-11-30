@@ -1099,6 +1099,17 @@ def _send(  # noqa: C901, PLR0912, PLR0913, PLR0915
     ):
         msg = "new_work requires default delivery options; its owner answers there"
         raise ValueError(msg)
+    if intent == "new_work" and user_message(ctx.session) is not None:
+        # A model's paraphrase cannot replace the authenticated scope/approval
+        # words or omit files. Use exactly the forward path and its retry key.
+        return ergo_thread_forward(
+            ctx,
+            thread=thread,
+            bot=target.name,
+            title=title,
+            intent=intent,
+            request_key=request_key,
+        )
     recipient, replay = _route_work(
         ctx,
         target,
@@ -1110,13 +1121,6 @@ def _send(  # noqa: C901, PLR0912, PLR0913, PLR0915
     )
     if replay:
         return _replayed(replay)
-    recipient = ConversationSession.objects.select_for_update(no_key=True).get(
-        pk=recipient.pk
-    )
-    _refuse_nudge_after_reply(ctx, recipient, message)
-    interrupting, not_interrupted = (
-        _interruptible(ctx, recipient) if interrupt else (None, "")
-    )
     # Upward (a chat to its bot's or its parent bot's main) is a report
     # unless it asks: no reply goes back, so a status update doesn't cost a turn
     # here for the recipient's acknowledgement.
@@ -1141,6 +1145,11 @@ def _send(  # noqa: C901, PLR0912, PLR0913, PLR0915
         metadata["lifecycle_intent"] = intent
     metadata, _, _ = messaging.prepare_send(
         ctx.session, recipient, message, metadata, ctx.bot.registry
+    )
+    recipient = messaging.lock_delivery_sessions(ctx.session, recipient, None, metadata)
+    _refuse_nudge_after_reply(ctx, recipient, message)
+    interrupting, not_interrupted = (
+        _interruptible(ctx, recipient) if interrupt else (None, "")
     )
     messaging.completion_delivery(recipient, ctx.session, None, metadata)
     interrupted = False

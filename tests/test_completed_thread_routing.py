@@ -210,8 +210,10 @@ def test_legacy_completion_and_direct_user_replies(routing, metadata):
     assert thread.status == "active"
 
 
+@pytest.mark.parametrize("tool", ["ergo_thread_forward", "ergo_thread_send"])
 def test_forward_new_work_preserves_authenticated_words_origin_files_and_approval(
     routing,
+    tool,
 ):
     import json
 
@@ -224,9 +226,11 @@ def test_forward_new_work_preserves_authenticated_words_origin_files_and_approva
         "intent": "new_work",
         "request_key": "forward-1",
     }
+    if tool == "ergo_thread_send":
+        params["message"] = "Create a separate report"
     engine._client.responses = [
-        claude_tool("ergo_thread_forward", params),
-        claude_tool("ergo_thread_forward", params),
+        claude_tool(tool, params),
+        claude_tool(tool, params),
         say("Sent there"),
     ]
     words = "Yes, go ahead with the separate report; do not approve any tool calls automatically."
@@ -526,13 +530,13 @@ def test_opposite_direction_deliveries_do_not_deadlock_foreign_keys(
     ctx, thread, _, _ = routing
     archival.reopen(thread)
     both_locked = Barrier(2)
-    original = messaging.completion_delivery
+    original = messaging.lock_delivery_sessions
 
     def synchronized(*args, **kwargs):
         both_locked.wait(10)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(messaging, "completion_delivery", synchronized)
+    monkeypatch.setattr(messaging, "lock_delivery_sessions", synchronized)
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(
             _connection_call, lambda: messaging.send(ctx.session, thread, "One request")
