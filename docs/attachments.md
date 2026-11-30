@@ -42,6 +42,14 @@ Its `attachments` skill gives:
 | `ergo_attachments_create`, `ergo_attachments_update(attachment_id, content, expected_sha256?, expected_version?)` | write or replace a text file in this chat; with `expected_*` (from `list`/a prior write) a changed file is refused with a `stale_version` error and nothing is written |
 | `ergo_attachments_archive`, `ergo_attachments_unarchive` | clear old files out of the working set (below) |
 
+Text reads accept optional 1-based inclusive `start_line` and `end_line`.
+Ranged or large reads return numbered lines, a content hash prefix and version,
+and a continuation line when more lines fit in the selected range. Attachment
+list and write receipts expose the full SHA-256 and version. Text output
+is limited to 50,000 characters; a single longer line is cut explicitly.
+Ranged reads are available for files up to `max_bytes`; larger uploads retain
+the legacy bounded preview. Short, un-ranged text keeps its existing format.
+
 Listings and write results carry the file's `sha256` and `version`. A
 replace re-reads the row under a database lock, so concurrent writers (the
 bot's tools and the page writer) are serialised: the version advances by

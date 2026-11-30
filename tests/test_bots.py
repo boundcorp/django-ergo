@@ -2331,6 +2331,10 @@ async def test_a_refused_thread_call_names_its_target_when_there_is_one(
         assert is_error, (name, content)
         refusal = json.loads(content)
         assert refusal.pop("error")
+        assert refusal.pop("category") == "invalid_argument"
+        assert refusal.pop("retryable") is False
+        assert refusal.pop("state_changed") == "no"
+        assert refusal.pop("next_action") == ""
         assert refusal == target, name
 
     content, is_error = await sync_to_async(call)(
