@@ -155,7 +155,32 @@ def test_active_and_transfer_leases_exclude_cleanup(broker):
     assert runtime.deleted == []
     with pytest.raises(ProtocolError, match="lease"):
         controller.dispatch({**body, "job": uid()})
+    with controller.db:
+        controller.db.execute("UPDATE workspaces SET lease_until=?", (time.time() + 5,))
     controller.dispatch({**body, "job": uid(), "lease": lease})
+    saved_lease, expires = controller.db.execute(
+        "SELECT lease,lease_until FROM workspaces WHERE id=?", (body["workspace"],)
+    ).fetchone()
+    assert saved_lease == lease
+    assert expires > time.time() + 250
+
+
+def test_expired_transfer_lease_is_not_revived_by_ordinary_job(broker):
+    controller, runtime, body = broker
+    old_lease = uid()
+    controller.dispatch({**body, "action": "acquire", "lease": old_lease})
+    with controller.db:
+        controller.db.execute("UPDATE workspaces SET lease_until=?", (time.time() - 1,))
+
+    controller.dispatch({**body, "request": {"op": "list"}})
+    new_lease = uid()
+    with pytest.raises(ProtocolError, match="busy"):
+        controller.dispatch({**body, "action": "acquire", "lease": new_lease})
+    runtime.pods[body["job"]] = "succeeded"
+    assert controller.dispatch({**body, "action": "status"})["state"] == "succeeded"
+    assert controller.dispatch({**body, "action": "acquire", "lease": new_lease}) == {
+        "state": "leased"
+    }
 
 
 def test_launch_ambiguity_preserves_durable_fence(broker, monkeypatch):
