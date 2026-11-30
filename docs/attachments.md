@@ -66,18 +66,32 @@ is non-empty and does not already end with it.
 
 Limits: a file larger than `max_bytes` (an upload can be) can't be edited or
 appended to, and a result over `max_bytes` is refused; nothing is truncated. The
-lock covers `ergo_attachments_edit` and `_append`. `ergo_attachments_update` and
-the Files panel do not take it; they are unchanged, so a whole-file write that
-races a locked edit can still win after the edit commits. Page validation for
+lock covers `ergo_attachments_edit`, `_append`, `ergo_attachments_update` and the
+page writer, the only code that rewrites an existing file in place (the Files
+panel, imports and Telegram only create new files). Page validation for
 `.jhtml` files is not run on edit.
 
-Text reads accept optional 1-based inclusive `start_line` and `end_line`.
-Ranged or large reads return numbered lines, a content hash prefix and version,
-and a continuation line when more lines fit in the selected range. Attachment
-list and write receipts expose the full SHA-256 and version. Text output
-is limited to 50,000 characters; a single longer line is cut explicitly.
-Ranged reads are available for files up to `max_bytes`; larger uploads retain
-the legacy bounded preview. Short, un-ranged text keeps its existing format.
+Text reads accept optional 1-based inclusive `start_line` and `end_line`, or a
+0-based UTF-8 `start_byte`. Lines end at `\n` only (a `\r` before it is not text),
+the same rule the edit receipts use. Ranged or oversize reads return numbered
+lines, a SHA-256 prefix, the version and `bytes a:b of N`, where `a:b` is
+half-open like a Python slice. Output is limited to 50,000 characters. When a
+window stops early its footer gives the exact `start_byte` (and `start_line`
+when that is a line boundary) plus `expected_sha256`; passing them back reads the
+next bytes with nothing skipped or repeated, even inside one huge line (such a
+continuation is numbered `LINE+OFFSET:`, the offset being bytes into the line).
+A window never splits a multi-byte character, and a `start_byte` inside one is
+refused with the nearest boundary. `expected_sha256` / `expected_version` on a
+read refuse with `stale_version` when the file changed since the earlier window.
+Files over `max_bytes` can be paged with `start_byte` only (a window is read
+with a seek, never the whole file; no line numbers, which would need a scan),
+and `start_line`/`end_line` are refused for them. Invalid UTF-8 can't be
+windowed exactly and is refused, except short un-ranged text, which is decoded
+leniently as before.
+
+`ergo_attachments_update` takes the same optional `expected_sha256` /
+`expected_version` and now takes the same row lock and version counter as edit and
+append, so whole-file replaces, edits, appends and the page writer serialise.
 
 While the skill is loaded, each turn's context lists the chat's files; while
 it isn't, the skill list shows how many there are, so the bot knows to load
