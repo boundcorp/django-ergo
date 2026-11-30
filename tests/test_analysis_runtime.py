@@ -767,3 +767,42 @@ def test_release_job_retries_stale_resource_version_and_never_crosses_uid():
         ApiException(status=404)
     )
     runtime.release_job(uid())  # already gone
+
+
+def test_one_bad_pod_does_not_starve_other_jobs_in_reconcile(broker, caplog):
+    controller, runtime, body = broker
+    from kubernetes.client.exceptions import ApiException
+
+    now = time.time()
+    with controller.db:
+        for wid, jid in (("w-bad", "a" * 32), ("w-ok", "b" * 32)):
+            controller.db.execute(
+                "INSERT OR IGNORE INTO workspaces (id,user,session,touched) VALUES (?,?,?,?)",
+                (wid, "u", "s", now),
+            )
+            controller.db.execute(
+                "INSERT INTO jobs (id,workspace,request,state,started,result,final,stopped) VALUES (?,?,?,?,?,?,?,0)",
+                (jid, wid, b"{}", "running", now, b"", ""),
+            )
+    real_status = runtime.status
+
+    def status(job):
+        if job == "a" * 32:
+            raise ApiException(status=422)
+        return "succeeded" if job == "b" * 32 else real_status(job)
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(runtime, "status", status)
+    monkey.setattr(runtime, "result", lambda job: {"ok": True})
+    monkey.setattr(runtime, "delete_job", lambda job: None)
+    monkey.setattr(runtime, "release_job", lambda job: None)
+    try:
+        with caplog.at_level("WARNING"):
+            controller.reconcile()  # must not raise
+    finally:
+        monkey.undo()
+    states = {
+        r["id"]: r["state"] for r in controller.db.execute("SELECT id,state FROM jobs")
+    }
+    assert states["a" * 32] == "running"  # failed closed: fence retained
+    assert states["b" * 32] in {"reaping", "succeeded"}  # later job still progressed
