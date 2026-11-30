@@ -1,6 +1,7 @@
 """Offline protocol/runtime tests. Fake Kubernetes is NOT an isolation smoke test."""
 
 import base64
+import hashlib
 import json
 import time
 import uuid
@@ -11,6 +12,7 @@ import pytest
 
 from django_ergo.analysis.client import ControllerClient
 from django_ergo.analysis.controller import Controller
+from django_ergo.analysis.kubernetes import TERMINATION_FINALIZER
 from django_ergo.analysis.kubernetes import KubernetesRuntime
 from django_ergo.analysis.protocol import MAX_REQUEST
 from django_ergo.analysis.protocol import ProtocolError
@@ -154,7 +156,32 @@ def test_active_and_transfer_leases_exclude_cleanup(broker):
     assert runtime.deleted == []
     with pytest.raises(ProtocolError, match="lease"):
         controller.dispatch({**body, "job": uid()})
+    with controller.db:
+        controller.db.execute("UPDATE workspaces SET lease_until=?", (time.time() + 5,))
     controller.dispatch({**body, "job": uid(), "lease": lease})
+    saved_lease, expires = controller.db.execute(
+        "SELECT lease,lease_until FROM workspaces WHERE id=?", (body["workspace"],)
+    ).fetchone()
+    assert saved_lease == lease
+    assert expires > time.time() + 250
+
+
+def test_expired_transfer_lease_is_not_revived_by_ordinary_job(broker):
+    controller, runtime, body = broker
+    old_lease = uid()
+    controller.dispatch({**body, "action": "acquire", "lease": old_lease})
+    with controller.db:
+        controller.db.execute("UPDATE workspaces SET lease_until=?", (time.time() - 1,))
+
+    controller.dispatch({**body, "request": {"op": "list"}})
+    new_lease = uid()
+    with pytest.raises(ProtocolError, match="busy"):
+        controller.dispatch({**body, "action": "acquire", "lease": new_lease})
+    runtime.pods[body["job"]] = "succeeded"
+    assert controller.dispatch({**body, "action": "status"})["state"] == "succeeded"
+    assert controller.dispatch({**body, "action": "acquire", "lease": new_lease}) == {
+        "state": "leased"
+    }
 
 
 def test_launch_ambiguity_preserves_durable_fence(broker, monkeypatch):
@@ -225,6 +252,8 @@ def test_kubernetes_spec_contains_boundary_constraints():
         "capabilities": {"drop": ["ALL"]},
     }
     assert container["resources"]["limits"]["memory"] == "512Mi"
+    assert container["terminationMessagePath"] == "/dev/termination-log"
+    assert container["terminationMessagePolicy"] == "File"
     assert {e["name"] for e in container["env"]} == {
         "ANALYSIS_REQUEST",
         "HOME",
@@ -270,6 +299,13 @@ def executor(tmp_path, monkeypatch):
     from django_ergo.analysis import executor
 
     monkeypatch.setattr(executor, "ROOT", tmp_path)
+    # In-process fixtures stand in for an isolated executor; the real isolation
+    # (non-dumpable PID 1 holding the only log descriptor) is exercised in
+    # test_analysis_log_isolation.py.
+    monkeypatch.setattr(executor, "LOG_FD", 1)
+    monkeypatch.setattr(executor, "log_stream_unreachable", lambda fd: True)
+    # Parsing runs in-process here; the forked parser child is covered there too.
+    monkeypatch.setattr(executor, "parse_in_child", lambda fn, request: fn(request))
     return executor
 
 
@@ -511,14 +547,56 @@ def test_malformed_or_lost_pod_result_cannot_block_reaping(broker, monkeypatch):
     ],
 )
 def test_kubernetes_rejects_malformed_pod_outputs(raw):
-    runtime = KubernetesRuntime(
-        core=SimpleNamespace(read_namespaced_pod_log=lambda *args, **kwargs: raw),
+    runtime = log_runtime(raw, termination_message(raw))
+    assert runtime.result(uid())["ok"] is False
+
+
+def termination_message(raw):
+    data = raw.encode()
+    return json.dumps(
+        {"v": 1, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+    )
+
+
+def log_runtime(raw, message):
+    terminated = SimpleNamespace(message=message)
+    pod = SimpleNamespace(
+        status=SimpleNamespace(
+            container_statuses=[
+                SimpleNamespace(state=SimpleNamespace(terminated=terminated))
+            ]
+        )
+    )
+    return KubernetesRuntime(
+        core=SimpleNamespace(
+            read_namespaced_pod_log=lambda *args, **kwargs: raw,
+            read_namespaced_pod=lambda *args, **kwargs: pod,
+        ),
         namespace="analysis",
         image="registry/runner@sha256:" + "a" * 64,
         storage_class="hard-quota",
         runtime_class="gvisor",
     )
-    assert runtime.result(uid())["ok"] is False
+
+
+def test_kubernetes_result_requires_matching_termination_digest():
+    record = '{"ok":true,"result":{"output":"1\\n"}}'
+    assert log_runtime(record, termination_message(record)).result(uid()) == {
+        "ok": True,
+        "result": {"output": "1\n"},
+    }
+    forged = "ESCAPED" + record
+    for message in (
+        termination_message(record),  # user bytes ahead of the record
+        "",
+        None,
+        "{}",
+        '{"v":1,"bytes":1,"sha256":"zz"}',
+    ):
+        assert log_runtime(forged, message).result(uid()) == {
+            "ok": False,
+            "error": "Executor record failed integrity check",
+        }
 
 
 def test_cleanup_crash_retries_storage_without_resurrecting_workspace(
@@ -571,3 +649,160 @@ def test_case_ambiguous_columns_and_aliases_rejected(executor):
             },
             ["x"],
         )
+
+
+def test_completed_transfer_and_poll_during_finalizer_conflict(
+    broker, monkeypatch, caplog
+):
+    from kubernetes.client.exceptions import ApiException
+
+    controller, runtime, body = broker
+    lease = uid()
+    controller.dispatch({**body, "action": "acquire", "lease": lease})
+    controller.dispatch(
+        {**body, "lease": lease, "request": {"op": "read", "file": "private.csv"}}
+    )
+    runtime.pods[body["job"]] = "succeeded"
+    original_release = runtime.release_job
+    calls = []
+
+    def conflict_once(job):
+        calls.append(job)
+        if len(calls) == 1:
+            raise ApiException(status=409, reason="sensitive payload private.csv")
+        original_release(job)
+
+    monkeypatch.setattr(runtime, "release_job", conflict_once)
+    # A transient finalizer fault is logged but never fails the client's poll.
+    assert controller.dispatch({**body, "action": "status"})["state"] == "reaping"
+    row = controller.db.execute(
+        "SELECT * FROM jobs WHERE id=?", (body["job"],)
+    ).fetchone()
+    assert row["state"] == "reaping" and row["stopped"] == 1
+    assert controller.dispatch({**body, "action": "status"})["state"] == "succeeded"
+    assert (
+        controller.dispatch({**body, "action": "release", "lease": lease})["state"]
+        == "released"
+    )
+    assert (
+        "category=reconcile_job_finalizer exception=ApiException detail=conflict"
+        in caplog.text
+    )
+    assert "sensitive payload" not in caplog.text and "private.csv" not in caplog.text
+
+
+def test_diagnostics_are_bounded_and_do_not_emit_guest_exception_text(broker, caplog):
+    controller, _, body = broker
+    controller.dispatch(body)
+    for _ in range(5):
+        with pytest.raises(ProtocolError):
+            controller.dispatch({**body, "job": uid()})
+    assert (
+        caplog.text.count(
+            "category=request_submit exception=ProtocolError detail=workspace_busy"
+        )
+        == 1
+    )
+    controller.diagnostic(
+        "request_other", ValueError("private token and file contents")
+    )
+    assert "private token" not in caplog.text
+
+
+def test_release_job_retries_stale_resource_version_and_never_crosses_uid():
+    from kubernetes.client.exceptions import ApiException
+
+    def pod(version, uid_="uid-1"):
+        return SimpleNamespace(
+            metadata=SimpleNamespace(
+                finalizers=[TERMINATION_FINALIZER, "other/finalizer"],
+                uid=uid_,
+                resource_version=version,
+            )
+        )
+
+    versions = iter(["1", "2", "3"])
+    patches = []
+
+    def patch(name, namespace, ops, **kwargs):
+        patches.append(ops)
+        if len(patches) < 3:
+            raise ApiException(status=422, reason="test failed private.csv")
+
+    core = SimpleNamespace(
+        read_namespaced_pod=lambda *a, **k: pod(next(versions)),
+        patch_namespaced_pod=patch,
+    )
+    runtime = KubernetesRuntime(
+        core=core,
+        namespace="analysis",
+        image="registry/runner@sha256:" + "a" * 64,
+        storage_class="hard-quota",
+        runtime_class="gvisor",
+    )
+    runtime.release_job(uid())
+    assert [p[1]["value"] for p in patches] == ["1", "2", "3"]
+    assert all(p[0]["value"] == "uid-1" for p in patches)
+    assert patches[-1][2]["value"] == ["other/finalizer"]
+
+    # Bounded: persistent invalid/conflict still surfaces; other statuses never retry.
+    patches.clear()
+    core.read_namespaced_pod = lambda *a, **k: pod("9")
+    core.patch_namespaced_pod = lambda *a, **k: (
+        patches.append(1),
+        (_ for _ in ()).throw(ApiException(status=409)),
+    )
+    with pytest.raises(ApiException):
+        runtime.release_job(uid())
+    assert len(patches) == 3
+    patches.clear()
+    core.patch_namespaced_pod = lambda *a, **k: (
+        patches.append(1),
+        (_ for _ in ()).throw(ApiException(status=403)),
+    )
+    with pytest.raises(ApiException):
+        runtime.release_job(uid())
+    assert len(patches) == 1
+    core.read_namespaced_pod = lambda *a, **k: (_ for _ in ()).throw(
+        ApiException(status=404)
+    )
+    runtime.release_job(uid())  # already gone
+
+
+def test_one_bad_pod_does_not_starve_other_jobs_in_reconcile(broker, caplog):
+    controller, runtime, body = broker
+    from kubernetes.client.exceptions import ApiException
+
+    now = time.time()
+    with controller.db:
+        for wid, jid in (("w-bad", "a" * 32), ("w-ok", "b" * 32)):
+            controller.db.execute(
+                "INSERT OR IGNORE INTO workspaces (id,user,session,touched) VALUES (?,?,?,?)",
+                (wid, "u", "s", now),
+            )
+            controller.db.execute(
+                "INSERT INTO jobs (id,workspace,request,state,started,result,final,stopped) VALUES (?,?,?,?,?,?,?,0)",
+                (jid, wid, b"{}", "running", now, b"", ""),
+            )
+    real_status = runtime.status
+
+    def status(job):
+        if job == "a" * 32:
+            raise ApiException(status=422)
+        return "succeeded" if job == "b" * 32 else real_status(job)
+
+    monkey = pytest.MonkeyPatch()
+    monkey.setattr(runtime, "status", status)
+    monkey.setattr(runtime, "result", lambda job: {"ok": True})
+    monkey.setattr(runtime, "delete_job", lambda job: None)
+    monkey.setattr(runtime, "release_job", lambda job: None)
+    try:
+        with caplog.at_level("WARNING"):
+            controller.reconcile()  # must not raise
+    finally:
+        monkey.undo()
+    states = {
+        r["id"]: r["state"] for r in controller.db.execute("SELECT id,state FROM jobs")
+    }
+    assert states["a" * 32] == "running"  # failed closed: fence retained
+    assert states["b" * 32] in {"reaping", "succeeded"}  # later job still progressed

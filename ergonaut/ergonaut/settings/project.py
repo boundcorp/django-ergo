@@ -31,6 +31,15 @@ DEBUG = os.environ.get("DJANGO_DEBUG", "") == "true"
 HINDSIGHT_URL = os.environ.get("HINDSIGHT_URL", "")
 HINDSIGHT_API_KEY = os.environ.get("HINDSIGHT_API_KEY", "")
 
+# Analysis remains off until separately approved runtime acceptance.
+from django_ergo.analysis.config import controller_key, enabled_value, retention_days
+
+ERGO_ANALYSIS_ENABLED = enabled_value(os.environ.get("ERGO_ANALYSIS_ENABLED", "false"))
+ERGO_ANALYSIS_CONTROLLER_URL = os.environ.get("ERGO_ANALYSIS_CONTROLLER_URL", "")
+ERGO_ANALYSIS_CONTROLLER_KEY = controller_key(os.environ.get("ERGO_ANALYSIS_CONTROLLER_KEY", ""))
+ERGO_ANALYSIS_CONTROLLER_CA_FILE = os.environ.get("ERGO_ANALYSIS_CONTROLLER_CA_FILE", "")
+ERGO_ANALYSIS_RETENTION_DAYS = retention_days(os.environ.get("ERGO_ANALYSIS_RETENTION_DAYS", "30"))
+
 # Composer voice transcription is opt-in and uses the existing OpenAI key.
 VOICE_TRANSCRIPTION_ENABLED = env_variable_truthy("VOICE_TRANSCRIPTION_ENABLED")
 VOICE_TRANSCRIPTION_PROVIDER = os.environ.get("VOICE_TRANSCRIPTION_PROVIDER", "openai")
@@ -191,6 +200,10 @@ FRONTEND_DIST = os.environ.get("FRONTEND_DIST", os.path.join(os.path.dirname(__f
 # server's public address, e.g. https://ergonaut.example.com.
 ERGONAUT_PUBLIC_URL = os.environ.get("ERGONAUT_PUBLIC_URL", "").rstrip("/")
 ERGONAUT_DEBUG_USERS = {name.strip() for name in os.environ.get("ERGONAUT_DEBUG_USERS", "").split(",") if name.strip()}
+# Host-wide OpenAI credential selector: the name of the env var holding the key
+# (e.g. BOUNDCORP_ORG_OPENAI_KEY). Unset keeps the legacy OPENAI_API_KEY behaviour.
+OPENAI_API_KEY_ENV = os.environ.get("ERGONAUT_OPENAI_API_KEY_ENV", "").strip()
+
 DJANGO_ERGO = {
     # Opt in only after migration 0045 has been applied.
     "LIFECYCLE_EVENTS_ENABLED": (
@@ -227,10 +240,25 @@ DJANGO_ERGO = {
     # (django_ergo.conversation.links), not a gh call per repo.
     "OPEN_PRS": "django_ergo.conversation.links.open_pull_requests",
     # Voice notes and other audio are transcribed with OpenAI when there's a key.
+    "VOICE_OPENAI_API_KEY_ENV": os.environ.get("VOICE_OPENAI_API_KEY_ENV", ""),
+    "OPENAI_API_KEY_ENV": OPENAI_API_KEY_ENV,
     "AUDIO_TRANSCRIBER": (
-        "django_ergo.conversation.attachments.openai_transcriber" if os.environ.get("OPENAI_API_KEY") else None
+        "django_ergo.conversation.attachments.openai_transcriber"
+        if os.environ.get(os.environ.get("VOICE_OPENAI_API_KEY_ENV") or OPENAI_API_KEY_ENV or "OPENAI_API_KEY")
+        else None
     ),
 }
+if OPENAI_API_KEY_ENV:
+    # Explicit selection for the library consumers that read settings: the
+    # default engine and embeddings (voice/transcription use the same name
+    # through DJANGO_ERGO["OPENAI_API_KEY_ENV"]). Missing keys refuse; the
+    # ambient OPENAI_API_KEY is never consulted.
+    DJANGO_ERGO["CONVERSATION_ENGINE_CONFIG"] = {"api_key_env": OPENAI_API_KEY_ENV}
+    DJANGO_ERGO["EMBEDDING_PROVIDER_CONFIG"] = {
+        "model": "text-embedding-3-small",
+        "api_key_env": OPENAI_API_KEY_ENV,
+        "timeout": 30,
+    }
 
 SITE_ROOT = PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 BACKEND_FOLDER = SITE_ROOT + "/ergonaut"
@@ -517,6 +545,12 @@ CELERY_BEAT_SCHEDULE = {
     # Pull request outcomes into Hindsight memory, for bots with pr_events set.
     "hindsight-pr-sync": {"task": "ergonaut.hindsight_sync_pull_requests", "schedule": 30 * 60},
 }
+if ERGO_ANALYSIS_ENABLED:
+    CELERY_BEAT_SCHEDULE["cleanup-analysis"] = {
+        "task": "ergonaut.cleanup_analysis",
+        "schedule": crontab(hour=3, minute=0),
+    }
+
 # Subscription usage windows (omp usage): the Routing page and the router read
 # them. 0 turns the periodic sync off (the Routing page's Refresh still works).
 USAGE_SYNC_SECONDS = float(os.environ.get("ERGONAUT_USAGE_SYNC_SECONDS") or 300)

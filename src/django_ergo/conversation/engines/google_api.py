@@ -84,6 +84,7 @@ class GoogleAPIEngine(OpenAIAPIEngine):
     """Gemini models over the Gemini API (see the module docstring)."""
 
     engine_type = "google"
+    selects_host_openai_key = False
     transport_type = "api"
     supports_request_limits = True
     # History carries each tool call's stored thoughtSignature back to Gemini.

@@ -42,6 +42,7 @@ export type Session = {
   status_line?: string // the bot's one line from its latest reply (a resolved thread's summary)
   pinned?: boolean
   is_permanent?: boolean
+  reply_updates?: boolean // the bot may revise its replies in place (on by default)
   last_activity?: string | null // when its latest turn moved
   workers_running?: number
   workers_total?: number
@@ -219,18 +220,59 @@ export type GrantIssue = {
   routes?: string[]
 }
 
+export type FundingApproval = {
+  budget_usd: string
+  expires_at: string
+  accounts: string[]
+  note: string
+  budget_period: 'cumulative' | 'iso_week_utc'
+  version: number // the funding revision last inspected; a stale one is refused
+  convert_period?: boolean // explicit, audited cumulative <-> weekly conversion
+}
+
+export type WeeklyProviderBudget = {
+  family: string
+  owner_id: string
+  actor_id: string | null
+  timezone: 'UTC'
+  week: string // Monday (UTC date) of the current ISO week
+  version: number
+  weekly_usd: string | null
+  enabled: boolean
+  spent_usd: string
+  reserved_usd: string
+  valid_from: string | null
+  expires_at: string | null
+  history_problem: string
+  accounts: { id: number; identity: string; account_label: string; actor_id: string; assertion: string }[]
+}
+
+export type WeeklyConsentWrite = {
+  version: number
+  weekly_usd: string
+  enabled: boolean
+  valid_from: string
+  expires_at: string
+  timezone: 'UTC'
+  note: string
+}
+
 export type PoolFunding = {
+  version?: number
+  timezone?: string
+  budget_period?: string
   envelope_id: string | null
   pool: string
   owner: string
   pending: boolean
   configured_ceiling_usd: string | null
   configured_expires_at: string | null
-  accounts: { identity: string; label: string }[]
+  accounts: { identity: string; label: string; provider_type?: string }[]
   spent_usd: string
   reserved_usd: string
   approval: {
     id: number
+    budget_period?: string
     budget_usd: string
     valid_from: string
     expires_at: string
@@ -867,6 +909,16 @@ export type WorkerLog = {
   error: string
 }
 
+// The coding agent a worker runs and its model (django_ergo.bots.workers.agent_info); empty
+// strings where an older worker never recorded one.
+export type WorkerAgent = {
+  agent: string // claude, codex or omp
+  model: string // as selected (a tier's pick or an explicit model)
+  effort: string
+  tier: string
+  launch_model: string // the model the agent was seen running, when the manager reports it
+}
+
 // Long-running work a chat started (django_ergo.bots.workers).
 export type Worker = {
   id: string
@@ -882,6 +934,7 @@ export type Worker = {
   completed_at: string | null
   prs?: PrLink[] // pull requests its result links
   activity?: WorkerActivity | null
+  agent?: WorkerAgent | null // null for workers that aren't coding agents
 }
 
 // One item of a chat's todo list (django_ergo.bots.todos).
@@ -1222,8 +1275,20 @@ export const api = {
     request<BotModels>('GET', `/bots/${bot}/models${session ? `?session=${encodeURIComponent(session)}` : ''}`),
   pools: () => request<PoolSettings>('GET', '/pools'),
   poolFunding: (pool: string) => request<PoolFunding>('GET', `/pools/${encodeURIComponent(pool)}/funding`),
-  approveFunding: (pool: string, body: { budget_usd: string; expires_at: string; accounts: string[]; note: string }) =>
+  approveFunding: (pool: string, body: FundingApproval) =>
     request<PoolSettings>('POST', `/pools/${encodeURIComponent(pool)}/funding`, body),
+  weeklyProviderBudget: (family: string) =>
+    request<WeeklyProviderBudget>('GET', `/pools/weekly/${encodeURIComponent(family)}`),
+  setWeeklyProviderConsent: (family: string, body: WeeklyConsentWrite) =>
+    request<WeeklyProviderBudget>('PUT', `/pools/weekly/${encodeURIComponent(family)}`, body),
+  assertWeeklyMapping: (body: {
+    identity: string
+    owner: string
+    account_label: string
+    assertion: string
+    attempt_ids: string[]
+    family: string
+  }) => request<WeeklyProviderBudget>('POST', '/pools/weekly-mapping', body),
   poolEnvelopes: (pool: string) =>
     request<PoolEnvelopeCandidates>('GET', `/pools/${encodeURIComponent(pool)}/envelope`),
   linkPoolEnvelope: (pool: string, body: { envelope?: string; fund?: boolean; restore?: boolean; note: string }) =>
@@ -1313,6 +1378,8 @@ export const api = {
   close: (id: string) => request<Session>('POST', `/sessions/${id}/close`),
   setPermanent: (id: string, is_permanent: boolean) =>
     request<Session>('POST', `/sessions/${id}/permanent`, { is_permanent }),
+  setReplyUpdates: (id: string, enabled: boolean) =>
+    request<Session>('POST', `/sessions/${id}/reply-updates`, { enabled }),
   pinSession: (id: string, pinned: boolean) => request<Session>('POST', `/sessions/${id}/pin`, { pinned }),
   changes: (bot: string) => request<Changes>('GET', `/bots/${bot}/changes`),
   changeDiff: (bot: string, n: number) => request<{ diff: string }>('GET', `/bots/${bot}/changes/${n}/diff`),
