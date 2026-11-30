@@ -488,3 +488,28 @@ def test_append_only_page_controls(realty_bot):
         assert "data-ergo-delete data-ergo-table=" not in html
     finally:
         del house.generic_writes
+
+
+@pytest.mark.django_db(transaction=True)
+def test_page_rewrite_goes_through_the_locked_writer(realty_bot):
+    from django_ergo.bots.tools import ToolContext
+    from django_ergo.conversation.models import ConversationAttachment
+    from django_ergo.conversation.models import ConversationSession
+
+    bot, user = realty_bot
+    session = ConversationSession.objects.create(user=user, bot_name="realty")
+    ctx = ToolContext(bot=bot, session=session, user=user)
+    pages = bot.plugin("pages")
+    first = pages.write(ctx, "board", source="<p>one</p>", title="One")
+    row = ConversationAttachment.objects.get(pk=first["id"])
+    # Another writer lands between the page writer's read and its write.
+    ConversationAttachment.objects.filter(pk=row.pk).update(
+        metadata={**row.metadata, "append_keys": [{"key": "k"}], "version": 2}
+    )
+    second = pages.write(ctx, "board", source="<p>two</p>", title="Two", pin=False)
+    assert second["id"] == first["id"]
+    fresh = ConversationAttachment.objects.get(pk=row.pk)
+    assert fresh.metadata["version"] == 3  # counted from the locked row, not a copy
+    assert fresh.metadata["append_keys"] == [{"key": "k"}]
+    assert fresh.metadata["title"] == "Two" and fresh.metadata["pinned"] is False
+    assert fresh.file.read() == b"<p>two</p>"
