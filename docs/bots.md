@@ -1108,6 +1108,41 @@ marked `requires_approval` pauses the turn (`result.approvals`), and
 `chat_reply_spec` live in `django_ergo.conversation.chat_reply` and work for
 any chat session, not only bots.
 
+### Reply updates
+
+**Reply updates** are on by default (`ConversationSession.reply_updates`)
+for new chats and existing chats upgraded by migration 0066. That migration
+introduces the preference; it does not repeatedly overwrite saved choices.
+Owners can turn updates off for each chat in Ergonaut thread options or with
+`POST /api/sessions/{id}/reply-updates {"enabled": false}`; an explicit off
+choice stays off. With updates on, the turn also gets:
+
+- `ergo_interim_reply`, which never ends the turn. `action: "append"` posts a
+  new reply; `action: "update"` revises one of the bot's replies, given its
+  `reply_id` and the `revision` the bot last saw. Each call returns a receipt,
+  `{"reply_id", "revision", "action"}`.
+- `send_reply` fields `update_reply_id` and `update_revision`, so the final
+  reply can revise a reply instead of adding one. `send_reply` still ends the
+  turn exactly as before.
+- Instructions that prefer updating the latest reply for progress on the same
+  work, while allowing separate replies, and a context section listing the
+  replies it can still update with their current revisions.
+
+A reply's id is the tool_use id of the call that made it. The server checks
+every update (`django_ergo.conversation.reply_updates`): the reply is in this
+chat, written by this bot, delivered, not a question and not itself an
+update, and no human message came after it (events and Ergo's notes are not
+boundaries). A stale revision is refused with the current revision and text;
+a concurrent update loses on a unique constraint; a replayed tool call returns
+its first receipt; repeating an applied update under a new call reports
+`already_applied`. Errors are JSON with a `code` (`stale`, `human_boundary`,
+`foreign_author`, `question`, `is_update`, `not_found`, `not_delivered`,
+`disabled`, `missing_target`, `replay_mismatch`). Each accepted revision is a
+`ReplyRevision` row, and every call stays in the transcript, so history keeps
+all versions. Questions are always new replies. Channels other than the web
+chat (Telegram) still deliver only the turn's final reply.
+
+
 The **main chat** and each named chat keep full native history, compacted
 by tokens (see [compaction.md](compaction.md)), and have history tools over
 every session this bot has with the user. `root.recent` and
@@ -3026,3 +3061,52 @@ throwaway session unless `--session` is given. Numbers are exact character
 counts (a proxy), `chars/4` token estimates, or, labelled separately,
 input-token counts a provider recorded on the last stored reply. See
 `django_ergo.bots.cost`.
+## Review briefs
+
+Enable `plugins: [{name: dev}]` for reusable review instructions. See [Review briefs](reviews.md) for kinds, orchestration, overrides and the CLI.
+
+Recurring metered funding uses an explicit `iso_week_utc` approval, separate
+from providers.yaml ceilings and independent provider-wide recurring consent.
+Each vendor is capped per UTC ISO week (Monday 00:00 to Monday 00:00 UTC; the amount is set by explicit consent) across aliases and all
+bots/threads/models/keys; outstanding holds carry forward and cumulative issued
+grants retain their lifetime limits. Config alone never funds this mode. See
+[model-pools.md](model-pools.md#recurring-provider-budgets-utc-iso-weeks)
+for the secondary API schema and authenticated account/consent workflow. Existing
+personal privacy restrictions and paid coding refusals still apply.
+
+### OpenAI consumer selection and child environments
+
+An OpenAI API engine can select a credential explicitly, for example
+`engine: {type: openai, api_key_env: BOUNDCORP_ORG_OPENAI_KEY}` in a bot or
+`api_key_env` on an OpenAI entry in `providers.yaml`. Direct engine config also
+accepts `api_key_env`. A configured missing or empty key fails closed even when
+an inline key or `OPENAI_API_KEY` is available. With no selector configured,
+legacy inline/SDK credential behavior remains. Embeddings and voice have their
+own selectors; see [semantic search](semantic-search.md),
+[attachments](attachments.md) and [realtime voice](realtime-voice.md).
+
+Ordinary Claude/Codex, local-shell and Bash/tool children exclude
+`OPENAI_API_KEY`, `BOUNDCORP_ORG_OPENAI_KEY`, and explicit OpenAI consumer aliases.
+The final launch environment is scrubbed after overrides and on local-shell
+resume, so `pass_env`, `secrets` and environment overrides cannot restore them.
+The existing subscription-auth rules and private `FIREWORKS_` protection remain.
+The existing explicitly confined metered launch path keeps its own policy.
+
+Alias collection reads only known Django voice/chat/embedding settings and
+parsed OpenAI bot/provider/model selectors, including disabled OpenAI providers.
+Consumers also register their selector before looking up a key. Names must be
+valid environment identifiers of at most 256 characters. Collection never walks
+plugin config or unrelated YAML files, scans provider suffixes, imports an
+unrelated embedding provider, or switches to a global minimal environment on a
+file error. Loaded names are retained for the process lifetime across reloads.
+A file must pass its normal parser/load path before its new selectors are known;
+a changed file that has not been loaded is outside this collection boundary.
+Restarting clears retired names only after the new configuration is loaded.
+
+Existing Ads/Storytime Gemini, MiniMax, ElevenLabs and Sume media lists continue
+to launch as on main. **General-agent media credential exposure remains
+unresolved.** This OpenAI-only subset does not certify a hard sandbox or a paid
+spending cap. Same-UID processes, credential files and shell startup profiles
+can grant access beyond environment inheritance. Keep existing media approvals
+and limits; a separately reviewed trusted media executor is future work.
+Renaming the OpenAI key alone cannot isolate roles while broad `envFrom` remains.

@@ -45,6 +45,7 @@ from django_ergo.conversation.models import (
     ThreadMessage,
     Worker,
 )
+from django_ergo.protected_env import scrubbed_env
 from ninja import File, Router, Schema, UploadedFile
 from ninja.errors import HttpError
 from pydantic import field_validator
@@ -150,6 +151,7 @@ class SessionOut(Schema):
     status_line: str = ""
     pinned: bool = False
     is_permanent: bool = False
+    reply_updates: bool = True  # owners can turn off in-place replies per chat
     last_activity: datetime | None = None  # when its latest turn moved
     workers_running: int = 0
     workers_total: int = 0
@@ -293,7 +295,7 @@ def workers_out(session: ConversationSession) -> list[dict]:
     the pull requests its result links (``prs``)."""
     import json
 
-    from django_ergo.bots.workers import activity, describe
+    from django_ergo.bots.workers import activity, agent_info, describe
 
     active = list(session.workers.filter(status__in=["queued", "running"]))
     done = list(session.workers.exclude(status__in=["queued", "running"])[:5])
@@ -301,7 +303,13 @@ def workers_out(session: ConversationSession) -> list[dict]:
     for worker in active + done:
         urls = [url for url, _, _ in pull_request_urls(json.dumps(worker.result, default=str))]
         out.append(
-            {**describe(worker), "session_id": str(session.id), "prs": prs_by_url(urls), "activity": activity(worker)}
+            {
+                **describe(worker),
+                "session_id": str(session.id),
+                "prs": prs_by_url(urls),
+                "activity": activity(worker),
+                "agent": agent_info(worker),
+            }
         )
     return out
 
@@ -667,6 +675,7 @@ def session_out(session: ConversationSession) -> dict:
         **started_by(session),
         "status": session.status,
         "is_permanent": session.is_permanent,
+        "reply_updates": session.reply_updates,
         "username": session.user.get_username() if session.user_id else "",
         "created_at": session.created_at,
         "updated_at": session.updated_at,
@@ -2031,6 +2040,25 @@ async def set_session_permanent(request, session_id: str, data: PermanentSession
     return await sync_to_async(session_out)(session)
 
 
+class ReplyUpdatesIn(Schema):
+    enabled: bool
+
+
+@router.post("/sessions/{session_id}/reply-updates", response=SessionOut)
+async def set_reply_updates(request, session_id: str, data: ReplyUpdatesIn):
+    """Let the bot revise its replies in place in this chat, or turn it off.
+
+    Its own column, so stale metadata writers cannot undo the choice. Only the
+    chat's owner (or a superuser) changes it, as for permanence."""
+    session = await get_session(request, session_id)
+    if not request.auth.is_active or (session.user_id != request.auth.pk and not request.auth.is_superuser):
+        raise HttpError(403, "You cannot manage this chat")
+    await ConversationSession.objects.filter(pk=session.pk).aupdate(reply_updates=data.enabled)
+    await sync_to_async(notify)(str(session.pk))
+    session = await with_open_counts(ConversationSession.objects.filter(pk=session.pk)).select_related("user").aget()
+    return await sync_to_async(session_out)(session)
+
+
 class PinSessionIn(Schema):
     pinned: bool = True
 
@@ -2554,6 +2582,7 @@ def video_frame(row: ConversationAttachment) -> tuple[bytes, str] | None:
                 capture_output=True,
                 timeout=20,
                 check=False,
+                env=scrubbed_env(),
             )
         except (OSError, subprocess.TimeoutExpired):
             logger.warning("Attachment %s: no video frame", row.id, exc_info=True)

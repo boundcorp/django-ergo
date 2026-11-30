@@ -95,6 +95,9 @@ class ConversationSession(TimeStampedMixin):
     permanence_initialized = models.BooleanField(
         default=False, db_default=False, editable=False
     )
+    # On by default per chat: the bot may revise its replies in place
+    # (conversation.reply_updates). Off keeps every reply a new message.
+    reply_updates = models.BooleanField(default=True, db_default=True)
     # Kept separate from metadata so stale metadata writers cannot undo a rename.
     user_title = models.CharField(max_length=200, null=True, blank=True)  # noqa: DJ001 - NULL means automatic
     # Overrides workflow.instructions when set.
@@ -161,22 +164,25 @@ class ConversationSession(TimeStampedMixin):
         )
         if not preserve:
             return super().save(*args, **kwargs)
-        title, permanent, initialized = (
+        title, permanent, initialized, updates = (
             self.user_title,
             self.is_permanent,
             self.permanence_initialized,
+            self.reply_updates,
         )
         try:
             self.user_title = models.F("user_title")
             self.is_permanent = models.F("is_permanent")
             self.permanence_initialized = models.F("permanence_initialized")
+            self.reply_updates = models.F("reply_updates")
             return super().save(*args, **kwargs)
         finally:
-            self.user_title, self.is_permanent, self.permanence_initialized = (
-                title,
-                permanent,
-                initialized,
-            )
+            (
+                self.user_title,
+                self.is_permanent,
+                self.permanence_initialized,
+                self.reply_updates,
+            ) = (title, permanent, initialized, updates)
 
     def require_closable(self):
         if self.is_permanent:
@@ -232,6 +238,43 @@ class SessionMessage(TimeStampedMixin):
 
     def __str__(self):
         return f"{self.session} - {self.role} [{self.sequence}]"
+
+
+class ReplyRevision(TimeStampedMixin):
+    """One accepted revision of a bot's reply (see ``conversation.reply_updates``).
+
+    The reply itself stays as its tool call in the transcript; each revision is
+    the tool call that changed it, so history keeps every version. ``revision``
+    counts from 1 (the original is 0); the unique constraints make a stale or
+    concurrent update fail and a replayed tool call return its first receipt.
+    """
+
+    session = models.ForeignKey(
+        ConversationSession,
+        on_delete=models.CASCADE,
+        related_name="reply_revisions",
+    )
+    reply_id = models.CharField(max_length=255)  # the original reply's tool_use id
+    revision = models.PositiveIntegerField()
+    tool_use_id = models.CharField(max_length=255)  # the call that made this revision
+    tool_name = models.CharField(max_length=255)
+    content = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        ordering = ["created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "reply_id", "revision"],
+                name="reply_revision_unique",
+            ),
+            models.UniqueConstraint(
+                fields=["session", "tool_use_id"],
+                name="reply_revision_tool_use_unique",
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.reply_id} r{self.revision}"
 
 
 class ContentBlockType(models.TextChoices):
@@ -1427,6 +1470,110 @@ class SpendEnvelope(models.Model):
         return f"envelope:{self.pk}"
 
 
+class BudgetRecordQuerySet(models.QuerySet):
+    """Audit identities and consent revisions cannot be rewritten."""
+
+    def update(self, **kwargs):
+        msg = "Budget audit records are immutable"
+        raise TypeError(msg)
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        msg = "Budget audit records are immutable"
+        raise TypeError(msg)
+
+    def bulk_create(self, objs, **kwargs):
+        if kwargs.get("update_conflicts") or kwargs.get("ignore_conflicts"):
+            msg = "Budget audit records are immutable"
+            raise TypeError(msg)
+        return super().bulk_create(objs, **kwargs)
+
+    def delete(self):
+        msg = "Budget audit records are immutable"
+        raise TypeError(msg)
+
+
+class BudgetRecord(models.Model):
+    objects = BudgetRecordQuerySet.as_manager()
+
+    class Meta:
+        abstract = True
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            msg = "Budget audit records are immutable"
+            raise TypeError(msg)
+        kwargs["force_insert"] = True
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        msg = "Budget audit records are immutable"
+        raise TypeError(msg)
+
+
+class ProviderBudgetFamily(BudgetRecord):
+    """Deployment-wide provider identity; neither config nor key aliases reset it."""
+
+    # Exactly one bucket per vendor, across every owner/account/model/bot.
+    id = models.CharField(max_length=16, primary_key=True)
+    owner = models.ForeignKey(User, on_delete=models.PROTECT, related_name="+")
+    actor = models.ForeignKey(User, on_delete=models.PROTECT, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    assertion = models.CharField(max_length=200)
+
+    def __str__(self):
+        return self.pk
+
+
+class ProviderAccountMapping(BudgetRecord):
+    """Explicit admin assertion about a non-secret transport/account identity."""
+
+    identity = models.CharField(max_length=1000, unique=True)
+    family = models.ForeignKey(
+        ProviderBudgetFamily, on_delete=models.PROTECT, related_name="accounts"
+    )
+    account_label = models.CharField(max_length=200)
+    actor = models.ForeignKey(User, on_delete=models.PROTECT, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    assertion = models.CharField(max_length=200)
+
+    def __str__(self):
+        return f"{self.family_id}: {self.account_label}"
+
+
+class ProviderWeeklyConsent(BudgetRecord):
+    """Explicit recurring authority, independently switchable and append-only."""
+
+    family = models.ForeignKey(
+        ProviderBudgetFamily, on_delete=models.PROTECT, related_name="consents"
+    )
+    actor = models.ForeignKey(User, on_delete=models.PROTECT, related_name="+")
+    created_at = models.DateTimeField(auto_now_add=True)
+    version = models.PositiveIntegerField()
+    weekly_usd = models.DecimalField(max_digits=16, decimal_places=4)
+    enabled = models.BooleanField(default=False)
+    valid_from = models.DateTimeField()
+    expires_at = models.DateTimeField()
+    timezone = models.CharField(max_length=16, default="UTC")
+    note = models.CharField(max_length=200)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["family", "version"], name="provider_consent_version"
+            ),
+            models.CheckConstraint(
+                condition=Q(weekly_usd__gte=0, weekly_usd__lte=100),
+                name="provider_weekly_max_100",
+            ),
+            models.CheckConstraint(
+                condition=Q(timezone="UTC"), name="provider_weekly_utc"
+            ),
+        ]
+
+    def __str__(self):
+        return f"{self.family_id} weekly consent v{self.version}"
+
+
 class SpendFunding(models.Model):
     """Explicit authenticated funding revision, independent of config ceilings.
 
@@ -1434,6 +1581,7 @@ class SpendFunding(models.Model):
     Prior rows remain as the audit of who approved which exact terms.
     """
 
+    budget_period = models.CharField(max_length=24, default="cumulative")
     envelope = models.ForeignKey(
         SpendEnvelope, on_delete=models.PROTECT, related_name="funding"
     )
@@ -1518,6 +1666,7 @@ class SpendGrant(models.Model):
     valid_from = models.DateTimeField()
     expires_at = models.DateTimeField()
     source = models.CharField(max_length=16, default="issued")
+    budget_period = models.CharField(max_length=24, default="cumulative")
     config_key = models.CharField(max_length=64, blank=True, default="")
     created_at = models.DateTimeField(auto_now_add=True)
     created_by = models.ForeignKey(
@@ -1712,6 +1861,21 @@ class InferenceRequest(TimeStampedMixin):
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    provider_family = models.ForeignKey(
+        ProviderBudgetFamily,
+        on_delete=models.PROTECT,
+        null=True,
+        related_name="attempts",
+    )
+    account_mapping = models.ForeignKey(
+        ProviderAccountMapping,
+        on_delete=models.PROTECT,
+        null=True,
+        related_name="attempts",
+    )
+    budget_week = models.DateField(null=True, db_index=True)
+    # The vendor family this attempt was recorded against (blank: unknown).
+    vendor = models.CharField(max_length=16, blank=True, default="")
     structured_call = models.ForeignKey(
         StructuredCall,
         on_delete=models.SET_NULL,

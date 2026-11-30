@@ -16,7 +16,8 @@ import { api } from '../api'
 import { adapterMeta, toChatMessages } from '../chatAdapter'
 import { DirectoryContext } from './BotIcon'
 import Markdown from './Markdown'
-import { ThreadCard, ThreadLink, WorkerCard, workerStatus, linkThreads } from './Threads'
+import { ThreadCard, ThreadLink, linkThreads } from './Threads'
+import { WorkerBadges } from './WorkerBadges'
 import { ToolCard, copyText } from './ToolCard'
 import { pretty, resultText } from '../toolFormat'
 import { clock } from '../time'
@@ -65,6 +66,8 @@ type Folds = {
   rows: Map<string, FoldRow> // by the id of the run's first call: where its "+N more" row goes
   durations: Map<string, number> // tool call id -> ms until its result
   toggle: (key: string) => void
+  workerRuns: Map<string, ToolUse[]> // by the id of a run's first worker start: the run's starts
+  inWorkerRun: Set<string> // later starts of a run, drawn with its first
 }
 const FoldContext = createContext<Folds>({
   hidden: new Set(),
@@ -72,6 +75,8 @@ const FoldContext = createContext<Folds>({
   rows: new Map(),
   durations: new Map(),
   toggle: () => {},
+  workerRuns: new Map(),
+  inWorkerRun: new Set(),
 })
 
 /** "penpot_apply ×12, penpot_render ×4": the commonest tools in a fold. */
@@ -81,6 +86,28 @@ function foldSummary(names: string[]): string {
   const top = [...counts.entries()].sort((a, b) => b[1] - a[1])
   const shown = top.slice(0, 3).map(([name, n]) => (n > 1 ? `${name} ×${n}` : name))
   return shown.join(', ') + (top.length > 3 ? ', …' : '')
+}
+
+/** Worker starts that follow each other (results between them don't count) form one run, shown
+ *  as one line of badges where the first start was. Anything else in between breaks the run. */
+function workerStartRuns(messages: Message[], starts: Map<number, Call>): Pick<Folds, 'workerRuns' | 'inWorkerRun'> {
+  const workerRuns = new Map<string, ToolUse[]>()
+  const inWorkerRun = new Set<string>()
+  let run: ToolUse[] = []
+  const close = () => {
+    if (run.length) workerRuns.set(run[0].id, run)
+    for (const use of run.slice(1)) inWorkerRun.add(use.id)
+    run = []
+  }
+  for (const message of messages) {
+    if (starts.has(message.line)) close()
+    for (const block of message.blocks) {
+      if (block.type === 'tool_use' && WORKER_TOOLS.has(block.name)) run.push(block)
+      else if (block.type !== 'tool_result' && block.type !== 'thinking' && block.type !== 'context') close()
+    }
+  }
+  close()
+  return { workerRuns, inWorkerRun }
 }
 
 /** Split each turn's tool calls into runs (broken by text, a reply, a user message or a new turn)
@@ -115,7 +142,7 @@ function foldRuns(
     if (starts.has(message.line)) close()
     for (const block of message.blocks) {
       if (block.type === 'tool_use') {
-        if (block.name === REPLY_TOOL) close()
+        if (block.name === REPLY_TOOL || block.name === INTERIM_TOOL) close()
         else run.push(block)
       } else if (block.type === 'text') {
         if (message.role !== 'user' && echoesReply(block.text, replies)) continue
@@ -357,28 +384,47 @@ function MessagingCall({ use, result, pending }: { use: ToolUse; result?: ToolRe
   )
 }
 
-/** A tool call: a card for work sent to another chat or a worker, otherwise the call itself. */
-function ToolCall({ use, result, pending }: { use: ToolUse; result?: ToolResult; pending: boolean }) {
+/**
+ * Worker starts in a row: the workers they started as badges side by side on one line (each
+ * opens its terminal), never a full-width row each. A start whose worker isn't known yet shows
+ * as its tool call.
+ */
+function WorkerRun({
+  uses,
+  results,
+  pending,
+}: {
+  uses: ToolUse[]
+  results: Map<string, ToolResult>
+  pending: Set<string>
+}) {
   const { workers } = useContext(DelegatedContext)
+  const started: Worker[] = []
+  const unknown: ToolUse[] = []
+  for (const use of uses) {
+    const data = resultJson(results.get(use.id))
+    const worker = data && (workers.get(String(data.id ?? '')) ?? (data.title && data.status ? (data as Worker) : null))
+    if (worker && !started.some(w => w.id === worker.id)) started.push(worker)
+    else if (!worker) unknown.push(use)
+  }
+  return (
+    <>
+      {!!started.length && (
+        <div className="relative flex h-7 min-w-0 items-center gap-1.5" data-testid="worker-run">
+          <WorkerBadges workers={started} />
+        </div>
+      )}
+      {unknown.map(use => (
+        <ToolCall key={use.id} use={use} result={results.get(use.id)} pending={pending.has(use.id)} />
+      ))}
+    </>
+  )
+}
+
+/** A tool call: a card for work sent to another chat, otherwise the call itself. */
+function ToolCall({ use, result, pending }: { use: ToolUse; result?: ToolResult; pending: boolean }) {
   const { durations, folded } = useContext(FoldContext)
   if (THREAD_TOOLS[use.name]) return <MessagingCall use={use} result={result} pending={pending} />
-  if (WORKER_TOOLS.has(use.name)) {
-    const data = resultJson(result)
-    const worker = data && (workers.get(String(data.id ?? '')) ?? (data.title && data.status ? (data as Worker) : null))
-    if (worker) {
-      const status = workerStatus(worker)
-      return (
-        <details className="w-full rounded-card border border-stroke bg-surface text-sm">
-          <summary className="flex cursor-pointer items-center gap-2 px-3 py-2">
-            <span aria-hidden="true">⚙</span>
-            <span className="min-w-0 flex-1 truncate font-medium">{worker.title}</span>
-            <span className={`shrink-0 text-xs ${status.tone}`}>{status.label}</span>
-          </summary>
-          <WorkerCard worker={worker} />
-        </details>
-      )
-    }
-  }
   return (
     <>
       <ToolCard
@@ -403,6 +449,75 @@ type ToolResult = Extract<Block, { type: 'tool_result' }>
 type ToolUse = Extract<Block, { type: 'tool_use' }>
 
 const REPLY_TOOL = 'send_reply'
+// Chats with reply updates on (django_ergo.conversation.reply_updates): a reply posted or revised mid-turn.
+const INTERIM_TOOL = 'ergo_interim_reply'
+
+/** A call that shows as a reply bubble: send_reply, or an interim reply that appends. */
+function isReplyUse(block: Block): block is ToolUse {
+  return (
+    block.type === 'tool_use' &&
+    ((block.name === REPLY_TOOL && !(block.input as { update_reply_id?: string })?.update_reply_id) ||
+      (block.name === INTERIM_TOOL && (block.input as Interim)?.action === 'append'))
+  )
+}
+
+type Interim = Reply & { action?: string; reply_id?: string; revision?: number }
+type Revision = { reply: Reply; message: Message; id: string; revision?: number }
+
+function receipt(
+  result: ToolResult | undefined,
+): { reply_id?: string; revision?: number; already_applied?: boolean } | null {
+  if (!result || result.is_error) return null
+  const text = Array.isArray(result.content)
+    ? result.content.map(part => (part as { text?: string })?.text ?? '').join('')
+    : String(result.content ?? '')
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+/** Accepted revisions of each reply, by the reply's id, in transcript order. Only the server's
+ *  receipts count: an update the server refused, or one still running, changes nothing. */
+export function replyRevisions(messages: Message[], results: Map<string, ToolResult>): Map<string, Revision[]> {
+  const revisions = new Map<string, Revision[]>()
+  const add = (target: string | undefined, revision: Revision) => {
+    if (!target) return
+    const prior = revisions.get(target) ?? []
+    // A final retry can succeed with already_applied on the server. Its expected
+    // revision still identifies the same version; do not invent another one.
+    if (revision.revision != null && prior.some(r => r.revision === revision.revision)) return
+    revisions.set(target, [...prior, revision])
+  }
+  for (const message of messages)
+    for (const block of message.blocks) {
+      if (block.type !== 'tool_use') continue
+      const input = (block.input ?? {}) as Interim & { update_reply_id?: string; update_revision?: number }
+      if (block.name === INTERIM_TOOL && input.action === 'update') {
+        const ok = receipt(results.get(block.id))
+        if (ok && !ok.already_applied) add(ok.reply_id, { reply: input, message, id: block.id, revision: ok.revision })
+      } else if (block.name === REPLY_TOOL && input.update_reply_id) {
+        const result = results.get(block.id)
+        if (result && !result.is_error)
+          add(input.update_reply_id, {
+            reply: input,
+            message,
+            id: block.id,
+            revision: typeof input.update_revision === 'number' ? input.update_revision + 1 : undefined,
+          })
+      }
+    }
+  return revisions
+}
+
+/** A call that revises another reply (accepted or not). */
+function isRevisionUse(block: ToolUse): boolean {
+  const input = (block.input ?? {}) as Interim & { update_reply_id?: string }
+  return (
+    (block.name === INTERIM_TOOL && input.action !== 'append') || (block.name === REPLY_TOOL && !!input.update_reply_id)
+  )
+}
 
 // A file in the chat: images as a thumbnail, audio as a player, anything else as a chip.
 
@@ -448,7 +563,9 @@ function placeFiles(messages: Message[], files: AttachmentFile[], complete: bool
   // Files a reply attached show in its bubble, not again where they were made.
   const attached = messages.flatMap(m =>
     m.blocks.flatMap(b =>
-      b.type === 'tool_use' && b.name === REPLY_TOOL ? replySuggestions((b.input as Reply)?.attachments) : [],
+      b.type === 'tool_use' && (b.name === REPLY_TOOL || b.name === INTERIM_TOOL)
+        ? replySuggestions((b.input as Reply)?.attachments)
+        : [],
     ),
   )
   for (const item of resolveFiles(attached, files)) if (item.id) shown.add(item.id)
@@ -505,15 +622,50 @@ export function replySuggestions(value: unknown): string[] {
   return Array.isArray(value) ? value.map(String) : []
 }
 
-function ReplyBubble({ reply, message }: { reply: Reply; message: Message }) {
+function ReplyBubble({
+  reply: original,
+  message,
+  revisions = [],
+  replyId,
+  note,
+}: {
+  reply: Reply
+  message: Message
+  revisions?: Revision[]
+  replyId?: string
+  note?: string
+}) {
+  // A revised reply shows its latest version where the original was; earlier ones stay a click away.
+  const latest = revisions.length ? revisions[revisions.length - 1] : null
+  const reply = latest?.reply ?? original
   const suggestions = replySuggestions(reply.suggestions)
   const files = useContext(FilesContext)
   const attached = replySuggestions(reply.attachments)
+  const earlier = [{ reply: original, message, id: replyId ?? '' }, ...revisions.slice(0, -1)]
   return (
-    <div className="max-w-[85%] rounded-card border border-stroke bg-surface px-4 py-3">
+    <div className="max-w-[85%] rounded-card border border-stroke bg-surface px-4 py-3" data-reply-id={replyId}>
       <RoleLabel who="Assistant" timestamp={message.timestamp} line={message.line} />
+      {note && <div className="mb-1 text-xs text-muted">{note}</div>}
       {reply.type === 'question' && <div className="mb-1 text-xs font-medium text-amber-600">Question</div>}
       <BotMarkdown text={reply.text ?? ''} />
+      {latest && (
+        <details className="reply-revisions mt-2 text-xs text-muted">
+          <summary className="cursor-pointer">
+            Updated{latest.message.timestamp ? ` ${clock(latest.message.timestamp)}` : ''} · {earlier.length} earlier{' '}
+            {earlier.length === 1 ? 'version' : 'versions'}
+          </summary>
+          <ol className="mt-1 flex flex-col gap-1">
+            {earlier.map((version, i) => (
+              <li key={version.id || i} className="border-l-2 border-stroke pl-2">
+                <BotMarkdown text={version.reply.text ?? ''} />
+                {!!replySuggestions(version.reply.attachments).length && (
+                  <MediaGallery items={resolveFiles(replySuggestions(version.reply.attachments), files)} />
+                )}
+              </li>
+            ))}
+          </ol>
+        </details>
+      )}
       {!!attached.length && (
         <div className="mt-2">
           <MediaGallery items={resolveFiles(attached, files)} />
@@ -742,6 +894,8 @@ type PartEnv = {
   results: Map<string, ToolResult>
   pending: Set<string>
   replies: string[]
+  revisions: Map<string, Revision[]>
+  loadedReplies: Set<string>
 }
 
 /**
@@ -749,7 +903,7 @@ type PartEnv = {
  * `null` hides the part (an echoed reply, a call folded away), so nothing here falls back to the package default.
  */
 function renderBlock(message: Message, block: Block, blocks: Block[], env: PartEnv, folds: Folds): ReactNode {
-  const { results, pending, replies } = env
+  const { results, pending, replies, revisions, loadedReplies } = env
   const { hidden, rows } = folds
   const user = message.role === 'user'
   switch (block.type) {
@@ -824,12 +978,35 @@ function renderBlock(message: Message, block: Block, blocks: Block[], env: PartE
     case 'context':
       return <ContextToggle text={block.text} />
     case 'tool_use': {
-      if (block.name === REPLY_TOOL) {
+      if (block.name === REPLY_TOOL || block.name === INTERIM_TOOL) {
         // A rejected reply was retried; the accepted one follows.
         if (results.get(block.id)?.is_error) return null
-        return <ReplyBubble reply={block.input as Reply} message={message} />
+        if (isRevisionUse(block)) {
+          const input = block.input as Interim & { update_reply_id?: string }
+          const target = input.update_reply_id || input.reply_id || ''
+          // Shown in the reply it revised; an update still running changes nothing yet.
+          if (loadedReplies.has(target) || !results.has(block.id)) return null
+          // The revised reply is in older, unloaded history: show this version on its own until it loads.
+          return <ReplyBubble reply={input} message={message} note="Update to an earlier reply" />
+        }
+        return (
+          <ReplyBubble
+            reply={block.input as Reply}
+            message={message}
+            revisions={revisions.get(block.id)}
+            replyId={block.id}
+          />
+        )
       }
       if (hidden.has(block.id) && !rows.has(block.id)) return null
+      if (folds.inWorkerRun.has(block.id)) return null
+      const run = folds.workerRuns.get(block.id)
+      if (run)
+        return (
+          <div className="w-full max-w-[85%]">
+            <WorkerRun uses={run} results={results} pending={pending} />
+          </div>
+        )
       return (
         <>
           {rows.has(block.id) && (
@@ -1013,6 +1190,7 @@ export function Transcript({
   const sentFrom = sentNotes(messages, calls, results, delegated.cards)
   const folds: Folds = {
     ...foldRuns(messages, results, pending, starts, replies, openFolds),
+    ...workerStartRuns(messages, starts),
     durations: toolDurations(messages),
     toggle: key =>
       setOpenFolds(open => {
@@ -1022,7 +1200,9 @@ export function Transcript({
         return next
       }),
   }
-  const env: PartEnv = { results, pending, replies }
+  const revisions = replyRevisions(messages, results)
+  const loadedReplies = new Set(messages.flatMap(m => m.blocks.filter(isReplyUse).map(b => b.id)))
+  const env: PartEnv = { results, pending, replies, revisions, loadedReplies }
 
   // Parts: every Ergonaut block is drawn by its own card (renderBlock); the package supplies the list, keys and slots.
   const renderPart: RenderPart = (_part, { message, index }) => {
@@ -1103,7 +1283,7 @@ function toolsOnly(message: Message): boolean {
       b.type === 'tool_result' ||
       b.type === 'thinking' ||
       b.type === 'context' ||
-      (b.type === 'tool_use' && b.name !== REPLY_TOOL),
+      (b.type === 'tool_use' && !isReplyUse(b)),
   )
 }
 

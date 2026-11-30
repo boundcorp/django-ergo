@@ -1577,6 +1577,8 @@ def test_running_workers_show_in_the_chat_and_keep_it_busy(client, cook, use_bot
     ]
     assert detail["workers"][0]["session_id"] == root["id"]
     assert detail["workers"][0]["activity"]["at"] == 1790000000
+    # An Orca watch with no agent recorded (an older row) says so with empty strings.
+    assert detail["workers"][0]["agent"] == {"agent": "", "model": "", "effort": "", "tier": "", "launch_model": ""}
 
     # Its log: this bot has no Orca plugin to read it from now, so it's what was kept.
     log = client.get(f"/api/sessions/{root['id']}/workers/{worker.pk}/log").json()
@@ -1593,6 +1595,40 @@ def test_running_workers_show_in_the_chat_and_keep_it_busy(client, cook, use_bot
         assert tasks.resume_workers() == 1
     Worker.objects.filter(pk=worker.pk).update(status="completed")
     assert {s["id"]: s["busy"] for s in client.get("/api/sessions").json()}[root["id"]] is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_chat_workers_name_their_agent_model_effort_and_tier(client, cook, use_bots):
+    from django_ergo.conversation.models import Worker
+
+    use_bots(say("hi"))
+    root = post(client, "/api/bots/kitchen/root").json()
+    Worker.objects.create(
+        session_id=root["id"],
+        bot_name="kitchen",
+        title="claude: Tooling audit",
+        function="agent:orca",
+        status="running",
+        state={
+            "agent": "claude",
+            "model": "claude-haiku-5-5",
+            "effort": "low",
+            "dispatch_receipt": {"requested": {"tier": "small"}, "launch_model": "anthropic/claude-haiku-5-5"},
+        },
+    )
+    Worker.objects.create(session_id=root["id"], bot_name="kitchen", title="Index", function="task:index")
+    detail = client.get(f"/api/sessions/{root['id']}").json()
+    agents = {w["title"]: w["agent"] for w in detail["workers"]}
+    assert agents == {
+        "claude: Tooling audit": {
+            "agent": "claude",
+            "model": "claude-haiku-5-5",
+            "effort": "low",
+            "tier": "small",
+            "launch_model": "anthropic/claude-haiku-5-5",
+        },
+        "Index": None,  # not a coding agent
+    }
 
 
 @pytest.mark.django_db(transaction=True)
@@ -2566,3 +2602,30 @@ def test_record_report_marks_chat_unread_without_turn(client, cook, use_bots):
         client.get(f"/api/sessions/{recipient.id}")
         assert not listed()["unread"]
     assert recipient.messages.count() == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_reply_updates_toggle_is_per_chat_and_owner_only(client, cook, bot_folder, use_bots):
+    (bot_folder / "bot.yaml").write_text(textwrap.dedent(BOT).replace("orchestration: false", "orchestration: true"))
+    use_bots(say("hello"))
+    thread = post(client, "/api/bots/kitchen/threads", {"title": "Task"}).json()
+    other_thread = post(client, "/api/bots/kitchen/threads", {"title": "Other"}).json()
+    url = f"/api/sessions/{thread['id']}"
+    assert thread["reply_updates"] is True
+    assert post(client, f"{url}/reply-updates", {"enabled": False}).json()["reply_updates"] is False
+    # Persisted, and only for this chat.
+    assert client.get(url).json()["session"]["reply_updates"] is False
+    assert client.get(f"/api/sessions/{other_thread['id']}").json()["session"]["reply_updates"] is True
+    from django_ergo.conversation.models import ConversationSession
+
+    # A stale full save of the chat (any metadata writer) cannot undo it.
+    stale = ConversationSession.objects.get(pk=thread["id"])
+    stale.reply_updates = True
+    stale.metadata = {**stale.metadata, "note": "x"}
+    stale.save()
+    assert ConversationSession.objects.get(pk=thread["id"]).reply_updates is False
+    other = get_user_model().objects.create_user("other-updates", password="pw")
+    client.force_login(other)
+    assert post(client, f"{url}/reply-updates", {"enabled": False}).status_code in (403, 404)
+    client.force_login(cook)
+    assert post(client, f"{url}/reply-updates", {"enabled": False}).json()["reply_updates"] is False
