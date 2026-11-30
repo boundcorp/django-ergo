@@ -152,7 +152,17 @@ class Controller:
             "action",
         } <= set(body):
             raise ProtocolError("Malformed request")
-        self.reconcile()
+        try:
+            self.reconcile()
+        except sqlite3.Error:
+            raise
+        except Exception:  # noqa: BLE001, S110 — already classified by reconcile()
+            # A runtime/API fault while reaping must not turn status, release or
+            # submit into a hard failure: fences stay retained because a job is
+            # only ever released after its termination evidence commits, so the
+            # request is evaluated against the conservative ledger and reconcile
+            # retries on the next request or server tick.
+            pass
         workspace = self.workspace(body)
         if workspace is None:
             return {"state": "retired"}
@@ -287,75 +297,83 @@ class Controller:
             self.diagnostic("reconcile_" + self._reconcile_stage, exc)
             raise
 
+    def _reconcile_job(self, row, now):
+        self._reconcile_stage = "job_status"
+        phase = self.runtime.status(row["id"])
+        self._reconcile_stage = "ledger"
+        state, final, result = row["state"], row["final"], row["result"]
+        stopped = row["stopped"] or phase in {"succeeded", "failed"}
+        if state != "reaping":
+            if phase in {"succeeded", "failed"}:
+                try:
+                    result = (
+                        encode(self.runtime.result(row["id"]))
+                        if phase == "succeeded"
+                        else encode({"ok": False, "error": "Pod failed"})
+                    )
+                except Exception:  # noqa: BLE001 — malformed/lost output cannot prevent reaping
+                    result = encode(
+                        {"ok": False, "error": "Executor result unavailable"}
+                    )
+                final = (
+                    "succeeded"
+                    if phase == "succeeded" and json.loads(result).get("ok") is True
+                    else "failed"
+                )
+                state = "reaping"
+            elif now - row["started"] > 90:
+                state, final, result = (
+                    "reaping",
+                    "timeout",
+                    encode({"ok": False, "error": "Job deadline exceeded"}),
+                )
+            elif phase == "absent" and row["state"] == "running":
+                state, final, result = (
+                    "reaping",
+                    "failed",
+                    encode({"ok": False, "error": "Pod disappeared"}),
+                )
+            elif phase not in {"absent", "pending"}:
+                state = "running"
+        # Commit termination evidence and reaping intent BEFORE API mutations.
+        # A crash after finalizer removal must not erase the evidence; absence
+        # alone (including a lost node or ambiguous launch) never releases a fence.
+        with self.db:
+            self.db.execute(
+                "UPDATE jobs SET state=?,final=?,result=?,stopped=? WHERE id=?",
+                (state, final, result, int(stopped), row["id"]),
+            )
+        if state == "reaping":
+            self._reconcile_stage = "job_delete"
+            self.runtime.delete_job(row["id"])
+            if stopped:
+                self._reconcile_stage = "job_finalizer"
+                self.runtime.release_job(row["id"])
+                self._reconcile_stage = "job_status"
+                if self.runtime.status(row["id"]) == "absent":
+                    state = final
+        self._reconcile_stage = "ledger"
+        with self.db:
+            self.db.execute("UPDATE jobs SET state=? WHERE id=?", (state, row["id"]))
+            self.db.execute(
+                "UPDATE workspaces SET touched=? WHERE id=?",
+                (now, row["workspace"]),
+            )
+
     def _reconcile(self):
         now = time.time()
         rows = self.db.execute(
             "SELECT * FROM jobs WHERE state NOT IN ('succeeded','failed','cancelled','timeout')"
         ).fetchall()
         for row in rows:
-            self._reconcile_stage = "job_status"
-            phase = self.runtime.status(row["id"])
-            self._reconcile_stage = "ledger"
-            state, final, result = row["state"], row["final"], row["result"]
-            stopped = row["stopped"] or phase in {"succeeded", "failed"}
-            if state != "reaping":
-                if phase in {"succeeded", "failed"}:
-                    try:
-                        result = (
-                            encode(self.runtime.result(row["id"]))
-                            if phase == "succeeded"
-                            else encode({"ok": False, "error": "Pod failed"})
-                        )
-                    except Exception:  # noqa: BLE001 — malformed/lost output cannot prevent reaping
-                        result = encode(
-                            {"ok": False, "error": "Executor result unavailable"}
-                        )
-                    final = (
-                        "succeeded"
-                        if phase == "succeeded" and json.loads(result).get("ok") is True
-                        else "failed"
-                    )
-                    state = "reaping"
-                elif now - row["started"] > 90:
-                    state, final, result = (
-                        "reaping",
-                        "timeout",
-                        encode({"ok": False, "error": "Job deadline exceeded"}),
-                    )
-                elif phase == "absent" and row["state"] == "running":
-                    state, final, result = (
-                        "reaping",
-                        "failed",
-                        encode({"ok": False, "error": "Pod disappeared"}),
-                    )
-                elif phase not in {"absent", "pending"}:
-                    state = "running"
-            # Commit termination evidence and reaping intent BEFORE API mutations.
-            # A crash after finalizer removal must not erase the evidence; absence
-            # alone (including a lost node or ambiguous launch) never releases a fence.
-            with self.db:
-                self.db.execute(
-                    "UPDATE jobs SET state=?,final=?,result=?,stopped=? WHERE id=?",
-                    (state, final, result, int(stopped), row["id"]),
-                )
-            if state == "reaping":
-                self._reconcile_stage = "job_delete"
-                self.runtime.delete_job(row["id"])
-                if stopped:
-                    self._reconcile_stage = "job_finalizer"
-                    self.runtime.release_job(row["id"])
-                    self._reconcile_stage = "job_status"
-                    if self.runtime.status(row["id"]) == "absent":
-                        state = final
-            self._reconcile_stage = "ledger"
-            with self.db:
-                self.db.execute(
-                    "UPDATE jobs SET state=? WHERE id=?", (state, row["id"])
-                )
-                self.db.execute(
-                    "UPDATE workspaces SET touched=? WHERE id=?",
-                    (now, row["workspace"]),
-                )
+            try:
+                self._reconcile_job(row, now)
+            except sqlite3.Error:
+                raise
+            except Exception as exc:  # noqa: BLE001 — one bad pod must not starve the others
+                # Fail closed: evidence is already committed, the job stays nonterminal
+                # (fence kept) and is retried on the next reconcile; failure is recorded.
+                self.diagnostic("reconcile_" + self._reconcile_stage, exc)
         stale = self.db.execute(
             "SELECT * FROM workspaces w WHERE purged=0 AND touched < ? AND lease_until < ? AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.workspace=w.id AND j.state NOT IN ('succeeded','failed','cancelled','timeout'))",
             (now - self.retention, now),

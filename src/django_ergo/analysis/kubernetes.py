@@ -203,41 +203,49 @@ class KubernetesRuntime:
         """Remove ONLY our finalizer after the ledger commits termination evidence."""
         from kubernetes.client.exceptions import ApiException
 
-        try:
-            pod = self.core.read_namespaced_pod(
-                "analysis-" + job, self.namespace, _request_timeout=(5, 15)
-            )
-            finalizers = pod.metadata.finalizers or []
-            if TERMINATION_FINALIZER in finalizers:
-                # Optimistic concurrency prevents removing another owner's finalizer
-                # or mutating a replacement object after a stale read.
-                self.core.patch_namespaced_pod(
-                    "analysis-" + job,
-                    self.namespace,
-                    [
-                        {
-                            "op": "test",
-                            "path": "/metadata/uid",
-                            "value": pod.metadata.uid,
-                        },
-                        {
-                            "op": "test",
-                            "path": "/metadata/resourceVersion",
-                            "value": pod.metadata.resource_version,
-                        },
-                        {
-                            "op": "replace",
-                            "path": "/metadata/finalizers",
-                            "value": [
-                                v for v in finalizers if v != TERMINATION_FINALIZER
-                            ],
-                        },
-                    ],
-                    _request_timeout=(5, 15),
+        for attempt in range(3):
+            try:
+                pod = self.core.read_namespaced_pod(
+                    "analysis-" + job, self.namespace, _request_timeout=(5, 15)
                 )
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
+                finalizers = pod.metadata.finalizers or []
+                if TERMINATION_FINALIZER in finalizers:
+                    # Optimistic concurrency prevents removing another owner's finalizer
+                    # or mutating a replacement object after a stale read.
+                    self.core.patch_namespaced_pod(
+                        "analysis-" + job,
+                        self.namespace,
+                        [
+                            {
+                                "op": "test",
+                                "path": "/metadata/uid",
+                                "value": pod.metadata.uid,
+                            },
+                            {
+                                "op": "test",
+                                "path": "/metadata/resourceVersion",
+                                "value": pod.metadata.resource_version,
+                            },
+                            {
+                                "op": "replace",
+                                "path": "/metadata/finalizers",
+                                "value": [
+                                    v for v in finalizers if v != TERMINATION_FINALIZER
+                                ],
+                            },
+                        ],
+                        _request_timeout=(5, 15),
+                    )
+                return
+            except ApiException as exc:
+                if exc.status == 404:
+                    return
+                # A terminating pod's resourceVersion changes under us (kubelet status
+                # writes), so the failed JSON-patch test surfaces as 409/422. Re-read
+                # and retry with the fresh version; a replaced pod (new uid) is still
+                # never touched because the uid test is re-evaluated on each attempt.
+                if exc.status not in {409, 422} or attempt == 2:
+                    raise
 
     def termination_record(self, job):
         pod = self.core.read_namespaced_pod(
