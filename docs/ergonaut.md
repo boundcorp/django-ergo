@@ -26,6 +26,19 @@ work and write long content in smaller pieces: one file per call and documents
 in parts of about 2,000 words. An unfinished tool call was not saved or run.
 Resuming is manual, including after a repeated output-limit failure.
 
+## Reply updates
+
+Each chat has a **Reply updates** switch in its options, on by default for
+new and existing chats. Owners can switch it off per chat; that choice stays
+off. When it is on, the bot can revise one of its replies in place instead of adding a
+new bubble: the reply shows its latest version where it was posted, and
+**Updated · N earlier versions** opens every earlier version with its files.
+Only updates the server accepted change a reply; separate replies and
+questions always stay separate. If the revised reply is in older history that
+is not loaded yet, the update shows on its own until that history loads. The
+chat follows new activity only while you are at the bottom. See
+[Reply updates](bots.md#reply-updates).
+
 ## Markdown attachments
 
 Markdown attachments in chat appear as document cards. Open the card to read
@@ -513,12 +526,22 @@ unscoped devbox drafts are not migrated because their owner is unknown.
   live request card shows that a queued message has moved on, the call no longer
   shows its old queue position; without live request data the original status
   remains. Workers (`ergo_agent_start`, `orca_start_worker`, `ergo_worker_start`)
-  get a card with their status, progress and PRs. An Orca worker's card also
-  shows the agent's last few tool calls and output lines, how long ago it
-  last did something ("stalled" past the plugin's `stall_minutes`, or
-  "waiting on you" when it's parked on a prompt), and "Open full log", which
-  reads its recent transcript or screen from Orca and refreshes while it
-  runs. A reply from another chat
+  show as badges, never as full-width rows: workers started one after another
+  share one line, side by side. A badge has a state dot (running, waiting on
+  you in amber, stalled past the plugin's `stall_minutes`, queued, done,
+  failed), a short title and the short model ("Haiku 5.5"; "?" for workers
+  that never recorded one). Its tooltip has the rest: agent, model, effort and
+  tier, how long it has run and since its last output, its latest line, error
+  or progress, and PRs. Clicking it opens a terminal view that reads the
+  agent's recent transcript or screen from Orca: monospace, escape codes
+  stripped, line breaks kept and long lines scrolling sideways, refreshed
+  every 5 seconds while it runs and following the end unless you scroll up,
+  with the worker's PRs underneath.
+- **Activity**: under the chat's title (on a phone, under the session bar,
+  which no longer counts workers), one line holds a badge per worker, side by
+  side, waiting-on-you first, the same badges as in the transcript. When they
+  don't fit, the line scrolls sideways and a "+N" lists every worker. Open
+  requests sit behind a toggle on the same line. A reply from another chat
   is one row you can open, the user message whose turn sent work on says
   "Sent to" the chat, and chat ids in a bot's text are links with a status
   dot.
@@ -1013,6 +1036,14 @@ broker at a time, a turn task is killed after `ERGONAUT_TURN_TIME_LIMIT_SECONDS`
 (default 3600), and beat's `redispatch-inboxes` gives a turn to any message left
 over a minute in an idle chat's inbox with none queued (its task was lost).
 
+Beat's `recover-dead-turns` fails abandoned turns once their heartbeat is over
+ten minutes old and their Redis turn lock is gone. It also fails any delivered
+thread message whose latest attempt was recovered this way, including messages
+orphaned by earlier versions, and sends the normal delivery-failure reply to its
+sender. Recovery takes the recipient's turn lock and rechecks the attempt before
+settling a message; queued work, retries and pending approvals remain intact.
+This prevents a crashed delivery from indefinitely blocking thread resolution.
+
 Enabling the [native RunPod plugin](runpod.md) additionally requires its private
 server policy, migrations and the same durable rental filesystem/credential
 binding on the controller and maintenance consumer. Beat schedules maintenance
@@ -1138,3 +1169,44 @@ it because they may be used by bot tools. Permanent chats cannot be resolved or 
 activity state, and clearing completed todos are independent. Configured
 `permanent_chats` IDs are initialized on bot load. An explicit user choice persists
 across subsequent configuration reloads and restarts.
+
+### Isolated analysis runtime settings
+
+Analysis remains off by default. After separately approved runtime acceptance,
+Ergonaut reads `ERGO_ANALYSIS_ENABLED`, `ERGO_ANALYSIS_CONTROLLER_URL`,
+`ERGO_ANALYSIS_CONTROLLER_KEY`, optional `ERGO_ANALYSIS_CONTROLLER_CA_FILE`, and
+`ERGO_ANALYSIS_RETENTION_DAYS` (1–365, default 30). The key is UTF-8 text matching
+the controller key bytes exactly. The CA setting names a mounted public PEM
+bundle; certificate and hostname verification remain required, with no ambient
+proxies or redirects. Invalid booleans, retention or CA configuration fail closed
+without including their contents in errors.
+
+Enabling adds a daily 03:00 Celery beat task using `cleanup_analysis`; disabling
+makes even an already queued cleanup task a no-op before database/network work.
+Cleanup requires controller-confirmed retirement and preserves active execution
+and transfer fences. See [the analysis rollout plan](isolated-analysis-plan.md)
+for the unresolved B7 container-log quota gate and all infrastructure approvals.
+
+The Pools funding controls also inspect and set explicit recurring UTC weekly (ISO week)
+provider consent. Admin account assertions are separate from funding; provider
+caps aggregate every bot, thread, model and key. Existing cumulative grants stay
+cumulative unless new recurring funding is explicitly approved. See
+[Recurring provider budgets](model-pools.md#recurring-provider-budgets-utc-iso-weeks)
+for versioned API schemas, migration behavior and the conservative treatment of
+historical/unknown exposure. No provider consent or account state is created by
+installation or config alone.
+
+## One OpenAI key for the whole host
+
+Set `ERGONAUT_OPENAI_API_KEY_ENV` to the name of the environment variable that
+holds the OpenAI key (for example `BOUNDCORP_ORG_OPENAI_KEY`). Ergonaut then
+sets `DJANGO_ERGO["OPENAI_API_KEY_ENV"]`, and every OpenAI consumer without its
+own selector uses that variable: the default chat engine (always built with an
+explicit `api_key`), embeddings (`EMBEDDING_PROVIDER_CONFIG["api_key_env"]`),
+voice, and audio transcription. A missing or empty variable refuses; the old
+`OPENAI_API_KEY` is never consulted. Per-consumer selectors
+(`VOICE_OPENAI_API_KEY_ENV`, a bot's `api_key_env`, a provider's `api_key_env`)
+still win. With the variable unset nothing changes. Processes that never call
+OpenAI (migrate, beat, runpod-maintenance) boot without either name.
+Library users outside Ergonaut can set `DJANGO_ERGO["OPENAI_API_KEY_ENV"]`
+directly.

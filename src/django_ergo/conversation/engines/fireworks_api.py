@@ -125,6 +125,7 @@ class FireworksAPIEngine(OpenAIAPIEngine):
     """A private pool member on Fireworks (see the module docstring)."""
 
     engine_type = "fireworks"
+    selects_host_openai_key = False
     transport_type = "api"
     # The private pool's own ledger applies (conversation.inference_ledger),
     # not a public pool's spend guard.
