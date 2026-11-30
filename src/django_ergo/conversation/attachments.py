@@ -27,6 +27,7 @@ and no transcript was given.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -400,6 +401,55 @@ def check_version(filename, actual_sha, version, expected_sha256, expected_versi
     return actual_sha, version
 
 
+def delete_on_rollback(storage, name: str) -> None:
+    """Delete the stored file ``name`` if the current transaction (or a
+    savepoint it was written inside) rolls back; keep it once it commits.
+
+    Django has no ``on_rollback`` hook, so the connection's rollback calls are
+    wrapped once and consult a per-connection registry. Call it inside
+    ``atomic()`` right after writing the file."""
+    from django.db import transaction
+
+    conn = transaction.get_connection()
+    entries = conn.__dict__.setdefault("_ergo_rollback_files", [])
+    entry = (list(conn.savepoint_ids), storage, name)
+    entries.append(entry)
+
+    def committed():
+        if entry in entries:
+            entries.remove(entry)
+
+    transaction.on_commit(committed, using=conn.alias)
+    if conn.__dict__.get("_ergo_rollback_wrapped"):
+        return
+    conn.__dict__["_ergo_rollback_wrapped"] = True
+    plain_rollback, plain_savepoint = conn.rollback, conn.savepoint_rollback
+
+    def drop(doomed):
+        for item in doomed:
+            if item in entries:
+                entries.remove(item)
+            with contextlib.suppress(Exception):  # never mask the rollback
+                item[1].delete(item[2])
+
+    def rollback():
+        doomed = list(entries)
+        try:
+            plain_rollback()
+        finally:
+            drop(doomed)
+
+    def savepoint_rollback(sid):
+        doomed = [item for item in entries if sid in item[0]]
+        try:
+            plain_savepoint(sid)
+        finally:
+            drop(doomed)
+
+    conn.rollback = rollback
+    conn.savepoint_rollback = savepoint_rollback
+
+
 def replace_session_file(
     row: ConversationAttachment,
     data: bytes,
@@ -455,6 +505,8 @@ def replace_session_file(
         except BaseException:
             storage.delete(new)
             raise
+        # An outer atomic() may still roll back after this returns.
+        delete_on_rollback(storage, new)
         if old and old != new:
             transaction.on_commit(lambda: storage.delete(old))
     for name in ("file", "size", "sha256", "metadata", "updated_at"):
