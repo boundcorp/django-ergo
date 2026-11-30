@@ -235,6 +235,10 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
     supports_request_limits = True
     spend_adapter = OpenAIChatAdapter()
 
+    # False for subclasses that talk to another provider (Fireworks, Gemini,
+    # Codex): the host OpenAI selector is for OpenAI accounts only.
+    selects_host_openai_key = True
+
     def __init__(self, config: dict):
         self.config = config
         self.context_window = int(
@@ -247,6 +251,15 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
             from django_ergo.openai_credentials import selected_openai_key
 
             self.api_key = selected_openai_key(config["api_key_env"])
+        elif not self.api_key and self.selects_host_openai_key:
+            from django_ergo.openai_credentials import host_openai_key_env
+
+            if host_openai_key_env():
+                # A host selector is configured: never let the SDK fall back
+                # to the ambient OPENAI_API_KEY.
+                from django_ergo.openai_credentials import selected_openai_key
+
+                self.api_key = selected_openai_key()
         self.base_url = effective_openai_base_url(
             config.get("base_url") or config.get("api_base") or config.get("endpoint")
         )

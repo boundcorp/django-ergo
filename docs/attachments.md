@@ -129,7 +129,8 @@ with `audio_input`, below; Claude can't hear it at all). Set
 `OPENAI_API_KEY` by default) to transcribe on arrival. Set
 `DJANGO_ERGO["VOICE_OPENAI_API_KEY_ENV"]` (or the Ergonaut environment
 variable `VOICE_OPENAI_API_KEY_ENV`) to select a dedicated key variable. A
-configured but empty/missing variable fails closed without ambient fallback. Without a transcriber the bot
+configured but empty/missing variable fails closed without ambient fallback. Voice and
+transcription also follow the host-wide selector below when no voice selector is set. Without a transcriber the bot
 sees only that an audio file arrived.
 
 ### Pinning and pages

@@ -59,6 +59,7 @@ def openai_credential_names() -> frozenset[str]:
         config = getattr(settings, "DJANGO_ERGO", {})
         if isinstance(config, Mapping):
             register_openai_alias(config.get("VOICE_OPENAI_API_KEY_ENV"))
+            register_openai_alias(config.get("OPENAI_API_KEY_ENV"))
             if (
                 config.get(
                     "CONVERSATION_ENGINE_TYPE", DEFAULTS["CONVERSATION_ENGINE_TYPE"]
@@ -82,5 +83,6 @@ def openai_credential_names() -> frozenset[str]:
                     register_openai_alias(embedding.get("api_key_env"))
     # Standalone host commands may not have initialized Django settings yet.
     register_openai_alias(os.environ.get("VOICE_OPENAI_API_KEY_ENV"))
+    register_openai_alias(os.environ.get("ERGONAUT_OPENAI_API_KEY_ENV"))
     with _LOCK:
         return _DEFAULT_NAMES | frozenset(_NAMES)

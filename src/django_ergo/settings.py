@@ -40,6 +40,12 @@ DEFAULTS = {
     # transcription; engines without native audio input see a placeholder.
     "AUDIO_TRANSCRIBER": None,
     "VOICE_OPENAI_API_KEY_ENV": "",
+    # Host-wide OpenAI credential selector: the name of the environment
+    # variable every OpenAI consumer without its own selector reads (default
+    # engine, embeddings, voice, transcription). When set, a missing or empty
+    # key refuses and the ambient OPENAI_API_KEY is never consulted. "" keeps
+    # the legacy behaviour (OPENAI_API_KEY).
+    "OPENAI_API_KEY_ENV": "",
     # Images (sent with messages or returned by tools) each model call carries:
     # the latest N; older ones become a text placeholder. Images are downscaled
     # to IMAGE_MAX_SIDE pixels on the long side when Pillow is installed.

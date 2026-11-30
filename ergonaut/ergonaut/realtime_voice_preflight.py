@@ -87,7 +87,9 @@ def preflight():
     from django_ergo.openai_credentials import selected_openai_key
 
     try:
-        selected_openai_key(os.environ.get("VOICE_OPENAI_API_KEY_ENV", ""))
+        selected_openai_key(
+            os.environ.get("VOICE_OPENAI_API_KEY_ENV") or os.environ.get("ERGONAUT_OPENAI_API_KEY_ENV") or ""
+        )
     except ValueError as exc:
         require(False, str(exc))
     require(bool(key and secret), "missing credentials")

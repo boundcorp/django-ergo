@@ -200,6 +200,10 @@ FRONTEND_DIST = os.environ.get("FRONTEND_DIST", os.path.join(os.path.dirname(__f
 # server's public address, e.g. https://ergonaut.example.com.
 ERGONAUT_PUBLIC_URL = os.environ.get("ERGONAUT_PUBLIC_URL", "").rstrip("/")
 ERGONAUT_DEBUG_USERS = {name.strip() for name in os.environ.get("ERGONAUT_DEBUG_USERS", "").split(",") if name.strip()}
+# Host-wide OpenAI credential selector: the name of the env var holding the key
+# (e.g. BOUNDCORP_ORG_OPENAI_KEY). Unset keeps the legacy OPENAI_API_KEY behaviour.
+OPENAI_API_KEY_ENV = os.environ.get("ERGONAUT_OPENAI_API_KEY_ENV", "").strip()
+
 DJANGO_ERGO = {
     # Opt in only after migration 0045 has been applied.
     "LIFECYCLE_EVENTS_ENABLED": (
@@ -237,12 +241,24 @@ DJANGO_ERGO = {
     "OPEN_PRS": "django_ergo.conversation.links.open_pull_requests",
     # Voice notes and other audio are transcribed with OpenAI when there's a key.
     "VOICE_OPENAI_API_KEY_ENV": os.environ.get("VOICE_OPENAI_API_KEY_ENV", ""),
+    "OPENAI_API_KEY_ENV": OPENAI_API_KEY_ENV,
     "AUDIO_TRANSCRIBER": (
         "django_ergo.conversation.attachments.openai_transcriber"
-        if os.environ.get(os.environ.get("VOICE_OPENAI_API_KEY_ENV") or "OPENAI_API_KEY")
+        if os.environ.get(os.environ.get("VOICE_OPENAI_API_KEY_ENV") or OPENAI_API_KEY_ENV or "OPENAI_API_KEY")
         else None
     ),
 }
+if OPENAI_API_KEY_ENV:
+    # Explicit selection for the library consumers that read settings: the
+    # default engine and embeddings (voice/transcription use the same name
+    # through DJANGO_ERGO["OPENAI_API_KEY_ENV"]). Missing keys refuse; the
+    # ambient OPENAI_API_KEY is never consulted.
+    DJANGO_ERGO["CONVERSATION_ENGINE_CONFIG"] = {"api_key_env": OPENAI_API_KEY_ENV}
+    DJANGO_ERGO["EMBEDDING_PROVIDER_CONFIG"] = {
+        "model": "text-embedding-3-small",
+        "api_key_env": OPENAI_API_KEY_ENV,
+        "timeout": 30,
+    }
 
 SITE_ROOT = PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
 BACKEND_FOLDER = SITE_ROOT + "/ergonaut"

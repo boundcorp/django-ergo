@@ -1195,3 +1195,18 @@ cumulative unless new recurring funding is explicitly approved. See
 for versioned API schemas, migration behavior and the conservative treatment of
 historical/unknown exposure. No provider consent or account state is created by
 installation or config alone.
+
+## One OpenAI key for the whole host
+
+Set `ERGONAUT_OPENAI_API_KEY_ENV` to the name of the environment variable that
+holds the OpenAI key (for example `BOUNDCORP_ORG_OPENAI_KEY`). Ergonaut then
+sets `DJANGO_ERGO["OPENAI_API_KEY_ENV"]`, and every OpenAI consumer without its
+own selector uses that variable: the default chat engine (always built with an
+explicit `api_key`), embeddings (`EMBEDDING_PROVIDER_CONFIG["api_key_env"]`),
+voice, and audio transcription. A missing or empty variable refuses; the old
+`OPENAI_API_KEY` is never consulted. Per-consumer selectors
+(`VOICE_OPENAI_API_KEY_ENV`, a bot's `api_key_env`, a provider's `api_key_env`)
+still win. With the variable unset nothing changes. Processes that never call
+OpenAI (migrate, beat, runpod-maintenance) boot without either name.
+Library users outside Ergonaut can set `DJANGO_ERGO["OPENAI_API_KEY_ENV"]`
+directly.
