@@ -48,7 +48,7 @@ def test_telegram_passive_and_active_allocate_distinct_sequences(tmp_path):
         close_old_connections()
 
         def observe_lock(execute, sql, params, many, context):
-            if "FOR UPDATE" in sql:
+            if "FOR UPDATE" in sql or "FOR NO KEY UPDATE" in sql:
                 passive_attempted.set()
             return execute(sql, params, many, context)
 
@@ -122,3 +122,22 @@ def test_telegram_concurrent_first_messages_share_one_thread(tmp_path):
         101,
         102,
     }
+
+
+@pytest.mark.django_db(transaction=True)
+def test_telegram_direct_reply_reopens_explicit_completion(tmp_path):
+    from django_ergo.bots import archival
+
+    User.objects.create(username="cook")
+    _, _, plugin = passive_telegram_bot(tmp_path)
+    message = group_update(1, text="A correction to the outcome")["message"]
+    session = async_to_sync(plugin.session_for)({}, message["chat"])
+    # The fixture's shared Telegram thread is normally permanent.
+    session.is_permanent = False
+    session.save(update_fields=["is_permanent"])
+    archival.archive(session, resolved_by="user", check_pending=True)
+    assert archival.explicitly_resolved(session)
+    replied = async_to_sync(plugin.session_for)({}, message["chat"])
+    assert replied.pk == session.pk
+    assert replied.status == "active"
+    assert "resolved_at" not in replied.metadata

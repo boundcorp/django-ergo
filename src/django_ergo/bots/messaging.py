@@ -320,29 +320,31 @@ def send(  # noqa: C901, PLR0913 - provenance and inherited execution restrictio
     registry: BotRegistry | None = None,
     metadata: dict | None = None,
     depth: int = 0,
+    intent: str = "",
+    request_key: str = "",
 ) -> ThreadMessage:
     """Queue a message, or store it without a turn for ``reply_mode=record``.
 
     ``depth``: the hops a message with no sender continues (a self-wake keeps
     the depth of the message its turn was answering)."""
     forbid("send a thread message")
-    approved = _check_delivery(sender, recipient, text, metadata, registry)
-    metadata = dict(metadata or {})
-    _check_privacy(sender, recipient, metadata, registry, approved=approved)
-    handling = (
-        current_thread_message(sender)
-        if sender is not None and in_reply_to is None
-        else None
-    )
-    if in_reply_to is not None:
-        depth = in_reply_to.depth
-    elif sender is not None:
-        # One more hop than the message this turn is answering (a request or a
-        # reply), so a chain of sends that reacts to replies is capped too.
-        depth = handling.depth + 1 if handling else 1
-    if depth > MAX_DEPTH:
-        msg = f"Too many hops of delegation ({depth}); answer with what you have."
+    if intent not in ("", "followup", "new_work"):
+        msg = "intent must be followup or new_work"
         raise ValueError(msg)
+    if intent == "new_work":
+        msg = "Use ergo_thread_send/forward with intent=new_work and request_key"
+        raise ValueError(msg)
+    metadata, handling, depth = prepare_send(
+        sender,
+        recipient,
+        text,
+        metadata,
+        registry,
+        in_reply_to=in_reply_to,
+        depth=depth,
+    )
+    if intent:
+        metadata["lifecycle_intent"] = intent
     metadata = dict(metadata or {})
     if metadata.get("reply_mode") == "record":
         metadata["report"] = True
@@ -391,13 +393,150 @@ def send(  # noqa: C901, PLR0913 - provenance and inherited execution restrictio
         metadata.setdefault("message_author", bot_identity(sender))
         metadata["message_provenance"] = provenance
     return _store_message(
-        sender, recipient, text, in_reply_to, depth, metadata, registry
+        sender, recipient, text, in_reply_to, depth, metadata, registry, request_key
     )
 
 
+def prepare_send(  # noqa: PLR0913
+    sender, recipient, text, metadata, registry, *, in_reply_to=None, depth=0
+):
+    """The same gates before destination creation and before durable enqueue."""
+    forbid("send a thread message")
+    approved = _check_delivery(sender, recipient, text, metadata, registry)
+    metadata = dict(metadata or {})
+    _check_privacy(sender, recipient, metadata, registry, approved=approved)
+    handling = (
+        current_thread_message(sender)
+        if sender is not None and in_reply_to is None
+        else None
+    )
+    if in_reply_to is not None:
+        depth = in_reply_to.depth
+    elif sender is not None:
+        # One more hop than the message this turn is answering (a request or a
+        # reply), so a chain of sends that reacts to replies is capped too.
+        depth = handling.depth + 1 if handling else 1
+    if depth > MAX_DEPTH:
+        msg = f"Too many hops of delegation ({depth}); answer with what you have."
+        raise ValueError(msg)
+    return metadata, handling, depth
+
+
+def completion_delivery(recipient, sender, in_reply_to, metadata):
+    """Decide under the recipient row lock, shared with explicit resolution.
+
+    Actionable events on active threads are never suppressed. On resolved threads,
+    untyped bot reports/events become attributed records; requests need intent.
+    """
+    if sender is None:
+        # Queued pre-provenance worker/schedule/PR events are system messages
+        # too. Use the same identity adapter as history and model delivery.
+        author, provenance = thread_message_identity(ThreadMessage(metadata=metadata))
+        if provenance:
+            metadata.setdefault("message_author", author)
+            metadata.setdefault("message_provenance", provenance)
+    if not archival.explicitly_resolved(recipient):
+        return
+    if metadata.get("reply_mode") == "record":
+        return
+    if metadata.get("lifecycle_intent") == "followup":
+        archival.reopen(recipient)
+        return
+    event = (metadata.get("message_provenance") or {}).get("kind") == "event"
+    if event and metadata.get("reply_mode") != "record" and metadata.get("worker"):
+        from django.utils.dateparse import parse_datetime
+
+        from django_ergo.conversation.models import Worker
+        from django_ergo.conversation.models import WorkerStatus
+
+        worker = Worker.objects.filter(pk=metadata["worker"], session=recipient).first()
+        resolved_at = (recipient.metadata or {}).get("resolved_at") or (
+            recipient.metadata or {}
+        ).get("archived_at")
+        cutoff = parse_datetime(resolved_at) if resolved_at else None
+        if worker and (
+            worker.status in (WorkerStatus.QUEUED, WorkerStatus.RUNNING)
+            or (cutoff and worker.completed_at and worker.completed_at > cutoff)
+        ):
+            # A verified live worker or a result completed after resolution is
+            # actionable (including legacy incorrectly closed running work).
+            archival.reopen(recipient)
+            return
+    if (
+        metadata.get("reply_mode") == "record"
+        or in_reply_to
+        or (not metadata.get("forwarded") and (metadata.get("report") or event))
+    ):
+        metadata["reply_mode"] = "record"
+        metadata["report"] = True
+        return
+    if sender is None:
+        # Authenticated direct user delivery (system events have provenance).
+        archival.reopen(recipient)
+        return
+    msg = (
+        "This thread is explicitly resolved. Use intent=followup only for a "
+        "same-outcome correction, or intent=new_work with a stable request_key "
+        "to create an owned top-level thread."
+    )
+    raise ValueError(msg)
+
+
+def _record_message(message, recipient):
+    from django_ergo.conversation.messages import add_message
+
+    author, provenance = thread_message_identity(message)
+    async_to_sync(add_message)(
+        recipient,
+        "user",
+        [{"block_type": "text", "text": message.text}],
+        author=author,
+        provenance={
+            **provenance,
+            "delivery_mode": "record",
+            "thread_message_id": str(message.pk),
+        },
+    )
+    message.status = ThreadMessageStatus.ANSWERED
+    message.save(update_fields=["status", "metadata", "updated_at"])
+    _record_handoff("delivered", message)
+
+
+def lock_delivery_sessions(sender, recipient, in_reply_to, metadata):
+    """Lock both ends of a request in PK order, before either end is locked.
+
+    Resolution inspects outgoing requests under the sender lock. Reports and
+    replies don't await an answer, so need only the recipient lock, and remain
+    legal after their sender resolves (including its final report).
+    """
+    request = sender is not None and not (
+        in_reply_to or metadata.get("report") or metadata.get("reply_mode") == "record"
+    )
+    ids = {recipient.pk}
+    if request:
+        ids.add(sender.pk)
+    locked = {
+        row.pk: row
+        for row in ConversationSession.objects.filter(pk__in=ids)
+        .order_by("pk")
+        .select_for_update(no_key=True)
+    }
+    if request and archival.explicitly_resolved(locked[sender.pk]):
+        msg = (
+            "This sender is explicitly resolved; reopen it before requesting more work."
+        )
+        raise ValueError(msg)
+    return locked[recipient.pk]
+
+
 @transaction.atomic
-def _store_message(sender, recipient, text, in_reply_to, depth, metadata, registry):  # noqa: PLR0913
+def _store_message(  # noqa: PLR0913
+    sender, recipient, text, in_reply_to, depth, metadata, registry, request_key=""
+):
+    recipient = lock_delivery_sessions(sender, recipient, in_reply_to, metadata)
+    completion_delivery(recipient, sender, in_reply_to, metadata)
     message = ThreadMessage.objects.create(
+        request_key=request_key or None,
         sender_session=sender,
         recipient_session=recipient,
         in_reply_to=in_reply_to,
@@ -408,26 +547,10 @@ def _store_message(sender, recipient, text, in_reply_to, depth, metadata, regist
     if metadata.get("reply_mode") == "record":
         # Persist immediately, including during a running turn; never enter the
         # delivery queue or acquire a model/turn lock.
-        from django_ergo.conversation.messages import add_message
-
-        author, provenance = thread_message_identity(message)
-        async_to_sync(add_message)(
-            recipient,
-            "user",
-            [{"block_type": "text", "text": text}],
-            author=author,
-            provenance={
-                **provenance,
-                "delivery_mode": "record",
-                "thread_message_id": str(message.pk),
-            },
-        )
-        message.status = ThreadMessageStatus.ANSWERED
-        message.save(update_fields=["status", "updated_at"])
+        _record_message(message, recipient)
         ConversationSession.objects.filter(pk=recipient.pk).update(
             updated_at=message.created_at
         )
-        _record_handoff("delivered", message)
     else:
         _record_handoff("queued", message, occurred_at=message.created_at)
         transaction.on_commit(lambda: dispatch(str(message.id), registry))
@@ -603,12 +726,17 @@ def deliver(
     )  # anything that queued meanwhile
 
 
-def _claim_next(recipient_id) -> ThreadMessage | None:
+@transaction.atomic
+def _claim_next(recipient_id) -> ThreadMessage | None:  # noqa: PLR0911
     """Take the recipient's oldest queued message for delivery, unless it is busy.
 
     The claim is a conditional UPDATE, so a message is never delivered twice.
     """
-    recipient = ConversationSession.objects.filter(id=recipient_id).first()
+    recipient = (
+        ConversationSession.objects.select_for_update(no_key=True)
+        .filter(id=recipient_id)
+        .first()
+    )
     if recipient is None or busy(recipient):
         return None
     head = (
@@ -624,13 +752,29 @@ def _claim_next(recipient_id) -> ThreadMessage | None:
     message = ThreadMessage.objects.select_related(
         "recipient_session__user", "sender_session", "in_reply_to"
     ).get(id=head)
-    if (message.metadata or {}).get("recurring_wake"):
+    recurring = bool((message.metadata or {}).get("recurring_wake"))
+    if recurring:
         from django_ergo.bots.recurring_wakes import validate_delivery
 
         if not validate_delivery(message, claim=True):
             return None
         message.refresh_from_db()
-    elif not ThreadMessage.objects.filter(
+    try:
+        completion_delivery(
+            recipient, message.sender_session, message.in_reply_to, message.metadata
+        )
+    except ValueError as exc:
+        message.status, message.error = ThreadMessageStatus.FAILED, str(exc)
+        message.save(update_fields=["status", "error", "updated_at"])
+        transaction.on_commit(lambda: redispatch_waiting(recipient))
+        return None
+    if message.metadata.get("reply_mode") == "record":
+        _record_message(message, recipient)
+        transaction.on_commit(lambda: redispatch_waiting(recipient))
+        return None
+    archival.reopen(recipient)
+    message.recipient_session = recipient
+    if not recurring and not ThreadMessage.objects.filter(
         id=head, status=ThreadMessageStatus.QUEUED
     ).update(status=ThreadMessageStatus.DELIVERED):
         return None
@@ -676,7 +820,6 @@ def _run_turn(message: ThreadMessage, registry: BotRegistry | None) -> None:
         and (message.metadata or {}).get("model_retry_policy") != "never"
     )
     try:
-        archival.reopen(recipient)
         async_to_sync(bot.ask)(
             recipient,
             turn_text(message),
