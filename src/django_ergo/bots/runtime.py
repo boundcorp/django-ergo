@@ -1482,10 +1482,11 @@ class Bot:
         return [n for n in names if n not in own]
 
     async def close_session(self, session: ConversationSession) -> None:
-        await session.arefresh_from_db(fields=["is_permanent"])
-        session.require_closable()
-        session.status = "completed"
-        await session.asave(update_fields=["status", "updated_at"])
+        from django_ergo.bots import archival
+
+        await sync_to_async(archival.archive)(
+            session, resolved_by=f"bot:{self.name}", check_pending=True
+        )
         for plugin in self.plugins:
             await _maybe_await(plugin.on_session_closed(session))
 

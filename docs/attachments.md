@@ -39,7 +39,7 @@ Its `attachments` skill gives:
 | `ergo_attachments_read` | a file's text (or a short description of a non-text file) |
 | `ergo_attachments_look(attachment_id, question)` | see an image, PDF or video: an image comes back in the tool result so the bot looks itself; a video goes to Gemini (below); other files go to the bot's model in a separate call that answers the question |
 | `ergo_attachments_frames(attachment_id, count or times)` | still frames from a video (up to 8, evenly spaced or at given seconds), which the bot sees itself and which are saved in the chat |
-| `ergo_attachments_create`, `ergo_attachments_update` | write or replace a text file in this chat |
+| `ergo_attachments_create`, `ergo_attachments_update(attachment_id, content, expected_sha256?, expected_version?)` | write or replace a text file in this chat; with `expected_*` (from `list`/a prior write) a changed file is refused with a `stale_version` error and nothing is written |
 | `ergo_attachments_archive`, `ergo_attachments_unarchive` | clear old files out of the working set (below) |
 
 Text reads accept optional 1-based inclusive `start_line` and `end_line`.
@@ -49,6 +49,11 @@ list and write receipts expose the full SHA-256 and version. Text output
 is limited to 50,000 characters; a single longer line is cut explicitly.
 Ranged reads are available for files up to `max_bytes`; larger uploads retain
 the legacy bounded preview. Short, un-ranged text keeps its existing format.
+
+Listings and write results carry the file's `sha256` and `version`. A
+replace re-reads the row under a database lock, so concurrent writers (the
+bot's tools and the page writer) are serialised: the version advances by
+exactly one per write, and metadata another writer stored is kept.
 
 While the skill is loaded, each turn's context lists the chat's files; while
 it isn't, the skill list shows how many there are, so the bot knows to load

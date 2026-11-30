@@ -6,7 +6,8 @@ itself, are older than its bot's ``sessions.archive_after_days`` (default 7,
 thread message still being answered, or a worker still running are left
 alone. Archiving closes the session, records ``archived_at`` and cancels the
 workers it still has (stopping the coding agents they watch): a resolved
-thread leaves nothing running. A new message reopens it.
+thread leaves nothing running. Idle archives resume on messages; explicit
+resolution requires a direct user reply or typed same-outcome followup.
 
 Run ``archive_idle_threads(registry)`` on a schedule (Ergonaut's Celery beat
 does it hourly).
@@ -19,6 +20,7 @@ from typing import TYPE_CHECKING
 
 from django.db import transaction
 from django.db.models import Max
+from django.db.models import Q
 from django.db.models.functions import Greatest
 from django.utils import timezone
 
@@ -56,20 +58,69 @@ def self_resolve_disabled(session: ConversationSession) -> bool:
     )
 
 
-def archive(
-    session: ConversationSession, reason: str = "", *, automatic: bool = False
+def explicitly_resolved(session: ConversationSession) -> bool:
+    """Legacy resolved_by rows count; unmarked completed rows remain idle archives."""
+    meta = session.metadata or {}
+    reason = str(meta.get("archived_reason") or "")
+    return session.status == "completed" and bool(
+        meta.get("resolved_at")
+        or meta.get("resolved_by")
+        or reason == "archived by the user"
+        or reason.startswith("resolved by ")
+    )
+
+
+def archive(  # noqa: PLR0913
+    session: ConversationSession,
+    reason: str = "",
+    *,
+    automatic: bool = False,
+    resolved_by: str = "",
+    summary: str = "",
+    check_pending: bool = False,
 ) -> None:
     from django_ergo.bots.recurring_wakes import cancel_session
 
     with transaction.atomic():
-        locked = ConversationSession.objects.select_for_update().get(pk=session.pk)
+        locked = ConversationSession.objects.select_for_update(no_key=True).get(
+            pk=session.pk
+        )
         locked.require_closable()
+        if check_pending:
+            from django_ergo.bots.messaging import busy
+
+            if (
+                busy(locked)
+                or locked.thread_messages.filter(status__in=OPEN_MESSAGES).exists()
+                or locked.sent_thread_messages.filter(
+                    status__in=OPEN_MESSAGES, in_reply_to__isnull=True
+                )
+                .filter(~Q(metadata__report=True) | Q(metadata__report__isnull=True))
+                .exists()
+                or Worker.objects.filter(
+                    session=locked,
+                    status__in=[WorkerStatus.QUEUED, WorkerStatus.RUNNING],
+                )
+                .exclude(function="browser:session")
+                .exists()
+            ):
+                msg = "This thread has pending work or approvals; stop or finish them before resolving."
+                raise ValueError(msg)
         if automatic and self_resolve_disabled(locked):
             raise AutomaticResolutionDisabledError
         locked.status = "completed"
         locked.metadata = {
             **(locked.metadata or {}),
             "archived_at": timezone.now().isoformat(),
+            **(
+                {
+                    "resolved_at": timezone.now().isoformat(),
+                    "resolved_by": resolved_by,
+                    "resolved_summary": summary[:2000],
+                }
+                if resolved_by
+                else {}
+            ),
             **({"archived_reason": reason} if reason else {}),
         }
         locked.save(update_fields=["status", "metadata", "updated_at"])
@@ -77,10 +128,20 @@ def archive(
         session.status = locked.status
         session.metadata = locked.metadata
         session.updated_at = locked.updated_at
-        transaction.on_commit(lambda: stop_workers(session))
+        if resolved_by:
+            # Do not cancel workers started by a legitimate reopen after commit.
+            worker_ids = list(
+                Worker.objects.filter(
+                    session=locked,
+                    status__in=[WorkerStatus.QUEUED, WorkerStatus.RUNNING],
+                ).values_list("pk", flat=True)
+            )
+            transaction.on_commit(lambda: stop_workers(session, worker_ids=worker_ids))
+        else:
+            transaction.on_commit(lambda: stop_workers(session))
 
 
-def stop_workers(session: ConversationSession) -> list[str]:
+def stop_workers(session: ConversationSession, *, worker_ids=None) -> list[str]:
     """Cancel the session's queued and running workers, and stop the coding agents
     they watch when the session's bot is loaded. Returns what each cancel said."""
     from django_ergo.bots import webhooks
@@ -92,27 +153,39 @@ def stop_workers(session: ConversationSession) -> list[str]:
         if registry and session.bot_name in registry
         else None
     )
-    return [
-        workers.cancel(worker, bot)
-        for worker in Worker.objects.filter(
-            session=session, status__in=[WorkerStatus.QUEUED, WorkerStatus.RUNNING]
-        )
-    ]
+    active = Worker.objects.filter(
+        session=session, status__in=[WorkerStatus.QUEUED, WorkerStatus.RUNNING]
+    )
+    if worker_ids is not None:
+        active = active.filter(pk__in=worker_ids)
+    return [workers.cancel(worker, bot) for worker in active]
 
 
 def reopen(session: ConversationSession) -> bool:
     """Make an archived thread active again. Returns whether it was archived."""
-    if session.status != "completed":
-        return False
-    session.status = "active"
-    session.metadata = {
-        k: v
-        for k, v in (session.metadata or {}).items()
-        if k
-        not in ("archived_at", "archived_reason", "resolved_by", "resolved_summary")
-    }
-    session.save(update_fields=["status", "metadata", "updated_at"])
-    return True
+    with transaction.atomic():
+        locked = ConversationSession.objects.select_for_update(no_key=True).get(
+            pk=session.pk
+        )
+        changed = locked.status == "completed"
+        if changed:
+            locked.status = "active"
+            locked.metadata = {
+                k: v
+                for k, v in (locked.metadata or {}).items()
+                if k
+                not in (
+                    "archived_at",
+                    "archived_reason",
+                    "resolved_by",
+                    "resolved_summary",
+                    "resolved_at",
+                )
+            }
+            locked.save(update_fields=["status", "metadata", "updated_at"])
+        session.status, session.metadata = locked.status, locked.metadata
+        session.updated_at = locked.updated_at
+        return changed
 
 
 def idle_threads(bot: Bot, now: datetime | None = None):
