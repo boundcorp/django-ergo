@@ -380,3 +380,52 @@ def test_replaced_files_are_deleted_only_after_commit(world):
     updated = replace_session_file(row, b"two\n")
     assert updated.file.name != old
     assert not storage.exists(old) and storage.exists(updated.file.name)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("name", "required", "optional"),
+    [
+        (
+            "read",
+            {"attachment_id"},
+            {
+                "start_line",
+                "end_line",
+                "start_byte",
+                "expected_sha256",
+                "expected_version",
+            },
+        ),
+        (
+            "update",
+            {"attachment_id", "content"},
+            {"expected_sha256", "expected_version"},
+        ),
+        (
+            "edit",
+            {"attachment_id", "old_text", "new_text"},
+            {"expected_sha256", "expected_version", "replace_all"},
+        ),
+        (
+            "append",
+            {"attachment_id", "content"},
+            {"expected_sha256", "expected_version", "separator", "idempotency_key"},
+        ),
+    ],
+)
+def test_registered_tool_schema_matches_callable(world, name, required, optional):
+    import inspect
+
+    tool = next(
+        t for t in world["plugin"]._tools() if t.name == f"ergo_attachments_{name}"
+    )
+    schema = tool.json_schema()
+    assert schema["type"] == "object"
+    assert all(
+        value["type"] in {"string", "integer", "boolean"}
+        for value in schema["properties"].values()
+    )
+    assert set(schema["required"]) == required
+    assert required | optional <= set(schema["properties"])
+    assert set(schema["properties"]) <= set(inspect.signature(tool.function).parameters)
