@@ -1159,7 +1159,7 @@ prompt for caching. The `orchestration` skill (loaded in main by default) has:
 | `ergo_thread_send`    | Message a bot's `main` chat, a named chat, a thread id, or a `new` thread; returns at once. A busy thread queues the message (in order, as its next turn) instead of refusing it; optional `interrupt` replaces this chat's own running request there                                                                                                                                                                                                                               |
 | `ergo_thread_forward` | Hand the user's own message (the one this turn answers) to a chat or thread, word for word with its author, time and files, plus an optional `note`. The recipient treats it as the user speaking and answers there; nothing comes back. Refused when the turn isn't answering the user                                                                                                                                                                                             |
 | `ergo_thread_stop`    | Stop the running turn of a thread this bot started (or one of its own), or end its turn that waits for approval (declining those tool calls), and cancel what it queued there                                                                                                                                                                                                                                                                                                       |
-| `ergo_thread_resolve` | Resolve a finished thread (this one, one of this bot's, or another bot's it started), with a one-line `summary`; refused while workers run, a request is open, an approval is pending, or its last reply asks the user something. History stays readable; a new message reopens it. `ergo_thread_archive` is a deprecated alias                                                                                                                                                     |
+| `ergo_thread_resolve` | Resolve a finished thread (this one, one of this bot's, or another bot's it started), with a one-line `summary`; refused while workers run, a request is open, an approval is pending, or its last reply asks the user something. History stays readable; direct user replies or typed same-outcome followups reopen it. `ergo_thread_archive` is a deprecated alias                                                                                                                                                     |
 
 List entries and successful send, forward, upward-message, stop and resolve
 results include `session_id`, `title` (the bot-and-chat display label), and
@@ -1185,6 +1185,45 @@ Messages between sessions are asynchronous, like thread-to-thread
 delegation in Codex (`django_ergo.bots.messaging`). `ergo_thread_send`
 stores a `ThreadMessage` and returns. The recipient runs a turn of its own,
 with a header identifying the sender and whether a reply is expected.
+Resolved destinations require an explicit routing decision. Both
+`ergo_thread_send` and `ergo_thread_forward` accept `intent`:
+
+- `followup` reopens the existing thread for a correction or continuation of
+  the same outcome. The caller must choose this explicitly; there is no topic
+  classifier and the engine cannot prove that the outcome is the same.
+- `new_work` creates an owned top-level task for a distinct deliverable. Set
+  `thread` to the prior thread id (or `new`) and provide a stable `request_key`
+  of at most 128 characters. The new task answers the user there, owns its
+  worker reporting destination, and carries only a prior-thread reference;
+  historical messages and approvals are not copied into its initial context.
+  Normal bounded history tools can retrieve relevant context on demand.
+  This mode requires default delivery options (no ask, interrupt or return mode).
+
+For example, `ergo_thread_forward(thread="<finished-thread-id>",
+intent="new_work", request_key="<stable-request-id>")` forwards the exact
+current authenticated user message, author, origin and shared files. The
+forward preserves approval words as text; authenticated approval remains scoped
+to the individual tool call and is never transferred to the new task.
+
+New-work destination creation and message enqueue share a transaction. A
+nullable database uniqueness key on `(sender_session, request_key)` and a
+sender-row lock ensure exact concurrent retries create one destination and
+one message. Reusing the key with changed content, destination, title or
+forward provenance is refused. This guarantee applies to `new_work` tool
+requests, not to ordinary sends, arbitrary tool retries or external effects.
+Existing access, privacy, private export, file and delegation-depth checks
+run before destination creation and again before enqueue. Starter-only
+permission to report to another bot does not grant permission to create tasks
+there. A denied route never becomes a fallback route.
+
+Without intent, bot requests/forwards to explicitly resolved work return an
+actionable error. Late replies, reports, notifications and system events are
+stored as attributed history without reopening it. Explicit record mode always
+stays history-only. Actionable events still run on active threads; verified
+workers still running on a legacy closed thread, or finishing after its known
+resolution time, can reopen it so their result or question is not lost.
+Direct user replies through the app or Telegram continue to reopen threads.
+
 The `reply_mode` argument controls delivery and automatic replies:
 
 - `auto` (the default) follows the route's existing semantics: ordinary
@@ -1577,10 +1616,18 @@ Threads idle longer than `sessions.archive_after_days` (default 7) are
 archived by `django_ergo.bots.archival.archive_idle_threads`, which
 Ergonaut's Celery beat runs hourly; threads with a turn in progress, a
 pending approval, an unanswered thread message or a running worker are left
-alone. Main and named chats are never archived. Archiving or resolving a thread
-(the app's Resolve button, `ergo_thread_resolve`, the idle sweep) cancels the
-workers it still has and stops the coding agents they watch, so nothing keeps
-running for a resolved thread. A message to an archived thread reopens it.
+alone. Main and named chats are never idle archived. Explicit resolution
+records `resolved_at` separately from idle archival. Resolve checks pending
+workers, approvals and messages while holding the same session row lock used
+by enqueue and claim; worker completion and its notification commit together.
+The app's Resolve button refuses pending work too; stop or finish it first.
+Direct user replies and typed same-outcome followups reopen resolved work;
+ordinary messages still reopen idle archives. Legacy `resolved_by` records
+and the engine's known explicit user/tool archive reasons are protected as
+explicit completion. Other unmarked completed records retain idle-archive
+behavior; ambiguous history is not rewritten or classified from its text.
+Low-level `archival.archive` without explicit resolution parameters retains
+its legacy force-archive/cancel behavior for callers that need it.
 
 `BotRegistry.discover("bots/")` loads every folder at or under `bots/` that
 has a `bot.yaml`, and lets bots find each other by name. Bot folders can

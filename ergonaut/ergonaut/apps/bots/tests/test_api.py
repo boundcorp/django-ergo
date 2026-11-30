@@ -2629,3 +2629,32 @@ def test_reply_updates_toggle_is_per_chat_and_owner_only(client, cook, bot_folde
     assert post(client, f"{url}/reply-updates", {"enabled": False}).status_code in (403, 404)
     client.force_login(cook)
     assert post(client, f"{url}/reply-updates", {"enabled": False}).json()["reply_updates"] is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_explicit_resolve_records_late_reports_and_direct_user_reply_reopens(client, cook, bot_folder, use_bots):
+    from django_ergo.bots import archival, messaging
+    from django_ergo.conversation.models import ConversationSession, Worker
+
+    (bot_folder / "bot.yaml").write_text(textwrap.dedent(BOT).replace("orchestration: false", "orchestration: true"))
+    use_bots(say("User correction handled"))
+    thread = post(client, "/api/bots/kitchen/threads", {"title": "Finished outcome"}).json()
+    url = f"/api/sessions/{thread['id']}"
+    session = ConversationSession.objects.get(pk=thread["id"])
+    worker = Worker.objects.create(session=session, bot_name="kitchen", status="running")
+    refused = post(client, f"{url}/close")
+    assert refused.status_code == 409 and "pending work" in refused.json()["detail"]
+    worker.status = "cancelled"
+    worker.save(update_fields=["status"])
+    assert post(client, f"{url}/close").status_code == 200
+    session.refresh_from_db()
+    assert archival.explicitly_resolved(session)
+    event = messaging.send_event(session, "Stale acknowledgement", source="fixture", source_label="Fixture")
+    assert event.status == "answered"
+    session.refresh_from_db()
+    assert archival.explicitly_resolved(session)
+    response = post(client, f"{url}/messages", {"text": "Please correct the delivered result"})
+    assert response.status_code == 200
+    assert response.json()["text"] == "User correction handled"
+    session.refresh_from_db()
+    assert session.status == "active"

@@ -40,6 +40,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from typing import Any
 
+from django.db import transaction
+
 from django_ergo.bots.admission_drain import enabled
 from django_ergo.bots.admission_drain import execution
 from django_ergo.conversation.budget import forbid
@@ -415,6 +417,16 @@ def start(  # noqa: PLR0913
     # never pick up a later, wider pool choice.
     policy = pools.capture_policy(bot, session)
     with transaction.atomic():
+        from django_ergo.conversation.models import ConversationSession
+
+        locked_session = ConversationSession.objects.select_for_update(no_key=True).get(
+            pk=session.pk
+        )
+        from django_ergo.bots.archival import explicitly_resolved
+
+        if explicitly_resolved(locked_session):
+            msg = "Reopen the resolved thread before starting a worker"
+            raise ValueError(msg)
         worker = Worker.objects.create(
             session=session,
             bot_name=bot.name,
@@ -717,11 +729,15 @@ def close_agent_mail(worker_id, reason: str) -> None:
         current.save(update_fields=["args", "updated_at"])
 
 
+@transaction.atomic
 def _finish(worker: Worker, status: str, result: Any, error: str) -> None:
     from django.utils import timezone
 
     from django_ergo.bots import messaging
+    from django_ergo.conversation.models import ConversationSession
 
+    # Completion and its notification cannot leave a resolve-visible gap.
+    ConversationSession.objects.select_for_update(no_key=True).get(pk=worker.session_id)
     close_agent_mail(worker.pk, f"Watcher {status} before delivery")
     worker.status = status
     worker.result = result

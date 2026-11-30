@@ -619,6 +619,8 @@ class ThreadMessage(TimeStampedMixin):
         choices=ThreadMessageStatus.choices,
         default=ThreadMessageStatus.QUEUED,
     )
+    # NULL allows unkeyed legacy messages; non-null keys are unique per sender.
+    request_key = models.CharField(max_length=128, null=True, blank=True)  # noqa: DJ001
     reply_text = models.TextField(blank=True, default="")
     error = models.TextField(blank=True, default="")
     metadata = models.JSONField(default=dict, blank=True)
@@ -626,6 +628,12 @@ class ThreadMessage(TimeStampedMixin):
     class Meta:
         ordering = ["created_at"]
         indexes = [models.Index(fields=["recipient_session", "status"])]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["sender_session", "request_key"],
+                name="unique_thread_request_key",
+            )
+        ]
 
     def __str__(self):
         return f"{self.sender_session_id or 'person'} -> {self.recipient_session_id} ({self.status})"

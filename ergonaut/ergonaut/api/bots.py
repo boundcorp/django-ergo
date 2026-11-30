@@ -1503,7 +1503,7 @@ async def send_message(request, session_id: str, data: MessageIn):
         found = await session.attachments.filter(id__in=data.attachment_ids, message_sequence__isnull=True).acount()
         if found != len(set(data.attachment_ids)):
             raise HttpError(400, "Attach files uploaded to this session")
-    if session.status == "completed" and (session.metadata or {}).get("bot_role") == "thread":
+    if session.status == "completed":
         await sync_to_async(archival.reopen)(session)  # a message brings an archived thread back
 
     # API keys can be held by automation; only an interactive authenticated
@@ -1989,10 +1989,10 @@ async def set_session_effort(request, session_id: str, data: EffortIn):
 
 @router.post("/sessions/{session_id}/close", response=SessionOut)
 async def close_session(request, session_id: str):
-    """Archive a chat when it is not permanent."""
+    """Resolve a non-permanent chat after pending work has finished."""
     session = await get_session(request, session_id)
     try:
-        await sync_to_async(archival.archive)(session, "archived by the user")
+        await sync_to_async(archival.archive)(session, "archived by the user", resolved_by="user", check_pending=True)
     except ValueError as exc:
         raise HttpError(409, str(exc)) from exc
     return await sync_to_async(session_out)(session)

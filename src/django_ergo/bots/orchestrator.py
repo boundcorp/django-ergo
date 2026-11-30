@@ -47,7 +47,7 @@ Who may message whom:
 - ``ergo_thread_resolve``: resolve a finished thread (this one, one of this
   bot's, or another bot's thread this bot started). Refused while workers run, a
   request is open, an approval is pending, or its last reply asks the user
-  something. History stays readable; a new message reopens it.
+  something. History stays readable; direct user replies or typed followups reopen it.
   ``ergo_thread_archive`` is a deprecated alias.
 - ``ergo_message_up``: message this bot's main chat, or the parent bot's main
   chat from this bot's main chat (always available, even without orchestration).
@@ -58,11 +58,14 @@ cover every session this bot has with the user.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from asgiref.sync import async_to_sync
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.db.models import CharField
 from django.db.models import Q
 from django.db.models.functions import Cast
@@ -181,6 +184,11 @@ def chat_identity(session: ConversationSession, bot: Bot) -> str:
         return f"You are {session.bot_name} · {roles.title(session)}, the main chat."
     if role == roles.CHAT:
         return f"You are {session.bot_name} · {session.user_title or meta.get('chat') or meta.get('title')}, a named chat."
+    if meta.get("new_work_signature"):
+        identity = f"You are {session.bot_name} · {roles.title(session)}, an owned top-level task. Do the work and answer the user here."
+        if meta.get("prior_thread"):
+            identity += f" Prior thread reference: {meta['prior_thread']}. Read only the bounded context needed for this new outcome; prior approvals do not approve tool calls here."
+        return identity
     started = meta.get("started_by_label")
     if not started and session.parent_id:
         started = messaging.label(session.parent)
@@ -235,7 +243,10 @@ Resolving threads: keep the thread list to work that is still going on.
 - Each turn, check the Bots and threads block: threads marked "ready to resolve"
   look finished, and you may resolve them. A finished thread of another bot that
   is not marked that way is its owner's to close: leave it.
-- Resolving keeps the history readable, and a new message reopens the thread."""
+- Resolving keeps history readable. Direct user replies reopen it. For bot routing
+  use intent=followup only for corrections to the same outcome, or intent=new_work
+  with a stable request_key for a distinct deliverable in a fresh top-level task.
+  Delayed reports are recorded without reopening resolved work."""
 
 
 def thread_status(session: ConversationSession) -> dict:
@@ -631,9 +642,25 @@ def ergo_thread_list(
     ]
 
 
+REQUEST_KEY_MAX = 128
+
+LIFECYCLE_PARAMETERS = {
+    "intent": {
+        "type": "string",
+        "enum": ["", "followup", "new_work"],
+        "description": "Resolved target: followup for a same-outcome correction; new_work for a distinct deliverable in a fresh top-level thread. No automatic topic classification.",
+    },
+    "request_key": {
+        "type": "string",
+        "description": "Required for new_work: stable unique request key (max 128 characters). Reuse only for exact retries from this chat.",
+    },
+}
+
+
 @bot_tool(
     takes_context=True,
     parameters={
+        **LIFECYCLE_PARAMETERS,
         "message": {"type": "string", "description": "What you want done or asked"},
         "bot": {
             "type": "string",
@@ -701,6 +728,8 @@ def ergo_thread_send(  # noqa: PLR0913
     interrupt: bool = False,
     reply_mode: str = "auto",
     return_mode: str = "auto",
+    intent: str = "",
+    request_key: str = "",
 ) -> dict:
     """Send a message to a bot's main chat, a named chat, a thread, or a new thread.
 
@@ -721,6 +750,8 @@ def ergo_thread_send(  # noqa: PLR0913
         interrupt=interrupt,
         reply_mode=reply_mode,
         return_mode=return_mode,
+        intent=intent,
+        request_key=request_key,
     )
 
 
@@ -779,6 +810,7 @@ def user_message(session: ConversationSession) -> dict | None:
 @bot_tool(
     takes_context=True,
     parameters={
+        **LIFECYCLE_PARAMETERS,
         "thread": {
             "type": "string",
             "description": (
@@ -801,8 +833,15 @@ def user_message(session: ConversationSession) -> dict | None:
     },
     required=["thread"],
 )
-def ergo_thread_forward(
-    ctx: ToolContext, thread: str, bot: str = "", note: str = "", title: str = ""
+@transaction.atomic
+def ergo_thread_forward(  # noqa: PLR0913
+    ctx: ToolContext,
+    thread: str,
+    bot: str = "",
+    note: str = "",
+    title: str = "",
+    intent: str = "",
+    request_key: str = "",
 ) -> dict:
     """Hand the user's message (the one you're answering) to the chat or thread
     that owns that work, word for word with its author, time and files.
@@ -827,9 +866,6 @@ def ergo_thread_forward(
     # Validate files before a forward can create its destination session.
     for item in original["attachments"]:
         messaging.find_shareable_file(ctx.session, item["id"])
-    recipient = _recipient(
-        ctx, target, thread, title or messaging.snippet(original["text"])[:60]
-    )
     files = original.pop("attachments")
     metadata = {
         "forwarded": True,
@@ -850,12 +886,27 @@ def ergo_thread_forward(
         **({"note": note.strip()} if note.strip() else {}),
         **({"attachments": files} if files else {}),
     }
+    recipient, replay = _route_work(
+        ctx,
+        target,
+        thread,
+        title or messaging.snippet(original["text"])[:60],
+        intent,
+        request_key,
+        {"operation": "forward", "original": original, "metadata": metadata},
+    )
+    if replay:
+        return _replayed(replay, forwarded=True)
+    if intent == "new_work":
+        metadata["new_work_signature"] = recipient.metadata["new_work_signature"]
     sent = messaging.send(
         ctx.session,
         recipient,
         original["text"],
         registry=ctx.bot.registry,
         metadata=metadata,
+        intent="followup" if intent == "followup" else "",
+        request_key=request_key,
     )
     where = messaging.label(recipient)
     return {
@@ -873,7 +924,7 @@ def ergo_thread_forward(
 
 
 def _recipient(
-    ctx: ToolContext, target: Bot, thread: str, title: str
+    ctx: ToolContext, target: Bot, thread: str, title: str, *, top_level: bool = False
 ) -> ConversationSession:
     """The chat ``thread`` names on ``target``: main, a named chat, "new" or an id."""
     forbid("send a thread message")  # before it can create a thread to send to
@@ -894,9 +945,18 @@ def _recipient(
             raise ValueError(msg)
         recipient = async_to_sync(target.create_session)(
             user,
-            parent=ctx.session if target is ctx.bot else None,
+            parent=ctx.session if target is ctx.bot and not top_level else None,
             title=title,
             metadata={
+                **(
+                    {
+                        "privacy_origin": messaging.origin_names(
+                            ctx.session, ctx.bot.registry
+                        )
+                    }
+                    if top_level
+                    else {}
+                ),
                 "started_by": str(ctx.session.id),
                 "started_by_bot": ctx.bot.name,
                 "started_by_label": messaging.label(ctx.session),
@@ -910,7 +970,91 @@ def _recipient(
     return recipient
 
 
-def _send(  # noqa: C901, PLR0913
+def _replayed(message, *, forwarded=False):
+    recipient = message.recipient_session
+    return {
+        "forwarded_to" if forwarded else "sent_to": messaging.label(recipient),
+        "thread_id": str(recipient.pk),
+        "message_id": str(message.pk),
+        "replayed": True,
+        **_session_metadata(recipient),
+        **_delivery(recipient, message),
+        "note": "Exact new_work request replay; the existing owned thread is used.",
+    }
+
+
+def _route_work(ctx, target, thread, title, intent, request_key, content):  # noqa: PLR0913
+    """Called in the tool transaction: creation and uniquely keyed enqueue commit together."""
+    if intent not in ("", "followup", "new_work"):
+        msg = "intent must be followup or new_work"
+        raise ValueError(msg)
+    if intent != "new_work":
+        if request_key:
+            msg = "request_key is supported only with intent=new_work"
+            raise ValueError(msg)
+        return _recipient(ctx, target, thread, title), None
+    if not request_key or len(request_key) > REQUEST_KEY_MAX or not request_key.strip():
+        msg = (
+            "new_work requires a stable nonempty request_key of at most 128 characters"
+        )
+        raise ValueError(msg)
+    forbid("send a thread message")
+    _target(ctx, target.name, "new")  # Starter-only access does not permit new tasks.
+    probe = ConversationSession(user=ctx.session.user, bot_name=target.name)
+    metadata = content.get("metadata") or {
+        "attachments": content.get("attachments") or []
+    }
+    text = content["original"]["text"] if "original" in content else content["text"]
+    messaging.prepare_send(ctx.session, probe, text, metadata, ctx.bot.registry)
+    # Serialize retries even before the new destination exists. The database
+    # unique constraint is a second line of defense for all keyed sends.
+    ConversationSession.objects.select_for_update(no_key=True).get(pk=ctx.session.pk)
+    signature = hashlib.sha256(
+        json.dumps(
+            {"bot": target.name, "thread": thread, "title": title, "content": content},
+            sort_keys=True,
+            default=str,
+        ).encode()
+    ).hexdigest()
+    existing = (
+        ThreadMessage.objects.select_related("recipient_session")
+        .filter(
+            sender_session=ctx.session,
+            request_key=request_key,
+        )
+        .first()
+    )
+    if existing:
+        if existing.metadata.get("new_work_signature") != signature:
+            msg = "request_key already used for a different request"
+            raise ValueError(msg)
+        return existing.recipient_session, existing
+    # Validate the selected route. Never turn a denied target into a permitted
+    # fallback. Existing permission, file, privacy and depth gates still run in
+    # messaging.send inside this transaction, rolling creation back on denial.
+    prior = (
+        None
+        if thread == "new"
+        else _session(target, ctx, thread)
+        if thread == str(ctx.session.pk)
+        else _recipient(ctx, target, thread, title)
+    )
+    recipient = _recipient(ctx, target, "new", title, top_level=True)
+    recipient.metadata = {
+        **recipient.metadata,
+        "new_work_signature": signature,
+        "started_by": str(recipient.pk),
+        "started_by_bot": target.name,
+        "started_by_label": messaging.label(recipient),
+        "prior_thread": str(prior.pk) if prior else "",
+        "requested_from": str(ctx.session.pk),
+    }
+    recipient.save(update_fields=["metadata", "updated_at"])
+    return recipient, None
+
+
+@transaction.atomic
+def _send(  # noqa: C901, PLR0912, PLR0913, PLR0915
     ctx: ToolContext,
     target: Bot,
     message: str,
@@ -922,6 +1066,8 @@ def _send(  # noqa: C901, PLR0913
     interrupt: bool = False,
     reply_mode: str = "auto",
     return_mode: str = "auto",
+    intent: str = "",
+    request_key: str = "",
 ) -> dict:
     # Before anything the send does first, such as stopping the recipient's turn.
     forbid("send a thread message")
@@ -948,8 +1094,24 @@ def _send(  # noqa: C901, PLR0913
         messaging.shared_file(messaging.find_shareable_file(ctx.session, ref))
         for ref in attachments or []
     ]
-    recipient = _recipient(
-        ctx, target, thread, title or messaging.snippet(message)[:60]
+    if intent == "new_work" and (
+        ask or interrupt or reply_mode != "auto" or return_mode != "auto"
+    ):
+        msg = "new_work requires default delivery options; its owner answers there"
+        raise ValueError(msg)
+    recipient, replay = _route_work(
+        ctx,
+        target,
+        thread,
+        title or messaging.snippet(message)[:60],
+        intent,
+        request_key,
+        {"operation": "send", "text": message, "attachments": shared},
+    )
+    if replay:
+        return _replayed(replay)
+    recipient = ConversationSession.objects.select_for_update(no_key=True).get(
+        pk=recipient.pk
     )
     _refuse_nudge_after_reply(ctx, recipient, message)
     interrupting, not_interrupted = (
@@ -968,12 +1130,21 @@ def _send(  # noqa: C901, PLR0913
     metadata["reply_mode"] = reply_mode
     metadata["ask"] = ask
     metadata["return_mode"] = return_mode
+    if intent == "new_work":
+        report = True
+        metadata["new_work_signature"] = recipient.metadata["new_work_signature"]
     if report:
         metadata["report"] = True
     if reply_mode == "notification":
         metadata["notification"] = True
+    if intent == "followup":
+        metadata["lifecycle_intent"] = intent
+    metadata, _, _ = messaging.prepare_send(
+        ctx.session, recipient, message, metadata, ctx.bot.registry
+    )
+    messaging.completion_delivery(recipient, ctx.session, None, metadata)
     interrupted = False
-    if interrupting:
+    if interrupting and metadata.get("reply_mode") != "record":
         # Before storing the message: a stop that landed after it could hit the turn
         # that answers it, and the message is queued whenever that turn ends.
         interrupted = bool(api_settings.TURN_STOPPER(str(recipient.id)))
@@ -983,6 +1154,8 @@ def _send(  # noqa: C901, PLR0913
         message,
         registry=ctx.bot.registry,
         metadata=metadata or None,
+        intent="followup" if intent == "followup" else "",
+        request_key=request_key,
     )
     delivery = _delivery(recipient, sent)
     note = (
@@ -994,7 +1167,8 @@ def _send(  # noqa: C901, PLR0913
             else "The reply will arrive as a new message in this chat."
         )
     )
-    if reply_mode == "record":
+    if sent.metadata.get("reply_mode") == "record":
+        reply_mode = "record"
         note = "Recorded in recipient history; no model turn or reply. The chat is unread for its user."
     if interrupt:
         note += " " + _interrupt_outcome(interrupting, interrupted, not_interrupted)
@@ -1147,7 +1321,8 @@ def ergo_thread_stop(ctx: ToolContext, thread_id: str, bot: str = "") -> dict:
     return result
 
 
-def resolve(
+@transaction.atomic
+def resolve(  # noqa: C901 - permission, pending-work and completion checks share the lock
     ctx: ToolContext, thread_id: str = "", bot: str = "", summary: str = ""
 ) -> dict:
     """Resolve a finished thread (see ``ergo_thread_resolve``)."""
@@ -1167,6 +1342,9 @@ def resolve(
         thread, own_turn = current, True
     else:
         thread, own_turn = _managed_thread(ctx, bot, thread_id, "resolve"), False
+    thread = ConversationSession.objects.select_for_update(no_key=True).get(
+        pk=thread.pk
+    )
     try:
         thread.require_closable()
     except ValueError as exc:
@@ -1180,19 +1358,28 @@ def resolve(
     if blockers := resolve_blockers(status, skip_open=open_here, own_turn=own_turn):
         msg = f"{messaging.label(thread)} isn't finished: " + "; ".join(blockers) + "."
         raise _refused(msg, thread)
+    pending = thread.thread_messages.filter(status__in=OPEN_STATUSES)
+    if handling:
+        pending = pending.exclude(pk=handling.pk)
+    if pending.exists():
+        msg = "This thread has pending messages; handle them before resolving."
+        raise _refused(msg, thread)
     try:
-        archival.archive(thread, reason=f"resolved by {messaging.label(current)}")
+        archival.archive(
+            thread,
+            reason=f"resolved by {messaging.label(current)}",
+            resolved_by=messaging.label(current),
+            summary=summary,
+        )
     except ValueError as exc:
         raise _refused(str(exc), thread) from exc
-    meta = {**(thread.metadata or {}), "resolved_by": messaging.label(current)}
-    if summary:
-        meta["resolved_summary"] = summary[:2000]
-    ConversationSession.objects.filter(pk=thread.pk).update(metadata=meta)
-    thread.metadata = meta
+    if thread.pk == current.pk:
+        current.status, current.metadata = thread.status, thread.metadata
+        current.updated_at = thread.updated_at
     return {
         **_session_metadata(thread),
         "status": "resolved",
-        "note": f"Resolved {messaging.label(thread)}. Its history stays readable; a new message reopens it.",
+        "note": f"Resolved {messaging.label(thread)}. Its history stays readable; direct user replies or explicit followup intent reopen it.",
     }
 
 
@@ -1222,7 +1409,7 @@ def ergo_thread_resolve(
     owner's to close). Resolve when the work is finished (PR merged or closed, the
     answer delivered, the user wrapped it up); never while it waits on the user, a
     worker or a reply, or has an open PR. Its history stays readable, and a new
-    message reopens it."""
+    user reply or explicit same-outcome followup reopens it."""
     return resolve(ctx, thread_id, bot, summary)
 
 

@@ -277,3 +277,5 @@ Still to do:
 - [ ] Reply updates on Telegram and other channels (edit the delivered message), and an evaluation of how often models choose updates over new replies.
 
 - Added model-free `ergo_thread_send(reply_mode="record")` reports and quiet task-thread returns; browser session holders no longer inflate active worker counts.
+
+- [x] Protect explicit thread completion from delayed reports; route distinct outcomes into owned top-level tasks with typed, uniquely keyed sends/forwards.
