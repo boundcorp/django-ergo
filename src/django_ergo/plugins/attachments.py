@@ -346,7 +346,14 @@ class AttachmentsPlugin(BotPlugin):
         )
         return describe_row(row)
 
-    def update(self, ctx: ToolContext, attachment_id: str, content: str) -> dict:
+    def update(
+        self,
+        ctx: ToolContext,
+        attachment_id: str,
+        content: str,
+        expected_sha256: str = "",
+        expected_version: int | None = None,
+    ) -> dict:
         row = self.file_for(ctx, attachment_id)
         if row.session_id != ctx.session.id:
             msg = "Files in other sessions are read-only."
@@ -356,7 +363,14 @@ class AttachmentsPlugin(BotPlugin):
             raise ValueError(msg)
         data = content.encode()
         self._check_size(data)
-        return describe_row(replace_session_file(row, data))
+        return describe_row(
+            replace_session_file(
+                row,
+                data,
+                expected_sha256=expected_sha256,
+                expected_version=expected_version,
+            )
+        )
 
     def _own_text_file(self, ctx: ToolContext, attachment_id: str):
         row = self.file_for(ctx, attachment_id)
@@ -818,10 +832,41 @@ class AttachmentsPlugin(BotPlugin):
         def import_file(ctx: ToolContext, host: str, path: str) -> dict:
             return plugin.import_file(ctx, host, path)
 
-        @bot_tool(name="ergo_attachments_update", takes_context=True)
-        def update(ctx: ToolContext, attachment_id: str, content: str) -> dict:
-            """Replace the whole contents of a text file in this chat session."""
-            return plugin.update(ctx, attachment_id, content)
+        @bot_tool(
+            name="ergo_attachments_update",
+            takes_context=True,
+            description=(
+                "Replace the whole contents of a text file in this chat session. "
+                "Pass expected_sha256 (or expected_version) from your last read or "
+                "list to refuse, changing nothing, if the file changed since."
+            ),
+            parameters={
+                "attachment_id": {
+                    "type": "string",
+                    "description": "File id or filename",
+                },
+                "content": {"type": "string"},
+                "expected_sha256": {
+                    "type": "string",
+                    "description": "sha256 (12+ hex chars) from your last read or list",
+                },
+                "expected_version": {
+                    "type": "integer",
+                    "description": "Alternative to expected_sha256",
+                },
+            },
+            required=["attachment_id", "content"],
+        )
+        def update(
+            ctx: ToolContext,
+            attachment_id: str,
+            content: str,
+            expected_sha256: str = "",
+            expected_version: int | None = None,
+        ) -> dict:
+            return plugin.update(
+                ctx, attachment_id, content, expected_sha256, expected_version
+            )
 
         @bot_tool(
             name="ergo_attachments_edit",
