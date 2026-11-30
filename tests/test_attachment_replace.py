@@ -209,3 +209,45 @@ def test_replaced_file_is_deleted_only_after_commit(world):
         rewrite_then_fail(updated)
     fresh = ConversationAttachment.objects.get(pk=row.pk)
     assert fresh.file.read() == b"two\n" and fresh.metadata["version"] == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_outer_rollback_leaves_no_new_file_and_keeps_the_old_one(world):
+    row = save_session_file(world["mine"], "r.txt", b"one\n")
+    old, storage = row.file.name, row.file.storage
+    before = set(storage.listdir(old.rsplit("/", 1)[0])[1]) if "/" in old else None
+    with pytest.raises(RuntimeError, match="boom"):
+        rewrite_then_fail(ConversationAttachment.objects.get(pk=row.pk))
+    fresh = ConversationAttachment.objects.get(pk=row.pk)
+    assert fresh.file.name == old and storage.exists(old)
+    assert fresh.file.read() == b"one\n"
+    assert fresh.sha256 == sha(b"one\n") and fresh.metadata.get("version", 1) == 1
+    if before is not None:
+        assert set(storage.listdir(old.rsplit("/", 1)[0])[1]) == before
+
+
+@pytest.mark.django_db(transaction=True)
+def test_savepoint_rollback_removes_only_the_inner_write(world):
+    row = save_session_file(world["mine"], "s.txt", b"one\n")
+    storage = row.file.storage
+    with transaction.atomic():
+        first = replace_session_file(row, b"two\n")
+        kept = first.file.name
+        with pytest.raises(RuntimeError, match="boom"):
+            rewrite_then_fail(first)
+        assert storage.exists(kept)
+    fresh = ConversationAttachment.objects.get(pk=row.pk)
+    assert fresh.file.read() == b"two\n" and storage.exists(fresh.file.name)
+    folder = fresh.file.name.rsplit("/", 1)[0] if "/" in fresh.file.name else ""
+    assert len(storage.listdir(folder)[1]) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_commit_keeps_the_new_file_and_removes_the_old_one(world):
+    row = save_session_file(world["mine"], "c.txt", b"one\n")
+    old, storage = row.file.name, row.file.storage
+    with transaction.atomic():
+        updated = replace_session_file(row, b"two\n")
+        assert storage.exists(old) and storage.exists(updated.file.name)
+    assert not storage.exists(old) and storage.exists(updated.file.name)
+    assert ConversationAttachment.objects.get(pk=row.pk).file.read() == b"two\n"
