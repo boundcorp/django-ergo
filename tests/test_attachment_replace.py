@@ -55,7 +55,7 @@ def sha(data: bytes) -> str:
 
 
 def category(exc: ToolError) -> str:
-    return exc.fields["category"]
+    return exc.category
 
 
 @pytest.mark.django_db
