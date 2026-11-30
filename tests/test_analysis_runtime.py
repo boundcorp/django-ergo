@@ -623,3 +623,61 @@ def test_case_ambiguous_columns_and_aliases_rejected(executor):
             },
             ["x"],
         )
+
+
+def test_completed_transfer_and_poll_during_finalizer_conflict(
+    broker, monkeypatch, caplog
+):
+    from kubernetes.client.exceptions import ApiException
+
+    controller, runtime, body = broker
+    lease = uid()
+    controller.dispatch({**body, "action": "acquire", "lease": lease})
+    controller.dispatch(
+        {**body, "lease": lease, "request": {"op": "read", "file": "private.csv"}}
+    )
+    runtime.pods[body["job"]] = "succeeded"
+    original_release = runtime.release_job
+    calls = []
+
+    def conflict_once(job):
+        calls.append(job)
+        if len(calls) == 1:
+            raise ApiException(status=409, reason="sensitive payload private.csv")
+        original_release(job)
+
+    monkeypatch.setattr(runtime, "release_job", conflict_once)
+    with pytest.raises(ApiException):
+        controller.dispatch({**body, "action": "status"})
+    row = controller.db.execute(
+        "SELECT * FROM jobs WHERE id=?", (body["job"],)
+    ).fetchone()
+    assert row["state"] == "reaping" and row["stopped"] == 1
+    assert controller.dispatch({**body, "action": "status"})["state"] == "succeeded"
+    assert (
+        controller.dispatch({**body, "action": "release", "lease": lease})["state"]
+        == "released"
+    )
+    assert (
+        "category=reconcile_job_finalizer exception=ApiException detail=conflict"
+        in caplog.text
+    )
+    assert "sensitive payload" not in caplog.text and "private.csv" not in caplog.text
+
+
+def test_diagnostics_are_bounded_and_do_not_emit_guest_exception_text(broker, caplog):
+    controller, _, body = broker
+    controller.dispatch(body)
+    for _ in range(5):
+        with pytest.raises(ProtocolError):
+            controller.dispatch({**body, "job": uid()})
+    assert (
+        caplog.text.count(
+            "category=request_submit exception=ProtocolError detail=workspace_busy"
+        )
+        == 1
+    )
+    controller.diagnostic(
+        "request_other", ValueError("private token and file contents")
+    )
+    assert "private token" not in caplog.text
