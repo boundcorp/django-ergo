@@ -615,6 +615,7 @@ def _write_locked(row, data: bytes, version: int):
     except BaseException:
         storage.delete(new)
         raise
+    delete_on_rollback(storage, new)
     if old and old != new:
         transaction.on_commit(lambda: storage.delete(old))
 
