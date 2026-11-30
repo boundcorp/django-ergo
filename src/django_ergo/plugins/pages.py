@@ -162,8 +162,7 @@ class PagesPlugin(BotPlugin):
                 metadata=metadata,
             )
         else:
-            row.metadata = {**(row.metadata or {}), **metadata}
-            row = replace_session_file(row, data)
+            row = replace_session_file(row, data, metadata=metadata)
         return {
             "id": str(row.id),
             "filename": row.filename,
