@@ -116,7 +116,9 @@ async def add_message(session, role: str, blocks: list[dict], **fields):
         # Share the passive writer's short DB lock, not its host turn runner.
         # Allocation and blocks commit together; no model/network work holds it.
         with transaction.atomic():
-            ConversationSession.objects.select_for_update().only("pk").get(
+            # Sequence writers must serialize, but foreign-key checks on other
+            # sessions may still take KEY SHARE (opposing thread reports).
+            ConversationSession.objects.select_for_update(no_key=True).only("pk").get(
                 pk=session.pk
             )
             message = SessionMessage.objects.create(

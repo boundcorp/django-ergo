@@ -65,9 +65,13 @@ active call survives in-tab navigation. End call stops voice, not accepted
 background work. Healthy calls have no fixed application maximum duration.
 The desktop panel and mobile drawer group Conversation (voice/files),
 Model & reasoning, Thread data (export) and Thread lifecycle (resolve).
-Resolve archives the thread and stops queued/running workers and their agents;
-a new message reopens the thread, not cancelled work. It is separated and
-danger-styled. Rename and pins remain in thread details. Keyboard focus enters
+Resolve explicitly completes the thread after checking that no workers,
+approvals or messages are pending; stop or finish pending work first. Direct
+user replies reopen it. Bot routing requires `intent=followup` for the same
+outcome or `intent=new_work` with a stable request key for a fresh top-level
+task; delayed reports are recorded without reopening completed work (see
+[bots](bots.md)). Idle archival remains resumable by ordinary messages.
+Resolve is separated and danger-styled. Rename and pins remain in thread details. Keyboard focus enters
 the panel/dialog and Escape returns it.
 
 Before connecting, choose **Native live voice** (default) or **Text assistant +

@@ -819,7 +819,7 @@ async def test_threads_are_listed_targeted_and_archived(tmp_path, thread_message
         claude_tool("ergo_thread_list", {"query": "groceries"}, tool_id="l3"),
         claude_tool(
             "ergo_thread_send",
-            {"thread": str(thread.id), "message": "Eggs?"},
+            {"thread": str(thread.id), "message": "Eggs?", "intent": "followup"},
             tool_id="s1",
         ),
         claude_tool(
@@ -845,7 +845,7 @@ async def test_threads_are_listed_targeted_and_archived(tmp_path, thread_message
         "title": "kitchen · Groceries",
         "bot": "kitchen",
         "status": "resolved",
-        "note": "Resolved kitchen · Groceries. Its history stays readable; a new message reopens it.",
+        "note": "Resolved kitchen · Groceries. Its history stays readable; direct user replies or explicit followup intent reopen it.",
     }
     assert [r["thread"] for r in json.loads(results[2]["content"])] == ["main"]
     assert [r["thread"] for r in json.loads(results[3]["content"])] == [str(thread.id)]
@@ -4019,7 +4019,9 @@ async def test_self_resolution_finishes_delivery_and_keeps_final_report(
         assert "Final result delivered." in reports[0].text
     SENT.clear()
     engine._client.responses = [say("New request answered.")]
-    await sync_to_async(messaging.send)(root, thread, "One more task")
+    await sync_to_async(messaging.send)(
+        root, thread, "One more task", intent="followup"
+    )
     await thread_messages()
     await thread.arefresh_from_db()
     assert thread.status == "active"
