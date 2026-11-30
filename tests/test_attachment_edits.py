@@ -345,3 +345,37 @@ def test_tools_are_registered_and_receipts_are_json(world):
         {"attachment_id": str(row.id), "content": "b", "idempotency_key": "k"},
     )
     json.dumps(result)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("op", ["edit", "append"])
+def test_outer_rollback_after_edit_or_append_leaves_no_orphan(world, op):
+    from django.db import transaction
+
+    plugin, ctx = world["plugin"], world["ctx"]
+    row = save_session_file(world["mine"], "rb.md", b"one two\n")
+    old, storage = row.file.name, row.file.storage
+    folder = old.rsplit("/", 1)[0] if "/" in old else ""
+    before = set(storage.listdir(folder)[1])
+
+    def write():
+        if op == "edit":
+            return plugin.edit(ctx, str(row.id), "one", "1", False, row.sha256)
+        return plugin.append(ctx, str(row.id), "more\n")
+
+    def attempt():
+        with transaction.atomic():
+            write()
+            msg = "boom"
+            raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        attempt()
+    fresh = ConversationAttachment.objects.get(pk=row.pk)
+    assert fresh.file.name == old and fresh.file.read() == b"one two\n"
+    assert fresh.sha256 == row.sha256
+    assert set(storage.listdir(folder)[1]) == before
+    with transaction.atomic():
+        write()
+    assert not storage.exists(old)
+    assert ConversationAttachment.objects.get(pk=row.pk).file.name != old
