@@ -216,8 +216,11 @@ class Controller:
                         (job, wid, request_bytes, now),
                     )
                     self.db.execute(
-                        "UPDATE workspaces SET touched=?,lease_until=CASE WHEN lease != '' THEN ? ELSE 0 END WHERE id=?",
-                        (now, now + 300, wid),
+                        "UPDATE workspaces SET touched=?,"
+                        "lease=CASE WHEN lease_until > ? THEN lease ELSE '' END,"
+                        "lease_until=CASE WHEN lease != '' AND lease_until > ? THEN ? ELSE 0 END "
+                        "WHERE id=?",
+                        (now, now, now, now + 300, wid),
                     )
             except sqlite3.IntegrityError as exc:
                 raise ProtocolError("Workspace busy") from exc
