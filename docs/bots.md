@@ -108,6 +108,15 @@ approved call; it is false for human approvals and ordinary calls. Review is
 not a durable grant: tools whose authority can change must revalidate it at
 execution under the appropriate locks.
 
+`ctx.turn` is the turn's metadata (`message_author`, `message_provenance`,
+`thread_message` ...), and `ctx.owner_turn` is true only when the turn answers
+a message the session's owner wrote themselves: its author is the session's
+Django user (as Ergonaut's web app authenticates it) and it didn't come from
+another chat, bot, worker, schedule or wake. Telegram turns, unknown authors
+and resumed turns (after an approval) are false. So
+`auto_approve=lambda ctx, *_: ctx.owner_turn` skips the prompt only when the
+owner asked in this turn.
+
 For authenticated web approvals, `ctx.approval_decision` contains the persisted
 decision ID, actor ID, structured-call ID and tool-use ID for that exact human
 decision. It is `None` for automatic approvals and approval paths without

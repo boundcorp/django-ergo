@@ -1541,9 +1541,16 @@ class Bot:
             return None
         return SessionSource(linked)
 
-    def skillset(self, session: ConversationSession) -> SkillSet:
-        """The chat's skills for this turn (see bots.skillset)."""
+    def skillset(
+        self, session: ConversationSession, *, turn: dict | None = None
+    ) -> SkillSet:
+        """The chat's skills for this turn (see bots.skillset).
+
+        ``turn`` is the turn's metadata, given to its tools as ``ctx.turn`` (and
+        so ``ctx.owner_turn``); a resumed turn has none.
+        """
         ctx = self.tool_context(session)
+        ctx.turn = dict(turn or {})
         chat = self.chat_name(session)
         always = set(
             self.definition.chat(chat).skills if chat else self.definition.thread_skills
@@ -1684,7 +1691,7 @@ class Bot:
             _ = session.user
             self._refresh_instructions(session)
             self._refresh_compaction(session)
-            skillset = self.skillset(session)
+            skillset = self.skillset(session, turn=turn)
             return [skillset], self.context_builder(
                 session, message, skillset, incoming=incoming, turn=turn
             )
