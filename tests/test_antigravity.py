@@ -200,7 +200,7 @@ def test_availability_is_only_the_installed_binary(monkeypatch, tmp_path):
 def test_allowlists_name_the_agy_agent_and_its_subscription():
     assert "antigravity" in CODING_AGENTS
     assert "antigravity" in CODING_PROVIDERS
-    assert "antigravity" in ALLOWED_FOR_CODING
+    assert "antigravity" not in ALLOWED_FOR_CODING  # no omp catalog to cover
     assert coding_login_store("antigravity", "antigravity") == "agy-cli"
     assert coding_login_store("omp", "xai-oauth") == "omp/xai-oauth"
 
