@@ -216,6 +216,13 @@ provider `type: google` (`conversation.engines.google_api`, PR #406), whose key
 is read from `GEMINI_API_KEY`. The API is metered: it spends money per token,
 and it is not part of the subscription.
 
+The key is already deployed: boundcorp/infra-octo#72 added `GEMINI_API_KEY` to
+Ergonaut's `ergonaut-runtime` secret, and the live secret has it (checked by
+key name only on 2026-12-02). ergo-bots' `providers.yaml` has no `google`
+provider yet, so no bot can pick a Gemini chat model. We don't know the key's
+billing tier, whether it's on the free tier, or its spend limit; check them in
+AI Studio. Neon has no free tier.
+
 These are Google's current list prices, checked on 2026-12-02 at
 <https://aistudio.google.com/docs/pricing>, in USD per million tokens at the
 Standard tier. Output prices include thinking tokens, and neither model has a
