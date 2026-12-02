@@ -231,7 +231,7 @@ def check_arguments(tool: BotTool, arguments: dict) -> None:
             tool=tool.name,
             category="invalid_arguments",
             retryable=True,
-            state_changed=False,
+            state_changed="no",
         )
     defaulted = _defaulted_names(tool)
     missing = [
@@ -261,7 +261,7 @@ def check_arguments(tool: BotTool, arguments: dict) -> None:
             tool=tool.name,
             category="invalid_arguments",
             retryable=True,
-            state_changed=False,
+            state_changed="no",
             **fields,
         )
 

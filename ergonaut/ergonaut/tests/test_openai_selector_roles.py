@@ -17,8 +17,10 @@ ORG, OLD = "BOUNDCORP_ORG_OPENAI_KEY", "OPENAI_API_KEY"
 CONSUMER_ROLES = ["web", "celery", "bots", "bot-tasks", "voice-bridge"]
 
 
-def probe(env_extra, role):
+def probe(env_extra, role, *, prepare_home=None):
     with tempfile.TemporaryDirectory(prefix="ergo-role-") as home:
+        if prepare_home is not None:
+            prepare_home(Path(home))
         env = {
             "PATH": os.environ["PATH"],
             "HOME": home,
@@ -135,3 +137,23 @@ def test_keyless_commands_boot_before_client_construction():
         )
         assert done.returncode == 0, done.stdout + done.stderr
         assert "PASS:" in done.stdout
+
+
+def test_role_probe_does_not_restore_key_from_host_up_state():
+    """A keyless role never takes a key from ``~/.ergonaut/up.json``.
+
+    All state is synthetic: the probe's HOME is a temp dir holding a fake up.json.
+    """
+
+    def write_up_state(home):
+        state = home / ".ergonaut"
+        state.mkdir()
+        (state / "up.json").write_text(json.dumps({"pid": os.getpid(), "env": {ORG: "fake-restored-from-up-state"}}))
+
+    out = probe(
+        {"ERGONAUT_OPENAI_API_KEY_ENV": ORG, OLD: "fake-old"},
+        "web",
+        prepare_home=write_up_state,
+    )
+    assert out["used"] == [], "keyless probe restored a credential from up.json"
+    assert ORG in out["errors"]["embedding"]

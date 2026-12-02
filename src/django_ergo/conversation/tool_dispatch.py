@@ -111,10 +111,22 @@ def dispatch_tool(name: str, args: dict, toolkits: list[Toolkit]) -> tuple[Any, 
 
 
 def _execute(toolkit: Toolkit, name: str, args: dict) -> tuple[Any, bool]:
+    from django_ergo.conversation.budget import BudgetExceeded  # budget imports us
+
     try:
         return toolkit.execute_tool(name, args), False
     except ToolError as e:
         return json.dumps(e.as_dict(), ensure_ascii=False), True
+    except BudgetExceeded as e:
+        # A budget guard (``forbid``) refuses before the action runs, and the
+        # model must see why, not an "internal error".
+        error = ToolError(
+            str(e),
+            category="budget_refused",
+            state_changed="no" if e.limit == "action" else "unknown",
+            next_action="Do not retry; finish without this action.",
+            limit=e.limit,
+        )
     except PermissionError:
         error = ToolError(
             "Permission denied",

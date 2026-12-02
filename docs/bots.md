@@ -1345,7 +1345,8 @@ input and output tokens in total, a wall-clock deadline and a list of allowed
 tools (`django_ergo.conversation.budget`); it makes no retries (its own or the
 SDK's), no compaction and no model routing, never pauses for approval (a tool
 that needs one is refused), and refuses worker, agent and background-task
-starts and thread sends even from an allowed tool. Only the Claude and OpenAI
+starts and thread sends even from an allowed tool (the tool result is a
+`budget_refused` error that names the action). Only the Claude and OpenAI
 API engines can hold a request to a budget; a subclass has to claim that
 itself, so the subscription CLIs refuse a budgeted turn before any request.
 When a limit is hit the call ends `failed` with `error_category` `budget`,

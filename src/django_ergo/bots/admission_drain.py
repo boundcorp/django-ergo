@@ -5,6 +5,7 @@ refuses rollout handoff: its external upgrader cannot retain the lease safely.
 """
 
 import asyncio
+import logging
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -13,10 +14,13 @@ from datetime import timedelta
 from functools import wraps
 from uuid import uuid4
 
+from django.db import DatabaseError
 from django.db import connection
 from django.db import transaction
 
 from django_ergo.conversation.models import AdmissionDrain
+
+log = logging.getLogger(__name__)
 
 
 def _locked():
@@ -133,6 +137,7 @@ def execution(*, inherit=False, continuing=False, scope=None):
     holder.settings_dict["OPTIONS"].pop("pool", None)
     previous = _inside.get()
     registration = None
+    locked = False
     try:
         with transaction.atomic():
             row = _locked()
@@ -154,6 +159,7 @@ def execution(*, inherit=False, continuing=False, scope=None):
                     cursor.execute(
                         "SELECT pg_advisory_lock_shared(%s)", [_EXECUTION_LOCK]
                     )
+                locked = True
         if admitted:
             registration = _Registration(scope=scope)
             _inside.set(registration)
@@ -162,6 +168,17 @@ def execution(*, inherit=False, continuing=False, scope=None):
         if registration is not None:
             registration.active = False
             _inside.set(previous)
+        # Unlock before closing: closing alone frees the lock only once the
+        # server backend exits, after close() has returned, so a drain could
+        # still see this execution as active.
+        if locked:
+            try:
+                with holder.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT pg_advisory_unlock_shared(%s)", [_EXECUTION_LOCK]
+                    )
+            except DatabaseError:
+                log.warning("Could not unlock execution; closing releases it")
         holder.close()
 
 

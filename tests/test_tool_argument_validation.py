@@ -38,9 +38,9 @@ def test_missing_required_never_calls_function():
     with pytest.raises(ToolError) as info:
         toolkit().execute_tool("apply", {"ops": []})
     assert "missing required argument(s): file_id" in str(info.value)
-    assert info.value.fields["category"] == "invalid_arguments"
-    assert info.value.fields["retryable"] is True
-    assert info.value.fields["state_changed"] is False
+    assert info.value.category == "invalid_arguments"
+    assert info.value.retryable is True
+    assert info.value.state_changed == "no"
     assert info.value.fields["missing"] == ["file_id"]
     assert CALLS == []
 

@@ -1,9 +1,9 @@
 """Independent acceptance controls. Every key is synthetic; no request is sent."""
 
-import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -150,7 +150,8 @@ assert "REVIEW_STANDALONE_ALIAS" not in scrubbed_env()
     env = {
         "PATH": os.environ["PATH"],
         "HOME": os.environ["HOME"],
-        "PYTHONPATH": os.environ["PYTHONPATH"],
+        # CI installs the package instead of setting PYTHONPATH; the source tree works either way.
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
         "ERGONAUT_OPENAI_API_KEY_ENV": "REVIEW_STANDALONE_ALIAS",
         "REVIEW_STANDALONE_ALIAS": "fake-org",
     }
@@ -284,36 +285,3 @@ def test_global_alias_cannot_return_through_local_shell_overrides(phase, monkeyp
         assert "REVIEW_HOST_ALIAS" not in plugin.env(
             SimpleNamespace(secret=lambda _: "fake-private")
         )
-
-
-def test_role_probe_does_not_restore_key_from_host_up_state(tmp_path, monkeypatch):
-    """All state is synthetic: do not read the real HOME or running instance."""
-    import runpy
-    from pathlib import Path
-
-    root = Path(__file__).resolve().parents[1]
-    state = tmp_path / ".ergonaut"
-    state.mkdir()
-    (state / "up.json").write_text(
-        json.dumps(
-            {
-                "pid": os.getpid(),
-                "env": {"BOUNDCORP_ORG_OPENAI_KEY": "fake-restored-from-up-state"},
-            }
-        )
-    )
-    monkeypatch.setenv("HOME", str(tmp_path))
-    helper = runpy.run_path(
-        str(root / "ergonaut/ergonaut/tests/test_openai_selector_roles.py")
-    )["probe"]
-    out = helper(
-        {
-            "ERGONAUT_OPENAI_API_KEY_ENV": "BOUNDCORP_ORG_OPENAI_KEY",
-            "OPENAI_API_KEY": "fake-old",
-        },
-        "web",
-    )
-    assert out["used"] == [], (
-        "keyless probe restored a credential from synthetic up.json"
-    )
-    assert "BOUNDCORP_ORG_OPENAI_KEY" in out["errors"]["embedding"]
