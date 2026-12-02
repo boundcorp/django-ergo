@@ -1,6 +1,6 @@
 # Thread tags, Deciders and Projects
 
-Status: design draft, 2026-11-25. Nothing here is built yet.
+Status: design draft, refreshed 2026-12-02 against `main` at f38aa46 (includes #431). Deciders, the API/UI and the agent tool are not built. A separate draft covers vocabulary, storage and a library filter.
 
 This doc covers three related requests:
 
@@ -15,7 +15,7 @@ This doc covers three related requests:
 
 Paths are relative to the repo root unless marked otherwise. `ergo-bots/` means
 `boundcorp/ergo-bots` and `infra-octo/` means `boundcorp/infra-octo` (main).
-Line numbers are from `main` at b52a47b.
+Line numbers are from `main` at f38aa46. §1.6 is the 2026-11-25 infra snapshot and was not re-checked.
 
 ---
 
@@ -23,26 +23,33 @@ Line numbers are from `main` at b52a47b.
 
 ### 1.1 Threads (`ConversationSession`)
 
-- **Model:** `src/django_ergo/conversation/models.py:59-186`. Indexes are
-  `(user, -created_at)`, `status` and `engine_type`. The database is Postgres
-  only (`ergonaut/ergonaut/settings/project.py:107`). JSONB `||` merges are
+- **Model:** `src/django_ergo/conversation/models.py:60-194`. Indexes are
+  `(user, -created_at)`, `status` and `engine_type`. Postgres only
+  (`ergonaut/ergonaut/settings/project.py:114`). JSONB `||` merges are
   already in use.
-- **Status:** `SessionStatus` is active, paused, completed or failed
-  (`models.py:26-31`, field at `:88`). Both "resolved" and "archived" are
-  stored as `completed`. The archive and reopen bookkeeping lives in
-  `metadata`, in `bots/archival.py:51-97`.
+- **Status:** `SessionStatus` is still active, paused, completed or failed
+  (`models.py:27-31`, field `:91-94`). #431 did not add a finished column.
+  Idle archive and explicit resolve both store `completed`.
+  `archival.explicitly_resolved` (`archival.py:61-68`) is the difference:
+  `resolved_at`, `resolved_by`, or a user/resolve archive reason. Idle
+  archives stay resumable. On an explicitly resolved thread, bot sends need
+  `intent=followup` (reopen, same outcome) or `intent=new_work` with a
+  stable `request_key` (`ThreadMessage.request_key`, `models.py:623`;
+  `messaging.completion_delivery`, `messaging.py:425-482`). Direct user
+  replies still reopen. A tag write must not set intent or status.
 - **Title:**
-  - `user_title` (`models.py:98`). NULL means the title is automatic. It is a
+  - `user_title` (`models.py:102`). NULL means the title is automatic. It is a
     column, not a metadata key, so a stale writer cannot undo a rename;
     `save()` protects it with `F()` (`:154-178`).
   - The automatic title is `metadata["title"]`.
   - The display rule is in `conversation/roles.py:33-40`.
 - **Role:** `metadata["bot_role"]` ∈ {main, chat, thread} (`roles.py:11-21`).
 - **Summary:** there is no general summary field.
-  - `metadata["resolved_summary"]` is set by `ergo_thread_resolve`
-    (`bots/orchestrator.py:1132-1135`, capped at 2000 characters).
+  - `metadata["resolved_summary"]` is set by `archival.archive`
+    (`archival.py:119`, capped at 2000) when `ergo_thread_resolve` calls it
+    (`orchestrator.py:1334`).
   - The portfolio snapshot shows the latest `ConversationCompaction.summary`
-    (`models.py:447`; `bots/snapshot.py:169-205`).
+    (`models.py:495`; `bots/snapshot.py:169-205`).
 - **Priority, tags, labels, project:** none exist anywhere on a thread.
 - **`metadata` keys written today:** `bot_role`, `title`, `chat`,
   `started_by*`, `archived_*`, `resolved_*`, `pinned`, `todos`, `skills`,
@@ -51,11 +58,11 @@ Line numbers are from `main` at b52a47b.
   `project_name` (the CLI import only).
 - **Metadata write hazard:** most writers read metadata and then call
   `.update(metadata=...)` with the whole dict (`bots/todos.py:94-103`,
-  `runtime.py:1211-1219`).
+  `runtime.py:1558-1567`).
   - Only `name_thread` does an atomic JSONB merge
     (`ergonaut/ergonaut/apps/bots/tasks.py:1132-1137`).
   - `pin_session` merges into a possibly stale copy
-    (`ergonaut/ergonaut/api/bots.py:1935-1947`).
+    (`ergonaut/ergonaut/api/bots.py:2066-2079`).
   - **Tags must not live in `metadata`.** A read-modify-write anywhere else
     would silently drop them.
 
@@ -63,12 +70,12 @@ Line numbers are from `main` at b52a47b.
 
 | Surface | Where | Filters today |
 |---|---|---|
-| `GET /sessions` (sidebar, Threads page, Sessions page) | `ergonaut/ergonaut/api/bots.py:1120-1135`; `SessionOut` `:123-156`; `session_out()` `:651-675`; `bucket()` `:689-697` | `bot`, `q` (message text or title), `status` (exact). Ordered by `-updated_at`, capped at 200 |
-| `GET /bots/session-search` | `api/bots.py:1053-1117` | `q` only |
-| Thread-changing endpoints | `/title` `:1887-1906`, `/pin` `:1931-1947`, `/permanent`, `/close`, `/model`, `/effort` | n/a |
-| `ergo_thread_list` | `bots/orchestrator.py:590`; row shape `_row()` `:433-465` | `bot`, `query` (every word must match the title, chat name or id prefix), `include_archived`, `limit` ≤ 50 |
-| `ergo_portfolio_status` | `bots/orchestrator.py:518` calls `bots/snapshot.py:portfolio_status`; thread rows `_thread_row` `:271-308` | `bot`, `lookback_hours`, `limit`/`offset`, `resolved_limit`, `sources` |
-| "Bots and threads" context block | `bots/overview.py:114-120, 205-256` | none (one line per chat) |
+| `GET /sessions` (sidebar, Threads page, Sessions page) | `ergonaut/ergonaut/api/bots.py:1145-1162`; `SessionOut` `:124-168`; `session_out()` `:667-698`; `bucket()` `:711-719` | `bot`, `q` (message text or title), `status` (exact). Ordered by `-updated_at`, capped at 200 |
+| `GET /bots/session-search` | `api/bots.py:1078-1144` | `q` only |
+| Thread-changing endpoints | `/title` `:2013-2020`, `/pin` `:2066-2079`, `/permanent`, `/close`, `/model`, `/effort` | n/a |
+| `ergo_thread_list` | `bots/orchestrator.py:607`; row shape `_row()` `:450-482` | `bot`, `query` (every word must match the title, chat name or id prefix), `include_archived`, `limit` ≤ 50 |
+| `ergo_portfolio_status` | `bots/orchestrator.py:535` calls `bots/snapshot.py:537`; thread rows `_thread_row` `:277` | `bot`, `lookback_hours`, `limit`/`offset`, `resolved_limit`, `sources` |
+| "Bots and threads" context block | `bots/overview.py:118, 209-267` | none (one line per chat) |
 
 Frontend (`ergonaut/frontend/src`):
 
@@ -86,16 +93,17 @@ Frontend (`ergonaut/frontend/src`):
   (`.dashboard-filters`, `?bot=`).
 - `pages/Sessions.tsx:8-60` has the text search, bot select and status
   control (server-side filters).
-- `pages/Chat.tsx:775,815` holds the `SessionTitle` editor. A tag editor
+- `pages/Chat.tsx:954,994` holds the `SessionTitle` editor. A tag editor
   would sit next to it.
-- `components/Threads.tsx:17` has `PrChip`, which a tag chip can copy.
+- `components/Threads.tsx:16` has `PrChip`, which a tag chip can copy.
 
 ### 1.3 Titles and summaries
 
 - New threads from the UI get a provisional title (first 6 words) and then
-  `queue_thread_naming` (`api/bots.py:1257-1274`).
-- That runs the Celery task `name_thread` (`apps/bots/tasks.py:1109-1148`),
-  which calls `Bot.thread_metadata()` (`src/django_ergo/bots/runtime.py:857`).
+  `queue_thread_naming` (`api/bots.py:1277-1294`; defined at
+  `apps/bots/tasks.py:1142`).
+- That runs the Celery task `name_thread` (`apps/bots/tasks.py:1110`),
+  which calls `Bot.thread_metadata()` (`src/django_ergo/bots/runtime.py:979`).
 - `thread_metadata()` is a structured call, kind `new_thread_metadata`. Its
   pydantic `ThreadMetadata` has a single `title` field. It runs on
   `make_ancillary_engine(..., use_session=False)`, which is the bot's model,
@@ -103,27 +111,31 @@ Frontend (`ergonaut/frontend/src`):
 - Agent-created threads take `title` from `ergo_thread_send` and are never
   auto-named.
 - **No agent tool can change a thread's title or metadata after creation.**
+  A send into explicitly resolved work is refused unless `intent=followup`
+  or `intent=new_work` (`docs/bots.md`). `new_work` is a new thread, not an
+  edit of the old one.
 
 ### 1.4 bot.yaml
 
 - **Format:** plain dataclasses with hand-written validation
   (`src/django_ergo/bots/definition.py`).
   - The docstring lists every key (`:8-86`).
-  - `BotDefinition` is at `:219-270`; `from_dict` at `:272-362`.
+  - `BotDefinition` is at `:221-375`; `from_dict` at `:285-375`.
   - Unknown top-level keys are ignored silently.
 - **Strict per-block parsers to copy:**
-  - `_self_health` (`:189`) rejects unknown keys and returns a frozen
+  - `_self_health` (`:190`) rejects unknown keys and returns a frozen
     dataclass.
-  - `_schedules` (`:445-468`) handles named entries and checks for
+  - `_schedules` (`:457-482`) handles named entries and checks for
     duplicates.
 - **Precedent for library defaults that a bot extends:**
-  - `DJANGO_ERGO["DEFAULT_SKILLS"]` (`settings.py:70`), plus
+  - `DJANGO_ERGO["DEFAULT_SKILLS"]` (`settings.py:77`), plus
     `skills: {include, exclude, defaults: false}` in bot.yaml.
-  - The merge happens in `Bot._default_skills` (`runtime.py:257-266`).
+  - The merge happens in `Bot._default_skills` (`runtime.py:258-266`).
 - **Deployment-wide YAML precedent:** `providers.yaml` sits at the top of the
-  bot path. It is parsed by `bots/providers.py:597-617`, loaded once per
-  registry (`ergonaut/ergonaut/apps/bots/loading.py:131`), and stored on
-  `BotRegistry.providers` (`bots/registry.py:109-110`).
+  bot path. It is parsed by `bots/providers.py:794-830` (`load_providers`
+  at `:814`), loaded once per registry
+  (`ergonaut/ergonaut/apps/bots/loading.py:131`), and stored on
+  `BotRegistry.providers` (`bots/registry.py:176`).
 - **Settings merging:** `DJANGO_ERGO` settings replace whole keys; nested
   values are not merged (`settings.py:240-260`).
 
@@ -136,22 +148,22 @@ maps `AssistantSpec` → `StructuredCallSpec`, `Assistant` →
 - **Spec:** `StructuredCallSpec` (`conversation/structured.py:247-286`) has
   `kind`, `system_prompt`, `response_model` (offered to the model as the
   `submit_output` tool), `max_turns`, `max_tokens` and `budget`.
-- **Run:** `run_structured_call(...)` (`structured.py:1458-1550`) writes a
-  `StructuredCall` row (`conversation/models.py:348+`) holding the request,
+- **Run:** `run_structured_call(...)` (`structured.py:1476-1568`) writes a
+  `StructuredCall` row (`conversation/models.py:396`) holding the request,
   response, transcript, tokens and `cost_usd`.
-- **Cost:** `add_request_cost` (`structured.py:587`, `pricing.py:270-300`)
+- **Cost:** `add_request_cost` (`pricing.py:305`)
   prices each request from `pricing.py` plus `DJANGO_ERGO["MODEL_PRICES"]`.
   CLI-transport calls are skipped, and an unknown price is stored as NULL
   (unpriced).
 - **Engine choice:**
   - providers.yaml tiers (`auto/small` … `auto/xlarge`) resolved through
-    `routing.pick_model` (`routing.py:426+`), and checked by
-    `model_choice.check` (`model_choice.py:133-195`).
-  - `Bot.make_ancillary_engine(session, purpose=...)` (`runtime.py:906-927`)
+    `routing.pick_model` (`routing.py:433`), and checked by
+    `model_choice.check` (`model_choice.py:186`).
+  - `Bot.make_ancillary_engine(session, purpose=...)` (`runtime.py:1026-1062`)
     applies the private-pool policy.
 - **Tests:** fake clients in `tests/test_conversation_structured.py:57-126`.
-  `make_bot()` is in `tests/test_bots.py:290-302`, and the titling test is at
-  `:2398-2410`.
+  `make_bot()` is in `tests/test_bots.py:302`, and the titling test is at
+  `:2459`.
 - **Existing small-decision precedents:**
   - The **bash reviewer** (`plugins/bash_review.py:599-687`) calls
     `engine.complete()` directly on `auto/small` and returns strict JSON
@@ -159,9 +171,9 @@ maps `AssistantSpec` → `StructuredCallSpec`, `Assistant` →
     a gap the Decider should not repeat.
   - Routing-rule compilation (`routing.py:640-680`).
   - Compaction (`compaction.py:313-368`).
-  - Attachment look (`plugins/attachments.py:374-392`).
+  - Attachment look (`plugins/attachments.py:472`).
 - **Rerankers:** Ergo makes no reranker or embedding call for labels today.
-  Hindsight's reranker runs server-side (`plugins/hindsight_memory.py:397`).
+  Hindsight's reranker runs server-side (`plugins/hindsight_memory.py:431`).
 
 ### 1.6 Hindsight inference (Rigel + Octo + Hindsight Cloud)
 
@@ -215,14 +227,14 @@ How things are routed (`infra-octo/kubernetes/apps/llm/gateway/haproxy.cfg`):
 currently means one of four separate things:
 
 1. **A repo identity, computed when needed (core library).**
-   - `plugins/agent_usage_scan.py:255-303` `project(cwd)` returns
+   - `plugins/agent_usage_scan.py:255` `project(cwd)` returns
      `key = "remote:" + sha256(canonical_remote)[:24]`, the repo name, the
-     remote, a confidence and so on. `canonical_remote()` is at `:211-225`.
+     remote, a confidence and so on. `canonical_remote()` is at `:211-254`.
    - Orca workers store the result in `worker.state["project"]`
-     (`plugins/orca.py:1351-1365`, backfilled by `resolve_project` at
-     `:1313-1329`).
+     (`plugins/orca.py:2402` `project`, backfilled by `resolve_project` at
+     `:1388`).
    - Native sessions record `AgentWorkspaceObservation.project_key`
-     (`conversation/models.py:1024-1058`; `conversation/agent_history.py:27-46`,
+     (`conversation/models.py:1135`; `conversation/agent_history.py:27-46`,
      whose docstring says it works "without inventing a shared project row").
 2. **Cost grouping by repo (Ergonaut).**
    - `ergonaut/ergonaut/api/costs.py:495-590` builds `by_project` from
@@ -648,7 +660,7 @@ with a short timeout.
 |---|---|---|
 | Thread created (in `name_thread`, after the title) | `thread-kind`, `thread-project` | Query = title + first user message (cut to 1500 characters) |
 | First compaction, or 40 messages, whichever comes first | rerun both | Query = title + latest compaction summary. Only fills families that have no user or agent tag |
-| Resolve (`ergo_thread_resolve`) | rerun both | Query = title + `resolved_summary`. Final tags for the record |
+| Resolve (`ergo_thread_resolve`) | rerun both | Query = title + `resolved_summary`. Final tags for the record. `followup` reopens and clears that summary, so this run has to finish first. `new_work` is a new thread and does not retag the old one |
 | `ergo_thread_update_metadata(retag=true)` | rerun | The agent says the direction changed |
 | Derived (no model) | `project:` from worker remotes (dev pack) | Runs on worker scan |
 
@@ -708,8 +720,9 @@ tools in `bots/orchestrator.py`.
 | `reason` | str, required | Stored on each `ThreadTag.reason` and shown in the history |
 
 - **Permissions:** the tool is available to every bot by default and can be
-  turned off with `tools.exclude`, as usual. It never changes `status`;
-  resolve, reopen and close keep their own tools.
+  turned off with `tools.exclude`, as usual. It never changes `status`,
+  `intent` or `request_key`. Resolve, reopen, followup and new_work keep
+  their own tools.
 - **Rate limit:** 10 calls per thread per hour, so a confused agent cannot
   churn tags.
 - **Prompt guidance:** a few lines go into the core "threads" skill and
@@ -748,7 +761,8 @@ they are.**
 ## 8. Phased plan
 
 Each phase is one small PR with tests. The PRs run in this order, and each one
-can ship alone.
+can ship alone. The 2026-12-02 foundation draft combines 1 and 2 plus a
+library `filter_sessions` (no API or UI).
 
 1. **Vocabulary config.**
    - `bots/tags.py`: `TagVocabulary`, `Family`, `Project`, alias
@@ -872,28 +886,20 @@ the `-project:*` review queue, rather than a forced pick.
 
 ---
 
-## 10. Open questions for Lee
+## 10. Decisions
 
-1. **Priority values.** Keep `priority:paused`, or rely on the existing
-   `paused` status and use `priority:{low,medium,high,urgent}`? May agents
-   set priority when the user states urgency (`set_by: [user, agent]`), or
-   only users?
-2. **Bare tags.** Show `kind` values bare (`fix`, `feature`, `research`), as
-   you wrote them, while storing them as `kind:*`? (Recommended.) The
-   alternative is truly family-less tags.
-3. **One project or several.** Exclusive `project:` (one primary) is
-   recommended. Should cross-project threads allow two?
-4. **Where the registry lives.** `tags.yaml` beside providers.yaml
-   (recommended), in each bot.yaml, or a BotTable editable from the UI?
-5. **Paid fallback for reranking.** Rigel → Octo CPU only (recommended, $0),
-   or also Hindsight Cloud for label reranking?
-6. **hs-decide.** Is `hs-decide-1-flash` / `/v1/systemone` meant for general
-   prompts? If so, it would be a better `llm` escalation than `auto/small`,
-   with a free primary and an existing Cloud fallback. Separately, `qwen3-4b`
-   evicts hs-decide on Rigel, so it is not a good Decider target.
-7. **Auto-tag the existing threads?** A backfill is a dry-run command first.
-   Would you rather accept suggestions one at a time in the UI, or apply all
-   tags above the threshold in bulk?
-8. **Dev pack scope.** Move the devbox analytics page into the official `dev`
-   plugin now (PR 8), or keep it in ergo-bots until tags have been in use for
-   a while?
+Defaults below are what the foundation uses where they touch it. They are
+config, not schema, except Q2's storage form (`family:value` always). None
+of them block that foundation. Lee's answer is needed before the PR named
+in Blocks.
+
+| # | Question | Options | Default | Why | Blocks |
+|---|---|---|---|---|---|
+| 1 | `priority:paused` vs status | Keep `paused` in priority, or drop it. Agents may set priority, or only users | Drop `paused`. `set_by: [user, agent]` | `SessionStatus.paused` already exists. Urgency stays explicit | Agent-tool PR. Not the foundation |
+| 2 | Bare `kind` vs prefix | Store `kind:*` and show bare, or truly family-less tags | Store `kind:fix`. Display bare. Filter accepts both | Storage stays unambiguous. Display is config | UI PR. Storage default is already in the foundation and does not need a migration to change display |
+| 3 | One project or several | Exclusive one, or allow two | Exclusive one. Cross-project threads omit the tag | A second project hides the primary | UI PR. A config flag |
+| 4 | Where the registry lives | `tags.yaml`, each bot.yaml, or a BotTable | `tags.yaml` beside providers.yaml | One reviewed list for every bot. Slugs survive a DB reset | Loader is in the foundation. A BotTable later is a new source, not a migration |
+| 5 | Paid rerank fallback | Rigel → Octo only, or also Hindsight Cloud | Rigel → Octo, $0. Paid hop behind a flag later | Label lists are tiny. Octo CPU is enough | Rerank / infra-octo PR |
+| 6 | Does hs-decide accept general prompts? | Use it as the llm escalation, or not until confirmed | Not until confirmed. Escalation stays `auto/small` | `/v1/systemone` is Hindsight's protocol. `qwen3-4b` evicts hs-decide, so it is not a target | Decider llm-backend choice. Not the rerank PR |
+| 7 | Backfill mode | Dry-run then accept in the UI, or bulk-apply above a threshold | Dry-run only. No bulk apply | Title-only labels are provisional | Backfill PR |
+| 8 | When to move the devbox analytics page | Move it into the `dev` plugin now, or wait | Wait until tags have been in use | The page still works in ergo-bots | Dev-pack PR |
