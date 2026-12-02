@@ -72,6 +72,7 @@ from django.db.models.functions import Cast
 
 from django_ergo.bots import archival
 from django_ergo.bots import messaging
+from django_ergo.bots import routing_denials
 from django_ergo.bots.plain_text import check_spacing
 from django_ergo.bots.registry import may_use
 from django_ergo.bots.tools import BotTool
@@ -151,16 +152,19 @@ def _target(ctx: ToolContext, bot: str, thread: str = "") -> Bot:
     if not bot or bot == caller.name:
         if not may_use(caller, ctx.session.user):
             msg = f"This user may not access {caller.name!r}."
-            raise ValueError(msg)
+            raise routing_denials.mark(ValueError(msg), "permission_denied")
         return caller
     registry = caller.registry
     starter = _is_starter(ctx.session, bot, (thread or "").strip())
-    if (
-        registry is None
-        or bot not in registry
-        or not (registry.may_call(caller, bot) or starter)
-        or not may_use(registry.get(bot), ctx.session.user)
-    ):
+    if registry is None or bot not in registry:
+        kind = "target_not_found"
+    elif not (registry.may_call(caller, bot) or starter):
+        kind = "route_denied"
+    elif not may_use(registry.get(bot), ctx.session.user):
+        kind = "permission_denied"
+    else:
+        kind = ""
+    if kind:
         allowed = (
             ", ".join(
                 b.name
@@ -171,7 +175,7 @@ def _target(ctx: ToolContext, bot: str, thread: str = "") -> Bot:
             else ""
         )
         msg = f"This bot may not message {bot!r} (allowed: {allowed or 'none'})."
-        raise ValueError(msg)
+        raise routing_denials.mark(ValueError(msg), kind)
     return registry.get(bot)
 
 
@@ -421,7 +425,7 @@ def _session(target: Bot, ctx: ToolContext, thread_id: str) -> ConversationSessi
         return target.sessions().filter(user_id=ctx.session.user_id).get(id=thread_id)
     except (ConversationSession.DoesNotExist, ValidationError, ValueError):
         msg = f"No thread {thread_id} in {target.name}"
-        raise ValueError(msg) from None
+        raise routing_denials.mark(ValueError(msg), "target_not_found") from None
 
 
 def _thread_key(session: ConversationSession) -> str:
@@ -576,7 +580,7 @@ def ergo_portfolio_status(  # noqa: PLR0913
 def ergo_self_health_metrics(
     ctx: ToolContext, end_utc: str, session_ids: list[str] | None = None
 ) -> dict:
-    """Aggregate recorded health metrics over seven days for accessible sessions the owner classified non-personal (discovered automatically when session_ids is omitted, capped at 200); no message payloads. Reports excluded and truncated counts. Counts have source and coverage limits."""
+    """Aggregate recorded health metrics over seven days for accessible sessions the owner classified non-personal (discovered automatically when session_ids is omitted, capped at 200); no message payloads. Reports excluded and truncated counts, and refused thread sends by kind (routing_denials). Counts have source and coverage limits."""
     from django_ergo.bots.self_health import report
 
     try:
@@ -739,20 +743,27 @@ def ergo_thread_send(  # noqa: PLR0913
     mode upward and starter reports do not return a reply unless ask is true;
     other routes do. A busy thread queues each message in order.
     """
-    return _send(
-        ctx,
-        _target(ctx, bot, thread),
-        message,
-        thread,
-        title,
-        attachments,
-        ask=ask,
-        interrupt=interrupt,
-        reply_mode=reply_mode,
-        return_mode=return_mode,
-        intent=intent,
-        request_key=request_key,
-    )
+    try:
+        return _send(
+            ctx,
+            _target(ctx, bot, thread),
+            message,
+            thread,
+            title,
+            attachments,
+            ask=ask,
+            interrupt=interrupt,
+            reply_mode=reply_mode,
+            return_mode=return_mode,
+            intent=intent,
+            request_key=request_key,
+        )
+    except Exception as exc:
+        # After _send's transaction rolled back, so the record outlives it.
+        routing_denials.record(
+            ctx, "ergo_thread_send", exc, bot=bot, thread=thread or "main"
+        )
+        raise
 
 
 def user_message(session: ConversationSession) -> dict | None:
@@ -833,7 +844,6 @@ def user_message(session: ConversationSession) -> dict | None:
     },
     required=["thread"],
 )
-@transaction.atomic
 def ergo_thread_forward(  # noqa: PLR0913
     ctx: ToolContext,
     thread: str,
@@ -849,6 +859,32 @@ def ergo_thread_forward(  # noqa: PLR0913
     The recipient treats it as the user speaking and answers there; nothing comes
     back here. Then tell the user in one line where it went.
     """
+    try:
+        return _forward(
+            ctx,
+            thread=thread,
+            bot=bot,
+            note=note,
+            title=title,
+            intent=intent,
+            request_key=request_key,
+        )
+    except Exception as exc:
+        # After _forward's transaction rolled back, so the record outlives it.
+        routing_denials.record(ctx, "ergo_thread_forward", exc, bot=bot, thread=thread)
+        raise
+
+
+@transaction.atomic
+def _forward(  # noqa: PLR0913
+    ctx: ToolContext,
+    thread: str,
+    bot: str = "",
+    note: str = "",
+    title: str = "",
+    intent: str = "",
+    request_key: str = "",
+) -> dict:
     original = user_message(ctx.session)
     if original is None:
         msg = (
@@ -942,7 +978,7 @@ def _recipient(
                     f"{target.name} doesn't take new threads (threads.allow_create); "
                     "message its main chat instead."
                 )
-            raise ValueError(msg)
+            raise routing_denials.mark(ValueError(msg), "route_denied")
         recipient = async_to_sync(target.create_session)(
             user,
             parent=ctx.session if target is ctx.bot and not top_level else None,
@@ -966,7 +1002,9 @@ def _recipient(
         recipient = _session(target, ctx, thread)
     if recipient.id == ctx.session.id:
         msg = "That is this chat; send it somewhere else."
-        raise _refused(msg, recipient)
+        raise routing_denials.mark(
+            _refused(msg, recipient), "self_target", target_session=recipient
+        )
     return recipient
 
 
@@ -1102,7 +1140,7 @@ def _send(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if intent == "new_work" and user_message(ctx.session) is not None:
         # A model's paraphrase cannot replace the authenticated scope/approval
         # words or omit files. Use exactly the forward path and its retry key.
-        return ergo_thread_forward(
+        return _forward(
             ctx,
             thread=thread,
             bot=target.name,
@@ -1470,6 +1508,24 @@ def ergo_message_up(
     Returns at once. A report gets no reply; with ``ask`` the reply arrives later
     as a new message in this chat.
     """
+    try:
+        return _message_up(ctx, message, to, attachments, ask=ask)
+    except Exception as exc:
+        target = ctx.bot.parent_name if to == "parent" else ctx.bot.name
+        routing_denials.record(
+            ctx, "ergo_message_up", exc, bot=target or "", thread="main"
+        )
+        raise
+
+
+def _message_up(
+    ctx: ToolContext,
+    message: str,
+    to: str,
+    attachments: list[str] | None,
+    *,
+    ask: bool,
+) -> dict:
     if to == "parent":
         registry = ctx.bot.registry
         if registry is None or not registry.is_parent(ctx.bot, ctx.bot.parent_name):

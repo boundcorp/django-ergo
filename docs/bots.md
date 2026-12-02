@@ -3101,6 +3101,23 @@ contribute, totals are null because their events may overlap. Any token field wi
 or untimestamped events remain unknown, and event coverage is partial. Counts
 are observations of stored data, not a live refresh or a historical status audit.
 
+`routing_denials` counts refused cross-thread sends from the selected sessions,
+by kind: `delegation_hop_limit` (the `MAX_DEPTH` chain cap), `route_denied` (a
+bot the caller may not message, or `threads.allow_create` refusing a new
+thread), `permission_denied` (the user may not use the bot), `privacy_denied`
+(a private or privacy-policy origin without an approved export),
+`target_not_found` (an unknown bot or thread id) and `self_target`. Each
+refused `ergo_thread_send`, `ergo_thread_forward` or `ergo_message_up` call
+stores one `RoutingDenial` row (`django_ergo.bots.routing_denials`): kind,
+tool, source session and bot, target bot, thread argument and session when it
+exists, hop count for the depth cap. Never the message, note or refusal text.
+Validation errors (bad `reply_mode`, attachments, budget) are not counted.
+Recording happens after the tool's transaction rolls back, never changes the
+refusal and never fails the tool. Rows exist only from migration
+`django_ergo.0068_routing_denial` onward: `recording_since` is when this
+database applied it, and a window that starts earlier is partial coverage
+(unknown before that time, not zero).
+
 A bot can list session UUIDs under `permanent_chats` in `bot.yaml`. Loading the
 bot initializes matching sessions belonging to that bot as permanent, including
 threads. An explicit user choice persists across configuration reloads. Main
