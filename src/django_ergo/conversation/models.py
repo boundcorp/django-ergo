@@ -2,6 +2,8 @@ import uuid
 
 from django import VERSION as DJANGO_VERSION
 from django.contrib.auth import get_user_model
+from django.contrib.postgres.fields import ArrayField
+from django.contrib.postgres.indexes import GinIndex
 from django.db import models
 from django.db import router
 from django.db import transaction
@@ -121,6 +123,8 @@ class ConversationSession(TimeStampedMixin):
     )
     # When the session's owner last looked at it (replies after this are unread).
     read_at = models.DateTimeField(null=True, blank=True)
+    # Active tags, denormalized from ThreadTag. Written only by bots.tags.set_tags.
+    tags = ArrayField(models.CharField(max_length=80), default=list, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -128,6 +132,7 @@ class ConversationSession(TimeStampedMixin):
             models.Index(fields=["user", "-created_at"]),
             models.Index(fields=["status"]),
             models.Index(fields=["engine_type"]),
+            GinIndex(fields=["tags"], name="session_tags_gin"),
         ]
 
     def save(self, *args, **kwargs):
@@ -191,6 +196,57 @@ class ConversationSession(TimeStampedMixin):
 
     def __str__(self):
         return f"{self.user} - {self.engine_type} ({self.status})"
+
+
+class ThreadTag(models.Model):
+    """One tag on a thread, live or removed. Removed rows are the history.
+
+    The session's ``tags`` array is the filter index. ``set_tags`` is the only
+    writer of either, so a metadata read-modify-write cannot drop a tag.
+    """
+
+    session = models.ForeignKey(
+        ConversationSession,
+        related_name="tag_rows",
+        on_delete=models.CASCADE,
+    )
+    family = models.CharField(max_length=40, blank=True)
+    value = models.CharField(max_length=80)
+    source = models.CharField(
+        max_length=10,
+        choices=[
+            ("user", "user"),
+            ("agent", "agent"),
+            ("decider", "decider"),
+            ("derived", "derived"),
+        ],
+    )
+    confidence = models.FloatField(null=True, blank=True)
+    actor = models.CharField(max_length=120, blank=True)
+    reason = models.CharField(max_length=300, blank=True)
+    call = models.ForeignKey(
+        "StructuredCall",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    removed_at = models.DateTimeField(null=True, blank=True)
+    removed_by = models.CharField(max_length=120, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "family", "value"],
+                condition=Q(removed_at__isnull=True),
+                name="one_live_tag",
+            )
+        ]
+        indexes = [models.Index(fields=["family", "value"])]
+
+    def __str__(self):
+        label = f"{self.family}:{self.value}" if self.family else self.value
+        return f"{label} ({self.source})"
 
 
 class SessionMessageRole(models.TextChoices):

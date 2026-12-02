@@ -16,6 +16,7 @@
 | [Plugins](plugins.md)                   | Official plugins, writing your own, hooks, channels, webhooks, workers                              |
 | [Browser control](browser.md)           | The `browser` plugin, a Chrome a person can sign in to, tunnels                                     |
 | [Bot reference](bots.md)                | Every bot.yaml key and official plugin option; private inference pools                              |
+| [Thread tags](tags.md)                  | Tag vocabulary, `tags.yaml`, storage and the library filter                                          |
 | [Running Ergonaut](ergonaut.md)         | Commands, settings, the web app, reloading, containers, production, private inference               |
 | [Re-login](relogin.md) | Staff re-login of a bot's CLI logins: allow-listed commands over ssh, paste hand-off, audit |
 | [Google OAuth](google-oauth.md) | Human-only page to connect Google accounts to a private bot: PKCE, encrypted token storage, disconnect |

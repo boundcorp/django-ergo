@@ -1035,6 +1035,14 @@ within one response (not across requests). See
 [request performance](ergonaut.md#request-performance) for privacy-bounded
 Server-Timing and Prometheus diagnostics.
 
+## Thread tags
+
+A thread can carry tags from a vocabulary (`django_ergo.bots.tags`,
+[tags](tags.md)). `tags.yaml` beside `providers.yaml` lists shared families
+and the project registry. `bot.yaml` `tags:` includes, excludes, extends or
+adds families. Tags are rows plus a filter index, not metadata keys. The
+chat UI, `?tag=` API and deciders are not built yet.
+
 ## Knowledge base folder
 
 A `kb/` folder in the bot folder is the bot's knowledge base: Markdown

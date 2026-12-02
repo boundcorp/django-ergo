@@ -75,6 +75,31 @@ DEFAULTS = {
     # skills: {exclude: [...]} or skills: {defaults: false}; a default skill
     # whose plugin settings clash with bot.yaml is left out with a warning.
     "DEFAULT_SKILLS": ["skillbuilder"],
+    # Shared thread-tag families (bots.tags). A deployment's tags.yaml and a
+    # bot's tags: block extend this. priority has no "paused": that is
+    # SessionStatus. project is one value (exclusive) until Lee says otherwise.
+    "DEFAULT_TAGS": {
+        "families": {
+            "kind": {
+                "exclusive": True,
+                "display": "bare",
+                "values": {
+                    "fix": "Repair broken or wrong behavior",
+                    "feature": "Build or extend a capability",
+                    "research": "Investigate or answer; no change shipped",
+                    "review": "Review PRs, health checks, audits",
+                    "ops": "Deploy, merge, credentials, access",
+                    "design": "UX, architecture, specs before building",
+                },
+            },
+            "priority": {
+                "exclusive": True,
+                "set_by": ["user", "agent"],
+                "values": ["low", "medium", "high", "urgent"],
+            },
+            "project": {"exclusive": True, "values_from": "projects"},
+        }
+    },
     # Dotted path to a callable (candidates, usage, rules, current) -> candidate
     # that replaces the built-in tier routing policy (django_ergo.bots.routing).
     "MODEL_ROUTER": None,
