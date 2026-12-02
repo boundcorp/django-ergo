@@ -42,6 +42,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from django_ergo.bots import archival
+from django_ergo.bots import routing_denials
 from django_ergo.bots import wakes
 from django_ergo.bots.admission_drain import execution
 from django_ergo.conversation.budget import ERROR_CATEGORY as BUDGET_ERROR_CATEGORY
@@ -122,7 +123,7 @@ def private_source(session, registry=None) -> bool:
 def require_export(sender, recipient_bot, registry=None) -> None:
     if sender.bot_name != recipient_bot and private_source(sender, registry):
         msg = "Private outward messages require ergo_private_export with user approval."
-        raise ValueError(msg)
+        raise routing_denials.mark(ValueError(msg), "privacy_denied")
 
 
 def _bot_named(name: str, registry=None):
@@ -157,9 +158,15 @@ def _check_privacy(sender, recipient, metadata, registry, *, approved: bool) -> 
     bot = _bot_named(recipient.bot_name, registry)
     if bot is None:
         msg = f"Privacy policy {', '.join(names)}: {recipient.bot_name!r} isn't loaded"
-        raise PolicyError(msg)
+        raise routing_denials.mark(
+            PolicyError(msg), "privacy_denied", target_session=recipient
+        )
     privacy = pools.privacy_for(bot, None, names)
-    pools.check_delegation(pools.lineage(bot), privacy, what=f"bot {bot.name!r}")
+    try:
+        pools.check_delegation(pools.lineage(bot), privacy, what=f"bot {bot.name!r}")
+    except PolicyError as exc:
+        routing_denials.mark(exc, "privacy_denied", target_session=recipient)
+        raise
     own = set(pools.bot_policy_names(bot))
     carried = [n for n in names if n not in own]
     if carried:
@@ -418,7 +425,12 @@ def prepare_send(  # noqa: PLR0913
         depth = handling.depth + 1 if handling else 1
     if depth > MAX_DEPTH:
         msg = f"Too many hops of delegation ({depth}); answer with what you have."
-        raise ValueError(msg)
+        raise routing_denials.mark(
+            ValueError(msg),
+            "delegation_hop_limit",
+            target_session=recipient,
+            hop_count=depth,
+        )
     return metadata, handling, depth
 
 

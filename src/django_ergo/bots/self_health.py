@@ -9,6 +9,7 @@ from django.db.models import Count
 from django.db.models import Exists
 from django.db.models import OuterRef
 from django.db.models import Sum
+from django.utils import timezone
 
 from django_ergo.bots.registry import may_use
 from django_ergo.bots.snapshot import scope_bots
@@ -16,6 +17,8 @@ from django_ergo.conversation.models import AgentUsageEvent
 from django_ergo.conversation.models import ConversationSession
 from django_ergo.conversation.models import MessageBlock
 from django_ergo.conversation.models import RecurringWakeOccurrence
+from django_ergo.conversation.models import RoutingDenial
+from django_ergo.conversation.models import RoutingDenialKind
 from django_ergo.conversation.models import SessionMessage
 from django_ergo.conversation.models import Wake
 from django_ergo.conversation.models import Worker
@@ -144,6 +147,68 @@ def _work_assertions(completions) -> dict:
     }
 
 
+def _recording_since():
+    """When this database began recording routing denials: the time its
+    migration was applied (the first deploy carrying it), or None."""
+    from django.db import DatabaseError
+    from django.db import connection
+    from django.db.migrations.recorder import MigrationRecorder
+
+    from django_ergo.bots.routing_denials import MIGRATION
+
+    try:
+        row = (
+            MigrationRecorder(connection)
+            .migration_qs.filter(app="django_ergo", name=MIGRATION)
+            .first()
+        )
+    except DatabaseError:
+        return None
+    if row is None:
+        return None
+    applied = row.applied
+    if timezone.is_naive(applied):  # USE_TZ=False stores local wall time
+        applied = timezone.make_aware(applied, timezone.get_default_timezone())
+    return applied.astimezone(UTC)
+
+
+def _routing_denials(sessions, start, end) -> dict:
+    """Refused thread sends and forwards by kind; never message or refusal text."""
+    from django_ergo.bots.routing_denials import MIGRATION
+
+    by_kind = dict.fromkeys(RoutingDenialKind.values, 0)
+    rows = (
+        RoutingDenial.objects.filter(
+            source_session__in=sessions, created_at__gte=start, created_at__lt=end
+        )
+        .values("kind")
+        .annotate(n=Count("id"))
+    )
+    for row in rows:
+        by_kind[row["kind"]] = row["n"]
+    since = _recording_since()
+    if since is None:
+        coverage = "unknown; this database has no record of when routing denial recording began"
+    elif since > start:
+        coverage = (
+            f"partial; recorded only since {since.isoformat()}, so the window before "
+            "that is unknown, not zero"
+        )
+    else:
+        coverage = "complete for refusals raised by the instrumented tools since recording began"
+    return {
+        "total": sum(by_kind.values()),
+        "by_kind": by_kind,
+        "recording_since": since.isoformat() if since else None,
+        "basis": (
+            "one RoutingDenial row per refused ergo_thread_send, ergo_thread_forward "
+            "or ergo_message_up call from a selected session, by creation time; "
+            f"recorded from migration django_ergo.{MIGRATION} onward"
+        ),
+        "coverage": coverage,
+    }
+
+
 def report(ctx, end_utc: str, session_ids: list[str] | None = None) -> dict:
     """Aggregate counts for explicitly selected or automatically discovered non-personal sessions; never read payloads."""
     try:
@@ -269,6 +334,7 @@ def report(ctx, end_utc: str, session_ids: list[str] | None = None) -> dict:
             "recorded_failures": tool_results.filter(is_error=True).count(),
             "basis": "stored tool result blocks by block creation time; missing or unrecorded calls unknown",
         },
+        "routing_denials": _routing_denials(sessions, start, end),
         "agent_tokens": {
             "input_tokens": totals.pop("input_total"),
             "output_tokens": totals.pop("output_total"),

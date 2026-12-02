@@ -2105,3 +2105,46 @@ class RevisionAncestry(models.Model):
 
     def __str__(self):
         return f"{self.revision[:12]} {'contains' if self.contains else 'lacks'} {self.target[:12]}"
+
+
+class RoutingDenialKind(models.TextChoices):
+    DELEGATION_HOP_LIMIT = "delegation_hop_limit"
+    ROUTE_DENIED = "route_denied"
+    PERMISSION_DENIED = "permission_denied"
+    PRIVACY_DENIED = "privacy_denied"
+    TARGET_NOT_FOUND = "target_not_found"
+    SELF_TARGET = "self_target"
+
+
+class RoutingDenial(models.Model):
+    """One refused cross-thread send or forward (see ``bots.routing_denials``).
+
+    Identifiers and the refusal's kind only: never the message, note, title or
+    refusal text. ``target_thread`` is the tool's thread argument ("main", a
+    named chat, "new" or an id), clipped."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    kind = models.CharField(max_length=32, choices=RoutingDenialKind.choices)
+    tool_name = models.CharField(max_length=64)
+    source_session = models.ForeignKey(
+        ConversationSession, on_delete=models.CASCADE, related_name="routing_denials"
+    )
+    source_bot = models.CharField(max_length=100)
+    target_bot = models.CharField(max_length=100, blank=True, default="")
+    target_thread = models.CharField(max_length=128, blank=True, default="")
+    target_session = models.ForeignKey(
+        ConversationSession,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    hop_count = models.PositiveIntegerField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        indexes = [models.Index(fields=["source_session", "created_at"])]
+
+    def __str__(self):
+        return f"{self.kind} via {self.tool_name} from {self.source_bot}"
