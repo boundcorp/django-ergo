@@ -27,6 +27,8 @@
 
 ## Library
 
+- [Embedding a chatbot in a Django host](embed.md): `django_ergo.embed`, the host-authorized submit/status/history/stop boundary and durable turns
+
 - [Hindsight working memory](hindsight-memory.md): opt-in automatic memory beside the Markdown KB
 
 | Doc                                                           | Covers                                                                    |
