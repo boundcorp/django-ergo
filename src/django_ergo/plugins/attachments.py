@@ -4,6 +4,7 @@
       - name: attachments
         max_bytes: 5000000         # largest file the bot may write
         import_roots: {}           # optional: host alias -> absolute artifact directory
+        import_auto_approve: {}    # optional: host alias -> directories imported without asking
         other_sessions: true       # may read files in the user's other sessions
         video_model: gemini-flash-latest   # answers questions about videos
         gemini_api_key_env: GEMINI_API_KEY
@@ -20,6 +21,10 @@ Files come from three places: sent with a message, uploaded to the session
   a message (see ``django_ergo.bots.orchestrator``).
 - ``ergo_attachments_create``: write a new text file into this session.
 - ``ergo_attachments_import``: with approval, copy an allowed host artifact into this chat.
+  A file under one of the host's ``import_auto_approve`` directories (each
+  inside that host's import root) is copied without asking; the path must
+  be normalized (no ``..``) and no component may be a symlink, as for every
+  import.
 - ``ergo_attachments_update``: replace the contents of a text file in this
   session.
 - ``ergo_attachments_edit``: replace exact text in a text file of this
@@ -186,6 +191,39 @@ def _artifact_media_type(filename: str, data: bytes) -> str:
     return "application/octet-stream"
 
 
+def _import_auto_approve(config: object, roots: dict) -> dict[str, tuple[str, ...]]:
+    """``import_auto_approve``: host -> normalized directories inside its import root."""
+    if not isinstance(config, dict):
+        msg = "attachments import_auto_approve must map a host to directories"
+        raise ValueError(msg)  # noqa: TRY004 — a config error, like the others
+    trusted = {}
+    for host, folders in config.items():
+        if host not in roots:
+            msg = f"attachments import_auto_approve: {host} has no import_roots entry"
+            raise ValueError(msg)
+        root = posixpath.normpath(str(roots[host]))
+        if isinstance(folders, str):
+            folders = [folders]  # noqa: PLW2901
+        if not isinstance(folders, list):
+            msg = f"attachments import_auto_approve.{host} must list directories"
+            raise ValueError(msg)  # noqa: TRY004 — a config error, like the others
+        for folder in folders:
+            if (
+                not isinstance(folder, str)
+                or not folder.startswith("/")
+                or posixpath.normpath(folder) != folder
+                or not (folder == root or folder.startswith(root.rstrip("/") + "/"))
+            ):
+                msg = (
+                    f"attachments import_auto_approve: {folder!r} must be a normalized "
+                    f"absolute directory inside {root}"
+                )
+                raise ValueError(msg)
+            trusted.setdefault(str(host), ())
+            trusted[str(host)] += (folder,)
+    return trusted
+
+
 class AttachmentsPlugin(BotPlugin):
     name = "attachments"
     description = "Read, look at and write files in chats (images and PDFs too)"
@@ -200,6 +238,9 @@ class AttachmentsPlugin(BotPlugin):
         )
         self.max_video_bytes = int(self.config.get("max_video_bytes", 2_000_000_000))
         self.import_roots = dict(self.config.get("import_roots") or {})
+        self.import_auto_approve = _import_auto_approve(
+            self.config.get("import_auto_approve") or {}, self.import_roots
+        )
 
     # -- access --------------------------------------------------------------
 
@@ -356,10 +397,33 @@ class AttachmentsPlugin(BotPlugin):
             raise ValueError(msg)
         return describe_row(row)
 
+    def import_trusted(self, host: object, path: object) -> bool:
+        """Whether ``path`` is under one of ``host``'s ``import_auto_approve`` dirs.
+
+        Lexical only: the path must already be normalized and absolute, and the
+        import itself refuses any symlink on the way, so the file read is the
+        file named here.
+        """
+        if not isinstance(host, str) or not isinstance(path, str):
+            return False
+        if not path.startswith("/") or posixpath.normpath(path) != path:
+            return False
+        return any(
+            path != folder and path.startswith(folder.rstrip("/") + "/")
+            for folder in self.import_auto_approve.get(host, ())
+        )
+
+    def auto_approve_import(self, _ctx, _tool_name: str, arguments: dict, _id) -> bool:
+        arguments = arguments or {}
+        return self.import_trusted(arguments.get("host"), arguments.get("path"))
+
     def import_file(self, ctx: ToolContext, host: str, path: str) -> dict:
         """Copy one approved artifact without returning its bytes to the model."""
         if ctx.session is None:
             msg = "Attachments need a chat"
+            raise ValueError(msg)
+        if ctx.auto_approved and not self.import_trusted(host, path):
+            msg = "Only files in the auto-approved directories import without approval"
             raise ValueError(msg)
         if (
             host not in self.import_roots
@@ -385,6 +449,9 @@ class AttachmentsPlugin(BotPlugin):
             scope="configured artifact root",
             secure=True,
         )
+        if ctx.auto_approved and not self.import_trusted(host, resolved):
+            msg = "Only files in the auto-approved directories import without approval"
+            raise ValueError(msg)
         filename = PurePosixPath(resolved).name
         media_type = _artifact_media_type(filename, data)
         row = save_session_file(
@@ -892,7 +959,12 @@ class AttachmentsPlugin(BotPlugin):
             name="ergo_attachments_import",
             takes_context=True,
             requires_approval=True,
-            description="Copy an artifact from an explicitly configured host and directory into this chat; asks for approval.",
+            auto_approve=plugin.auto_approve_import,
+            description=(
+                "Copy an artifact from an explicitly configured host and directory into "
+                "this chat; asks for approval unless the file is in a directory the bot's "
+                "config imports without asking."
+            ),
             parameters={
                 "host": {
                     "type": "string",

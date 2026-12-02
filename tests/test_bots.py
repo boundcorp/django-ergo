@@ -5033,3 +5033,97 @@ async def test_scheduled_thread_self_resolution_policy(tmp_path):
     await sync_to_async(archival.archive)(protected, "user resolved")
     await protected.arefresh_from_db()
     assert protected.status == "completed"
+
+
+OWNER_TOOLS = textwrap.dedent(
+    """
+    from django_ergo.bots import bot_tool
+
+    @bot_tool(
+        requires_approval=True,
+        takes_context=True,
+        auto_approve=lambda ctx, *_: ctx.owner_turn,
+    )
+    def fetch(ctx, name: str) -> str:
+        \"\"\"Fetch something the owner asked for.\"\"\"
+        return f"fetched {name}"
+    """
+)
+
+OWNER_YAML = """
+    name: owner
+    engine: {type: claude, config: {model: claude-test}}
+    tools: [tools/pantry.py]
+    chats:
+      main: {skills: [pantry]}
+"""
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_owner_turn_auto_approves_only_the_owners_own_message(tmp_path):
+    from django_ergo.conversation.identity import django_user_identity
+    from django_ergo.conversation.identity import system_identity
+
+    fetch = claude_tool("fetch", {"name": "report.pdf"}, tool_id="fetch1")
+    bot, _ = make_bot(
+        tmp_path,
+        fetch,
+        say("Here it is."),
+        # Each denied fetch gets a closing reply.
+        claude_tool("fetch", {"name": "report.pdf"}, tool_id="fetch2"),
+        say("Skipped."),
+        claude_tool("fetch", {"name": "report.pdf"}, tool_id="fetch3"),
+        say("Skipped."),
+        claude_tool("fetch", {"name": "report.pdf"}, tool_id="fetch4"),
+        say("Skipped."),
+        yaml_text=OWNER_YAML,
+        name="owner",
+        tools=OWNER_TOOLS,
+    )
+    owner = await User.objects.acreate(username="owner")
+    other = await User.objects.acreate(username="someone-else")
+    session = await bot.root_session(owner)
+
+    # The owner's own, authenticated message: the tool runs without a prompt.
+    done = await bot.ask(
+        session,
+        "Fetch the report",
+        author={
+            **await sync_to_async(django_user_identity)(owner),
+            "authenticated_by": "ergonaut_session",
+        },
+    )
+    assert done.text == "Here it is."
+    assert not done.approvals
+
+    # Unknown author, another user, or a machine turn: it asks.
+    for author in [
+        None,
+        await sync_to_async(django_user_identity)(other),
+        system_identity("schedule:daily", "Schedule: daily"),
+    ]:
+        paused = await bot.ask(session, "Fetch the report", author=author)
+        assert [a.tool_name for a in paused.approvals] == ["fetch"], author
+        assert (await bot.resume(session, decisions=False)).text == "Skipped."
+
+
+def test_owner_turn_is_false_for_relayed_or_unknown_turns():
+    owner = User(pk=7, username="owner")
+    session = ConversationSession(user=owner, user_id=7)
+    me = {"kind": "django_user", "ref": "7", "display_name": "owner"}
+
+    def ctx(turn):
+        return ToolContext(session=session, user=owner, turn=turn)
+
+    assert ctx({"message_author": me}).owner_turn
+    for turn in [
+        {},
+        {"message_author": {**me, "ref": "8"}},
+        {"message_author": {**me, "kind": "telegram_user"}},
+        {"message_author": me, "thread_message": "abc"},
+        {"message_author": me, "message_provenance": {"kind": "forwarded"}},
+        {"message_author": me, "message_provenance": {"kind": "event"}},
+    ]:
+        assert not ctx(turn).owner_turn, turn
+    assert not ToolContext(turn={"message_author": me}).owner_turn
+    assert not ToolContext(user=owner).owner_turn

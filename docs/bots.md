@@ -108,6 +108,15 @@ approved call; it is false for human approvals and ordinary calls. Review is
 not a durable grant: tools whose authority can change must revalidate it at
 execution under the appropriate locks.
 
+`ctx.turn` is the turn's metadata (`message_author`, `message_provenance`,
+`thread_message` ...), and `ctx.owner_turn` is true only when the turn answers
+a message the session's owner wrote themselves: its author is the session's
+Django user (as Ergonaut's web app authenticates it) and it didn't come from
+another chat, bot, worker, schedule or wake. Telegram turns, unknown authors
+and resumed turns (after an approval) are false. So
+`auto_approve=lambda ctx, *_: ctx.owner_turn` skips the prompt only when the
+owner asked in this turn.
+
 For authenticated web approvals, `ctx.approval_decision` contains the persisted
 decision ID, actor ID, structured-call ID and tool-use ID for that exact human
 decision. It is `None` for automatic approvals and approval paths without
@@ -1958,6 +1967,7 @@ and `icon` (an emoji) for the pin. Loading the skill loads
   root_only: false # true: top-level chats only, not threads
   run: # optional: ergo_config_repo_run
     approve: true # each run waits for approval (default)
+    auto_approve: [toolkit-test] # optional: these commands run without asking
     timeout: 300
     commands:
       toolkit-test: { argv: [npm, test], cwd: ficsit/toolkit }
@@ -2024,6 +2034,14 @@ the draft. A run gets a bare environment (`PATH`, `HOME`, `LANG`, `CI=1`, none
 of the server's secrets), stdin closed, the timeout and trimmed output with the
 exit code. It still runs draft code as the user Ergonaut runs as, so each run
 waits for approval unless `approve: false`.
+
+`run.auto_approve` lists command names that run without asking even with
+`approve: true`, such as a linter or the test suite; any other command still
+waits for approval. It is read from the live bot.yaml only (no tool argument
+can add to it), names must be configured commands, and leaving it out keeps
+every run asking. A listed command with `args: true` runs with whatever
+arguments the bot passes, so list one only when its arguments can't do more
+than the draft code it already runs.
 
 ### orca
 
@@ -2421,6 +2439,8 @@ Setting up Chrome and SSH: [Browser control](browser.md).
   max_bytes: 5000000 # largest file the bot may write
   # Optional, off by default; absolute artifact roots on configured SSH aliases.
   import_roots: {rigel: /home/linked/artifacts}
+  # Optional: directories inside a host's root whose files import without asking.
+  import_auto_approve: {rigel: [/home/linked/artifacts/renders]}
   max_look_bytes: 20000000 # largest file ergo_attachments_look sends to the model
   other_sessions: true # may read files in the user's other sessions
   video_model: gemini-flash-latest # watches videos for ergo_attachments_look
@@ -2451,6 +2471,13 @@ with `O_NOFOLLOW`. Imports reject symlinks in any path component, including
 the configured root and its ancestors, and reject non-normalized paths.
 Grant roots narrowly: the host account's file access is not an OS sandbox,
 and a source file can change between approval and reading.
+`import_auto_approve` maps a host to directories (a string or a list), each a
+normalized absolute path inside that host's import root; a file under one of
+them is imported without asking. The path must be normalized (no `..`, `.` or
+`//`) and strictly inside the directory; the import still refuses symlinks in
+every component, so a link in the directory can't reach a file outside it, and
+an automatically approved import re-checks the path it read. Anything else
+still asks. Leaving it out keeps every import asking.
 `ergo_attachments_look(attachment_id, question)` lets it see an image or PDF.
 An image comes back in the tool result, so the bot looks at it itself. A PDF
 or other file goes to the bot's own model as an attachment in a separate call

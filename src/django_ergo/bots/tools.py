@@ -109,6 +109,29 @@ class ToolContext:
     turn: dict = field(default_factory=dict)
 
     @property
+    def owner_turn(self) -> bool:
+        """Whether this turn answers a message the session's owner wrote themselves.
+
+        True only when the turn's author is the session's Django user, as
+        authenticated by the channel (Ergonaut's web app sets it), and the
+        message didn't come from another chat, bot, worker, schedule or wake.
+        Anything else, including an unknown or resumed turn, is False, so an
+        ``auto_approve`` predicate can rely on it::
+
+            auto_approve=lambda ctx, *_: ctx.owner_turn
+        """
+        turn = self.turn or {}
+        author = turn.get("message_author") or {}
+        user_id = getattr(self.session, "user_id", None)
+        return bool(
+            user_id is not None
+            and not turn.get("thread_message")
+            and not turn.get("message_provenance")
+            and author.get("kind") == "django_user"
+            and author.get("ref") == str(user_id)
+        )
+
+    @property
     def auto_approved(self) -> bool:
         """Whether this execution was automatically, rather than human, approved."""
         return auto_approved.get()

@@ -287,3 +287,19 @@ test('the thread options switch reply updates for this chat', async () => {
   }
   expect(toggle().getAttribute('aria-pressed')).toBe('false')
 })
+
+function rect(top: number, bottom: number): DOMRect {
+  return {
+    top,
+    bottom,
+    left: 0,
+    right: 200,
+    width: 200,
+    height: Math.max(0, bottom - top),
+    x: 0,
+    y: top,
+    toJSON() {
+      return {}
+    },
+  } as DOMRect
+}

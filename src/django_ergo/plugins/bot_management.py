@@ -10,6 +10,7 @@
         root_only: false        # true: only top-level chats get these tools, not threads
         run:                    # optional: commands ergo_config_repo_run may start in the draft
           approve: true         # each run waits for the user's approval (default)
+          auto_approve: [toolkit-test]   # optional: these commands run without asking
           timeout: 300          # seconds per run
           commands:
             toolkit-test: {argv: [npm, test], cwd: ficsit/toolkit}
@@ -42,6 +43,12 @@ The repository is the git checkout that contains the bot folder. Tools:
   bot.yaml, not the draft, so a draft can't add its own. A command that takes
   ``args`` runs draft code the bot wrote, with the permissions Ergonaut has:
   keep ``approve: true`` unless the bot is trusted with the machine.
+  ``run.auto_approve`` lists command names that run without asking even
+  with ``approve: true`` (a lint or the test suite); every other command
+  still asks. Only bot.yaml sets it: the tool's arguments can't add to it.
+  A listed command that takes ``args`` runs with whatever arguments the bot
+  gives, so list one only if its arguments can't do more than the draft
+  code it already runs.
 
 In ``merge_main`` mode the bot edits the checkout it runs from. In
 ``propose_pr`` mode it edits a draft: a separate git worktree of the main
@@ -147,6 +154,21 @@ def _run_commands(config: dict) -> dict[str, RunCommand]:
     return commands
 
 
+def _run_auto_approve(config: dict, commands: dict[str, RunCommand]) -> frozenset:
+    """The ``run.auto_approve`` command names: configured commands only."""
+    names = config.get("auto_approve") or []
+    if isinstance(names, str):
+        names = [names]
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names):
+        msg = "bot_management run.auto_approve must be a list of command names"
+        raise ValueError(msg)
+    unknown = sorted(set(names) - set(commands))
+    if unknown:
+        msg = f"bot_management run.auto_approve names unknown commands: {', '.join(unknown)}"
+        raise ValueError(msg)
+    return frozenset(names)
+
+
 MAX_GREP_MATCHES = 200
 
 
@@ -174,8 +196,16 @@ class BotManagementPlugin(BotPlugin):
         run = self.config.get("run") or {}
         self.run_commands = _run_commands(run)
         self.approve_run = bool(run.get("approve", True))
+        self.run_auto_approve = _run_auto_approve(run, self.run_commands)
         self.run_timeout = int(run.get("timeout", RUN_TIMEOUT))
         self._repo: Path | None = None
+
+    def _auto_approve_run(
+        self, _ctx, _tool_name: str, arguments: dict, _tool_id
+    ) -> bool:
+        """Approve a run of a command bot.yaml lists in ``run.auto_approve``."""
+        command = (arguments or {}).get("command")
+        return isinstance(command, str) and command in self.run_auto_approve
 
     # -- commands ----------------------------------------------------------
 
@@ -1159,6 +1189,7 @@ class BotManagementPlugin(BotPlugin):
                 "an argument list (no shell), only for commands that take arguments."
             ),
             requires_approval=self.approve_run,
+            auto_approve=self._auto_approve_run,
         )
         def run_command(command: str, args: list[str] | None = None) -> str:
             return plugin.run_command(command, args)
