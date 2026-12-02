@@ -56,7 +56,7 @@ def test_disappearance_never_releases_fence(broker, tmp_path, state):
 
 
 def test_crash_after_finalizer_removal_preserves_termination_evidence(
-    broker, tmp_path, monkeypatch
+    broker, tmp_path, monkeypatch, caplog
 ):
     controller, runtime, body = broker
     controller.dispatch(body)
@@ -68,8 +68,10 @@ def test_crash_after_finalizer_removal_preserves_termination_evidence(
         raise OSError(message)
 
     monkeypatch.setattr(runtime, "release_job", crash_after_release)
-    with pytest.raises(OSError, match="finalizer"):
-        controller.reconcile()
+    # A per-job fault no longer aborts reconcile (#427): it is recorded and the
+    # job is retried, with its termination evidence already committed.
+    controller.reconcile()
+    assert "category=reconcile_job_finalizer exception=OSError" in caplog.text
     row = controller.db.execute("SELECT state,stopped FROM jobs").fetchone()
     assert tuple(row) == ("reaping", 1)
     monkeypatch.setattr(runtime, "release_job", lambda job: None)

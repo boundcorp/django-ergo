@@ -325,7 +325,11 @@ async def test_tool_errors_and_unknown_tools_go_back_to_model(user):
 
     assert result.ok
     transcript = result.call.transcript
-    assert transcript[2]["content"][0]["content"] == "lookup backend down"
+    # Internal exception text stays out of the model's context.
+    failure = json.loads(transcript[2]["content"][0]["content"])
+    assert failure["category"] == "internal"
+    assert failure["state_changed"] == "unknown"
+    assert "lookup backend down" not in transcript[2]["content"][0]["content"]
     assert transcript[4]["content"][0]["content"] == "Unknown tool: nope"
 
 
