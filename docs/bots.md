@@ -941,6 +941,12 @@ manager)` asks the manager to start the agent and starts a polling Worker,
   the routing host must have `omp` installed. See
   [Worker-only Grok subscription](building-bots.md#worker-only-grok-subscription)
   for a proposed low-tier configuration and the limits of availability checks.
+  Google Antigravity is the same shape: `type: antigravity`, `transport: cli`,
+  explicit `agent: antigravity` / `antigravity/<agy model slug>` worker
+  entries, run by Orca (add `antigravity` to the plugin's `agents`). It is
+  admitted only with a fresh `agy-cli` login check and a fresh agy usage
+  report. See [Google Antigravity (agy)](antigravity.md) for the terms and
+  guardrails: it must never become a chat engine.
 - Each check (`AgentManager.check`) passes new questions to the chat once,
   as a message naming the worker and question. `ergo_agent_reply(worker_id,
 question_id, answer)` queues the answer for the worker and returns without
@@ -2108,7 +2114,8 @@ Optional source-message and prior-worker references preserve provenance without
 granting permission or stopping work; see [instruction checkpoints](plugins.md#orca-instruction-checkpoints).
 
 Routing uses the normal tier subscription-pace scorer, filtered before selection.
-Only anthropic, openai, openai-codex and xai-oauth coding identities qualify;
+Only anthropic, openai, openai-codex and xai-oauth coding identities qualify
+(scoped runners don't run `antigravity`);
 OpenAI CLI subscriptions use the `openai-codex` selector. Explicit models require
 canonical `provider/model` selectors. Both explicit and tier candidates must be
 listed, enabled, priced public **chat** models in the execution host's local

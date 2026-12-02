@@ -338,7 +338,9 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # n
             f" (picked for the {spec.tier} tier)" if spec.tier else ""
         )
         raise ValueError(msg)
-    if spec.agent not in {"claude", "codex", "omp"}:
+    from django_ergo.bots.routing import CODING_AGENTS
+
+    if spec.agent not in CODING_AGENTS:
         msg = f"Coding agent {spec.agent!r} is not on the provider allowlist"
         raise ValueError(msg)
     if spec.agent == "omp":

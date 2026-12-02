@@ -21,6 +21,18 @@ the other accounts' fresh values alone. An account whose login omp disabled
 (``disabledCredentials``, e.g. an expired OAuth refresh token) has no report;
 its error says to sign in again rather than just "missing". A limit without a usable amount is a
 window with ``used: None`` (unavailable), never 0.
+
+Google Antigravity is not an omp account: when ``DJANGO_ERGO["AGY_USAGE_COMMAND"]``
+is set, :func:`sync_agy_usage` runs the official ``agy`` CLI's own usage report
+at most every ``AGY_USAGE_MIN_SECONDS`` and stores it as account
+``antigravity`` (providers of type ``antigravity``)::
+
+    antigravity   gemini 5h -> five_hour   gemini weekly -> weekly
+                  other groups (e.g. 3p) -> five_hour_3p, weekly_3p
+
+agy signs itself in; Ergo only reads what the command prints. A report that
+shows a model turn ran (a billed prompt, not a quota read) halts agy polling
+until the command is changed (docs/antigravity.md).
 """
 
 from __future__ import annotations
@@ -28,6 +40,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 import shlex
 import subprocess
 import time
@@ -53,7 +66,18 @@ ACCOUNTS = {
     "anthropic": ("Anthropic · Claude", "claude"),
     "openai-codex": ("OpenAI · Codex", "openai"),
     "xai-oauth": ("xAI · Grok", "omp"),
+    "antigravity": ("Google · Antigravity", "antigravity"),
 }
+AGY_ACCOUNT = "antigravity"
+EPOCH_MS_FLOOR = 1e11  # larger epoch numbers are milliseconds
+AGY_WINDOWS = {"5h": "five_hour", "weekly": "weekly", "1w": "weekly", "7d": "weekly"}
+AGY_PERIODS = {"five_hour": ("5h", 18_000), "weekly": ("7d", 604_800)}
+# agy's sign-in failures (headless runs exit with "authentication required").
+AGY_AUTH_ERROR = re.compile(
+    r"auth(?:entication)? required|unauthenticated|not (?:signed|logged) in|"
+    r"please sign in|\b401\b|invalid_grant",
+    re.IGNORECASE,
+)
 PERIODS = {"5h": "five_hour", "7d": "weekly", "1w": "weekly"}
 PERIOD_MS = {18_000_000: "5h", 604_800_000: "7d"}
 # Parts of a limit id that name no scope: "openai-codex:primary", "xai-oauth:product:grokbuild:1w".
@@ -241,7 +265,7 @@ def targets_for(providers: Providers, account: str) -> list[str]:
         for name, p in providers.providers.items()
         if p.transport == "cli"
         and p.type == kind
-        and (kind != "omp" or p.account == account)
+        and (kind not in ("omp", "antigravity") or p.account == account)
     ]
 
 
@@ -261,7 +285,9 @@ def _claim(now: float):
     return UsageSync.objects.get(pk=1), bool(claimed)
 
 
-def sync_usage(providers: Providers, *, fetch=None, now: float | None = None):
+def sync_usage(
+    providers: Providers, *, fetch=None, now: float | None = None, fetch_agy=None
+):
     """Fetch every account's windows now and store them; returns the
     :class:`UsageSync` row. Does nothing while another sync is running."""
     now = time.time() if now is None else now
@@ -288,6 +314,10 @@ def sync_usage(providers: Providers, *, fetch=None, now: float | None = None):
                 state.error = "usage output listed no accounts"
             elif all(a["error"] for a in accounts.values()):
                 state.error = "no account reported usage"
+        # agy is its own CLI, so an omp failure doesn't stop it (nor the reverse).
+        state.accounts = sync_agy_usage(
+            providers, dict(state.accounts or {}), now, fetch=fetch_agy
+        )
     finally:
         state.running_since = None
         state.save()
@@ -297,8 +327,10 @@ def sync_usage(providers: Providers, *, fetch=None, now: float | None = None):
 def _store(providers: Providers, found: dict[str, Account], before: dict) -> dict:
     """Write each healthy account's windows; keep an errored account's last
     ones (they age) and say why it's behind."""
-    expected = {a for a in ACCOUNTS if targets_for(providers, a)} | set(before)
-    accounts = {}
+    expected = ({a for a in ACCOUNTS if targets_for(providers, a)} | set(before)) - {
+        AGY_ACCOUNT
+    }  # agy reports on its own schedule (sync_agy_usage)
+    accounts = {AGY_ACCOUNT: before[AGY_ACCOUNT]} if AGY_ACCOUNT in before else {}
     for name in [*found, *sorted(expected - set(found))]:
         old = before.get(name) or {}
         account = found.get(name) or Account(name, error="missing from usage output")
@@ -317,6 +349,195 @@ def _store(providers: Providers, found: dict[str, Account], before: dict) -> dic
             "fetched_at": account.fetched_at,
             "targets": targets,
         }
+    return accounts
+
+
+# -- Google Antigravity (the agy CLI) ----------------------------------------
+
+
+def fetch_agy_report(command: str, timeout: float) -> str:
+    """Run the operator's agy usage command; its stdout (agy signs itself in)."""
+    argv = shlex.split(command)
+    env = {**scrubbed_env(), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    try:
+        proc = subprocess.run(  # noqa: S603 - the operator's own command
+            argv, capture_output=True, text=True, timeout=timeout, check=False, env=env
+        )
+    except FileNotFoundError as exc:
+        msg = f"{argv[0]} isn't installed"
+        raise UsageSyncError(msg) from exc
+    except subprocess.TimeoutExpired as exc:
+        msg = f"agy usage took over {timeout:g}s"
+        raise UsageSyncError(msg) from exc
+    except OSError as exc:
+        msg = f"couldn't run {argv[0]}: {exc}"
+        raise UsageSyncError(msg) from exc
+    if proc.returncode and "{" not in proc.stdout:
+        tail = (proc.stderr or proc.stdout).strip()[-300:]
+        msg = f"agy usage exited {proc.returncode}: {tail}"
+        raise UsageSyncError(msg)
+    return proc.stdout
+
+
+def _json_objects(text: str):
+    """Every JSON object in ``text``, one per line or a single document."""
+    text = text if isinstance(text, str) else json.dumps(text)
+    decoder = json.JSONDecoder()
+    start = text.find("{")
+    while start >= 0:
+        try:
+            value, end = decoder.raw_decode(text[start:])
+        except ValueError:
+            start = text.find("{", start + 1)
+            continue
+        if isinstance(value, dict):
+            yield value
+        start = text.find("{", start + end)
+
+
+def ran_model_turn(value: dict) -> bool:
+    """A print envelope that started a conversation was a billed prompt."""
+    turns = value.get("num_turns")
+    return (
+        isinstance(turns, int | float) and not isinstance(turns, bool) and turns > 0
+    ) or bool(value.get("conversation_id"))
+
+
+def _agy_data(value: dict) -> dict | None:
+    """The quota data of one object: ``agy usage --json``'s own object, or the
+    ``agy -p /usage --output-format json`` envelope (status/command/data)."""
+    if isinstance(value.get("command"), dict):
+        command = value["command"]
+        if value.get("status") != "SUCCESS" or command.get("name") != "usage":
+            return None
+        value = command.get("data")
+    elif isinstance(value.get("data"), dict) and "groups" not in value:
+        value = value["data"]
+    if isinstance(value, dict) and isinstance(value.get("groups"), list):
+        return value
+    return None
+
+
+def _agy_time(value) -> float | None:
+    if isinstance(value, int | float) and not isinstance(value, bool):
+        return value / 1000 if value > EPOCH_MS_FLOOR else float(value)
+    if isinstance(value, str) and value:
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _agy_suffix(bucket_id: str, group: str) -> str:
+    """'' for the Gemini quota (what routing reads), else a short group slug."""
+    head = (bucket_id or group).lower().split("-")[0]
+    if head.startswith("gemini") or (not bucket_id and "gemini" in group.lower()):
+        return ""
+    return re.sub(r"[^a-z0-9]+", "_", head).strip("_") or "other"
+
+
+def _agy_group(account: Account, group: dict, seen: float) -> None:
+    """One quota group's enabled buckets as windows of ``account``."""
+    group_name = str(group.get("name") or "")
+    for bucket in group.get("buckets") or []:
+        if not isinstance(bucket, dict) or bucket.get("disabled") is True:
+            continue
+        base = AGY_WINDOWS.get(str(bucket.get("window") or "").lower())
+        remaining = _number(bucket.get("remaining_fraction"))
+        if base is None or remaining is None:
+            continue
+        name = base
+        if suffix := _agy_suffix(str(bucket.get("id") or ""), group_name):
+            name = f"{base}_{suffix}"
+        period, seconds = AGY_PERIODS[base]
+        used = round(min(100.0, max(0.0, (1 - remaining) * 100)), 1)
+        if name in account.windows and (account.windows[name]["used"] or 0) >= used:
+            continue  # two buckets, one window: keep the fuller
+        label = " · ".join(p for p in (group_name, str(bucket.get("name") or "")) if p)
+        account.windows[name] = window_entry(
+            name,
+            used,
+            _agy_time(bucket.get("reset_time")),
+            label=label,
+            period=period,
+            period_seconds=seconds,
+            observed_at=seen,
+        )
+
+
+def parse_agy_report(text, seen: float) -> Account:
+    """agy's usage report as account ``antigravity``: one window per enabled
+    bucket. A disabled bucket is unmetered, so it is left out, never shown as 0."""
+    account = Account(AGY_ACCOUNT, fetched_at=seen)
+    objects = list(_json_objects(text))
+    if any(ran_model_turn(value) for value in objects):
+        account.error = "halted: agy usage ran a model turn"
+        return account
+    data = next((d for d in map(_agy_data, objects) if d is not None), None)
+    if data is None:
+        failed = next(
+            (
+                str(value.get("error") or value.get("status"))
+                for value in objects
+                if value.get("status") not in (None, "SUCCESS") or value.get("error")
+            ),
+            "",
+        )
+        account.error = (failed or "agy printed no usage report")[:300]
+        return account
+    for group in data["groups"]:
+        if isinstance(group, dict):
+            _agy_group(account, group, seen)
+    if not account.windows:
+        account.error = "no limits reported"
+    return account
+
+
+def sync_agy_usage(
+    providers: Providers, accounts: dict, now: float, *, fetch=None
+) -> dict:
+    """Refresh ``accounts["antigravity"]`` if agy usage is configured, wanted
+    (an ``antigravity`` provider exists) and due; returns the accounts."""
+    from django_ergo.settings import api_settings
+
+    command = str(getattr(api_settings, "AGY_USAGE_COMMAND", "") or "")
+    targets = targets_for(providers, AGY_ACCOUNT)
+    old = accounts.get(AGY_ACCOUNT) or {}
+    if not targets or (not command and fetch is None):
+        return accounts
+    if old.get("halted") and old.get("command") == command:
+        return accounts  # stays halted until the operator changes the command
+    every = float(getattr(api_settings, "AGY_USAGE_MIN_SECONDS", 600) or 0)
+    if now - float(old.get("attempted_at") or 0) < every:
+        return accounts
+    timeout = float(getattr(api_settings, "AGY_USAGE_TIMEOUT", 45) or 45)
+    try:
+        text = fetch() if fetch else fetch_agy_report(command, timeout)
+        found = parse_agy_report(text, now)
+    except UsageSyncError as exc:
+        found = Account(AGY_ACCOUNT, error=str(exc)[:300])
+    except Exception as exc:  # noqa: BLE001 - agy never takes the sync down
+        logger.warning("agy usage failed", exc_info=True)
+        found = Account(AGY_ACCOUNT, error=f"agy usage failed: {exc}"[:300])
+    # agy may print its sign-in link when signed out: never store or show it.
+    found.error = re.sub(r"https?://\S+", "[link]", found.error)
+    entry = {
+        "error": found.error,
+        "fetched_at": old.get("fetched_at") if found.error else found.fetched_at,
+        "attempted_at": now,
+        "targets": targets,
+        "command": command,
+    }
+    if found.error.startswith("halted:"):
+        entry["halted"] = True
+        logger.warning("agy usage ran a model turn; agy polling halted")
+    elif found.error and AGY_AUTH_ERROR.search(found.error):
+        entry["error"] = f"agy isn't signed in: {found.error}"[:300]
+    else:
+        for target in targets:
+            record_usage_windows(target, found.windows, full_snapshot=True)
+    accounts[AGY_ACCOUNT] = entry
     return accounts
 
 

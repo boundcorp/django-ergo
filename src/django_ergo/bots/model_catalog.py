@@ -24,7 +24,11 @@ from django.db import transaction
 
 from django_ergo.conversation.inference_policy import names_private_model
 
-ALLOWED_FOR_CODING = frozenset({"anthropic", "openai", "openai-codex", "xai-oauth"})
+# Keep in step with bots.routing.CODING_PROVIDERS. ``antigravity`` is the Google
+# AI subscription behind the agy CLI; it has no omp catalog, so it only names it.
+ALLOWED_FOR_CODING = frozenset(
+    {"anthropic", "openai", "openai-codex", "xai-oauth", "antigravity"}
+)
 KEY_ENVS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
@@ -38,6 +42,7 @@ PRICING_URLS = {
     "openai-codex": "https://openai.com/api/pricing/",
     "xai": "https://docs.x.ai/developers/models",
     "xai-oauth": "https://docs.x.ai/developers/models",
+    "antigravity": "https://antigravity.google/docs/plans",
     "fireworks": "https://fireworks.ai/pricing",
     "google": "https://ai.google.dev/gemini-api/docs/pricing",
 }

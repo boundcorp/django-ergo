@@ -17,6 +17,7 @@
 | [Browser control](browser.md)           | The `browser` plugin, a Chrome a person can sign in to, tunnels                                     |
 | [Bot reference](bots.md)                | Every bot.yaml key and official plugin option; private inference pools                              |
 | [Running Ergonaut](ergonaut.md)         | Commands, settings, the web app, reloading, containers, production, private inference               |
+| [Google Antigravity (agy)](antigravity.md) | Google's agy CLI as an Orca coding worker: terms, guardrails, quota, sign-in |
 | [Re-login](relogin.md) | Staff re-login of a bot's CLI logins: allow-listed commands over ssh, paste hand-off, audit |
 | [Google OAuth](google-oauth.md) | Human-only page to connect Google accounts to a private bot: PKCE, encrypted token storage, disconnect |
 | [Observability](observability.md)       | Read-only Grafana and Prometheus: bounded PromQL, target health, dashboard links, chart attachments |

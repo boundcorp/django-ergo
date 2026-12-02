@@ -82,6 +82,15 @@ DEFAULTS = {
     # (bots.usage_sync), run by the Routing page's Refresh and the periodic sync.
     "USAGE_COMMAND": "omp usage --redact --json",
     "USAGE_TIMEOUT": 90,
+    # Google Antigravity quota (bots.usage_sync, docs/antigravity.md): the command
+    # that runs the official agy CLI's own usage report, e.g.
+    # "env AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage --json" (agy 1.5.22+), or
+    # over ssh on the host agy is signed in on. Empty = never run agy. agy reads
+    # its own login; Ergo never reads its token files.
+    "AGY_USAGE_COMMAND": "",
+    "AGY_USAGE_TIMEOUT": 45,
+    # At most one agy usage call per this many seconds, however often syncs run.
+    "AGY_USAGE_MIN_SECONDS": 10 * 60,
     # Login observations older than three hourly checks cannot admit workers.
     "LOGIN_HEALTH_MAX_AGE_SECONDS": 3 * 60 * 60,
     # Callable(message_id) that delivers a bot-to-bot thread message, e.g. by

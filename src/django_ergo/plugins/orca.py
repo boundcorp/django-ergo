@@ -11,7 +11,8 @@
                                    # "" reads them on this host)
         max_attach_bytes: 20000000   # largest worktree file orca_attach brings into a chat
         max_upload_bytes: 200000000  # largest chat file orca_upload copies to a worktree
-        agents: [codex, claude, omp]  # the agents ergo_agent_start may start here
+        agents: [codex, claude, omp]  # the agents ergo_agent_start may start here; add
+                                      # antigravity for Google's agy CLI (docs/antigravity.md)
         worker_poll_seconds: 120   # how often an agent's watcher checks it
         usage_minutes: 10          # minimum minutes between agent-session usage scans
         stall_minutes: 8           # no new output this long: the card shows stalled and the
@@ -451,6 +452,19 @@ def output_entries(read: dict, chars: int = LOG_CHARS) -> tuple[str, list[dict]]
         if line.strip()
     ]
     return "terminal", entries
+
+
+AGY_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")
+
+
+def antigravity_model(model: str) -> str:
+    """The agy model slug for ``antigravity/<slug>`` (or a bare slug): one plain
+    token, so nothing but a model name reaches agy's ``--model``."""
+    slug = model.removeprefix("antigravity/")
+    if not AGY_MODEL.fullmatch(slug):
+        msg = f"Not an agy model slug: {model!r} (expected e.g. antigravity/gemini-4-neon-high)"
+        raise ValueError(msg)
+    return slug
 
 
 def _first_key(value, keys: tuple[str, ...]):
@@ -976,6 +990,27 @@ class OrcaPlugin(BotPlugin):
         self.push(root, ".omp", "config.yml", config.encode())
         self.push(root, ".omp", ".gitignore", b"*\n")
 
+    def launch_model_args(
+        self, worktree: str, agent: str, model: str, effort: str
+    ) -> list[str]:
+        """worker-start's model flags for ``agent`` (omp's go in its worktree)."""
+        if agent == "omp" and model:
+            # Orca can't pass a model to omp at launch; omp reads it from the worktree.
+            self.pin_omp_model(worktree, model, effort)
+            return []
+        if agent == "omp" and effort:
+            msg = "omp takes effort only together with a model"
+            raise ValueError(msg)
+        if agent == "antigravity":
+            # Orca's own agent id for Google's unmodified agy CLI. The model is an
+            # agy slug that already names its level (gemini-4-neon-high), so no
+            # --effort; Orca passes --model to agy itself.
+            return ["--model", antigravity_model(model)] if model else []
+        return [
+            *(["--model", model] if model else []),
+            *(["--effort", effort] if effort else []),
+        ]
+
     def dispatch(  # noqa: PLR0913
         self,
         ctx: ToolContext,
@@ -1046,17 +1081,7 @@ class OrcaPlugin(BotPlugin):
             "--from",
             mailbox,
         ]
-        if agent == "omp" and model:
-            # Orca can't pass a model to omp at launch; omp reads it from the worktree.
-            self.pin_omp_model(worktree, model, effort)
-        elif agent == "omp" and effort:
-            msg = "omp takes effort only together with a model"
-            raise ValueError(msg)
-        else:
-            if model:
-                args += ["--model", model]
-            if effort:
-                args += ["--effort", effort]
+        args += self.launch_model_args(worktree, agent, model, effort)
         checkpoint("worker_start")
         receipt = self.cli_json(args)
         dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
@@ -1297,7 +1322,9 @@ class OrcaPlugin(BotPlugin):
             handle={
                 "worktree": worktree,
                 "path": worktree_path or "",
-                "selected_model": spec.model if spec.agent == "omp" else "",
+                "selected_model": spec.model
+                if spec.agent in ("omp", "antigravity")
+                else "",
                 "agent": spec.agent,
                 "launched_at": time.time(),
                 **({"authority": authority} if authority else {}),
@@ -1322,7 +1349,9 @@ class OrcaPlugin(BotPlugin):
             "task": task_id,
             "worktree": worktree,
             "path": worktree_path or "",
-            "selected_model": spec.model if spec.agent == "omp" else "",
+            "selected_model": spec.model
+            if spec.agent in ("omp", "antigravity")
+            else "",
             "agent": spec.agent,
             "launched_at": time.time(),
         }

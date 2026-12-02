@@ -1,0 +1,600 @@
+"""Google Antigravity (the official agy CLI) as a worker-only coding subscription.
+
+See docs/antigravity.md. Everything here is synthetic: no agy binary, login,
+model call or network is used. The usage envelope's shape is the one Orca
+verified against agy 1.2.11 (``agy -p /usage --output-format json``).
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import UTC
+from datetime import datetime
+
+import pytest
+import yaml
+
+from django_ergo.bots import routing
+from django_ergo.bots import usage_sync
+from django_ergo.bots.model_catalog import ALLOWED_FOR_CODING
+from django_ergo.bots.providers import Providers
+from django_ergo.bots.providers import ProvidersError
+from django_ergo.bots.routing import CODING_AGENTS
+from django_ergo.bots.routing import CODING_PROVIDERS
+from django_ergo.bots.routing import coding_login_store
+from django_ergo.bots.routing import pick_agent
+from django_ergo.bots.routing import record_usage_windows
+from django_ergo.bots.usage_sync import parse_agy_report
+from django_ergo.bots.usage_sync import sync_usage
+from django_ergo.conversation.models import ProviderUsage
+from django_ergo.conversation.models import UsageSync
+from django_ergo.plugins import agent_usage_scan
+from django_ergo.plugins.orca import antigravity_model
+
+from .test_bot_routing import PROVIDERS
+
+NOW = datetime(2026, 12, 2, 18, 0, tzinfo=UTC).timestamp()
+FIVE_HOUR_RESET = "2026-12-02T21:30:00Z"
+WEEK_RESET = "2026-12-07T00:00:00Z"
+NEON = {
+    "agent": "antigravity",
+    "model": "antigravity/gemini-4-neon-high",
+    "provider": "google-ai",
+}
+
+
+def bucket(id_, window, remaining, reset, **extra):
+    return {
+        "id": id_,
+        "name": {"5h": "Five Hour Limit", "weekly": "Weekly Limit"}.get(window, window),
+        "window": window,
+        "remaining_fraction": remaining,
+        "reset_time": reset,
+        **extra,
+    }
+
+
+def usage_data(gemini_5h=0.75, gemini_week=0.4, third_party=0.9):
+    return {
+        "description": "Models & Quota",
+        "groups": [
+            {
+                "name": "Gemini",
+                "buckets": [
+                    bucket("gemini-5h", "5h", gemini_5h, FIVE_HOUR_RESET),
+                    bucket("gemini-weekly", "weekly", gemini_week, WEEK_RESET),
+                ],
+            },
+            {
+                "name": "Claude and GPT",
+                "buckets": [
+                    bucket("3p-5h", "5h", third_party, FIVE_HOUR_RESET),
+                    bucket("3p-weekly", "weekly", 1.0, WEEK_RESET, disabled=True),
+                ],
+            },
+        ],
+    }
+
+
+def envelope(data=None, **extra):
+    """``agy -p /usage --output-format json``: a quota reply, no conversation."""
+    return json.dumps(
+        {
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": data or usage_data()},
+            "num_turns": 0,
+            "conversation_id": "",
+            **extra,
+        }
+    )
+
+
+def provider_data(**agy):
+    data = yaml.safe_load(PROVIDERS)
+    data["providers"]["google-ai"] = {"type": "antigravity", "transport": "cli", **agy}
+    data["agents"]["low"] = [
+        {"agent": "codex", "model": "gpt-6-luna", "provider": "chatgpt"},
+        NEON,
+    ]
+    return data
+
+
+@pytest.fixture
+def agy_installed(monkeypatch):
+    monkeypatch.setattr("django_ergo.bots.providers.agy_installed", lambda: True)
+
+
+@pytest.fixture
+def agy_settings(settings):
+    settings.DJANGO_ERGO = {
+        **getattr(settings, "DJANGO_ERGO", {}),
+        "AGY_USAGE_COMMAND": "agy usage --json",
+        "AGY_USAGE_MIN_SECONDS": 600,
+    }
+    return settings
+
+
+# -- providers.yaml -----------------------------------------------------------
+
+
+def test_antigravity_is_a_worker_only_subscription_never_a_chat_model():
+    found = Providers.from_dict(provider_data())
+    agy = found.providers["google-ai"]
+    assert (agy.worker_only, agy.account, agy.transport) == (
+        True,
+        "antigravity",
+        "cli",
+    )
+    assert not agy.metered
+    assert all(m.provider != "google-ai" for m in found.models())
+    assert found.find("antigravity/gemini-4-neon-high") is None
+    assert not found.knows("google-ai/gemini-4-neon-high")
+    with pytest.raises(ProvidersError):
+        found.engine("google-ai/gemini-4-neon-high")
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"account": "xai-oauth"},
+        {"models": ["gemini-4-neon"]},  # no chat models on the subscription
+        {"api_key_env": "GEMINI_API_KEY"},  # the API is a separate, metered provider
+        {"config": {"command": "agy"}},
+        {"transport": "api"},
+    ],
+)
+def test_antigravity_provider_refuses_chat_or_credential_settings(spec):
+    with pytest.raises(ProvidersError):
+        Providers.from_dict(provider_data(**spec))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"agent": "omp"},
+        {"agent": "codex"},
+        {"model": "gemini-4-neon-high"},
+        {"model": "xai-oauth/gemini-4-neon-high"},
+        {"model": "antigravity/gemini/neon"},
+        {"model": "antigravity/"},
+    ],
+)
+def test_antigravity_agents_need_the_agy_agent_and_an_account_model(change):
+    data = provider_data()
+    data["agents"]["low"][1] = {**NEON, **change}
+    with pytest.raises(ProvidersError):
+        Providers.from_dict(data)
+
+
+def test_antigravity_cannot_be_the_default_or_a_chat_tier():
+    data = provider_data()
+    data["default"] = "antigravity/gemini-4-neon-high"
+    with pytest.raises(ProvidersError):
+        Providers.from_dict(data)
+    data = provider_data()
+    data["tiers"] = {"small": ["google-ai/gemini-4-neon-high"]}
+    with pytest.raises(ProvidersError):
+        Providers.from_dict(data)
+
+
+def test_availability_is_only_the_installed_binary(monkeypatch, tmp_path):
+    from django_ergo.bots import providers as module
+
+    agy = Providers.from_dict(provider_data()).providers["google-ai"]
+    monkeypatch.setenv("PATH", str(tmp_path / "bin"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert not module.agy_installed()
+    assert not agy.available
+    local = tmp_path / ".local" / "bin"
+    local.mkdir(parents=True)
+    (local / "agy").write_text("#!/bin/sh\n")
+    assert agy.available  # the installer's default ~/.local/bin/agy
+    assert (
+        not Providers.from_dict(provider_data(enabled=False))
+        .providers["google-ai"]
+        .available
+    )
+
+
+def test_allowlists_name_the_agy_agent_and_its_subscription():
+    assert "antigravity" in CODING_AGENTS
+    assert "antigravity" in CODING_PROVIDERS
+    assert "antigravity" in ALLOWED_FOR_CODING
+    assert coding_login_store("antigravity", "antigravity") == "agy-cli"
+    assert coding_login_store("omp", "xai-oauth") == "omp/xai-oauth"
+
+
+# -- routing -------------------------------------------------------------------
+
+
+def fresh_logins(monkeypatch, errors=None):
+    errors = errors or {}
+    monkeypatch.setattr(routing, "coding_login_error", lambda s: errors.get(s, ""))
+
+
+def paced(used, hours_left=100, period="7d"):
+    return {
+        "used": used,
+        "resets_at": time.time() + hours_left * 3600,
+        "period": period,
+        "observed_at": time.time(),
+    }
+
+
+@pytest.mark.django_db
+def test_agy_is_ineligible_until_its_usage_report_proves_the_login(
+    monkeypatch, agy_installed
+):
+    found = Providers.from_dict(provider_data())
+    fresh_logins(monkeypatch)
+    record_usage_windows("chatgpt", {"weekly": paced(70)})
+    record_usage_windows("google-ai", {"weekly": paced(5)})
+    # No agy usage report yet: Neon has more headroom but is not admitted.
+    assert pick_agent(found, "low").provider == "chatgpt"
+    UsageSync.objects.create(
+        pk=1, accounts={"antigravity": {"error": "", "fetched_at": time.time()}}
+    )
+    choice = pick_agent(found, "low")
+    assert (choice.agent, choice.model, choice.provider) == (
+        "antigravity",
+        "antigravity/gemini-4-neon-high",
+        "google-ai",
+    )
+    UsageSync.objects.filter(pk=1).update(
+        accounts={
+            "antigravity": {
+                "error": "agy isn't signed in: authentication required",
+                "fetched_at": time.time(),
+            }
+        }
+    )
+    assert pick_agent(found, "low").provider == "chatgpt"
+
+
+@pytest.mark.django_db
+def test_a_broken_agy_login_check_blocks_it(monkeypatch, agy_installed):
+    found = Providers.from_dict(provider_data())
+    fresh_logins(monkeypatch, {"agy-cli": "Antigravity CLI login is missing"})
+    UsageSync.objects.create(
+        pk=1, accounts={"antigravity": {"error": "", "fetched_at": time.time()}}
+    )
+    record_usage_windows("chatgpt", {"weekly": paced(90)})
+    assert pick_agent(found, "low").provider == "chatgpt"
+    record_usage_windows("chatgpt", {"weekly": paced(100)})
+    with pytest.raises(ValueError, match="agy-cli"):
+        pick_agent(found, "low")
+
+
+@pytest.mark.django_db
+def test_disabled_or_uninstalled_agy_is_never_picked(monkeypatch):
+    fresh_logins(monkeypatch)
+    monkeypatch.setattr("django_ergo.bots.providers.agy_installed", lambda: False)
+    UsageSync.objects.create(
+        pk=1, accounts={"antigravity": {"error": "", "fetched_at": time.time()}}
+    )
+    record_usage_windows("chatgpt", {"weekly": paced(97)})
+    found = Providers.from_dict(provider_data())
+    assert pick_agent(found, "low").provider == "chatgpt"
+    monkeypatch.setattr("django_ergo.bots.providers.agy_installed", lambda: True)
+    found = Providers.from_dict(provider_data(enabled=False))
+    assert pick_agent(found, "low").provider == "chatgpt"
+    # Managers that can't run agy keep their own candidates.
+    found = Providers.from_dict(provider_data())
+    assert pick_agent(found, "low", ("codex",)).provider == "chatgpt"
+
+
+# -- usage ---------------------------------------------------------------------
+
+
+def test_envelope_maps_gemini_quota_to_the_router_windows():
+    account = parse_agy_report(envelope(), NOW)
+    assert account.error == ""
+    assert set(account.windows) == {"five_hour", "weekly", "five_hour_3p"}
+    assert account.windows["five_hour"]["used"] == 25
+    assert account.windows["weekly"]["used"] == 60
+    assert account.windows["weekly"]["period"] == "7d"
+    assert (
+        account.windows["weekly"]["resets_at"]
+        == datetime(2026, 12, 7, tzinfo=UTC).timestamp()
+    )
+    assert account.windows["five_hour_3p"]["used"] == 10
+    assert account.windows["weekly"]["observed_at"] == NOW
+    # A disabled bucket is unmetered: left out, never shown as 0% used.
+    assert "weekly_3p" not in account.windows
+
+
+def test_bare_usage_json_and_log_noise_are_accepted():
+    text = "Checking for updates...\n" + json.dumps(usage_data(gemini_week=0.9))
+    assert parse_agy_report(text, NOW).windows["weekly"]["used"] == 10
+    wrapped = json.dumps({"data": usage_data(gemini_week=0.5)})
+    assert parse_agy_report(wrapped, NOW).windows["weekly"]["used"] == 50
+
+
+@pytest.mark.parametrize(
+    ("text", "error"),
+    [
+        (json.dumps({"status": "ERROR", "error": "authentication required"}), "auth"),
+        ("", "no usage report"),
+        ("not json", "no usage report"),
+        (envelope(usage_data() | {"groups": []}), "no limits"),
+        (
+            json.dumps({"status": "SUCCESS", "command": {"name": "model", "data": {}}}),
+            "no usage report",
+        ),
+    ],
+)
+def test_unusable_reports_are_errors_never_zero(text, error):
+    account = parse_agy_report(text, NOW)
+    assert error in account.error
+    assert account.windows == {}
+
+
+@pytest.mark.parametrize("extra", [{"num_turns": 1}, {"conversation_id": "c0ffee"}])
+def test_a_billed_model_turn_halts_polling(extra):
+    assert parse_agy_report(envelope(**extra), NOW).error.startswith("halted:")
+
+
+@pytest.mark.django_db
+def test_sync_stores_agy_windows_and_throttles_calls(agy_settings, agy_installed):
+    found = Providers.from_dict(provider_data())
+    calls = []
+
+    def fetch_agy():
+        calls.append(1)
+        return envelope()
+
+    state = sync_usage(
+        found, fetch=lambda: {"reports": []}, now=NOW, fetch_agy=fetch_agy
+    )
+    assert calls == [1]
+    entry = state.accounts["antigravity"]
+    assert (entry["error"], entry["fetched_at"], entry["targets"]) == (
+        "",
+        NOW,
+        ["google-ai"],
+    )
+    assert (
+        ProviderUsage.objects.get(provider="google-ai").windows["weekly"]["used"] == 60
+    )
+    # A sync five minutes later (the beat runs every five) doesn't run agy again,
+    # and the omp side doesn't wipe the agy account.
+    state = sync_usage(
+        found, fetch=lambda: {"reports": []}, now=NOW + 300, fetch_agy=fetch_agy
+    )
+    assert calls == [1]
+    assert state.accounts["antigravity"]["fetched_at"] == NOW
+    sync_usage(found, fetch=lambda: {"reports": []}, now=NOW + 601, fetch_agy=fetch_agy)
+    assert calls == [1, 1]
+
+
+@pytest.mark.django_db
+def test_an_omp_failure_does_not_stop_agy(agy_settings, agy_installed):
+    def broken():
+        msg = "omp isn't installed"
+        raise usage_sync.UsageSyncError(msg)
+
+    found = Providers.from_dict(provider_data())
+    state = sync_usage(found, fetch=broken, now=NOW, fetch_agy=envelope)
+    assert state.error == "omp isn't installed"
+    assert state.accounts["antigravity"]["error"] == ""
+
+
+@pytest.mark.django_db
+def test_a_model_turn_halts_agy_until_the_command_changes(agy_settings, agy_installed):
+    found = Providers.from_dict(provider_data())
+    calls = []
+
+    def billed():
+        calls.append(1)
+        return envelope(num_turns=1, conversation_id="c1")
+
+    state = sync_usage(found, fetch=lambda: {"reports": []}, now=NOW, fetch_agy=billed)
+    assert state.accounts["antigravity"]["halted"] is True
+    assert not ProviderUsage.objects.filter(provider="google-ai").exists()
+    sync_usage(found, fetch=lambda: {"reports": []}, now=NOW + 7200, fetch_agy=billed)
+    assert calls == [1]
+    agy_settings.DJANGO_ERGO = {
+        **agy_settings.DJANGO_ERGO,
+        "AGY_USAGE_COMMAND": "agy usage --json --fixed",
+    }
+    state = sync_usage(
+        found, fetch=lambda: {"reports": []}, now=NOW + 7300, fetch_agy=envelope
+    )
+    assert "halted" not in state.accounts["antigravity"]
+    assert state.accounts["antigravity"]["error"] == ""
+
+
+@pytest.mark.django_db
+def test_signed_out_agy_says_so_and_keeps_old_windows(agy_settings, agy_installed):
+    found = Providers.from_dict(provider_data())
+    sync_usage(found, fetch=lambda: {"reports": []}, now=NOW, fetch_agy=envelope)
+    signed_out = json.dumps({"status": "ERROR", "error": "authentication required"})
+    state = sync_usage(
+        found,
+        fetch=lambda: {"reports": []},
+        now=NOW + 900,
+        fetch_agy=lambda: signed_out,
+    )
+    entry = state.accounts["antigravity"]
+    assert entry["error"].startswith("agy isn't signed in")
+    assert entry["fetched_at"] == NOW  # the last good report ages, it isn't replaced
+    assert (
+        ProviderUsage.objects.get(provider="google-ai").windows["weekly"]["used"] == 60
+    )
+
+
+@pytest.mark.django_db
+def test_agy_never_runs_without_a_command_or_a_provider(settings, agy_installed):
+    settings.DJANGO_ERGO = {
+        **getattr(settings, "DJANGO_ERGO", {}),
+        "AGY_USAGE_COMMAND": "",
+    }
+    ran = []
+
+    def fetch_agy_report(command, timeout):
+        ran.append(command)
+        return envelope()
+
+    import django_ergo.bots.usage_sync as module
+
+    original = module.fetch_agy_report
+    module.fetch_agy_report = fetch_agy_report
+    try:
+        state = sync_usage(
+            Providers.from_dict(provider_data()), fetch=lambda: {"reports": []}, now=NOW
+        )
+        assert "antigravity" not in state.accounts
+        settings.DJANGO_ERGO = {
+            **settings.DJANGO_ERGO,
+            "AGY_USAGE_COMMAND": "agy usage --json",
+        }
+        no_agy = yaml.safe_load(PROVIDERS)
+        state = sync_usage(
+            Providers.from_dict(no_agy), fetch=lambda: {"reports": []}, now=NOW + 1000
+        )
+        assert "antigravity" not in state.accounts
+        assert ran == []
+    finally:
+        module.fetch_agy_report = original
+
+
+def test_fetch_runs_the_operators_command_with_updates_off(monkeypatch):
+    import subprocess
+
+    seen = {}
+
+    def fake_run(argv, **kwargs):
+        seen.update(argv=argv, env=kwargs["env"])
+        return subprocess.CompletedProcess(argv, 0, stdout=envelope(), stderr="")
+
+    monkeypatch.setattr(usage_sync.subprocess, "run", fake_run)
+    out = usage_sync.fetch_agy_report("agy usage --json", 5)
+    assert seen["argv"] == ["agy", "usage", "--json"]
+    assert seen["env"]["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
+    assert parse_agy_report(out, NOW).windows
+
+    def missing(argv, **kwargs):
+        raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr(usage_sync.subprocess, "run", missing)
+    with pytest.raises(usage_sync.UsageSyncError, match="isn't installed"):
+        usage_sync.fetch_agy_report("agy usage --json", 5)
+
+
+@pytest.mark.django_db
+def test_capacity_page_shows_the_antigravity_card(agy_settings, agy_installed):
+    found = Providers.from_dict(provider_data())
+    sync_usage(found, fetch=lambda: {"reports": []}, now=NOW, fetch_agy=envelope)
+    page = usage_sync.capacity_report(found, NOW)
+    card = next(a for a in page["accounts"] if a["id"] == "antigravity")
+    assert card["name"] == "Google · Antigravity"
+    assert card["providers"] == ["google-ai"]
+    assert {w["key"] for w in card["windows"]} == {
+        "five_hour",
+        "weekly",
+        "five_hour_3p",
+    }
+
+
+# -- Orca launch ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("given", "slug"),
+    [
+        ("antigravity/gemini-4-neon-high", "gemini-4-neon-high"),
+        ("gemini-4-hydrogen-medium", "gemini-4-hydrogen-medium"),
+        ("antigravity/gemini-3.8-flash-high", "gemini-3.8-flash-high"),
+    ],
+)
+def test_model_slugs_pass_through_to_agy(given, slug):
+    assert antigravity_model(given) == slug
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "antigravity/--dangerously-skip-permissions",
+        "antigravity/gemini 4",
+        "anthropic/claude-opus-5-5",
+        "antigravity/Gemini-4",
+        "",
+    ],
+)
+def test_anything_but_a_plain_slug_is_refused(bad):
+    with pytest.raises(ValueError, match="agy model slug"):
+        antigravity_model(bad)
+
+
+@pytest.mark.django_db
+def test_worker_start_passes_the_slug_and_no_effort(tmp_path):
+    from tests.test_bot_plugins import orca_bot
+
+    _, _, plugin = orca_bot(tmp_path)
+    args = plugin.launch_model_args(
+        "id:wt", "antigravity", "antigravity/gemini-4-neon-high", "high"
+    )
+    assert args == ["--model", "gemini-4-neon-high"]
+    assert plugin.launch_model_args("id:wt", "antigravity", "", "high") == []
+    assert plugin.launch_model_args("id:wt", "codex", "gpt-6-luna", "high") == [
+        "--model",
+        "gpt-6-luna",
+        "--effort",
+        "high",
+    ]
+
+
+@pytest.mark.django_db
+def test_orca_manager_offers_antigravity_only_when_configured(tmp_path):
+    from tests.test_bot_plugins import orca_bot
+
+    _, _, plugin = orca_bot(tmp_path)
+    assert "antigravity" not in plugin.manager.agents
+    _, _, plugin = orca_bot(
+        tmp_path / "agy",
+        config="environment: devbox, executable: orca-test, "
+        "agents: [codex, claude, antigravity]",
+    )
+    assert plugin.manager.agents == ("codex", "claude", "antigravity")
+
+
+def test_usage_scan_accepts_agy_workers_without_reading_its_files(tmp_path):
+    secret = tmp_path / ".gemini" / "antigravity-cli"
+    secret.mkdir(parents=True)
+    (secret / "credentials.json").write_text('{"refresh_token": "x"}')
+    since = datetime(2026, 12, 1, tzinfo=UTC)
+    result = agent_usage_scan.scan(
+        "antigravity", str(tmp_path / "wt"), since, since, home=tmp_path
+    )
+    assert result == {"models": {}}
+
+
+@pytest.mark.django_db
+def test_errors_drop_links_and_only_real_auth_failures_mean_signed_out(
+    agy_settings, agy_installed
+):
+    found = Providers.from_dict(provider_data())
+
+    def signed_out():
+        return json.dumps(
+            {
+                "status": "ERROR",
+                "error": "authentication required: open https://accounts.google.com/o/oauth2/auth?state=abc",
+            }
+        )
+
+    state = sync_usage(
+        found, fetch=lambda: {"reports": []}, now=NOW, fetch_agy=signed_out
+    )
+    error = state.accounts["antigravity"]["error"]
+    assert error.startswith("agy isn't signed in") and "https://" not in error
+
+    def ssh_failed():
+        msg = "agy usage exited 255: dev@devbox: Permission denied (publickey). login failed"
+        raise usage_sync.UsageSyncError(msg)
+
+    state = sync_usage(
+        found, fetch=lambda: {"reports": []}, now=NOW + 700, fetch_agy=ssh_failed
+    )
+    assert not state.accounts["antigravity"]["error"].startswith("agy isn't signed in")
