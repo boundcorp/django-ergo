@@ -336,6 +336,89 @@ def test_bot_management_runs_configured_commands_in_the_draft(bot_repo, monkeypa
     assert "ergo_config_repo_run" not in {t.name for t in plugin._tools()}
 
 
+def run_bot(work, *responses, run_config, sub="bots"):
+    yaml_text = f"""
+        name: manager
+        chats: {{main: {{skills: [config_repo]}}}}
+        plugins:
+          - name: bot_management
+            mode: merge_main
+            run:
+              {run_config}
+              commands:
+                check: {{argv: [python3, -c, "print('checked')"]}}
+                tests: {{argv: [python3, -c, "import sys; print(sys.argv[1:])"], args: true}}
+                other: {{argv: [python3, -c, "print('other')"]}}
+    """
+    folder = work / sub
+    folder.mkdir(exist_ok=True)
+    return make_bot(folder, *responses, yaml_text=yaml_text, name="manager")
+
+
+async def run_review(plugin, arguments):
+    from django_ergo.bots.tools import FunctionToolkit
+
+    toolkit = FunctionToolkit(plugin._tools())
+    return await toolkit.auto_approve("ergo_config_repo_run", arguments, "t1")
+
+
+def test_bot_management_auto_approves_only_listed_commands(bot_repo):
+    from asgiref.sync import async_to_sync
+
+    _, work = bot_repo
+    bot, _ = run_bot(
+        work, run_config="approve: true\n              auto_approve: [check, tests]"
+    )
+    plugin = bot.plugin("bot_management")
+    assert plugin.run_auto_approve == {"check", "tests"}
+    tool = {t.name: t for t in plugin._tools()}["ergo_config_repo_run"]
+    assert tool.requires_approval
+    review = async_to_sync(run_review)
+    assert review(plugin, {"command": "check"}) is True
+    assert review(plugin, {"command": "tests", "args": ["-k", "x"]}) is True
+    # Anything else, or a malformed call, still asks.
+    for arguments in [
+        {"command": "other"},
+        {"command": "rm"},
+        {"command": ["check"]},
+        {"command": "check "},
+        {"args": ["check"]},
+        {},
+    ]:
+        assert review(plugin, arguments) is False, arguments
+
+    # The default is unchanged: every run asks.
+    bot, _ = run_bot(work, run_config="approve: true", sub="plain")
+    plugin = bot.plugin("bot_management")
+    assert plugin.run_auto_approve == frozenset()
+    assert review(plugin, {"command": "check"}) is False
+    # The list only names configured commands.
+    with pytest.raises(ValueError, match="unknown commands: nope"):
+        run_bot(work, run_config="auto_approve: [check, nope]", sub="typo")
+    with pytest.raises(ValueError, match="list of command names"):
+        run_bot(work, run_config="auto_approve: {check: true}", sub="mapping")
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_bot_management_runs_listed_commands_without_asking(bot_repo):
+    _, work = bot_repo
+    bot, _ = run_bot(
+        work,
+        claude_tool("ergo_config_repo_run", {"command": "check"}, tool_id="run1"),
+        claude_tool("ergo_config_repo_run", {"command": "other"}, tool_id="run2"),
+        say("Done."),
+        run_config="approve: true\n              auto_approve: [check]",
+    )
+    user = await User.objects.acreate(username="run-user")
+    session = await bot.root_session(user)
+    paused = await bot.ask(session, "Lint, then run the other one")
+    # check ran without a prompt; other waits for the user.
+    assert [a.tool_name for a in paused.approvals] == ["ergo_config_repo_run"]
+    assert [a.arguments for a in paused.approvals] == [{"command": "other"}]
+    done = await bot.resume(session, {"run2": True})
+    assert done.text == "Done."
+
+
 def test_bot_management_reads_edits_and_greps_files(bot_repo, monkeypatch):
     _, work = bot_repo
     _, _, plugin = management_bot(work, "propose_pr")
@@ -3429,6 +3512,141 @@ def test_import_artifact_rejects_escape_secrets_wrong_type_and_oversize(
     row = session.attachments.get(id=made["id"])
     assert row.media_type == "image/svg+xml"
     assert row.file.read() == (folder / "good.svg").read_bytes()
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_import_from_auto_approved_dir_skips_the_prompt(tmp_path, settings):
+    settings.MEDIA_ROOT = str(tmp_path / "media")
+    root = tmp_path / "art"
+    renders = root / "renders"
+    renders.mkdir(parents=True)
+    (renders / "mark.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    (root / "other.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
+    bot, _, _ = files_bot(
+        tmp_path,
+        claude_tool(
+            "ergo_attachments_import",
+            {"host": "local", "path": str(renders / "mark.svg")},
+            tool_id="import1",
+        ),
+        claude_tool(
+            "ergo_attachments_import",
+            {"host": "local", "path": str(root / "other.svg")},
+            tool_id="import2",
+        ),
+        say("Attached."),
+        config=(
+            f"max_bytes: 1000, import_roots: {{local: '{root}'}}, "
+            f"import_auto_approve: {{local: ['{renders}']}}"
+        ),
+    )
+    user = await User.objects.acreate(username="auto-import-user")
+    session = await bot.root_session(user)
+    paused = await bot.ask(session, "Attach both")
+    # The render imported without asking; the file outside renders/ waits.
+    assert [a.arguments["path"] for a in paused.approvals] == [str(root / "other.svg")]
+    assert [r.filename async for r in session.attachments.all()] == ["mark.svg"]
+    done = await bot.resume(session, {"import2": True})
+    assert done.text == "Attached."
+    assert await session.attachments.acount() == 2
+
+
+@pytest.mark.django_db
+def test_import_auto_approve_refuses_traversal_and_symlinks(tmp_path, settings):
+    from asgiref.sync import async_to_sync
+
+    from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.bots.tools import ToolContext
+    from django_ergo.conversation.toolkit import auto_approved
+
+    settings.MEDIA_ROOT = str(tmp_path / "media")
+    root = tmp_path / "art"
+    renders = root / "renders"
+    renders.mkdir(parents=True)
+    svg = '<svg xmlns="http://www.w3.org/2000/svg"/>'
+    (renders / "mark.svg").write_text(svg)
+    (root / "private.svg").write_text(svg)
+    (renders / "link.svg").symlink_to(root / "private.svg")
+    (renders / "dir").symlink_to(root, target_is_directory=True)
+    (root / "renders-evil").mkdir()
+    (root / "renders-evil" / "x.svg").write_text(svg)
+    bot, _, plugin = files_bot(
+        tmp_path,
+        config=(
+            f"max_bytes: 1000, import_roots: {{local: '{root}'}}, "
+            f"import_auto_approve: {{local: '{renders}'}}"
+        ),
+    )
+    toolkit = FunctionToolkit(plugin._tools())
+
+    def review(host, path):
+        return async_to_sync(toolkit.auto_approve)(
+            "ergo_attachments_import", {"host": host, "path": path}, "t1"
+        )
+
+    assert review("local", f"{renders}/mark.svg") is True
+    for host, path in [
+        ("local", f"{renders}/../private.svg"),  # traversal
+        ("local", f"{renders}/./mark.svg"),
+        ("local", f"{renders}//mark.svg"),
+        ("local", f"{root}/renders-evil/x.svg"),  # a sibling sharing the prefix
+        ("local", str(renders)),  # the directory itself
+        ("local", f"{root}/private.svg"),
+        ("local", "renders/mark.svg"),
+        ("rigel", f"{renders}/mark.svg"),
+        ("local", 7),
+    ]:
+        assert review(host, path) is False, path
+
+    # A symlink inside the directory passes the lexical review, but the import
+    # refuses it: no path component may be a symlink.
+    user = User.objects.create(username="auto-import-owner")
+    session = ConversationSession.objects.create(user=user, bot_name="filer")
+    ctx = ToolContext(bot=bot, session=session, user=user)
+    token = auto_approved.set(True)
+    try:
+        for path in [f"{renders}/link.svg", f"{renders}/dir/private.svg"]:
+            assert review("local", path) is True
+            with pytest.raises(ValueError, match="Couldn't read"):
+                plugin.import_file(ctx, "local", path)
+        # An automatically approved call outside the directories is refused.
+        with pytest.raises(ValueError, match="auto-approved directories"):
+            plugin.import_file(ctx, "local", f"{root}/private.svg")
+        assert plugin.import_file(ctx, "local", f"{renders}/mark.svg")["filename"]
+    finally:
+        auto_approved.reset(token)
+    assert session.attachments.count() == 1
+
+    # The default is unchanged: no list, every import asks.
+    _, _, plain = files_bot(
+        tmp_path / "plain", config=f"max_bytes: 1000, import_roots: {{local: '{root}'}}"
+    )
+    plain_kit = FunctionToolkit(plain._tools())
+    assert (
+        async_to_sync(plain_kit.auto_approve)(
+            "ergo_attachments_import",
+            {"host": "local", "path": f"{renders}/mark.svg"},
+            "t1",
+        )
+        is False
+    )
+    # Only directories inside the host's root, normalized, may be listed.
+    for number, bad in enumerate(
+        [
+            f"{{local: '{tmp_path}'}}",
+            f"{{local: '{renders}/../renders'}}",
+            f"{{rigel: '{renders}'}}",
+            "{local: 'relative'}",
+        ]
+    ):
+        with pytest.raises(ValueError, match="import_auto_approve"):
+            files_bot(
+                tmp_path / f"bad{number}",
+                config=(
+                    f"max_bytes: 1000, import_roots: {{local: '{root}'}}, "
+                    f"import_auto_approve: {bad}"
+                ),
+            )
 
 
 @pytest.mark.django_db(transaction=True)
