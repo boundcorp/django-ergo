@@ -160,28 +160,45 @@ higher or clear the command.
 
 ## Signing in
 
-`agy`'s documented headless sign-in is a paste-code flow. On a host without a
-browser, `agy` prints an authorization URL. You open it on another machine,
-sign in, and paste the code the browser shows back into the terminal.
-`agy acp --login` is the documented non-TUI way to start it.
+agy 1.5.23 was installed on devbox on 2026-12-02 (see [Turning it on](#turning-it-on)). It has
+no `login` subcommand. `agy acp --login` ("Log in with Google interactively, then exit (ACP
+terminal auth)") is the non-TUI sign-in, and the TUI's first run offers the same Google login.
+Neither command has been run yet; Lee signs in.
 
-Ergonaut's re-login page can drive paste-code flows, and the tokens stay with
-the CLI. But its command allow-list (`ergonaut/apps/relogin/stores.py`
-`COMMANDS`) is a security control. We have not run `agy` to confirm which
-command prints the link without first stopping at the TUI's first-run prompts
-(color scheme, rendering mode, workspace trust). We also don't know the sign-in
-host, presumably `accounts.google.com`. So this PR does **not** add an `agy`
-entry.
+The sign-in is a **paste-code** flow, and it works without a browser on devbox. These prompts
+come from the agy 1.5.23 binary; Ergo hasn't seen them on screen yet:
 
-**Manual step, for now:** on devbox, in tmux, run `agy` in any project folder.
-Complete the first-run prompts and Google's sign-in with the personal account
-that has Google AI Pro, then quit.
+```
+Open this link in a browser to log in with Google:
+https://accounts.google.com/o/oauth2/…&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback…
+Then paste the authorization code, or the full URL of the page you land on, and press Enter:
+```
 
-The ergo-bots devbox bot points its `agy-cli` fix command at this step. Once
-the first sign-in shows which command and URL host the flow uses, add them to
-`COMMANDS`/`URL_HOSTS` and to ergo-bots' `RELOGIN_STORES` as
-`shape: paste_code`. The `<code>#<state>` rule there applies only when the link
-carries a `state`.
+You open the link on any machine and sign in with the Google AI Pro account. The
+`antigravity.google/oauth-callback` page then shows a code, which you paste back. agy reads the
+code from its terminal (`/dev/tty`). The binary also contains a `HeadlessAuthRequired` state
+and an SSH detector, so the flow agy picks may depend on whether it thinks it is remote. If it
+ever chooses a localhost callback instead, the link's `redirect_uri` would be `http://localhost:…`.
+
+**From Ergonaut.** The re-login allow-list has `agy acp --login` (`shape: paste_code`, host
+`accounts.google.com`). It requires the link's `redirect_uri` to be
+`https://antigravity.google/oauth-callback`, and the code is pasted bare, without
+`<code>#<state>` (see `docs/relogin.md`). If agy prints a different link, or stops at a
+first-run prompt before printing it, the session fails closed and the page shows the manual
+command. ergo-bots' devbox bot declares the `agy-cli` store; its post-check runs
+`agy usage --json` and reads only what agy prints.
+
+**By hand** (in an Orca terminal on devbox, or over ssh to devbox as `dev`):
+
+1. `cd ~ && agy acp --login`. If it doesn't print a link, run `agy` instead and finish the
+   first-run prompts (color scheme, rendering mode, workspace trust); it then offers the Google
+   login.
+2. Open the printed `accounts.google.com` link in a browser on your own machine, and sign in
+   with the personal Google account that has Google AI Pro.
+3. Copy the code the `antigravity.google` page shows, or the full address of that page. Paste
+   it at agy's prompt and press Enter.
+4. Check with `env AGY_CLI_DISABLE_AUTO_UPDATE=true agy usage --json` and `agy models`, then
+   quit agy if it's still open.
 
 ## Turning it on
 
@@ -191,7 +208,9 @@ carries a `state`.
    `curl -fsSL https://antigravity.google/cli/install.sh | bash`. The binary
    goes to `~/.local/bin/agy` on the persistent home volume, so no image change
    is needed. agy updates itself with `agy update`. Check `agy --version`;
-   `agy usage` needs 1.5.22 or later.
+   `agy usage` needs 1.5.22 or later. Done on 2026-12-02: 1.5.23 (installer
+   sha256 `62966c07…5042`; it downloads from Google's
+   `antigravity-cli-auto-updater-…run.app` and checks the sha512 in the manifest).
 3. Sign in (see [Signing in](#signing-in)), then check
    `agy usage --json` and `agy models`.
 4. In ergo-bots: `providers.yaml` already has the `google-ai` provider
@@ -251,9 +270,9 @@ google:
 ## Open questions
 
 - **`agy usage --json` output.** Google's docs (read 2026-12-02) document only
-  the `/usage` slash command and no `usage` subcommand. The `agy usage` and
-  v1.5.22 details come from the task brief. Verify the real output once agy is
-  installed, and add it as a fixture.
+  the `/usage` slash command. agy 1.5.23 does have `agy usage [--json |
+  --output-format text|json|stream-json]` ("Show account quota usage"). Its
+  signed-in output is unverified until Lee signs in; add it as a fixture then.
 - **Orca's own Antigravity usage meter.** When the meter is on, Orca reads
   agy's native credential to work out which account a reading belongs to. We
   haven't checked whether it does this with no saved accounts. To be safe, keep

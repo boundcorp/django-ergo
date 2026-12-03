@@ -20,7 +20,8 @@ _CODE_LABELLED = re.compile(
 _CODE_BARE = re.compile(r"(?m)^\s*([A-Z0-9]{3,8}(?:-[A-Z0-9]{3,8}){1,2})\s*$")
 _EXPIRES = re.compile(r"(?i)expires?\s+in\s+(\d{1,4})\s*(second|minute|min|sec|s|m)")
 _PASTE_PROMPT = re.compile(r"(?i)paste\s+(?:the\s+)?(?:authori[sz]ation\s+)?code")
-_PASTE_CODE = re.compile(r"[A-Za-z0-9_\-#.~]{10,600}")
+# Google codes look like 4/0Ab…, so "/" too; the value is typed into the CLI's PTY, never a shell.
+_PASTE_CODE = re.compile(r"[A-Za-z0-9_\-#.~/]{10,600}")
 
 
 def clean(raw: bytes | str) -> str:
