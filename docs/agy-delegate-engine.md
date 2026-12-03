@@ -31,6 +31,9 @@ copy of them is ruled out (the 2026-12-02 finding; see [antigravity.md](antigrav
 | Ergo's tools | listed to the CLI, denied, run by Ergo | served over MCP and actually run |
 | Compaction, steering per step | Ergo | agy (none from Ergo) |
 
+Lee agreed on 2026-12-03: this is the allowed reading. agy owns the loop,
+and Ergo never re-feeds agy's output into a model.
+
 ## How a turn runs
 
 `run_structured_call` checks `engine.delegates_turn` and hands the turn to
@@ -71,8 +74,8 @@ request.
   agy's. A tool that `requires_approval` runs only if its toolkit's own
   `auto_approve` review passes, with the same fence as a normal turn.
   Otherwise agy gets a tool error that says it needs approval and wasn't run.
-  There is no bypass, and no new pause-and-resume. Open question 2 covers a
-  possible "pending approval" card.
+  There is no bypass and no pending-approval card. Lee decided on
+  2026-12-03 to keep "refuse, tell the user".
 - **Tool gates:** `AllowlistToolkit` and toolkit-level permission errors
   apply unchanged, because they live in dispatch.
 - **Turn budget:** `max_turns` caps the number of **tool calls** that agy
@@ -106,6 +109,10 @@ Steering messages can't be added to agy's turn: the prompt is sent once and
 stdin is closed. A message that arrives while agy is running goes into the
 history, and agy sees it on the next turn.
 
+Context is that prompt's recent history (`history_messages`, default 40).
+Lee decided on 2026-12-03 not to pass `--conversation`: agy does not keep
+its own context across turns.
+
 ## Failure and cancel
 
 | Event | Result |
@@ -133,14 +140,16 @@ terms forbid sharing an entitlement across users. The guard has two layers.
 
   This refuses kitchen (its Telegram thread is shared with the household) and
   the root `boundcorp` bot (no `users`, routes for the household).
-- **Per turn** (`conversation.delegate.owner_only_refusal`). It refuses
-  unless:
+- **Per turn** (`conversation.delegate.owner_only_refusal`). The owner must
+  be the chat's only human participant. It refuses unless:
   - the chat's user is the owner (username or email);
-  - every user-role message in the chat is from that user or from Ergo
-    itself (`kind: system`).
+  - every human-authored user message is from that user (`kind: django_user`
+    and that user's id).
 
-  A Telegram user, another person or another bot in the history refuses the
-  turn.
+  Bot (`kind: bot`) and system (`kind: system`) messages from Ergo are
+  allowed, so a thread that devbox or the root bot started for Lee can run.
+  A Telegram user, another Django user, or any other human participant
+  still refuses the turn.
 
 ## Metering and quota halt
 
@@ -153,6 +162,9 @@ separate account. The turn is refused unless all of these hold:
 - it isn't `halted` and has no error (for example, not signed in);
 - it is under `AGY_DELEGATE_USAGE_MAX_AGE_SECONDS` old (15 min);
 - no window is at `AGY_DELEGATE_HALT_USED_PERCENT` (90%) or more.
+
+Lee decided on 2026-12-03 that 90% used is the halt point. Workers get no
+reserved share of the bucket.
 
 The turn's token counts come from `result.usage` when agy reports them and
 go on the call; cost stays 0, because it's a subscription. The usage sync
@@ -191,18 +203,15 @@ Each needs a signed-in agy on devbox. The PR body has the checklist.
 - How the workspace-trust prompt behaves for a fresh temp directory in `-p`
   mode.
 
-## Open questions for Lee
+## Decisions (2026-12-03)
 
-1. **Is a delegated bot turn "subagent use"?** We read it as allowed only
-   because agy owns the loop and Ergo never re-feeds agy's output into a
-   model. It is still a judgment call, and Google could read it otherwise.
-2. **Approvals:** keep "refuse, tell the user", or add a pending-approval card
-   that a later normal turn executes?
-3. **Other bots in the history:** the guard refuses any `kind: bot` author.
-   That blocks threads that devbox or the root bot start for Lee. Should bot
-   messages that relay only Lee's own requests be allowed?
-4. **Conversation continuity:** pass `--conversation <id>` so agy keeps its
-   own context, or keep re-sending recent history (today's choice: simpler,
-   and agy's state stays out of the picture)?
-5. **Quota threshold:** is 90% used the right halt point? Should workers
-   reserve a share?
+Lee answered the open questions. The design above already follows these:
+
+1. **Subagent use:** agreed. Keep it as designed, with agy owning the loop.
+2. **Approvals:** keep "refuse, tell the user". No pending card.
+3. **Bot-started threads:** allowed when Lee is the only human participant.
+   Every human-authored message must be Lee's. Bot and system messages from
+   Ergo bots are allowed. Another human's post, or another human as the
+   chat's user, is still refused. The per-bot guard is unchanged.
+4. **Context:** keep re-sending recent history. Do not pass `--conversation`.
+5. **Quota:** keep halting at 90% used. Workers get no reserved share.

@@ -3,10 +3,10 @@
 ``run_structured_call`` hands a turn here instead of to its own tool loop
 when the engine says ``delegates_turn`` (``engines.agy_delegate``). Then:
 
-1. **Guards** refuse the turn before agy starts: the chat must have no
-   participant other than the subscription holder (``owner_only_refusal``),
-   and the ``antigravity`` usage account must be fresh, healthy and not
-   nearly spent (``quota_refusal``).
+1. **Guards** refuse the turn before agy starts: the owner must be the
+   chat's only human participant (``owner_only_refusal``; Ergo bots may
+   start the thread), and the ``antigravity`` usage account must be fresh,
+   healthy and not nearly spent (``quota_refusal``).
 2. **The bridge** serves the bot's own tools to agy's MCP relay over a
    private Unix socket. Each call goes through the same dispatch as a normal
    turn. A tool that needs approval runs only if its toolkit's automatic
@@ -49,9 +49,10 @@ APPROVAL_REFUSED = (
     "do it or ask again in a normal chat."
 )
 TOOL_LIMIT = "Not run: this turn reached its limit of {limit} tool calls."
-# Message authors that are not another participant: Ergo itself (nudges,
-# schedules, worker reports) and the chat's own user.
-OWN_AUTHOR_KINDS = {"system"}
+# Authors that are not another human. Ergo itself (nudges, schedules,
+# worker reports) and Ergo bots may start or message a thread for the
+# owner. The chat's own user is matched separately.
+OWN_AUTHOR_KINDS = {"system", "bot"}
 
 
 # ---------------------------------------------------------------------------
@@ -69,9 +70,10 @@ def owner_matches(user, owner: str) -> bool:
 def owner_only_refusal(session: ConversationSession, owner: str) -> str:
     """Why this chat may not run on the owner's agy subscription; "" when it may.
 
-    One account, one user (Google's terms): the chat must belong to the owner
-    and every message in it must come from the owner or from Ergo itself.
-    Shared threads (Telegram groups, other people, other bots) are refused."""
+    One account, one user (Google's terms): the owner must be the chat's only
+    human participant. Bot and system messages from Ergo are allowed, so a
+    thread a bot started for the owner can run. Another human's post, or a
+    chat that belongs to someone else, is refused."""
     if not owner:
         return "the bot's delegate config names no owner"
     if not owner_matches(session.user, owner):

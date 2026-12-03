@@ -8,8 +8,9 @@ Google's terms forbid sharing an entitlement across users. So:
 - ``permissions.users`` must be exactly the delegate ``owner`` (an empty
   list means everyone, and is refused);
 - no plugin may bring in a shared channel (Telegram groups and chats);
-- each turn is checked again for the chat's own participants
-  (``conversation.delegate.owner_only_refusal``).
+- each turn is checked again: the owner must be the only human
+  participant (``conversation.delegate.owner_only_refusal``). Ergo bot
+  and system messages are allowed.
 
 Household bots (kitchen's shared Telegram thread, the root household
 assistant) fail the first two rules.
