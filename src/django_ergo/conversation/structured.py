@@ -1505,7 +1505,9 @@ async def run_structured_call(  # noqa: PLR0913
     pre_seeds = await sync_to_async(spec.all_pre_seeds, thread_sensitive=True)()
     if session is not None:
         active = await _session_engine(spec, session, engine)
-        if spec.budget is None:  # a summary is a model request outside the budget
+        # A summary is a model request outside the budget; a delegate engine
+        # makes none (agy keeps its own context).
+        if spec.budget is None and not getattr(active, "delegates_turn", False):
             await maybe_compact(
                 session, active, engine_factory=compaction_engine_factory
             )
@@ -1563,7 +1565,28 @@ async def run_structured_call(  # noqa: PLR0913
         await transcript.append_user(message, attachments)
     if seed and pre_seeds:
         await transcript.append_tool_exchange(await _run_pre_seeds(pre_seeds))
+    if getattr(active, "delegates_turn", False):
+        return await _delegated(run)
     return await _loop(run)
+
+
+async def _delegated(run: _Run) -> StructuredCallResult:
+    """An external agent runs the whole turn (conversation.delegate)."""
+    from django_ergo.conversation.delegate import run_delegated
+
+    call = run.call
+    token = current_call.set(call)
+    try:
+        with _observed(call):
+            return await run_delegated(run)
+    except BaseException as e:
+        if call.status == StructuredCallStatus.IN_PROGRESS:
+            _fail(call, f"Crashed: {e!r}"[:MAX_ERROR_CHARS], "crash")
+            with contextlib.suppress(Exception):
+                await call.asave()
+        raise
+    finally:
+        current_call.reset(token)
 
 
 def _current_pending_review(call_id, pending, *, claimed=False, tool_id=None):  # noqa: PLR0911
