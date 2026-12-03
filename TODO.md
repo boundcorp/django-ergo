@@ -29,6 +29,13 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
   Google AI Pro on a personal account and signs agy in on devbox; verify
   `agy usage --json` output; add an `agy` re-login command once its sign-in flow
   is confirmed; per-worker token counts.
+- [ ] **agy delegate engine** ([docs/agy-delegate-engine.md](docs/agy-delegate-engine.md)):
+  prototype behind `AGY_DELEGATE_ENABLED` (off). agy runs whole turns of an
+  owner-only bot and calls its tools over an executing MCP bridge; approvals
+  are refused unless auto-approved; it is quota-gated on the `antigravity`
+  account. Open: live checks with a signed-in agy (MCP permissions, workspace
+  MCP config and rules in `-p`) and chat UI progress from step events.
+  Lee's open questions are decided in the design doc (2026-12-03).
 - [x] **Generic cost ledger core**: immutable economic/source identities, owner-scoped
   Decimal/currency projections, revised estimates and authoritative settlement,
   typed token/media measurements, offline concurrency/privacy tests and

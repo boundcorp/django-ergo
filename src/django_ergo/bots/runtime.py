@@ -872,10 +872,16 @@ class Bot:
                 picked = tier[0] if tier else ""
         return self.providers.check_public(picked, where=ref) if picked else ""
 
-    def engine_spec(  # noqa: C901
+    def engine_spec(  # noqa: C901, PLR0912
         self, session: ConversationSession | None = None, model: str = ""
     ) -> EngineSpec:
         """The engine for a chat: the model picked for it (or ``model``), else the bot's."""
+        if not model:
+            from django_ergo.bots.delegate import delegate_engine_spec
+
+            # agy runs the bot's whole turns (docs/agy-delegate-engine.md).
+            if (delegated := delegate_engine_spec(self)) is not None:
+                return delegated
         default = get_default_engine_spec()
         ref = model or self.session_model(session) or self.model_ref()
         privacy = pools.privacy_for(self, session)
