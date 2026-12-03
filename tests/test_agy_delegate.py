@@ -28,6 +28,7 @@ from django_ergo.conversation.engines.agy_delegate import AgyDelegateEngine
 from django_ergo.conversation.engines.agy_delegate import DelegateOnlyError
 from django_ergo.conversation.inference_policy import PolicyError
 from django_ergo.conversation.messages import add_message
+from django_ergo.conversation.models import ConversationSession
 from django_ergo.conversation.models import ProviderUsage
 from django_ergo.conversation.models import StructuredCallStatus
 from django_ergo.conversation.models import UsageSync
@@ -136,6 +137,48 @@ def reply(text):
 async def owner_chat(bot, username=OWNER):
     user = await User.objects.acreate(username=username, email=username)
     return await bot.root_session(user)
+
+
+async def bot_started_thread(bot):
+    """A thread devbox started for the owner, with Ergo bot and system posts."""
+    root = await owner_chat(bot)
+    user = await sync(lambda: root.user)()
+    starter = await ConversationSession.objects.acreate(
+        user=user,
+        bot_name="devbox",
+        engine_type="claude",
+        transport_type="api",
+        status="active",
+        metadata={"bot_role": "main"},
+    )
+    thread = await bot.create_session(
+        user,
+        parent=root,
+        title="Blueprint check",
+        metadata={
+            "started_by": str(starter.id),
+            "started_by_bot": "devbox",
+            "started_by_label": "devbox · Main",
+        },
+    )
+    await add_message(
+        thread,
+        "user",
+        [{"block_type": "text", "text": "Check this blueprint for Lee"}],
+        author={"kind": "bot", "ref": "devbox", "display_name": "devbox"},
+        provenance={"kind": "message"},
+    )
+    await add_message(
+        thread,
+        "user",
+        [{"block_type": "text", "text": "Scheduled note"}],
+        author={
+            "kind": "system",
+            "ref": "schedule:daily",
+            "display_name": "Schedule",
+        },
+    )
+    return thread
 
 
 # -- a delegated turn ----------------------------------------------------------
@@ -260,6 +303,47 @@ async def test_a_chat_of_someone_else_is_refused(tmp_path, agy):
     other = await owner_chat(bot, username="guest@example.com")
     result = await bot.ask(other, "Hi")
     assert "doesn't belong to the subscription holder" in result.call.error
+    assert agy.log() == []
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_a_bot_started_thread_for_the_owner_runs(tmp_path, agy):
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan(reply("Throughput is fine."))
+    thread = await bot_started_thread(bot)
+
+    result = await bot.ask(thread, "What's the throughput?")
+
+    assert result.text == "Throughput is fine."
+    assert agy.log()
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_a_bot_started_thread_with_another_human_is_refused(tmp_path, agy):
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan(reply("should not run"))
+    thread = await bot_started_thread(bot)
+    guest = await User.objects.acreate(
+        username="guest@example.com", email="guest@example.com"
+    )
+    await add_message(
+        thread,
+        "user",
+        [{"block_type": "text", "text": "I am not Lee"}],
+        author={
+            "kind": "django_user",
+            "ref": str(guest.pk),
+            "display_name": "guest",
+        },
+    )
+
+    result = await bot.ask(thread, "Continue")
+
+    assert result.call.status == StructuredCallStatus.FAILED
+    assert result.call.error_category == "policy"
+    assert "another participant (django_user)" in result.call.error
     assert agy.log() == []
 
 
