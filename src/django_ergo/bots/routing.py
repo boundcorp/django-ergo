@@ -54,7 +54,14 @@ USAGE_STALE_SECONDS = 15 * 60  # three missed 5-minute syncs
 EXHAUSTED_PERCENT = 100
 WEEK_SECONDS = 7 * 24 * 3600
 SHORT_PACE_MARGIN = 0.10
-CODING_PROVIDERS = frozenset({"anthropic", "openai", "openai-codex", "xai-oauth"})
+CODING_PROVIDERS = frozenset(
+    {"anthropic", "openai", "openai-codex", "xai-oauth", "antigravity"}
+)
+# The coding agents a manager may start. ``antigravity`` is Google's official
+# ``agy`` CLI, run unmodified by Orca (docs/antigravity.md).
+CODING_AGENTS = ("claude", "codex", "omp", "antigravity")
+# Worker-only provider type -> the one agent that may run its subscription.
+WORKER_AGENTS = {"omp": "omp", "antigravity": "antigravity"}
 
 
 def coding_login_store(agent: str, provider: str) -> str:
@@ -63,6 +70,8 @@ def coding_login_store(agent: str, provider: str) -> str:
         return "claude-cli"
     if agent == "codex":
         return "codex-cli"
+    if agent == "antigravity":
+        return "agy-cli"
     return f"omp/{provider}"
 
 
@@ -112,6 +121,7 @@ def coding_provider(provider) -> str:
         "claude": "anthropic",
         "openai": "openai-codex",
         "omp": provider.account,
+        "antigravity": provider.account,
     }.get(provider.type, "")
 
 
@@ -484,7 +494,9 @@ def _eligible_coding_logins(
         if store_error := coding_login_error(store):
             errors.append(f"{store}: {store_error}")
             continue
-        if candidate.agent == "omp":
+        if candidate.agent in ("omp", "antigravity"):
+            # Worker-only subscriptions also need a fresh usage report: for agy it
+            # is the only proof of a working login (we never read its tokens).
             from django_ergo.settings import api_settings
 
             account = coding_provider(providers.providers[candidate.provider])
@@ -848,7 +860,8 @@ def record_agent_pick(
 
 def _unavailable(provider) -> str:
     if provider.worker_only:
-        return "omp CLI isn't installed (worker-only subscription)"
+        cli = "agy" if provider.type == "antigravity" else "omp"
+        return f"{cli} CLI isn't installed (worker-only subscription)"
     if provider.transport == "cli":
         cli = "Codex" if provider.type == "openai" else "Claude Code"
         return f"{cli} CLI isn't installed"

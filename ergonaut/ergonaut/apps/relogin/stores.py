@@ -33,10 +33,19 @@ COMMANDS: dict[str, tuple[str, ...]] = {
     "omp login xai-oauth": ("omp", "login", "xai-oauth"),
     "claude auth login --claudeai": ("claude", "auth", "login", "--claudeai"),
     "codex login --device-auth": ("codex", "login", "--device-auth"),
+    # Google Antigravity's documented non-TUI sign-in: prints a Google link, reads the code.
+    "agy acp --login": ("agy", "acp", "--login"),
 }
 SHAPES = {"device_code", "paste_code", "paste_redirect"}
 # Sign-in pages a shown link may point at (the host or a subdomain of it).
-URL_HOSTS = frozenset({"claude.ai", "claude.com", "auth.openai.com", "auth.x.ai", "accounts.x.ai"})
+URL_HOSTS = frozenset(
+    {"claude.ai", "claude.com", "auth.openai.com", "auth.x.ai", "accounts.x.ai", "accounts.google.com"}
+)
+# paste_code commands whose sign-in page shows the bare code, not ``<code>#<state>``. The
+# link's redirect_uri must be exactly this page, or the session fails closed: a link that
+# would send the code to localhost or anywhere else is never shown. The CLI itself checks the
+# code against its own PKCE verifier, so a code from another attempt can't sign it in.
+CODE_PAGES: dict[str, str] = {"agy acp --login": "https://antigravity.google/oauth-callback"}
 # The only local callback a pasted redirect URL may target.
 REDIRECT_PORTS = frozenset({54545})
 MAX_SECONDS = 600
@@ -57,6 +66,7 @@ class Store:
     url_hosts: frozenset[str]
     max_seconds: int
     port: int | None
+    code_page: str | None = None
 
     @property
     def port_group(self) -> str:
@@ -123,6 +133,7 @@ def _store(bot_name: str, key: str, spec) -> Store:
         url_hosts=hosts,
         max_seconds=max(60, min(MAX_SECONDS, seconds)),
         port=port,
+        code_page=CODE_PAGES.get(command) if shape == "paste_code" else None,
     )
 
 

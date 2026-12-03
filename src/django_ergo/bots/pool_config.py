@@ -63,6 +63,7 @@ from decimal import Decimal
 from decimal import InvalidOperation
 from typing import TYPE_CHECKING
 
+from django_ergo.bots.routing import CODING_AGENTS
 from django_ergo.bots.routing import AgentChoice
 from django_ergo.bots.routing import tier_of
 
@@ -396,8 +397,8 @@ def _pool(spec, index: int, providers: dict[str, Provider]) -> Pool:  # noqa: PL
             ):
                 msg = f"{where}.agents.{tier}: {choice.provider}/{choice.model} isn't one of the pool's routes"
                 raise PoolConfigError(msg)
-            if choice.agent not in {"claude", "codex", "omp"}:
-                msg = f"{where}.agents.{tier}: agent {choice.agent!r} isn't claude, codex or omp"
+            if choice.agent not in CODING_AGENTS:
+                msg = f"{where}.agents.{tier}: agent {choice.agent!r} isn't one of {', '.join(CODING_AGENTS)}"
                 raise PoolConfigError(msg)
         pool.agents[tier_of(tier)] = choices
     return pool

@@ -23,6 +23,12 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
 - [x] **Worker-only Grok routing**: explicit `omp` / `xai-oauth` subscription
   declaration, quota-account mapping and manager/short-window guards without a
   chat engine; proposed low-tier config documented, deployment not enabled.
+- [ ] **Google Antigravity workers** (`agent: antigravity`, [docs/antigravity.md](docs/antigravity.md)):
+  worker-only `type: antigravity` provider, Orca launch with an agy model slug,
+  throttled `agy usage` sync with a billed-turn halt, login gate. Open: Lee buys
+  Google AI Pro on a personal account and signs agy in on devbox; verify
+  `agy usage --json` output; add an `agy` re-login command once its sign-in flow
+  is confirmed; per-worker token counts.
 - [x] **Generic cost ledger core**: immutable economic/source identities, owner-scoped
   Decimal/currency projections, revised estimates and authoritative settlement,
   typed token/media measurements, offline concurrency/privacy tests and

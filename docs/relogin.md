@@ -32,9 +32,17 @@ def relogin_post_check(ctx, key, before) -> dict: ...   # {"ok", "state", "detai
 Ergonaut only runs these commands, with exactly this argv
 (`ergonaut/apps/relogin/stores.py` `COMMANDS`): `omp login anthropic`,
 `omp login openai-codex-device`, `omp login xai-oauth`, `claude auth login --claudeai`,
-`codex login --device-auth`. Other entries are not offered. Nothing from a request reaches
-the command line. Shown links must be on `claude.ai`, `claude.com`, `auth.openai.com`,
-`auth.x.ai` or `accounts.x.ai` (or a subdomain), and on the bot's own `url_hosts` too.
+`codex login --device-auth`, `agy acp --login`. Other entries are not offered. Nothing from a
+request reaches the command line. Shown links must be on `claude.ai`, `claude.com`,
+`auth.openai.com`, `auth.x.ai`, `accounts.x.ai` or `accounts.google.com` (or a subdomain), and
+on the bot's own `url_hosts` too.
+
+Some paste-code sign-in pages show a bare code rather than Claude's `<code>#<state>`. For
+those commands the allow-list also names the page (`stores.CODE_PAGES`; for `agy acp --login`
+it is `https://antigravity.google/oauth-callback`), and a bot can't set or change it. The
+sign-in link's `redirect_uri` must be exactly that page, or the session fails closed without
+showing the link. The pasted code isn't bound to a state then; the CLI checks it against its
+own PKCE verifier. See `docs/antigravity.md` for agy.
 
 ## How a session runs
 
@@ -59,8 +67,9 @@ the command line. Shown links must be on `claude.ai`, `claude.com`, `auth.openai
      polls `/relogin/<id>/status`, which returns them only to the session's user while the
      session waits.
 3. **Paste** (POST, CSRF, staff only, one per session):
-   - **paste_code:** one line of code characters. If the link carried a `state`, the code must
-     be `<code>#<state>` with that state.
+   - **paste_code:** one line of code characters (letters, digits, `_-#.~/`). If the link
+     carried a `state` and the store has no code page, the code must be `<code>#<state>` with
+     that state.
    - **paste_redirect:** the URL must be `http`, on `localhost` or `127.0.0.1`, on the store's
      port, with path `/callback`, one `code`, and a `state` equal to the link's. Ergonaut
      rebuilds it as `http://127.0.0.1:<port>/callback?…`.

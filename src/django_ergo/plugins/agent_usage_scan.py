@@ -342,6 +342,9 @@ def scan(  # noqa: PLR0913
     elif agent == "omp":
         models = _omp(root, cwd, since, until)
     else:
+        # antigravity: agy keeps its conversations beside its login under
+        # ~/.gemini/antigravity-cli; we stay out of that directory entirely
+        # (docs/antigravity.md), so its token counts are not scanned.
         models = {}
     result = {"models": models}
     if include_history and agent == "omp":
@@ -353,7 +356,7 @@ def scan(  # noqa: PLR0913
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("agent", choices=("claude", "codex", "omp"))
+    parser.add_argument("agent", choices=("claude", "codex", "omp", "antigravity"))
     parser.add_argument("cwd")
     parser.add_argument("since")
     parser.add_argument("until")

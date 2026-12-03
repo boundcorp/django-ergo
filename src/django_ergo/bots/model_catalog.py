@@ -24,6 +24,9 @@ from django.db import transaction
 
 from django_ergo.conversation.inference_policy import names_private_model
 
+# omp catalog identities only. ``antigravity`` (bots.routing.CODING_PROVIDERS) is
+# left out on purpose: agy has no omp catalog, and listing it would add an empty
+# coverage row on every check.
 ALLOWED_FOR_CODING = frozenset({"anthropic", "openai", "openai-codex", "xai-oauth"})
 KEY_ENVS = {
     "anthropic": "ANTHROPIC_API_KEY",

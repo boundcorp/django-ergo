@@ -72,6 +72,12 @@ STORES = {
         "shape": "device_code",
         "url_hosts": ["auth.openai.com"],
     },
+    "agy-cli": {
+        "label": "Antigravity CLI (agy) login",
+        "command": "agy acp --login",
+        "shape": "paste_code",
+        "url_hosts": ["accounts.google.com"],
+    },
     "evil": {"label": "x", "command": "bash -c id", "shape": "device_code", "url_hosts": ["claude.ai"]},
 }
 
@@ -95,8 +101,10 @@ def bot(monkeypatch, tmp_path):
         RELOGIN_STORES=STORES,
         RELOGIN_SSH={"host": "devbox-ssh.test", "port": 2222, "user": "dev", "host_key": str(host_key)},
         relogin_identity=lambda ctx, key: calls["identity"].append(key) or "hash-before",
-        relogin_post_check=lambda ctx, key, before: calls["post_check"].append((key, before))
-        or {"ok": True, "state": "ok", "detail": "Refresh grant ends 2026-12-19", "account": "same"},
+        relogin_post_check=lambda ctx, key, before: (
+            calls["post_check"].append((key, before))
+            or {"ok": True, "state": "ok", "detail": "Refresh grant ends 2026-12-19", "account": "same"}
+        ),
     )
     fake = FakeBot(module)
     fake.calls = calls
@@ -190,4 +198,28 @@ print("Waiting for browser authorization (code: {DEVICE_CODE})…")
 sys.stdout.flush()
 time.sleep(1.5)
 print("\\x1b[32m\\nLogged in to ChatGPT Plus/Pro (Codex, headless/device) as a@b.c\\x1b[39m")
+"""
+
+GOOGLE_CODE = "4/0AbCdEf_ghIJ-klmnOPq"
+AGY_URL = (
+    "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&client_id=1071006060591-x.apps.googleusercontent.com"
+    "&code_challenge=Zx9&code_challenge_method=S256&prompt=consent"
+    "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&response_type=code"
+    f"&scope=openid+https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcloud-platform&state={STATE}"
+)
+# agy 1.5.23 `agy acp --login`, with the prompts as the binary carries them; fake values.
+AGY_LOGIN = f"""
+import sys
+print("Open this link in a browser to log in with Google:")
+print("")
+print("  {AGY_URL}")
+print("")
+sys.stdout.write("Then paste the authorization code, or the full URL of the page you land on, and press Enter: ")
+sys.stdout.flush()
+line = sys.stdin.readline().strip()
+if line == "{GOOGLE_CODE}":
+    print("Signed in.")
+    sys.exit(0)
+sys.stderr.write("invalid authorization code\\n")
+sys.exit(1)
 """

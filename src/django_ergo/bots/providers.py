@@ -63,6 +63,14 @@ config; explicit ``agents`` entries use ``agent: omp`` and an
 ``xai-oauth/<model>`` selector. Availability means omp is installed, not that
 its login or inference has been verified.
 
+``type: antigravity`` with ``transport: cli`` declares the Google AI
+subscription that Google's own ``agy`` CLI is signed in to, also worker-only:
+no chat models, key or config (the subscription must never serve chat turns,
+docs/antigravity.md). Its ``agents`` entries use ``agent: antigravity`` and an
+``antigravity/<agy model slug>`` selector, e.g.
+``antigravity/gemini-4-neon-high``. Availability means ``agy`` is installed;
+routing also needs a fresh ``agy-cli`` login check and usage report.
+
 ``private_pools`` lists API-billed models that only named bots may use (see
 ``conversation.inference_policy`` and docs/bots.md, "Private inference")::
 
@@ -117,6 +125,7 @@ from django_ergo.bots.pool_config import PoolsConfig
 from django_ergo.bots.pool_config import parse_pools
 from django_ergo.bots.pool_config import parse_privacy
 from django_ergo.bots.routing import DEFAULT_EFFORT
+from django_ergo.bots.routing import WORKER_AGENTS
 from django_ergo.bots.routing import AgentChoice
 from django_ergo.bots.routing import Routing
 from django_ergo.bots.routing import RoutingRules
@@ -136,14 +145,19 @@ from django_ergo.protected_env import is_protected_env
 PROVIDERS_FILE = "providers.yaml"
 ROUTING_FILE = "routing.md"
 ENGINE_TYPES = ("openai", "claude", "google")
-PROVIDER_TYPES = (*ENGINE_TYPES, "omp")
+# Worker-only subscriptions: no chat engine, only coding agents (bots.routing.WORKER_AGENTS).
+WORKER_TYPES = ("omp", "antigravity")
+PROVIDER_TYPES = (*ENGINE_TYPES, *WORKER_TYPES)
 GOOGLE_KEY_ENV = "GEMINI_API_KEY"
 TRANSPORTS = {
     "openai": ("api", "cli"),
     "claude": ("api", "cli"),
     "google": ("api",),
     "omp": ("cli",),
+    "antigravity": ("cli",),
 }
+# Worker-only type -> the one subscription identity it may declare.
+WORKER_ACCOUNTS = {"omp": "xai-oauth", "antigravity": "antigravity"}
 PRICE_KEYS = ("input", "cached", "output", "cache_write", "long_context")
 PRIVATE_POOLS_KEY = "private_pools"
 POOL_KEYS = frozenset(
@@ -222,7 +236,7 @@ class Provider:
 
     @property
     def worker_only(self) -> bool:
-        return self.type == "omp"
+        return self.type in WORKER_TYPES
 
     @property
     def metered(self) -> bool:
@@ -235,7 +249,11 @@ class Provider:
         if not self.enabled:
             return False
         if self.worker_only:
-            return shutil.which("omp") is not None
+            return (
+                agy_installed()
+                if self.type == "antigravity"
+                else bool(shutil.which("omp"))
+            )
         if self.transport == "cli" and self.type == "openai":
             from django_ergo.conversation.engines.codex_cli import codex_installed
 
@@ -530,8 +548,9 @@ class Providers:
                         "listed subscription (transport: cli)"
                     )
                     raise ProvidersError(msg)
+                worker_agent = WORKER_AGENTS.get(provider.type, "")
                 if provider.worker_only and (
-                    choice.agent != "omp"
+                    choice.agent != worker_agent
                     or choice.model.partition("/")[0] != provider.account
                     or not choice.model.partition("/")[2]
                     or "/" in choice.model.partition("/")[2]
@@ -539,7 +558,7 @@ class Providers:
                 ):
                     msg = (
                         f"agents.{tier}: worker-only provider {choice.provider!r} needs "
-                        f"agent: omp and model: {provider.account}/<model>"
+                        f"agent: {worker_agent} and model: {provider.account}/<model>"
                     )
                     raise ProvidersError(msg)
         try:
@@ -657,21 +676,32 @@ def _price(provider: Provider, model: str, raw) -> ExactPrice | None:
 
 def _worker_account(name: str, kind: str, spec: dict) -> str:
     """An explicit subscription identity, never an unsupported chat engine."""
-    if kind != "omp":
+    if kind not in WORKER_ACCOUNTS:
         if "account" in spec:
-            msg = f"Provider {name!r}: account is only supported for worker-only omp"
+            msg = f"Provider {name!r}: account is only supported for worker-only {' or '.join(WORKER_TYPES)}"
             raise ProvidersError(msg)
         return ""
-    if spec.get("account") != "xai-oauth":
-        msg = f"Provider {name!r}: omp account must be xai-oauth"
+    account = WORKER_ACCOUNTS[kind]
+    # antigravity has one identity (agy's own login), so the account may be omitted.
+    if spec.get("account", account if kind == "antigravity" else None) != account:
+        msg = f"Provider {name!r}: {kind} account must be {account}"
         raise ProvidersError(msg)
     if name in ("anthropic", "openai-codex"):
         msg = f"Provider {name!r}: worker-only alias would overwrite another subscription's usage"
         raise ProvidersError(msg)
     if any(spec.get(key) for key in ("models", "api_key_env", "config")):
-        msg = f"Provider {name!r}: worker-only omp has no models, api_key_env or config"
+        msg = f"Provider {name!r}: worker-only {kind} has no models, api_key_env or config"
         raise ProvidersError(msg)
-    return "xai-oauth"
+    return account
+
+
+def agy_installed() -> bool:
+    """Google's ``agy`` CLI is on PATH, or at its installer's default
+    ``~/.local/bin/agy``. Only the binary's presence: never its login files."""
+    return (
+        shutil.which("agy") is not None
+        or (Path.home() / ".local" / "bin" / "agy").is_file()
+    )
 
 
 def _private_pools(raw, providers: dict[str, Provider]) -> dict[str, PrivatePool]:
