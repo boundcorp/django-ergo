@@ -34,8 +34,8 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
   owner-only bot and calls its tools over an executing MCP bridge; approvals
   are refused unless auto-approved; it is quota-gated on the `antigravity`
   account. Open: live checks with a signed-in agy (MCP permissions, workspace
-  MCP config and rules in `-p`), Lee's call on the open questions, chat UI
-  progress from step events.
+  MCP config and rules in `-p`) and chat UI progress from step events.
+  Lee's open questions are decided in the design doc (2026-12-03).
 - [x] **Generic cost ledger core**: immutable economic/source identities, owner-scoped
   Decimal/currency projections, revised estimates and authoritative settlement,
   typed token/media measurements, offline concurrency/privacy tests and
