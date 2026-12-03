@@ -91,6 +91,16 @@ DEFAULTS = {
     "AGY_USAGE_TIMEOUT": 45,
     # At most one agy usage call per this many seconds, however often syncs run.
     "AGY_USAGE_MIN_SECONDS": 10 * 60,
+    # The agy delegate engine (docs/agy-delegate-engine.md): agy runs a whole
+    # bot turn with its own loop and calls the bot's tools over MCP. Off by
+    # default; a bot also needs ``delegate: {enabled: true}`` and must be
+    # owner-only. The command is the unmodified agy binary.
+    "AGY_DELEGATE_ENABLED": False,
+    "AGY_DELEGATE_COMMAND": "agy",
+    # A delegated turn is refused when the antigravity usage account is older
+    # than this, in error or halted, or any window is at least this full.
+    "AGY_DELEGATE_USAGE_MAX_AGE_SECONDS": 15 * 60,
+    "AGY_DELEGATE_HALT_USED_PERCENT": 90,
     # Login observations older than three hourly checks cannot admit workers.
     "LOGIN_HEALTH_MAX_AGE_SECONDS": 3 * 60 * 60,
     # Callable(message_id) that delivers a bot-to-bot thread message, e.g. by
