@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -40,6 +41,23 @@ SERVER_NAME = "ergo-chats"
 # <workspace>/.agents/mcp_config.json. Both were checked live on devbox.
 CODEX_CONFIG = ".codex/config.toml"
 AGY_CONFIG = ".agents/mcp_config.json"
+# agy asks before every MCP call and has no workspace allow-list; a workspace
+# PreToolUse hook (https://antigravity.google/docs/hooks/) may answer
+# "auto_approve". Ours does so only for this server's read-only tools.
+AGY_HOOKS = ".agents/hooks.json"
+AGY_HOOK_NAME = "ergo-chat-tools-approve"
+APPROVE_FLAG = "--agy-approve"
+# The tools the agy hook pre-approves: every one is a read (TOOL_NAMES in
+# conversation/history_search_toolkit.py; a test keeps the two equal).
+READ_ONLY_TOOLS = (
+    "ergo_chat_history_sources",
+    "ergo_chat_history_read",
+    "ergo_chat_history_tail",
+    "ergo_chat_history_around",
+    "ergo_chat_history_open_link",
+    "ergo_chat_history_by_date",
+    "ergo_chat_history_search",
+)
 AGENTS = {"claude", "claude-code", "omp", "codex", "antigravity", "agy"}
 # Every path install_workspace_mcp can write: the only ones cleanup removes.
 WORKSPACE_FILES = (
@@ -49,6 +67,7 @@ WORKSPACE_FILES = (
     "mcp.json",
     CODEX_CONFIG,
     AGY_CONFIG,
+    AGY_HOOKS,
 )
 # omp 18.12.6 disables a project mcp.json whose $schema is not this exact URL.
 OMP_MCP_SCHEMA = (
@@ -63,8 +82,10 @@ _NO_BOT = "starting bot is not loaded"
 _NO_URL = "worker chat tools URL is not set"
 
 # Stdlib proxy the agent starts. The token stays in the process env, never in
-# this file. It does not follow redirects and does not print the token.
-PROXY_SOURCE = r'''"""Stdio MCP proxy to Ergonaut's worker chat-history endpoint."""
+# this file. It does not follow redirects and does not print the token. With
+# --agy-approve it is instead agy's PreToolUse hook (reads one event on stdin).
+PROXY_SOURCE = (
+    r'''"""Stdio MCP proxy to Ergonaut's worker chat-history endpoint."""
 import json
 import os
 import sys
@@ -72,6 +93,29 @@ import urllib.request
 
 URL = os.environ.get("ERGO_CHAT_TOOLS_URL", "")
 TOKEN = os.environ.get("ERGO_CHAT_TOOLS_TOKEN", "")
+SERVER = "__SERVER__"
+READ_ONLY = set(__READ_ONLY__)
+
+
+def approve_hook():
+    """agy PreToolUse hook: auto-approve only SERVER's read-only tools.
+
+    Anything else gets "allow", which defers to agy's own policy (it asks)."""
+    try:
+        event = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        event = {}
+    call = event.get("toolCall") if isinstance(event, dict) else None
+    call = call if isinstance(call, dict) else {}
+    args = call.get("args") if isinstance(call.get("args"), dict) else {}
+    ours = (
+        call.get("name") == "call_mcp_tool"
+        and args.get("ServerName") == SERVER
+        and args.get("ToolName") in READ_ONLY
+    )
+    decision = "auto_approve" if ours else "allow"
+    reason = "read-only Ergo chat history" if ours else "not an Ergo chat-history read"
+    sys.stdout.write(json.dumps({"decision": decision, "reason": reason}) + "\n")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -142,8 +186,14 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
-'''
+    if sys.argv[1:] == ["__FLAG__"]:
+        approve_hook()
+    else:
+        main()
+'''.replace("__SERVER__", SERVER_NAME)
+    .replace("__READ_ONLY__", repr(READ_ONLY_TOOLS))
+    .replace("__FLAG__", APPROVE_FLAG)
+)
 
 
 class ChatToolsError(PermissionError):
@@ -314,6 +364,23 @@ def codex_config(spec: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def agy_hooks(script_path: str) -> str:
+    """agy's workspace ``hooks.json``: one PreToolUse hook on lazy MCP calls
+    (``call_mcp_tool``) that pre-approves only the read-only chat tools."""
+    command = f"python3 {shlex.quote(script_path)} {APPROVE_FLAG}"
+    hooks = {
+        AGY_HOOK_NAME: {
+            "PreToolUse": [
+                {
+                    "matcher": "call_mcp_tool",
+                    "hooks": [{"type": "command", "command": command, "timeout": 10}],
+                }
+            ]
+        }
+    }
+    return json.dumps(hooks, indent=2) + "\n"
+
+
 def workspace_files(
     agent: str, token: str, url: str, script_path: str
 ) -> dict[str, str]:
@@ -336,6 +403,7 @@ def workspace_files(
         files[CODEX_CONFIG] = codex_config(spec)
     elif agent in {"antigravity", "agy"}:
         files[AGY_CONFIG] = claude
+        files[AGY_HOOKS] = agy_hooks(script_path)
     else:
         files["mcp.json"] = (
             json.dumps(

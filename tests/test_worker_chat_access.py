@@ -23,9 +23,12 @@ from django_ergo.bots.definition import BotDefinition
 from django_ergo.bots.registry import BotRegistry
 from django_ergo.bots.runtime import Bot
 from django_ergo.bots.worker_chat_access import AGY_CONFIG
+from django_ergo.bots.worker_chat_access import AGY_HOOKS
 from django_ergo.bots.worker_chat_access import CODEX_CONFIG
 from django_ergo.bots.worker_chat_access import PROXY_SOURCE
+from django_ergo.bots.worker_chat_access import READ_ONLY_TOOLS
 from django_ergo.bots.worker_chat_access import SALT
+from django_ergo.bots.worker_chat_access import WORKSPACE_FILES
 from django_ergo.bots.worker_chat_access import ChatToolsError
 from django_ergo.bots.worker_chat_access import call_tool
 from django_ergo.bots.worker_chat_access import mint_token
@@ -315,6 +318,8 @@ def test_workspace_mcp_files_per_agent(tmp_path):
     assert (tmp_path / "a" / AGY_CONFIG) in agy
     agy_spec = json.loads((tmp_path / "a" / AGY_CONFIG).read_text())
     assert agy_spec["mcpServers"]["ergo-chats"]["env"]["ERGO_CHAT_TOOLS_TOKEN"] == token
+    assert (tmp_path / "a" / AGY_HOOKS) in agy
+    assert token not in (tmp_path / "a" / AGY_HOOKS).read_text()
     for folder in ("c", "o", "x", "a"):
         assert (tmp_path / folder / "ergo-worker-chat-mcp.py").exists()
     assert write_workspace_mcp(tmp_path / "u", "cursor", token, URL) == []
@@ -535,3 +540,52 @@ def test_search_without_source_covers_scope_only_newest_first():
     )
     assert f"session:{newer.pk}" in one
     assert "1 more matches" in one
+
+
+@override_settings(DJANGO_ERGO=ON)
+def test_agy_hook_pre_approves_only_the_read_only_chat_tools(tmp_path):
+    """agy's workspace PreToolUse hook (.agents/hooks.json) answers
+    auto_approve for ergo-chats' read tools and defers everything else.
+    The event shape is the one agy 1.5.25 sent to a hook on devbox."""
+    assert set(READ_ONLY_TOOLS) == TOOL_NAMES
+    assert AGY_HOOKS in WORKSPACE_FILES
+    root = tmp_path / "wt dir"
+    write_workspace_mcp(root, "antigravity", "tok", URL)
+    hooks = json.loads((root / AGY_HOOKS).read_text())
+    (entry,) = hooks["ergo-chat-tools-approve"]["PreToolUse"]
+    assert entry["matcher"] == "call_mcp_tool"
+    (hook,) = entry["hooks"]
+    script = root / "ergo-worker-chat-mcp.py"
+    assert hook["type"] == "command"
+    assert hook["command"] == f"python3 '{script}' --agy-approve"
+
+    def decide(event):
+        done = subprocess.run(
+            [sys.executable, str(script), "--agy-approve"],
+            input=event if isinstance(event, str) else json.dumps(event),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=True,
+        )
+        return json.loads(done.stdout)["decision"]
+
+    def call(server, tool, name="call_mcp_tool"):
+        return {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "args": {"Arguments": {}, "ServerName": server, "ToolName": tool},
+                "id": "call_1",
+                "name": name,
+            },
+        }
+
+    for tool in sorted(TOOL_NAMES):
+        assert decide(call("ergo-chats", tool)) == "auto_approve"
+    assert decide(call("ergo-chats", "ergo_chat_history_write")) == "allow"
+    assert decide(call("other", "ergo_chat_history_search")) == "allow"
+    assert (
+        decide(call("ergo-chats", "ergo_chat_history_read", "run_command")) == "allow"
+    )
+    assert decide("not json") == "allow"
+    assert decide({"toolCall": "x"}) == "allow"

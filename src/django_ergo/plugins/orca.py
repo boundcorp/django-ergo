@@ -458,6 +458,18 @@ def output_entries(read: dict, chars: int = LOG_CHARS) -> tuple[str, list[dict]]
 AGY_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")
 
 
+# What an antigravity worker's dispatch receipt says about its model: Orca
+# can't pass one and agy has no per-workspace setting, so agy's own default
+# (the model last chosen with /model on the host) runs, whatever was selected.
+AGY_DEFAULT_MODEL_RECEIPT = {
+    "launch_model": "agy default",
+    "launch_model_provenance": (
+        "not selectable: Orca worker-start takes no --model for antigravity and "
+        "agy has no workspace model setting; agy used its own default model"
+    ),
+}
+
+
 def antigravity_model(model: str) -> str:
     """The agy model slug for ``antigravity/<slug>`` (or a bare slug): one plain
     token, so nothing but a model name reaches agy's ``--model``."""
@@ -1007,10 +1019,14 @@ class OrcaPlugin(BotPlugin):
             msg = "omp takes effort only together with a model"
             raise ValueError(msg)
         if agent == "antigravity":
-            # Orca's own agent id for Google's unmodified agy CLI. The model is an
-            # agy slug that already names its level (gemini-4-neon-high), so no
-            # --effort; Orca passes --model to agy itself.
-            return ["--model", antigravity_model(model)] if model else []
+            # Orca's own agent id for Google's unmodified agy CLI. Orca refuses
+            # --model for it ("does not support launch-time model selection"),
+            # and agy has no workspace model setting (its `model` key is only
+            # in the global settings.json), so agy runs its own default model.
+            # The slug is still checked; _launch_agent records the default.
+            if model:
+                antigravity_model(model)
+            return []
         return [
             *(["--model", model] if model else []),
             *(["--effort", effort] if effort else []),
@@ -1403,9 +1419,7 @@ class OrcaPlugin(BotPlugin):
             handle={
                 "worktree": worktree,
                 "path": worktree_path or "",
-                "selected_model": spec.model
-                if spec.agent in ("omp", "antigravity")
-                else "",
+                "selected_model": spec.model if spec.agent == "omp" else "",
                 "agent": spec.agent,
                 "launched_at": time.time(),
                 **({"authority": authority} if authority else {}),
@@ -1431,12 +1445,15 @@ class OrcaPlugin(BotPlugin):
             "task": task_id,
             "worktree": worktree,
             "path": worktree_path or "",
-            "selected_model": spec.model
-            if spec.agent in ("omp", "antigravity")
-            else "",
+            "selected_model": spec.model if spec.agent == "omp" else "",
             "agent": spec.agent,
             "launched_at": time.time(),
             **({"chat_tools": chat_tools} if chat_tools else {}),
+            **(
+                {"launch_receipt": AGY_DEFAULT_MODEL_RECEIPT}
+                if spec.agent == "antigravity"
+                else {}
+            ),
         }
 
     def capture_native_history(
@@ -1719,7 +1736,7 @@ class OrcaPlugin(BotPlugin):
         usage. Fails it when its agent terminal is gone (``fail_if_terminal_gone``)."""
         dispatch, run = handle["dispatch"], handle["run"]
         shown = self.cli_json(["orchestration", "worker-show", "--dispatch", dispatch])
-        if handle.get("selected_model"):
+        if handle.get("selected_model") and handle.get("agent", "omp") == "omp":
             self.verify_omp_model(ctx, handle, shown)
         status = str((shown.get("dispatch") or {}).get("status") or "")
         state = str((shown.get("worker") or {}).get("state") or "")
