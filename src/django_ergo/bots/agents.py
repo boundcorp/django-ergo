@@ -287,7 +287,7 @@ def start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:
     return _start(ctx, spec, found.name)
 
 
-def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # noqa: PLR0915
+def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # noqa: C901, PLR0915
     """Start an agent and the Worker that watches it.
 
     With ``spec.tier``, the agent, model and effort come from providers.yaml's
@@ -339,15 +339,24 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # n
         )
         raise ValueError(msg)
     from django_ergo.bots.routing import CODING_AGENTS
+    from django_ergo.bots.routing import google_agent_refusal
 
     if spec.agent not in CODING_AGENTS:
         msg = f"Coding agent {spec.agent!r} is not on the provider allowlist"
         raise ValueError(msg)
+    bound = providers.providers.get(choice.provider) if choice is not None else None
+    if refusal := google_agent_refusal(spec.agent, spec.model, bound):
+        raise ValueError(refusal)
     if spec.agent == "omp":
         from django_ergo.bots.routing import CODING_PROVIDERS
 
         provider, separator, _model = spec.model.partition("/")
-        if not separator or provider not in CODING_PROVIDERS:
+        # antigravity is a coding subscription, but never an omp model prefix.
+        if (
+            not separator
+            or provider not in CODING_PROVIDERS
+            or provider == "antigravity"
+        ):
             msg = "Omp coding workers require an explicit allowed provider/model"
             raise ValueError(msg)
     spec.title = (spec.title or spec.brief.strip().splitlines()[0])[:120]

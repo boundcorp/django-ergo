@@ -90,6 +90,7 @@ def admitted_providers(providers, metadata: dict):  # noqa: C901, PLR0912 — on
     from django_ergo.bots.model_catalog import ALLOWED_FOR_CODING
     from django_ergo.bots.model_catalog import Source
     from django_ergo.bots.model_catalog import _normalize
+    from django_ergo.bots.routing import google_agent_refusal
 
     if not metadata.get("omp"):
         msg = "Scoped Orca runner requires omp on the execution host"
@@ -153,6 +154,8 @@ def admitted_providers(providers, metadata: dict):  # noqa: C901, PLR0912 — on
             if not selector or not valid_namespace:
                 continue
             expected_agent = native_agents.get(selector.partition("/")[0], "omp")
+            if google_agent_refusal(expected_agent, selector):
+                continue
             if choice.agent == expected_agent:
                 # Orca's native CLIs take bare model IDs; omp takes its namespace.
                 tiers[tier].append(

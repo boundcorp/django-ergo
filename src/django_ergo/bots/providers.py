@@ -129,6 +129,7 @@ from django_ergo.bots.routing import WORKER_AGENTS
 from django_ergo.bots.routing import AgentChoice
 from django_ergo.bots.routing import Routing
 from django_ergo.bots.routing import RoutingRules
+from django_ergo.bots.routing import google_agent_refusal
 from django_ergo.bots.routing import is_auto
 from django_ergo.bots.routing import tier_of
 from django_ergo.conversation.inference_policy import PRIVATE_PROVIDERS
@@ -520,7 +521,7 @@ class Providers:
                     )
         return routing
 
-    def _routing(self, data: dict) -> Routing:
+    def _routing(self, data: dict) -> Routing:  # noqa: C901
         defaults = self._default_routing()
         tiers = defaults.tiers
         for name, refs in (data.get("tiers") or {}).items():
@@ -560,6 +561,11 @@ class Providers:
                         f"agents.{tier}: worker-only provider {choice.provider!r} needs "
                         f"agent: {worker_agent} and model: {provider.account}/<model>"
                     )
+                    raise ProvidersError(msg)
+                if refusal := google_agent_refusal(
+                    choice.agent, choice.model, provider
+                ):
+                    msg = f"agents.{tier}: {refusal}"
                     raise ProvidersError(msg)
         try:
             rules = RoutingRules.model_validate(data.get("routing") or {})

@@ -65,6 +65,7 @@ from typing import TYPE_CHECKING
 
 from django_ergo.bots.routing import CODING_AGENTS
 from django_ergo.bots.routing import AgentChoice
+from django_ergo.bots.routing import google_agent_refusal
 from django_ergo.bots.routing import tier_of
 
 if TYPE_CHECKING:
@@ -399,6 +400,9 @@ def _pool(spec, index: int, providers: dict[str, Provider]) -> Pool:  # noqa: PL
                 raise PoolConfigError(msg)
             if choice.agent not in CODING_AGENTS:
                 msg = f"{where}.agents.{tier}: agent {choice.agent!r} isn't one of {', '.join(CODING_AGENTS)}"
+                raise PoolConfigError(msg)
+            if refusal := google_agent_refusal(choice.agent, choice.model, provider):
+                msg = f"{where}.agents.{tier}: {refusal}"
                 raise PoolConfigError(msg)
         pool.agents[tier_of(tier)] = choices
     return pool

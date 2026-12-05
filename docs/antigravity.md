@@ -78,6 +78,12 @@ refuses or avoids each:
   Google prohibits. Draft PR #329 (closed) built an `agy` stream-json decoder
   that would let omp use agy as an inference backend. That is now explicitly
   prohibited, and nothing from it is reused.
+- **No other agent, and never omp.** A coding start is refused when the agent
+  is not `antigravity` and the provider or model is Google, Gemini or
+  Antigravity (`bots.routing.google_agent_refusal`). `type: antigravity` stays
+  bound to `agent: antigravity` only. The metered Gemini API (`type: google`,
+  an API key) remains a separate chat engine; this guard is the coding-agent
+  pairing, not that chat route.
 - **No credential access.** Ergo never reads, copies, forwards or stores
   `agy`'s login. On Linux that login is in the Secret Service keyring or, on a
   headless host, a credential file under `~/.gemini/antigravity-cli/`. Ergo
