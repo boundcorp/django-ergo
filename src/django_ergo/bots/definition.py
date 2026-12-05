@@ -28,7 +28,7 @@ bot.yaml::
       owner: lee@example.com           # the subscription holder; must be permissions.users exactly
       model: gemini-4-neon-high        # optional agy slug (default: agy's own)
       timeout_seconds: 600             # the whole turn; agy is stopped after it
-      instructions_via: rules          # or prompt
+      instructions_via: prompt         # rules are not loaded in headless agy; or rules
       history_messages: 40             # recent messages passed as context
     root:                              # context budget for main and named chats
       recent: 15
@@ -435,7 +435,7 @@ def _delegate(data: dict) -> dict:
     if model and not _DELEGATE_MODEL.fullmatch(model):
         msg = f"delegate: model must be one agy model slug, not {model!r}"
         raise BotDefinitionError(msg)
-    via = str(raw.get("instructions_via") or "rules")
+    via = str(raw.get("instructions_via") or "prompt")
     if via not in ("rules", "prompt"):
         msg = "delegate: instructions_via is rules or prompt"
         raise BotDefinitionError(msg)

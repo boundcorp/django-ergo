@@ -1,7 +1,8 @@
 # agy delegate engine (design and prototype)
 
-Status: prototype, off by default. It is unverified against a real agy until
-Lee signs agy in on devbox (see [What is unverified](#what-is-unverified)).
+Status: prototype, off by default. Headless behavior was checked on devbox
+with agy 1.5.23 on 2026-12-05 (see [What was verified](#what-was-verified-agy-1523-devbox-2026-12-05)).
+It is not turned on.
 Read [antigravity.md](antigravity.md) first: it covers the terms and the
 worker route.
 
@@ -46,9 +47,10 @@ request.
    - the quota gate (below);
    - no budgeted turns, because agy's requests can't be metered per call.
 2. **Workspace:** a fresh private temp dir with only two files:
-   - `.agents/rules/ergo-bot.md`: the bot's instructions, the context
-     builder's output and the chat-reply rules (`instructions_via: rules`;
-     `prompt` puts them in the prompt instead);
+   - the bot's instructions in the prompt (`instructions_via: prompt`, the
+     default; headless agy 1.5.23 does not load `.agents/rules/*.md`).
+     `rules` still writes `.agents/rules/ergo-bot.md` for a later agy that
+     loads it;
    - `.agents/mcp_config.json`: one stdio server, `ergo`, which is
      `agy_mcp_bridge.py <socket>` with a per-turn token.
 3. **agy:** `agy --print= --input-format=stream-json --output-format=stream-json --settings <json> [--model <slug>]`
@@ -184,24 +186,35 @@ Satisfactory blueprint files, so the stakes are low. Its ergo-bots config is
 added with `enabled: false`, and `permissions.users` is left commented out
 until Lee turns it on.
 
-## What is unverified
 
-Each needs a signed-in agy on devbox. The PR body has the checklist.
+## What was verified (agy 1.5.23, devbox, 2026-12-05)
 
-- That `--settings '{"permissions":{"allow":["mcp(ergo/*)"]}}'` lets MCP calls
-  through in `-p` mode, rather than soft-denying them at "Ask".
-- That agy loads MCP servers from the workspace's `.agents/mcp_config.json`
-  in headless mode. The fallback is ACP's `session/new` `mcpServers`, which is
-  per session by spec.
-- That agy loads `.agents/rules/*.md` in headless mode. The fallback is
-  `instructions_via: prompt`.
-- The names of the interim stream-json events, and whether `result` carries
-  `usage` and `conversation_id`.
-- That `--settings` denials really switch off agy's built-in tools.
-- Whether `--sandbox` (which Orca passes for its text tasks) is needed or
-  harmful here.
-- How the workspace-trust prompt behaves for a fresh temp directory in `-p`
-  mode.
+One Hydrogen-low turn each, in a fresh temp directory. Quota moved: the
+Gemini 5-hour bucket went from 100% remaining to about 98.0% across three
+small turns; `agy usage --json` itself stayed at `num_turns: 0`.
+
+- `--settings` with `toolPermission: request-review`, `allow: [mcp(ergo/*)]`
+  and `deny: [command(*), read_file(*)]` lets an MCP `tools/call` through
+  with no prompt, and denies a shell command and a file read
+  (`Permission denied ... Matches user-configured deny rule`).
+- agy loads MCP servers from the workspace's `.agents/mcp_config.json` in
+  headless `--print=` mode. It speaks newline JSON-RPC, sends
+  `server/discover` before `initialize` (protocol `2025-11-25`), and
+  continues if `server/discover` is rejected. The bridge's
+  `2024-11-05` initialize reply was accepted by a stand-in; the real
+  bridge still answers unknown methods with an error, which this run
+  tolerated.
+- `.agents/rules/ergo-bot.md` is not followed in headless mode (a rule
+  "always say PINEAPPLE" did not appear). The same instruction in the
+  prompt was followed. The default is therefore `instructions_via: prompt`.
+- A fresh temp workspace did not stop at a workspace-trust prompt.
+- Stream-json events are `init`, `step_update` and `result`. `result`
+  carries `usage`, `conversation_id`, `num_turns` and `status`. Tool steps
+  nest the name under `step_update.tool_info.parameters.ToolName`. A
+  redacted transcript is `tests/fixtures/agy_stream_json_1_5_23.jsonl`.
+- `--sandbox` was not passed. Orca's stored antigravity launch flag on
+  this host is `--dangerously-skip-permissions`; Ergo does not pass that
+  flag. Do not add it.
 
 ## Decisions (2026-12-03)
 

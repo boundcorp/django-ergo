@@ -33,7 +33,7 @@ delegate: # optional: agy runs whole turns (see agy-delegate-engine.md); owner-o
   agent: antigravity
   enabled: false # also needs DJANGO_ERGO["AGY_DELEGATE_ENABLED"]
   owner: lee@example.com # must equal permissions.users exactly; no telegram plugin
-  # model: gemini-4-neon-high   timeout_seconds: 600   instructions_via: rules   history_messages: 40
+  # model: gemini-4-neon-high   timeout_seconds: 600   instructions_via: prompt   history_messages: 40
 root: # context budget for main and named chats
   recent: 15 # legacy; ignored by bots
   budget_tokens: 8000
