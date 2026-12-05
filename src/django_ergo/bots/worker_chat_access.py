@@ -1,0 +1,355 @@
+"""Read-only chat history for any Orca coding worker (docs/worker-tools.md).
+
+Off unless ``DJANGO_ERGO["WORKER_CHAT_TOOLS_ENABLED"]`` is true. The token is
+an Ergonaut signature for one worker of one starting bot, not an API key and
+never an agent login. What it can read is exactly that bot's
+``history_sources`` and ``linked_source`` for the chat's user: the same
+functions the bot's own ``ergo_chat_history_*`` tools use. There is no
+separate allow- or deny-list.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from pathlib import Path
+from types import SimpleNamespace
+from typing import TYPE_CHECKING
+
+from django.core import signing
+from django.utils import timezone
+
+from django_ergo.settings import api_settings
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from django.contrib.auth.models import AbstractBaseUser
+
+    from django_ergo.bots.runtime import Bot
+
+logger = logging.getLogger(__name__)
+
+SALT = "worker-chat-tools-v1"
+PURPOSE = "chat_history_read"
+MAX_WORKER_ID = 200
+SCRIPT_NAME = "ergo-worker-chat-mcp.py"
+SERVER_NAME = "ergo-chats"
+# omp 18.12.6 disables a project mcp.json whose $schema is not this exact URL.
+OMP_MCP_SCHEMA = (
+    "https://raw.githubusercontent.com/can1357/oh-my-pi/main/"
+    "packages/coding-agent/src/config/mcp-schema.json"
+)
+_OFF = "worker chat tools are off"
+_REJECTED = "invalid or expired chat-tools token"
+_BAD_WORKER = "worker_id is required"
+_BAD_BOT = "bot is required"
+_NO_BOT = "starting bot is not loaded"
+_NO_URL = "worker chat tools URL is not set"
+
+# Stdlib proxy the agent starts. The token stays in the process env, never in
+# this file. It does not follow redirects and does not print the token.
+PROXY_SOURCE = r'''"""Stdio MCP proxy to Ergonaut's worker chat-history endpoint."""
+import json
+import os
+import sys
+import urllib.request
+
+URL = os.environ.get("ERGO_CHAT_TOOLS_URL", "")
+TOKEN = os.environ.get("ERGO_CHAT_TOOLS_TOKEN", "")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _send(req_id, result=None, error=None):
+    body = {"jsonrpc": "2.0", "id": req_id}
+    if error is not None:
+        body["error"] = error
+    else:
+        body["result"] = result
+    sys.stdout.write(json.dumps(body) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    opener = urllib.request.build_opener(_NoRedirect)
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            request = json.loads(line)
+        except ValueError:
+            continue
+        if "id" not in request:
+            continue
+        if not URL or not TOKEN:
+            _send(
+                request["id"],
+                error={"code": -32000, "message": "worker chat tools are off"},
+            )
+            continue
+        data = json.dumps(request).encode()
+        outgoing = urllib.request.Request(
+            URL,
+            data=data,
+            headers={
+                "Authorization": "Bearer " + TOKEN,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with opener.open(outgoing, timeout=120) as resp:
+                payload = json.loads(resp.read().decode())
+        except Exception:
+            _send(
+                request["id"],
+                error={"code": -32000, "message": "chat tools unavailable"},
+            )
+            continue
+        if not isinstance(payload, dict) or (
+            "result" not in payload and "error" not in payload
+        ):
+            _send(
+                request["id"],
+                error={"code": -32000, "message": "chat tools unavailable"},
+            )
+            continue
+        payload["jsonrpc"] = "2.0"
+        payload["id"] = request["id"]
+        sys.stdout.write(json.dumps(payload) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+class ChatToolsError(PermissionError):
+    """The flag is off, the token is bad, or the chat is out of scope."""
+
+
+def enabled() -> bool:
+    return bool(getattr(api_settings, "WORKER_CHAT_TOOLS_ENABLED", False))
+
+
+def ttl_seconds() -> int:
+    return int(getattr(api_settings, "WORKER_CHAT_TOOLS_TTL_SECONDS", 2 * 60 * 60))
+
+
+def tools_url() -> str:
+    return str(getattr(api_settings, "WORKER_CHAT_TOOLS_URL", "") or "").rstrip("/")
+
+
+def owner_labels(user: AbstractBaseUser) -> set[str]:
+    labels = {user.get_username()}
+    email = getattr(user, "email", "") or ""
+    if email:
+        labels.add(email)
+    return {label for label in labels if label}
+
+
+def mint_token(user: AbstractBaseUser, worker_id: str, bot_name: str) -> str:
+    """A signed token for one worker of one starting bot. Refused while off.
+
+    An empty bot name is refused. A household name is not: scope is the
+    starting bot's own history functions, not a name list.
+    """
+    if not enabled():
+        raise ChatToolsError(_OFF)
+    worker = str(worker_id or "").strip()
+    bot = str(bot_name or "").strip()
+    if not worker or len(worker) > MAX_WORKER_ID:
+        raise ChatToolsError(_BAD_WORKER)
+    if not bot:
+        raise ChatToolsError(_BAD_BOT)
+    payload = {
+        "purpose": PURPOSE,
+        "uid": user.pk,
+        "labels": sorted(owner_labels(user)),
+        "worker": worker,
+        "bot": bot,
+    }
+    return signing.dumps(payload, salt=SALT)
+
+
+def read_token(token: str) -> dict:
+    if not enabled():
+        raise ChatToolsError(_OFF)
+    try:
+        payload = signing.loads(token, salt=SALT, max_age=ttl_seconds())
+    except signing.BadSignature as exc:
+        raise ChatToolsError(_REJECTED) from exc
+    if not isinstance(payload, dict) or payload.get("purpose") != PURPOSE:
+        raise ChatToolsError(_REJECTED)
+    if not payload.get("uid") or not payload.get("worker") or not payload.get("bot"):
+        raise ChatToolsError(_REJECTED)
+    return payload
+
+
+def starting_bot(registry, name: str) -> Bot | None:
+    """The loaded starting bot, or None (fail closed: nothing is readable)."""
+    name = str(name or "")
+    getter = getattr(registry, "get", None)
+    if not name or getter is None:
+        return None
+    try:
+        bot = getter(name)
+    except (KeyError, LookupError):
+        return None
+    if getattr(bot, "name", None) != name:
+        return None
+    if not hasattr(bot, "history_sources") or not hasattr(bot, "linked_source"):
+        return None
+    return bot
+
+
+def _audit(worker: str, tool: str, *, ok: bool, source: str = "") -> None:
+    logger.info(
+        "worker_chat_tools worker=%s tool=%s ok=%s source=%s at=%s",
+        worker,
+        tool,
+        ok,
+        source[:80],
+        timezone.now().isoformat(),
+    )
+
+
+def call_tool(token: str, tool_name: str, arguments: dict, registry) -> str:
+    """Run one history tool inside the starting bot's own scope.
+
+    Raises ChatToolsError. Write tools are not registered, and any other name
+    is refused before the toolkit runs.
+    """
+    from django.contrib.auth import get_user_model
+
+    from django_ergo.conversation.history_search_toolkit import TOOL_NAMES
+    from django_ergo.conversation.history_search_toolkit import MessageHistoryToolkit
+
+    payload = read_token(token)
+    worker = str(payload.get("worker") or "")
+    if tool_name not in TOOL_NAMES:
+        _audit(worker, tool_name, ok=False)
+        msg = f"unknown tool {tool_name}"
+        raise ChatToolsError(msg)
+    user = get_user_model().objects.filter(pk=payload["uid"]).first()
+    if user is None or set(payload["labels"]) != owner_labels(user):
+        _audit(worker, tool_name, ok=False)
+        msg = "token owner is gone"
+        raise ChatToolsError(msg)
+    bot = starting_bot(registry, str(payload["bot"]))
+    if bot is None:
+        _audit(worker, tool_name, ok=False)
+        raise ChatToolsError(_NO_BOT)
+    anchor = SimpleNamespace(user_id=user.pk, bot_name=bot.name)
+    toolkit = MessageHistoryToolkit(
+        [],
+        source_loader=lambda: bot.history_sources(anchor),
+        link_loader=lambda session_id: bot.linked_source(anchor, session_id),
+    )
+    try:
+        result = toolkit.execute_tool(tool_name, arguments or {})
+    except Exception as exc:
+        _audit(worker, tool_name, ok=False)
+        raise ChatToolsError(str(exc)) from exc
+    source = str(
+        (arguments or {}).get("source_id") or (arguments or {}).get("link") or ""
+    )
+    _audit(worker, tool_name, ok=True, source=source)
+    return result
+
+
+def server_spec(script_path: str, token: str, url: str) -> dict:
+    """Stdio server spec. The token stays in env, not in argv."""
+    return {
+        "command": "python3",
+        "args": [script_path],
+        "env": {
+            "ERGO_CHAT_TOOLS_TOKEN": token,
+            "ERGO_CHAT_TOOLS_URL": url,
+        },
+    }
+
+
+def workspace_files(
+    agent: str, token: str, url: str, script_path: str
+) -> dict[str, str]:
+    """Files this agent auto-loads, plus the proxy and an agent-agnostic spec.
+
+    Codex and agy return nothing: no per-worker config those CLIs load was
+    verified, and a user-global file must not receive the token. See
+    docs/worker-tools.md.
+    """
+    if agent not in {"claude", "claude-code", "omp"}:
+        return {}
+    spec = server_spec(script_path, token, url)
+    claude = json.dumps({"mcpServers": {SERVER_NAME: spec}}, indent=2) + "\n"
+    files = {
+        SCRIPT_NAME: PROXY_SOURCE,
+        "ergo-worker-mcp.json": claude,
+    }
+    if agent in {"claude", "claude-code"}:
+        files[".mcp.json"] = claude
+    else:
+        files["mcp.json"] = (
+            json.dumps(
+                {
+                    "$schema": OMP_MCP_SCHEMA,
+                    "mcpServers": {
+                        SERVER_NAME: {
+                            "command": spec["command"],
+                            "args": spec["args"],
+                            "env": spec["env"],
+                        }
+                    },
+                },
+                indent=2,
+            )
+            + "\n"
+        )
+    return files
+
+
+def install_workspace_mcp(
+    root: str,
+    agent: str,
+    token: str,
+    url: str,
+    write: Callable[[str, str, str, bytes], object],
+) -> list[str]:
+    """Write MCP files under ``root`` via ``write(root, folder, name, data)``.
+
+    Refused while the flag is off or the URL is empty. Does not write
+    user-global config.
+    """
+    if not enabled():
+        raise ChatToolsError(_OFF)
+    if not url:
+        raise ChatToolsError(_NO_URL)
+    script_path = str(Path(root) / SCRIPT_NAME)
+    written: list[str] = []
+    for rel, text in workspace_files(agent, token, url, script_path).items():
+        folder, _, name = rel.rpartition("/")
+        write(root, folder or ".", name, text.encode())
+        written.append(rel)
+    return written
+
+
+def write_workspace_mcp(worktree: Path, agent: str, token: str, url: str) -> list[Path]:
+    """Local install used by tests and a same-host launcher."""
+    root = Path(worktree)
+
+    def write(base: str, folder: str, name: str, data: bytes) -> None:
+        dest = Path(base) / folder / name if folder != "." else Path(base) / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+
+    return [
+        root / rel for rel in install_workspace_mcp(str(root), agent, token, url, write)
+    ]

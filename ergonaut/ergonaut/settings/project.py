@@ -245,6 +245,12 @@ DJANGO_ERGO = {
     # Empty keeps agy usage off. Ergonaut's configmap sets this to run on devbox;
     # the library never reads agy's credential files.
     "AGY_USAGE_COMMAND": os.environ.get("ERGONAUT_AGY_USAGE_COMMAND", "").strip(),
+    # On unless ERGONAUT_WORKER_CHAT_TOOLS is 0/false/off. The URL is this
+    # server; workers reach it with a per-worker token, not a database secret.
+    "WORKER_CHAT_TOOLS_ENABLED": (
+        os.environ.get("ERGONAUT_WORKER_CHAT_TOOLS", "on").strip().lower() in {"1", "true", "yes", "on"}
+    ),
+    "WORKER_CHAT_TOOLS_URL": (f"{ERGONAUT_PUBLIC_URL}/api/worker-chat-tools" if ERGONAUT_PUBLIC_URL else ""),
     "AUDIO_TRANSCRIBER": (
         "django_ergo.conversation.attachments.openai_transcriber"
         if os.environ.get(os.environ.get("VOICE_OPENAI_API_KEY_ENV") or OPENAI_API_KEY_ENV or "OPENAI_API_KEY")
