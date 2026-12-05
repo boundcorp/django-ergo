@@ -1,5 +1,6 @@
 from django.conf import settings
 from django.urls import include, path, re_path
+from django_ergo.bots.worker_chat_http import view as worker_chat_tools
 
 from ergonaut.api import api
 from ergonaut.api.page_events import table_events
@@ -9,6 +10,7 @@ from ergonaut.utils.admin import admin_site
 from ergonaut.utils.views.frontend import frontend
 
 urlpatterns = [
+    path("api/worker-chat-tools", worker_chat_tools),
     path("api/sessions/<uuid:session_id>/events", session_events),
     path("api/bots/<str:bot_name>/tables/events", table_events),
     path("api/", api.urls),

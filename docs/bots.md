@@ -674,7 +674,10 @@ Missing evidence remains unknown.
 
 `orca_start_worker(spec, worktree, agent)` is the
 same as `ergo_agent_start` with Orca's parameter names; workers started before
-agents existed (`orca:watch`) keep working. Each check also
+agents existed (`orca:watch`) keep working. When worker chat tools are on,
+Claude and omp workers also get the starting bot's read-only history tools
+([worker chat tools](worker-tools.md)); Codex and agy do not, until each has
+a verified per-worker MCP config. Each check also
 reads the agent's latest output (`orchestration worker-read`: its transcript,
 or its terminal) into the worker's activity (`WorkerContext.activity`), with
 the time it last did something: the newest transcript time or heartbeat, or

@@ -1,105 +1,91 @@
 # Worker chat-history tools
 
-Status: designed, flag off. No agent is started, and no credential file is
-read. Coding-worker terms for agy are in [antigravity.md](antigravity.md).
+Status: on in Ergonaut (`WORKER_CHAT_TOOLS_ENABLED`, default on unless
+`ERGONAUT_WORKER_CHAT_TOOLS` is `0`/`false`/`off`). Coding-worker terms for
+agy are in [antigravity.md](antigravity.md). This does not read an agent's
+credential files.
 
-Every Orca coding worker (Claude Code, Codex, omp, agy) should get the same
-read-only history tools a bot already has (`ergo_chat_history_*`), through
-that agent's own MCP config. Ergo does not sit in the agent's model loop.
+Every Orca coding worker should get the same read-only history tools a bot
+already has (`ergo_chat_history_*`), through that agent's own MCP config.
+Ergo does not sit in the agent's model loop. #437's `agy_mcp_bridge.py` is
+not this: that socket exists only for one delegated chat turn and exposes
+the bot's full toolkit. Do not point a coding worker at it.
 
-## What a worker gets today
+## Scope
 
-Checked in this tree on 2026-12-05. There is no worker-facing Ergonaut MCP
-server, and none is injected per agent.
+A worker gets exactly what the starting bot's own history tools can reach,
+for the user of the chat that started it. There is no separate allow- or
+deny-list (no household names, no telegram exclusion, no personal-scope
+list).
 
-`ergo_agent_start` / `orca_start_worker` create an Orca task and then run
-`orca orchestration worker-start` (`src/django_ergo/plugins/orca.py`
-`OrcaPlugin.dispatch`, the argv at lines 1074-1088). The arguments are
-`--task`, `--worktree`, `--agent`, `--run`, `--from`, plus model flags from
-`launch_model_args`. There is no MCP flag, no token, and no config file
-written into the worktree before start.
+The MCP calls `Bot.history_sources` and `Bot.linked_source`
+(`src/django_ergo/bots/runtime.py`). Those are the functions the `history`
+skill passes to `MessageHistoryToolkit` as `source_loader` and
+`link_loader`. They use `privacy_readable` and `closed_to`
+(`bots/registry.py`).
 
-`local_shell` (`src/django_ergo/plugins/local_shell.py` `argv`, lines
-625-649) starts `claude -p` or `codex exec` with permission, sandbox and
-model flags. It does not pass an MCP server. Codex transcripts can record
-an `mcp_tool_call` (line 346) if the agent already had one configured; Ergo
-does not add it.
+- `ergo_chat_history_sources` lists that user's sessions with the starting
+  bot, and no other bot's chats.
+- `ergo_chat_history_open_link` opens another of that user's chats only when
+  `linked_source` would. A `private: true` bot's chats stay closed to every
+  other bot, household bots included. A session under a privacy policy is
+  readable only by work under that same policy.
+- No starting bot, or a name that is not a loaded bot, fails closed: every
+  chat is out of scope.
+- The registered tools are only `ergo_chat_history_sources`, `_read`,
+  `_tail`, `_around`, `_open_link`, `_by_date` and `_search`. Any other name
+  is refused before the toolkit runs.
 
-`conversation/engines/claude_code_mcp.py` is not a worker relay. The Claude
-Code **chat** engine starts it so the CLI can list Ergo's tools, then runs
-in `dontAsk` so the CLI denies the calls and Ergo runs them. A call that
-reaches the script gets an error. That is the prohibited shape for agy
-(see antigravity.md) and it is not wired to Orca workers.
+A personal bot's worker therefore cannot see another personal bot's chats.
+A household bot's worker sees that household bot's own chats, and can open
+a link only where that bot can.
 
-Claude Code and Codex workers can be given the `ergo-client` skill by hand
-(`docs/agent-skills.md`). That skill's `ergonaut-remote` command uses a user
-API key. The key is the whole API (threads, sends, approvals), not a
-per-worker read-only history scope, and it is not minted at worker start.
-
-## One endpoint, each agent's config
-
-The server is `python3 -m django_ergo.bots.worker_chat_mcp`. It speaks
-newline JSON-RPC and runs `MessageHistoryToolkit` inside the token's scope.
-It is the same server for every agent. #437's `agy_mcp_bridge.py` is not
-this: that socket exists only for one delegated chat turn and exposes the
-bot's full toolkit. Do not point a coding worker at it.
-
-`DJANGO_ERGO["WORKER_CHAT_TOOLS_ENABLED"]` defaults to false.
-`WORKER_CHAT_TOOLS_TTL_SECONDS` defaults to 2 hours. While the flag is off,
-`mint_token` and `write_workspace_mcp` raise, and the server returns a tool
-error.
+## Token, audit, transport
 
 `mint_token(user, worker_id, bot_name)` returns a Django-signed blob
 (`salt=worker-chat-tools-v1`) with the user id, username, email, worker id,
 bot name and `purpose=chat_history_read`. It is not an `ApiKey` and not an
-agent login. A household bot name (`kitchen`, `boundcorp`) cannot mint one.
-
-A session is readable only when all of these hold:
-
-- the token's bot is not excluded, and the session's bot is not excluded;
-- `session.user` is the token's user (the chat that started the worker);
-- the bot is not `kitchen` or `boundcorp`;
-- the bot is not `private: true` and not `self_health.scope: personal`;
-- the bot has no `telegram` plugin;
-- no user message has an author other than that user. Empty author is the
-  session owner. `kind: bot` and `kind: system` are Ergo. Any other kind
-  closes the chat.
-
-Unknown bot names (not in the loaded registry) are out of scope. `open_link`
-cannot see a chat that failed this list. The registered tools are only
-`ergo_chat_history_sources`, `_read`, `_tail`, `_around`, `_open_link`,
-`_by_date` and `_search`.
+agent login. `WORKER_CHAT_TOOLS_TTL_SECONDS` defaults to 2 hours. An empty
+bot name is refused. An expired, forged, or wrong-purpose token is refused.
 
 Each call logs `worker_chat_tools` with worker id, tool name, ok/fail, an
 optional source id, and a timestamp. Not the token, not message text, not
 agent credentials.
 
+Workers run on devbox. Ergonaut's database is not there, and this does not
+put database credentials on devbox. The agent starts a stdlib stdio proxy
+(`ergo-worker-chat-mcp.py` in the worktree). The proxy posts newline
+JSON-RPC to `WORKER_CHAT_TOOLS_URL` (`ERGONAUT_PUBLIC_URL` +
+`/api/worker-chat-tools`) with the token as a bearer. The view is
+CSRF-exempt, does not follow a browser session, and does not accept an API
+key. The token stays in the MCP server's env, not in argv. The proxy does
+not follow redirects and does not print the token.
+
+If the public URL is unset, nothing is written and the worker starts
+without the tools.
+
 ## Where each agent reads MCP
 
-From each CLI's own help on devbox, 2026-12-05. No credential file was opened.
+Checked on devbox 2026-12-05. Versions: Claude Code 2.1.337, Codex CLI
+0.171.0, omp 18.12.6, agy 1.5.23. No credential file was opened.
 
-| Agent | Supported config | What Ergo can write per worker | Gap |
+| Agent | What Ergo writes | Verified | Not wired, and why |
 |---|---|---|---|
-| Claude Code | `claude mcp add --scope local` (default local; also `user`, `project`). Project servers live in `.mcp.json` and stay pending until the folder trusts them (`claude mcp` help: "Unapproved .mcp.json servers are shown as Pending"). | With the flag on, `write_workspace_mcp(..., "claude")` writes `.mcp.json` in the worktree. | Orca's `worker-start` argv has no `--mcp-config`. A fresh worktree still needs Claude's MCP approval, which this PR does not grant. |
-| Codex | `codex mcp add` writes the user config `~/.codex/config.toml` (help: overrides load from that file). `--env` is for the server process. No project-scope flag in `codex mcp add --help`. | Nothing user-global. A per-worker token must not be written to `~/.codex`. | Needs an Orca/Codex per-run `-c` (or a project config Codex actually loads) that Ergonaut's `worker-start` does not pass. |
-| omp | `omp --config` loads an extra config.yml overlay for one run (`omp --help`). `omp mcp` is not a subcommand; it falls through to launch help. No `mcpServers` key was found in omp's help. | Not written. | The overlay key for an MCP server is unverified. Do not invent one. |
-| agy | Global `~/.gemini/config/mcp_config.json` (`mcpServers.<name>.command/args/env` or `url`). `agy mcp add [--env KEY=value] <name> <command>`. Headless `--print` also loads workspace `.agents/mcp_config.json` (observed on the #437 branch, agy 1.5.23). | With the flag on, `write_workspace_mcp(..., "antigravity")` writes `.agents/mcp_config.json`. Do not write the global file. | Interactive Orca workers may not load the workspace file. That is unverified. Confirm before relying on it. `--settings` is not the MCP store. |
+| Claude Code | `.mcp.json` in the worktree, plus the proxy. Folder trust is the existing `seed_claude_trust` (`hasTrustDialogAccepted`). | In a temp `HOME`, a trusted folder's `claude mcp list` and `claude mcp get` started the stdio command from `.mcp.json` (health check, not "Pending"). Trust alone was enough; the extra approval keys were not required for that check. | A live Orca worker session was not started. `worker-start` has no `--mcp-config`; the project file is what this Claude loads. |
+| omp | `mcp.json` in the worktree, `$schema` set to omp's mcp schema URL, plus the proxy. | `omp config get mcp.enableProjectConfig` is true ("Load .mcp.json/mcp.json from project root"). omp 18.12.6's binary disables a project file whose `$schema` is not that URL. | The binary was not observed spawning the server (no headless list command that connects without a model turn). |
+| Codex | Nothing. | `codex mcp list` with an isolated `CODEX_HOME` loaded `$CODEX_HOME/config.toml` and did not load a project `.codex/config.toml`. `worker-start --help` has no `-c` and no env flag. | A per-worker token must not be written to `~/.codex`. No verified per-run config Orca passes. |
+| agy | Nothing. | `agy mcp list` in a directory that contained `.agents/mcp_config.json` printed "No MCP servers configured." The binary's documented store is `~/.gemini/config/mcp_config.json`. That file was not read and is not written. | Interactive and `--print` workspace load were not verified. A `--print` check would start a model turn. Do not guess. |
 
-`write_workspace_mcp` always also writes `ergo-worker-mcp.json` in the
-worktree (the agent-agnostic spec). It does not run while the flag is off,
-and `orca.py` does not call it yet: attaching it inside `dispatch` before
-`worker-start` is the remaining launcher change, and it stays off until the
-flag is on and the gaps above are closed for that agent.
+`OrcaPlugin._launch_agent` calls `attach_worker_chat_tools` after Claude
+folder trust and before `worker-start`. Claude and omp get the files.
+Codex and agy get none.
 
-## Turning it on
+## Smoke test
 
-1. Lee confirms the scope (household names, personal bots, cross-bot reads
-   of the same user).
-2. Close the per-agent gap in the table for each agent that should receive
-   the tools. Writing a file the agent does not load is not "automatic".
-3. Set `WORKER_CHAT_TOOLS_ENABLED` and call `write_workspace_mcp` from
-   `OrcaPlugin.dispatch` after the worktree exists and before
-   `worker-start`, with a token minted for that chat's user and bot.
-4. The MCP process must see Ergonaut's database and bot registry. A worker
-   on devbox talking to a remote Ergonaut needs an HTTP form later; this
-   cut is stdio.
+Start a Claude or omp worker from the storytime bot. Have it call
+`ergo_chat_history_sources`. It should list storytime chats for that user
+and not list ficsit or personal chats: sources are only the starting bot's
+sessions, and personal is `private: true`, so `open_link` to a personal
+chat is refused the same way storytime's own history tools refuse it.
+A ficsit chat is not in the source list; opening one by link succeeds only
+if storytime's own `linked_source` would open it.

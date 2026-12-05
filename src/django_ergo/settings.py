@@ -94,8 +94,11 @@ DEFAULTS = {
     # Read-only chat history MCP for Orca coding workers (bots.worker_chat_access).
     # Off: no token is minted and the MCP server refuses every call. See
     # docs/worker-tools.md. Never reads an agent's credential files.
+    # WORKER_CHAT_TOOLS_URL is the Ergonaut endpoint the worker's stdio proxy posts
+    # to. Empty means a worker host cannot be given a working server.
     "WORKER_CHAT_TOOLS_ENABLED": False,
     "WORKER_CHAT_TOOLS_TTL_SECONDS": 2 * 60 * 60,
+    "WORKER_CHAT_TOOLS_URL": "",
     # Login observations older than three hourly checks cannot admit workers.
     "LOGIN_HEALTH_MAX_AGE_SECONDS": 3 * 60 * 60,
     # Callable(message_id) that delivers a bot-to-bot thread message, e.g. by

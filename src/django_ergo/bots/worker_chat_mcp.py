@@ -41,7 +41,7 @@ def _tools() -> list[dict]:
     return listed
 
 
-def handle(request: dict, *, token: str, definitions) -> dict:
+def handle(request: dict, *, token: str, registry) -> dict:
     from django_ergo.bots.worker_chat_access import ChatToolsError
     from django_ergo.bots.worker_chat_access import call_tool
 
@@ -65,7 +65,7 @@ def handle(request: dict, *, token: str, definitions) -> dict:
             token,
             str(params.get("name") or ""),
             params.get("arguments") or {},
-            definitions,
+            registry,
         )
     except ChatToolsError as exc:
         return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
@@ -82,10 +82,7 @@ def main() -> None:
     token = os.environ.get("ERGO_CHAT_TOOLS_TOKEN", "")
     registry = get_registry()
     if registry is None:
-        definitions = {}
         sys.stderr.write("ergo-chats: no bot registry in this process\n")
-    else:
-        definitions = {name: bot.definition for name, bot in registry.bots.items()}
     for line in sys.stdin:
         try:
             request = json.loads(line)
@@ -94,7 +91,7 @@ def main() -> None:
         if "id" not in request:
             continue
         try:
-            result = handle(request, token=token, definitions=definitions)
+            result = handle(request, token=token, registry=registry)
             reply = {"jsonrpc": "2.0", "id": request["id"], "result": result}
         except KeyError as exc:
             reply = {

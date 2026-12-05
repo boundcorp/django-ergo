@@ -78,6 +78,7 @@ import shlex
 import shutil
 import subprocess
 import time
+import uuid
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -1315,6 +1316,36 @@ class OrcaPlugin(BotPlugin):
             )
         return brief, authority, supersedes
 
+    def attach_worker_chat_tools(self, ctx, agent: str, path: str) -> list[str]:
+        """Write this agent's MCP config before worker-start, when the flag is on.
+
+        No-op while off, without a worktree path, without a starting bot or
+        user, or without ``WORKER_CHAT_TOOLS_URL``. A failure here does not
+        start the worker with a broader scope: nothing is written.
+        """
+        from django_ergo.bots.worker_chat_access import ChatToolsError
+        from django_ergo.bots.worker_chat_access import enabled
+        from django_ergo.bots.worker_chat_access import install_workspace_mcp
+        from django_ergo.bots.worker_chat_access import mint_token
+        from django_ergo.bots.worker_chat_access import tools_url
+
+        if not enabled() or not path:
+            return []
+        session = getattr(ctx, "session", None)
+        user = getattr(session, "user", None)
+        bot_name = str(getattr(getattr(ctx, "bot", None), "name", "") or "")
+        url = tools_url()
+        if user is None or not bot_name or not url:
+            return []
+        if agent not in {"claude", "claude-code", "omp"}:
+            return []
+        try:
+            token = mint_token(user, uuid.uuid4().hex, bot_name)
+            return install_workspace_mcp(path, agent, token, url, self.push)
+        except ChatToolsError as exc:
+            log.warning("worker chat tools were not attached: %s", exc)
+            return []
+
     def _launch_agent(self, ctx, spec, worktree, worktree_path) -> dict:
         """Create the Orca task and worker for ``spec``; the manager's handle."""
         # Only the scoped admission path or the stock selector resolver calls this.
@@ -1341,6 +1372,7 @@ class OrcaPlugin(BotPlugin):
                 msg = "Claude folder trust requires a resolved worktree path"
                 raise ValueError(msg)
             self.seed_claude_trust(worktree, worktree_path)
+        self.attach_worker_chat_tools(ctx, spec.agent, worktree_path or "")
         task_id, run_id, mailbox, receipt = self.dispatch(ctx, *args)
         dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
         if not dispatch_id:
