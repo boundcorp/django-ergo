@@ -24,7 +24,7 @@ class FakePlugin:
         self.reads += 1
         return {"terminal": {"tail": list(self.screen)}}
 
-    def end_worker(self, dispatch, status):
+    def end_worker(self, dispatch, status, handle=None):
         self.ended.append((dispatch, status))
         return "closed"
 

@@ -1,8 +1,12 @@
 """Worker chat history uses the starting bot's own history scope."""
 
 import json
+import os
 import subprocess
+import sys
 import threading
+import tomllib
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler
 from http.server import HTTPServer
 from types import SimpleNamespace
@@ -12,11 +16,14 @@ from django.contrib.auth import get_user_model
 from django.core import signing
 from django.test import RequestFactory
 from django.test import override_settings
+from django.utils import timezone
 
 from django_ergo.bots import webhooks
 from django_ergo.bots.definition import BotDefinition
 from django_ergo.bots.registry import BotRegistry
 from django_ergo.bots.runtime import Bot
+from django_ergo.bots.worker_chat_access import AGY_CONFIG
+from django_ergo.bots.worker_chat_access import CODEX_CONFIG
 from django_ergo.bots.worker_chat_access import PROXY_SOURCE
 from django_ergo.bots.worker_chat_access import SALT
 from django_ergo.bots.worker_chat_access import ChatToolsError
@@ -282,31 +289,122 @@ def test_proxy_forwards_and_does_not_print_the_token(tmp_path):
 
 @pytest.mark.django_db
 @override_settings(DJANGO_ERGO=ON)
-def test_workspace_mcp_is_written_only_for_verified_agents(tmp_path):
+def test_workspace_mcp_files_per_agent(tmp_path):
     lee = User.objects.create_user(username="lee", email="lee@example.com")
     token = mint_token(lee, "w-1", "storytime")
-    claude = write_workspace_mcp(tmp_path, "claude", token, URL)
-    assert (tmp_path / ".mcp.json") in claude
-    spec = json.loads((tmp_path / ".mcp.json").read_text())
+    claude = write_workspace_mcp(tmp_path / "c", "claude", token, URL)
+    assert (tmp_path / "c" / ".mcp.json") in claude
+    spec = json.loads((tmp_path / "c" / ".mcp.json").read_text())
     assert spec["mcpServers"]["ergo-chats"]["command"] == "python3"
     assert spec["mcpServers"]["ergo-chats"]["env"]["ERGO_CHAT_TOOLS_TOKEN"] == token
-    assert (tmp_path / "mcp.json").exists() is False
-    omp = write_workspace_mcp(tmp_path, "omp", token, URL)
-    assert (tmp_path / "mcp.json") in omp
-    assert "$schema" in json.loads((tmp_path / "mcp.json").read_text())
-    codex = write_workspace_mcp(tmp_path, "codex", token, URL)
-    agy = write_workspace_mcp(tmp_path, "antigravity", token, URL)
-    assert codex == []
-    assert agy == []
-    assert not (tmp_path / ".codex").exists()
-    assert not (tmp_path / ".agents").exists()
+    omp = write_workspace_mcp(tmp_path / "o", "omp", token, URL)
+    assert (tmp_path / "o" / "mcp.json") in omp
+    assert "$schema" in json.loads((tmp_path / "o" / "mcp.json").read_text())
+
+    codex = write_workspace_mcp(tmp_path / "x", "codex", token, URL)
+    assert (tmp_path / "x" / CODEX_CONFIG) in codex
+    table = tomllib.loads((tmp_path / "x" / CODEX_CONFIG).read_text())
+    server = table["mcp_servers"]["ergo-chats"]
+    assert server["command"] == "python3"
+    assert server["args"] == [str(tmp_path / "x" / "ergo-worker-chat-mcp.py")]
+    assert server["env"] == {"ERGO_CHAT_TOOLS_TOKEN": token, "ERGO_CHAT_TOOLS_URL": URL}
+    assert server["default_tools_approval_mode"] == "approve"
+    assert token not in " ".join(server["args"])
+
+    agy = write_workspace_mcp(tmp_path / "a", "antigravity", token, URL)
+    assert (tmp_path / "a" / AGY_CONFIG) in agy
+    agy_spec = json.loads((tmp_path / "a" / AGY_CONFIG).read_text())
+    assert agy_spec["mcpServers"]["ergo-chats"]["env"]["ERGO_CHAT_TOOLS_TOKEN"] == token
+    for folder in ("c", "o", "x", "a"):
+        assert (tmp_path / folder / "ergo-worker-chat-mcp.py").exists()
+    assert write_workspace_mcp(tmp_path / "u", "cursor", token, URL) == []
+
+
+def _stub_endpoint(seen):
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            seen["auth"] = self.headers.get("Authorization")
+            body = json.loads(self.rfile.read(length))
+            seen.setdefault("methods", []).append(body["method"])
+            payload = json.dumps(
+                {"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+# Stand-ins for the agents' own loaders: each reads only its workspace file the
+# way the real CLI does (codex: trusted project .codex/config.toml; agy:
+# <workspace>/.agents/mcp_config.json), starts the server and lists tools.
+FAKE_AGENT = r"""
+import json, os, subprocess, sys, tomllib
+agent = sys.argv[1]
+if agent == "codex":
+    with open(".codex/config.toml", "rb") as fh:
+        server = tomllib.load(fh)["mcp_servers"]["ergo-chats"]
+else:
+    with open(".agents/mcp_config.json") as fh:
+        server = json.load(fh)["mcpServers"]["ergo-chats"]
+env = {"PATH": os.environ.get("PATH", ""), **server["env"]}
+out = subprocess.run(
+    [server["command"], *server["args"]],
+    input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n",
+    capture_output=True, text=True, env=env, timeout=10, check=True,
+).stdout
+print(json.dumps(json.loads(out)["result"]))
+"""
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("agent", ["codex", "antigravity"])
+def test_fake_agent_loads_its_workspace_config(tmp_path, agent):
+    seen = {}
+    server = _stub_endpoint(seen)
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    fake = tmp_path / "fake_agent.py"
+    fake.write_text(FAKE_AGENT)
+    workspace = tmp_path / "wt"
+    lee = User.objects.create_user(username="lee", email="lee@example.com")
+    try:
+        with override_settings(DJANGO_ERGO={**ON, "WORKER_CHAT_TOOLS_URL": url}):
+            token = mint_token(lee, "w-1", "storytime")
+            write_workspace_mcp(workspace, agent, token, url)
+        proc = subprocess.run(
+            [sys.executable, str(fake), "codex" if agent == "codex" else "agy"],
+            cwd=workspace,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env={"PATH": os.environ.get("PATH", "")},
+        )
+    finally:
+        server.shutdown()
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {"tools": []}
+    assert seen["auth"] == f"Bearer {token}"
+    assert seen["methods"] == ["tools/list"]
+    assert token not in proc.stdout
 
 
 @pytest.mark.django_db
 @override_settings(DJANGO_ERGO=ON)
-def test_orca_attach_writes_before_start_and_skips_unwired_agents():
+def test_orca_attach_writes_for_every_agent_and_detach_removes(tmp_path):
     lee = User.objects.create_user(username="lee", email="lee@example.com")
     plugin = OrcaPlugin.__new__(OrcaPlugin)
+    plugin.files_host = ""
+    plugin.timeout = 10
     pushed = []
 
     def push(root, folder, name, data):
@@ -321,9 +419,119 @@ def test_orca_attach_writes_before_start_and_skips_unwired_agents():
     assert ".mcp.json" in written
     assert any(name == ".mcp.json" and root == "/wt" for root, _, name, _ in pushed)
     pushed.clear()
-    assert plugin.attach_worker_chat_tools(ctx, "codex", "/wt") == []
-    assert plugin.attach_worker_chat_tools(ctx, "antigravity", "/wt") == []
-    assert pushed == []
+    assert CODEX_CONFIG in plugin.attach_worker_chat_tools(ctx, "codex", "/wt")
+    assert (".codex", "config.toml") in {(f, n) for _, f, n, _ in pushed}
+    pushed.clear()
+    assert AGY_CONFIG in plugin.attach_worker_chat_tools(ctx, "antigravity", "/wt")
+    assert (".agents", "mcp_config.json") in {(f, n) for _, f, n, _ in pushed}
+    pushed.clear()
+    assert plugin.attach_worker_chat_tools(ctx, "cursor", "/wt") == []
     with override_settings(DJANGO_ERGO={"WORKER_CHAT_TOOLS_ENABLED": False}):
         assert plugin.attach_worker_chat_tools(ctx, "claude", "/wt") == []
     assert pushed == []
+
+    # Cleanup removes only the files it wrote (and emptied folders), never
+    # anything else in the worktree, and never through a symlink.
+    root = tmp_path / "wt"
+    token = mint_token(lee, "w-2", "storytime")
+    files = [
+        str(p.relative_to(root))
+        for p in write_workspace_mcp(root, "codex", token, URL)
+        + write_workspace_mcp(root, "antigravity", token, URL)
+    ]
+    (root / ".agents" / "skills").mkdir()
+    (root / "keep.txt").write_text("x")
+    elsewhere = tmp_path / "elsewhere.json"
+    elsewhere.write_text("{}")
+    (root / ".mcp.json").symlink_to(elsewhere)
+    plugin.detach_worker_chat_tools(
+        {"path": str(root), "chat_tools": [*files, ".mcp.json", "keep.txt"]}
+    )
+    assert not (root / CODEX_CONFIG).exists()
+    assert not (root / ".codex").exists()
+    assert not (root / AGY_CONFIG).exists()
+    assert (root / ".agents" / "skills").is_dir()
+    assert not (root / "ergo-worker-chat-mcp.py").exists()
+    assert (root / "keep.txt").exists()
+    assert elsewhere.exists()
+    assert (root / ".mcp.json").is_symlink()
+
+
+def test_end_worker_detaches_chat_tools():
+    plugin = OrcaPlugin.__new__(OrcaPlugin)
+    calls = []
+    plugin.detach_worker_chat_tools = lambda handle: calls.append(handle)
+    plugin.cli_json = lambda args: {}
+    handle = {"path": "/wt", "chat_tools": [CODEX_CONFIG]}
+    assert (
+        plugin.end_worker("d1", "completed", handle) == "Its agent terminal is closed."
+    )
+    assert calls == [handle]
+    plugin.end_worker("d2", "completed")
+    assert calls == [handle]
+
+
+@pytest.mark.django_db
+@override_settings(DJANGO_ERGO=ON)
+def test_sources_page_filter_and_owner_bot():
+    lee = User.objects.create_user(username="lee", email="lee@example.com")
+    kitchen = _loaded("kitchen")
+    registry = _registry(kitchen)
+    sessions = []
+    for index in range(5):
+        session = _session(lee, "kitchen", f"stew {index}")
+        session.user_title = f"{'Soup' if index % 2 else 'Bread'} plan {index}"
+        session.save(update_fields=["user_title"])
+        sessions.append(session)
+    token = mint_token(lee, "w-k", "kitchen")
+
+    first = call_tool(token, "ergo_chat_history_sources", {"limit": 2}, registry)
+    assert "(5 total, newest first; 1-2)" in first
+    assert "[bot kitchen]" in first
+    assert first.count("- session:") == 2
+    assert "More: ergo_chat_history_sources offset=2" in first
+    rest = call_tool(
+        token, "ergo_chat_history_sources", {"limit": 10, "offset": 2}, registry
+    )
+    assert rest.count("- session:") == 3
+    assert "More:" not in rest
+    listed = {s for s in (first + rest).split() if s.startswith("session:")}
+    assert listed == {f"session:{s.pk}" for s in sessions}
+
+    soup = call_tool(token, "ergo_chat_history_sources", {"query": "soup"}, registry)
+    assert "matching 'soup' (2 total" in soup
+    assert "Bread" not in soup
+    none = call_tool(token, "ergo_chat_history_sources", {"query": "pie"}, registry)
+    assert "No history sources match" in none
+
+
+@pytest.mark.django_db
+@override_settings(DJANGO_ERGO=ON)
+def test_search_without_source_covers_scope_only_newest_first():
+    lee = User.objects.create_user(username="lee", email="lee@example.com")
+    kitchen = _loaded("kitchen")
+    ficsit = _loaded("ficsit")
+    registry = _registry(kitchen, ficsit)
+    older = _session(lee, "kitchen", "shared-word older kitchen")
+    newer = _session(lee, "kitchen", "shared-word newer kitchen")
+    SessionMessage.objects.filter(session=older).update(
+        created_at=timezone.now() - timedelta(days=2)
+    )
+    other = _session(lee, "ficsit", "shared-word ficsit")
+    token = mint_token(lee, "w-k", "kitchen")
+
+    found = call_tool(
+        token, "ergo_chat_history_search", {"query": "shared-word"}, registry
+    )
+    assert f"session:{older.pk}" in found
+    assert f"session:{newer.pk}" in found
+    assert f"session:{other.pk}" not in found
+    assert found.index(f"session:{newer.pk}") < found.index(f"session:{older.pk}")
+    one = call_tool(
+        token,
+        "ergo_chat_history_search",
+        {"query": "shared-word", "limit": 1},
+        registry,
+    )
+    assert f"session:{newer.pk}" in one
+    assert "1 more matches" in one

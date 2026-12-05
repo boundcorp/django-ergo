@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from django_ergo.conversation.adapters import ToolAdapter
 
 DEFAULT_LIMIT = 20
+SOURCES_LIMIT = 50
 MAX_LIMIT = 200
 SNIPPET_CHARS = 300
 
@@ -69,8 +70,28 @@ _LIMIT = {
 TOOLS = [
     {
         "name": "ergo_chat_history_sources",
-        "description": "List the conversations you can read, with message counts and date ranges.",
-        "parameters": {},
+        "description": (
+            "List the conversations you can read, newest activity first, with "
+            "the bot each belongs to, message counts and date ranges. Page with "
+            "offset and limit; filter by title with query."
+        ),
+        "parameters": {
+            "query": {
+                "type": "string",
+                "required": False,
+                "description": "Only sources whose title contains this text (case-insensitive)",
+            },
+            "limit": {
+                "type": "integer",
+                "required": False,
+                "description": f"Max sources to list (default {SOURCES_LIMIT})",
+            },
+            "offset": {
+                "type": "integer",
+                "required": False,
+                "description": "Skip this many sources (for the next page)",
+            },
+        },
     },
     {
         "name": "ergo_chat_history_read",
@@ -139,7 +160,8 @@ TOOLS = [
         "name": "ergo_chat_history_search",
         "description": (
             "Find messages containing all the given words (case-insensitive), "
-            "searching full content including tool calls. Newest first."
+            "searching full content including tool calls. Newest first. Without "
+            "source_id it searches every conversation you can read."
         ),
         "parameters": {
             "query": {"type": "string", "required": True},
@@ -189,6 +211,16 @@ def _parse_date(value: str | None, *, end: bool = False) -> datetime | None:
 def _limit(arguments: dict, default: int = DEFAULT_LIMIT) -> int:
     value = arguments.get("limit") or default
     return max(1, min(int(value), MAX_LIMIT))
+
+
+def _offset(arguments: dict) -> int:
+    return max(0, int(arguments.get("offset") or 0))
+
+
+def source_owner(source: MessageSource) -> str:
+    """The bot a source's chat belongs to ("" for files and botless chats)."""
+    session = getattr(source, "session", None)
+    return str(getattr(session, "bot_name", "") or "")
 
 
 class MessageHistoryToolkit(Toolkit):
@@ -328,20 +360,49 @@ class MessageHistoryToolkit(Toolkit):
     def _sources(self, arguments: dict) -> str:
         if not self.sources:
             return "No history sources."
+        query = str(arguments.get("query") or "").strip().lower()
+        limit = _limit(arguments, SOURCES_LIMIT)
+        offset = _offset(arguments)
+        sources = [
+            source
+            for source in self.sources.values()
+            if not query or query in str(source.title).lower()
+        ]
+        if not sources:
+            return f"No history sources match {query!r}."
+        for source in sources:
+            if isinstance(source, SessionSource):
+                source.refresh()
+        infos = [(source, source.info()) for source in sources]
+        oldest = datetime.min.replace(tzinfo=UTC)
+        infos.sort(key=lambda pair: pair[1].last_timestamp or oldest, reverse=True)
+        page = infos[offset : offset + limit]
         lines = []
-        for source in self._all_sources({}):
-            info = source.info()
+        for source, info in page:
             span = ""
             if info.first_timestamp:
                 span = (
                     f", {info.first_timestamp.isoformat(timespec='seconds')} to "
                     f"{info.last_timestamp.isoformat(timespec='seconds')}"
                 )
+            owner = source_owner(source)
+            bot = f" [bot {owner}]" if owner else ""
             lines.append(
-                f"- {info.source_id} ({info.kind}): {info.title}; "
+                f"- {info.source_id} ({info.kind}){bot}: {info.title}; "
                 f"{info.message_count} messages{span}"
             )
-        return "History sources:\n" + "\n".join(lines)
+        matching = f" matching {query!r}" if query else ""
+        header = (
+            f"History sources{matching} ({len(infos)} total, newest first"
+            + (f"; {offset + 1}-{offset + len(page)}" if page else "; none here")
+            + "):"
+        )
+        body = header + "\n" + "\n".join(lines)
+        if offset + len(page) < len(infos):
+            body += f"\nMore: ergo_chat_history_sources offset={offset + len(page)}" + (
+                f" query={query!r}" if query else ""
+            )
+        return body
 
     def _read(self, arguments: dict) -> str:
         source = self._source(arguments)

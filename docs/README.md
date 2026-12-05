@@ -18,7 +18,7 @@
 | [Bot reference](bots.md)                | Every bot.yaml key and official plugin option; private inference pools                              |
 | [Running Ergonaut](ergonaut.md)         | Commands, settings, the web app, reloading, containers, production, private inference               |
 | [Google Antigravity (agy)](antigravity.md) | Google's agy CLI as an Orca coding worker: terms, guardrails, quota, sign-in |
-| [Worker chat tools](worker-tools.md) | Read-only Ergonaut history tools for Claude and omp Orca workers, scoped like the starting bot |
+| [Worker chat tools](worker-tools.md) | Read-only Ergonaut history tools for every Orca coding worker (Claude, omp, Codex, agy), scoped like the starting bot |
 | [agy delegate plan](agy-delegate-plan.md) | Plan to take the #437 delegate engine from prototype to bot chat |
 | [Re-login](relogin.md) | Staff re-login of a bot's CLI logins: allow-listed commands over ssh, paste hand-off, audit |
 | [Google OAuth](google-oauth.md) | Human-only page to connect Google accounts to a private bot: PKCE, encrypted token storage, disconnect |
