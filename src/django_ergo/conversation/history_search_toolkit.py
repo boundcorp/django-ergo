@@ -52,6 +52,15 @@ _SOURCE = {
         "Optional when only one source exists."
     ),
 }
+# search and by_date read every source in scope when source_id is left out.
+_ANY_SOURCE = {
+    "type": "string",
+    "required": False,
+    "description": (
+        "Source id from ergo_chat_history_sources, a chat id, or a chat link. "
+        "Leave it out to cover every conversation you can read."
+    ),
+}
 _GRANULARITY = {
     "type": "string",
     "required": False,
@@ -151,7 +160,7 @@ TOOLS = [
         "parameters": {
             "since": {"type": "string", "required": False},
             "until": {"type": "string", "required": False},
-            "source_id": _SOURCE,
+            "source_id": _ANY_SOURCE,
             "limit": _LIMIT,
             "granularity": _GRANULARITY,
         },
@@ -160,12 +169,13 @@ TOOLS = [
         "name": "ergo_chat_history_search",
         "description": (
             "Find messages containing all the given words (case-insensitive), "
-            "searching full content including tool calls. Newest first. Without "
-            "source_id it searches every conversation you can read."
+            "searching full content including tool calls. Newest first, at most "
+            "limit hits. Without source_id it searches every conversation you "
+            "can read."
         ),
         "parameters": {
             "query": {"type": "string", "required": True},
-            "source_id": _SOURCE,
+            "source_id": _ANY_SOURCE,
             "since": {"type": "string", "required": False},
             "until": {"type": "string", "required": False},
             "limit": _LIMIT,

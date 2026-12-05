@@ -44,7 +44,7 @@ path.
 
 ```
 orca orchestration worker-start --task <id> --worktree <wt> --agent antigravity \
-  [--model <agy slug>] --run <run> --from <mailbox>
+  --run <run> --from <mailbox>
 ```
 
 `antigravity` is Orca's own agent ID for `agy` (see Orca's docs at
@@ -53,8 +53,16 @@ terminal of the worktree and gives it the task. Orca's preamble tells the agent
 to report through `orca orchestration` commands. `agy` then works the task with
 its own agent loop, tools, permissions and model calls. Ergo's watcher reads the
 dispatch status, the inbox and the terminal, the same as for the other agents.
-`--model` takes an agy model slug that already names its thinking level (for
-example `gemini-4-neon-high`), so Ergo never passes `--effort` to agy.
+**The model is agy's default.** Orca's `worker-start` refuses `--model`
+for antigravity ("Agent antigravity does not support launch-time model
+selection"; its help lists `--model` for Claude, Codex and Cursor only). agy
+has no per-workspace model setting: its `model` key exists only in the global
+`~/.gemini/antigravity-cli/settings.json` ("The model you chose with `/model`",
+<https://antigravity.google/docs/cli/reference/>), and Ergo doesn't write
+global config. So Ergo checks the selected slug but launches without it, and
+the worker's dispatch receipt says `launch_model: "agy default"` with the
+reason. A tier that routes `antigravity/<slug>` decides that agy runs, not
+which Gemini model it uses. Ergo never passes `--effort` to agy.
 
 Each piece is compliant for these reasons:
 
@@ -62,7 +70,6 @@ Each piece is compliant for these reasons:
 |---|---|
 | Orca starts the official `agy` binary in a terminal | "Running the unmodified Antigravity harness through its supported interfaces"; this is the interactive CLI itself. |
 | Ergo hands `agy` a coding task and reads its report | "Calling it as a tool or subagent from another harness". `agy` runs its own agent loop: Ergo never sends it model turns, tool results or another agent's context to complete. |
-| `--model <slug>` | A supported CLI flag, chosen from the models `agy models` lists. |
 | Login health and quota come from `agy`'s own usage report | Only `agy` reads its credentials. Ergo runs it and reads what it prints. |
 | Sign-in | A person signs in through `agy`'s own flow (see [Signing in](#signing-in)). Ergo never sees a token. |
 

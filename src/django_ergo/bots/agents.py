@@ -424,6 +424,17 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # n
     state["dispatch_receipt"]["selected"] = {
         key: state[key] for key in ("agent", "model", "effort")
     }
+    # A manager that knows what actually runs (e.g. agy's default model when
+    # the selected one can't be applied) says so in the receipt.
+    launch_receipt = handle.pop("launch_receipt", None)
+    if isinstance(launch_receipt, dict):
+        state["dispatch_receipt"].update(
+            {
+                key: launch_receipt[key]
+                for key in ("launch_model", "launch_model_provenance")
+                if key in launch_receipt
+            }
+        )
     handle.update(
         {
             key: value

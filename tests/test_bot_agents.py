@@ -500,3 +500,33 @@ def test_agent_authority_reference_validated_before_launch(tmp_path, workers):  
     with pytest.raises(ValueError, match="Invalid authority"):
         start(kit, {**args, "authority_message_id": "bad"})
     assert len(manager.started) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_a_manager_launch_receipt_names_the_model_that_really_runs(
+    tmp_path,
+    workers,  # noqa: F811
+):
+    from django_ergo.conversation.models import Worker
+
+    _, _, manager, toolkit = setup(tmp_path)
+
+    def start_with_receipt(ctx, spec):
+        manager.started.append(spec)
+        return {
+            "job": "job_1",
+            "launch_receipt": {
+                "launch_model": "agy default",
+                "launch_model_provenance": "not selectable",
+                "billing_mode": "must not be copied",
+            },
+        }
+
+    manager.start = start_with_receipt
+    started = start(toolkit, {"brief": "Work", "agent": "codex", "workspace": "site"})
+    worker = Worker.objects.get(pk=started["id"])
+    receipt = worker.state["dispatch_receipt"]
+    assert receipt["launch_model"] == "agy default"
+    assert receipt["launch_model_provenance"] == "not selectable"
+    assert receipt["billing_mode"] == "unknown"
+    assert "launch_receipt" not in json.dumps([worker.args, worker.state], default=str)

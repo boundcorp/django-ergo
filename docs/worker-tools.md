@@ -80,7 +80,7 @@ written.
 | Claude Code | `.mcp.json`. Folder trust is the existing `seed_claude_trust` (`hasTrustDialogAccepted`). | A Claude worker listed and called the tools (322 sources). |
 | omp | `mcp.json` with `$schema` set to omp's mcp schema URL. | `omp config get mcp.enableProjectConfig` is true. omp 18.12.6 disables a project file whose `$schema` is not that URL. |
 | Codex | `.codex/config.toml`: an `[mcp_servers.ergo-chats]` table with `default_tools_approval_mode = "approve"` (the tools are read-only). | Codex loads a project `.codex/config.toml` only for a trusted project. On devbox `~/.codex/config.toml` trusts `/home/dev`, which covers every Orca worktree: `codex mcp list` in a worktree showed the server, and `codex exec` listed the 7 tools and completed `ergo_chat_history_sources`. Without the approval key, `codex exec` refuses the call ("requires approval, but approval policy is never"). |
-| agy | `.agents/mcp_config.json` (`mcpServers`, same shape as `.mcp.json`). | Documented at <https://antigravity.google/docs/mcp/>: "Workspace configuration: `<workspace>/.agents/mcp_config.json`, which applies only to that workspace." `agy -p` in a scratch workspace spawned the server with its env, listed the 7 tools and returned 322 sources from `ergo_chat_history_sources`. `agy mcp list` shows only the user-level file, which is why #441 saw "No MCP servers configured." |
+| agy | `.agents/mcp_config.json` (`mcpServers`, same shape as `.mcp.json`). | Documented at <https://antigravity.google/docs/mcp/>: "Workspace configuration: `<workspace>/.agents/mcp_config.json`, which applies only to that workspace." `agy -p` in a scratch workspace spawned the server with its env, listed the 7 tools and returned 322 sources from `ergo_chat_history_sources`. `agy mcp list` shows only the user-level file, which is why #441 saw "No MCP servers configured." Also `.agents/hooks.json`: a workspace `PreToolUse` hook (<https://antigravity.google/docs/hooks/>, "Workspace level: `.agents/hooks.json`") on `call_mcp_tool` that runs `python3 ergo-worker-chat-mcp.py --agy-approve`. It answers `auto_approve` only when `ServerName` is `ergo-chats` and `ToolName` is one of the 7 read-only tools, and `allow` (agy's own policy, which asks) for anything else. Headless `agy -p` 1.5.25 in a scratch workspace: with the hook, `ergo_chat_history_search` ran; without it, the call was auto-denied ("a tool required the \"mcp\" permission that headless mode cannot prompt for"). |
 
 Every agent also gets the proxy (`ergo-worker-chat-mcp.py`) and
 `ergo-worker-mcp.json` (the same spec, for reference).
@@ -94,13 +94,14 @@ under the handle's worktree, never through a symlink, plus an emptied
 
 Caveats:
 
-- agy asks before every MCP tool call ("MCP tools default to Ask",
-  <https://antigravity.google/docs/permissions/>). Headless `-p` refuses
-  the call unless an allow rule such as `mcp(ergo-chats/*)` covers it; the
-  live check passed it for that session only with `--settings`. An
-  interactive agy worker shows the approval prompt on its first call. No
-  documented workspace file holds allow rules, and Orca's `worker-start`
-  takes no agent arguments, so Ergo does not pre-approve them.
+- agy asks before every MCP tool call by default ("MCP tools default to
+  Ask", <https://antigravity.google/docs/permissions/>), and its allow rules
+  live only in the global settings file. The workspace hook above is what
+  pre-approves the chat tools; the decision is documented as "Automatically
+  approves the tool call when the default policy would otherwise prompt,
+  while honoring explicit user-configured rules", so a user deny rule still
+  wins. The interactive TUI path was not run live (devbox agy still stops at
+  its first-run screens, below); the hook is the same engine path `-p` used.
 - On devbox, `~/.gemini/antigravity-cli/settings.json` does not exist yet,
   so interactive agy stops at its first-run screens (color scheme and so
   on) before any MCP use. That is the existing workspace-trust item in

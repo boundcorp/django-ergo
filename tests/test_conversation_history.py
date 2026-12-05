@@ -578,3 +578,18 @@ def test_claude_import_keeps_original_timestamps(claude_file):
     first = SessionSource(session).messages()[0]
     assert first.line == 1
     assert first.timestamp == datetime(2026, 9, 1, 10, 0, tzinfo=UTC)
+
+
+def test_search_and_by_date_say_source_id_is_optional_for_all_sources():
+    from django_ergo.conversation.history_search_toolkit import TOOLS
+
+    params = {tool["name"]: tool["parameters"] for tool in TOOLS}
+    for name in ("ergo_chat_history_search", "ergo_chat_history_by_date"):
+        source = params[name]["source_id"]
+        assert source["required"] is False
+        assert "every conversation" in source["description"]
+        assert "only one source" not in source["description"]
+    assert (
+        "only one source"
+        in params["ergo_chat_history_read"]["source_id"]["description"]
+    )

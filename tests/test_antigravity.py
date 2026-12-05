@@ -629,15 +629,21 @@ def test_anything_but_a_plain_slug_is_refused(bad):
 
 
 @pytest.mark.django_db
-def test_worker_start_passes_the_slug_and_no_effort(tmp_path):
+def test_worker_start_passes_no_model_or_effort_to_antigravity(tmp_path):
     from tests.test_bot_plugins import orca_bot
 
     _, _, plugin = orca_bot(tmp_path)
+    # Orca refuses --model for antigravity ("does not support launch-time model
+    # selection") and agy has no workspace model setting: agy's default runs.
     args = plugin.launch_model_args(
-        "id:wt", "antigravity", "antigravity/gemini-4-neon-high", "high"
+        "id:wt", "antigravity", "antigravity/gemini-4-hydrogen-high", "high"
     )
-    assert args == ["--model", "gemini-4-neon-high"]
+    assert args == []
     assert plugin.launch_model_args("id:wt", "antigravity", "", "high") == []
+    with pytest.raises(ValueError, match="agy model slug"):
+        plugin.launch_model_args(
+            "id:wt", "antigravity", "antigravity/--dangerously-skip-permissions", ""
+        )
     assert plugin.launch_model_args("id:wt", "codex", "gpt-6-luna", "high") == [
         "--model",
         "gpt-6-luna",
@@ -660,9 +666,70 @@ def test_orca_refuses_to_pin_a_google_model_onto_omp(tmp_path):
     ):
         with pytest.raises(ValueError, match="agy CLI"):
             plugin.launch_model_args("id:wt", agent, model, "high")
-    assert plugin.launch_model_args(
-        "id:wt", "antigravity", "antigravity/gemini-4-neon-high", "high"
-    ) == ["--model", "gemini-4-neon-high"]
+    assert (
+        plugin.launch_model_args(
+            "id:wt", "antigravity", "antigravity/gemini-4-neon-high", "high"
+        )
+        == []
+    )
+
+
+@pytest.mark.django_db
+def test_antigravity_launch_records_agys_default_and_skips_the_omp_guard(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from django_ergo.plugins.orca import AGY_DEFAULT_MODEL_RECEIPT
+    from tests.test_bot_plugins import orca_bot
+
+    _, _, plugin = orca_bot(
+        tmp_path,
+        config="environment: devbox, executable: orca-test, "
+        "agents: [codex, antigravity]",
+    )
+    dispatched = []
+    monkeypatch.setattr(plugin, "launch_context", lambda ctx, spec: ("brief", {}, ""))
+    monkeypatch.setattr(plugin, "attach_worker_chat_tools", lambda *a: [])
+
+    def dispatch(ctx, *args):
+        dispatched.append(args)
+        return "task_1", "run_1", "term_1", {"dispatchId": "ctx_1"}
+
+    monkeypatch.setattr(plugin, "dispatch", dispatch)
+    spec = SimpleNamespace(
+        agent="antigravity",
+        model="antigravity/gemini-4-hydrogen-high",
+        effort="",
+        title="t",
+    )
+    handle = plugin._launch_agent(None, spec, "id:wt", "/wt")
+    assert handle["selected_model"] == ""
+    assert handle["launch_receipt"] == AGY_DEFAULT_MODEL_RECEIPT
+    assert AGY_DEFAULT_MODEL_RECEIPT["launch_model"] == "agy default"
+    assert dispatched[0][2] == "antigravity"
+
+    # An agy handle never goes through omp's session-log model proof, even
+    # one recorded with a selected_model by the previous release.
+    def no_omp_proof(*_args):
+        msg = "omp model proof ran for an agy worker"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(plugin, "verify_omp_model", no_omp_proof)
+    shows = []
+
+    def cli_json(args):
+        if args[:2] == ["orchestration", "worker-show"] and not shows:
+            shows.append(args)
+            return {}
+        msg = "stop after the guard"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_json)
+    old = {**handle, "selected_model": "gemini-4-hydrogen-high"}
+    with pytest.raises(RuntimeError, match="stop after the guard"):
+        plugin.check(None, old)
+    assert shows
 
 
 @pytest.mark.django_db
