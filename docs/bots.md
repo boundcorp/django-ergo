@@ -946,7 +946,8 @@ manager)` asks the manager to start the agent and starts a polling Worker,
   entries, run by Orca (add `antigravity` to the plugin's `agents`). It is
   admitted only with a fresh `agy-cli` login check and a fresh agy usage
   report. See [Google Antigravity (agy)](antigravity.md) for the terms and
-  guardrails: it must never become a chat engine.
+  guardrails: it must never become a chat engine, and omp (or any other
+  agent) is refused a Google, Gemini or Antigravity provider or model.
 - Each check (`AgentManager.check`) passes new questions to the chat once,
   as a message naming the worker and question. `ergo_agent_reply(worker_id,
 question_id, answer)` queues the answer for the worker and returns without

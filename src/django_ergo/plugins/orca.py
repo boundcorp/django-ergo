@@ -994,6 +994,10 @@ class OrcaPlugin(BotPlugin):
         self, worktree: str, agent: str, model: str, effort: str
     ) -> list[str]:
         """worker-start's model flags for ``agent`` (omp's go in its worktree)."""
+        from django_ergo.bots.routing import google_agent_refusal
+
+        if refusal := google_agent_refusal(agent, model):
+            raise ValueError(refusal)
         if agent == "omp" and model:
             # Orca can't pass a model to omp at launch; omp reads it from the worktree.
             self.pin_omp_model(worktree, model, effort)

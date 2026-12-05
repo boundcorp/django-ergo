@@ -2575,8 +2575,11 @@ def _match_explicit(
         if provider.worker_only:
             if not sep or not pool.contains(provider.name, name):
                 continue
+            bound = routing.WORKER_AGENTS.get(provider.type)
+            if not bound:
+                continue
             choice = AgentChoice(
-                agent="omp", model=f"{provider.account}/{name}", provider=provider.name
+                agent=bound, model=f"{provider.account}/{name}", provider=provider.name
             )
         else:
             if name not in provider.models or not pool.contains(provider.name, name):
@@ -2736,6 +2739,11 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 )
                 continue
             provider = bot_providers.providers[provider_name]
+            if refusal := routing.google_agent_refusal(
+                choice.agent, choice.model, provider
+            ):
+                rejected.append({"route": ref, "code": NO_ROUTE, "reason": refusal})
+                continue
             if provider.metered:
                 if choice.agent == "omp":
                     rejected.append(

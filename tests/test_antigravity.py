@@ -205,6 +205,91 @@ def test_allowlists_name_the_agy_agent_and_its_subscription():
     assert coding_login_store("omp", "xai-oauth") == "omp/xai-oauth"
 
 
+def test_google_subscription_never_pairs_with_omp_or_another_agent():
+    from django_ergo.bots.routing import google_agent_refusal
+
+    refused = "agy CLI"
+    for agent, model in (
+        ("omp", "antigravity/gemini-4-neon-high"),
+        ("omp", "google/gemini-3-flash"),
+        ("omp", "gemini-4-neon-high"),
+        ("omp", "google-antigravity/gemini-4-neon"),
+        ("claude", "gemini-4-neon-high"),
+        ("codex", "google/gemini-3-flash"),
+        ("", "antigravity/gemini-4-neon-high"),
+    ):
+        assert refused in google_agent_refusal(agent, model), (agent, model)
+    assert google_agent_refusal("omp", "xai-oauth/grok-4.7") == ""
+    assert google_agent_refusal("claude", "claude-opus-5-5") == ""
+    assert google_agent_refusal("antigravity", "antigravity/gemini-4-neon-high") == ""
+    assert google_agent_refusal("antigravity", "gemini-4-neon-high") == ""
+    assert google_agent_refusal("antigravity", "") == ""
+    assert "agy model slug" in google_agent_refusal("antigravity", "xai-oauth/grok-4.7")
+    found = Providers.from_dict(provider_data())
+    assert refused in google_agent_refusal(
+        "omp", "xai-oauth/grok-4.7", found.providers["google-ai"]
+    )
+    assert (
+        google_agent_refusal(
+            "antigravity", "gemini-4-neon-high", found.providers["google-ai"]
+        )
+        == ""
+    )
+    assert "antigravity provider" in google_agent_refusal(
+        "antigravity", "gemini-4-neon-high", found.providers["claude"]
+    )
+
+
+def test_explicit_antigravity_model_is_not_matched_as_omp():
+    from django_ergo.bots.pool_config import Pool
+    from django_ergo.bots.pools import _match_explicit
+
+    data = provider_data()
+    data["providers"]["xai-oauth"] = {
+        "type": "omp",
+        "transport": "cli",
+        "account": "xai-oauth",
+    }
+    found = Providers.from_dict(data)
+    pool = Pool(name="subs", routes=("google-ai/*", "xai-oauth/*"))
+    matched = _match_explicit(found, pool, "", "", "antigravity/gemini-4-neon-high")
+    assert [(c.agent, c.model, c.provider) for c in matched] == [
+        ("antigravity", "antigravity/gemini-4-neon-high", "google-ai")
+    ]
+    assert (
+        _match_explicit(found, pool, "", "omp", "antigravity/gemini-4-neon-high") == []
+    )
+    grok = _match_explicit(found, pool, "", "omp", "xai-oauth/grok-4.7")
+    assert [(c.agent, c.model) for c in grok] == [("omp", "xai-oauth/grok-4.7")]
+
+
+def test_yaml_and_pools_refuse_a_non_agy_agent_with_a_google_model():
+    data = provider_data()
+    data["agents"]["low"] = [
+        {"agent": "claude", "model": "gemini-4-neon-high", "provider": "claude"}
+    ]
+    with pytest.raises(ProvidersError, match="never through claude"):
+        Providers.from_dict(data)
+    data = provider_data()
+    data["pools"] = [
+        {
+            "name": "subs",
+            "routes": ["google-ai/*"],
+            "agents": {
+                "low": [
+                    {
+                        "agent": "omp",
+                        "model": "antigravity/gemini-4-neon-high",
+                        "provider": "google-ai",
+                    }
+                ]
+            },
+        }
+    ]
+    with pytest.raises(ProvidersError, match="never through omp"):
+        Providers.from_dict(data)
+
+
 # -- routing -------------------------------------------------------------------
 
 
@@ -263,6 +348,22 @@ def test_a_broken_agy_login_check_blocks_it(monkeypatch, agy_installed):
     assert pick_agent(found, "low").provider == "chatgpt"
     record_usage_windows("chatgpt", {"weekly": paced(100)})
     with pytest.raises(ValueError, match="agy-cli"):
+        pick_agent(found, "low")
+
+
+@pytest.mark.django_db
+def test_pick_agent_refuses_an_injected_omp_antigravity_pairing(
+    monkeypatch, agy_installed
+):
+    found = Providers.from_dict(provider_data())
+    found.routing.agents[routing.tier_of("low")] = [
+        routing.AgentChoice("omp", "antigravity/gemini-4-neon-high", "google-ai")
+    ]
+    fresh_logins(monkeypatch)
+    UsageSync.objects.create(
+        pk=1, accounts={"antigravity": {"error": "", "fetched_at": time.time()}}
+    )
+    with pytest.raises(ValueError, match="No subscription provider"):
         pick_agent(found, "low")
 
 
@@ -543,6 +644,25 @@ def test_worker_start_passes_the_slug_and_no_effort(tmp_path):
         "--effort",
         "high",
     ]
+
+
+@pytest.mark.django_db
+def test_orca_refuses_to_pin_a_google_model_onto_omp(tmp_path):
+    from tests.test_bot_plugins import orca_bot
+
+    _, _, plugin = orca_bot(tmp_path)
+    for agent, model in (
+        ("omp", "antigravity/gemini-4-neon-high"),
+        ("omp", "google/gemini-3-flash"),
+        ("omp", "gemini-4-neon-high"),
+        ("claude", "gemini-4-neon-high"),
+        ("codex", "google-vertex/gemini-4-neon"),
+    ):
+        with pytest.raises(ValueError, match="agy CLI"):
+            plugin.launch_model_args("id:wt", agent, model, "high")
+    assert plugin.launch_model_args(
+        "id:wt", "antigravity", "antigravity/gemini-4-neon-high", "high"
+    ) == ["--model", "gemini-4-neon-high"]
 
 
 @pytest.mark.django_db

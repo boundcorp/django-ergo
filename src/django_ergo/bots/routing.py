@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import re
 import time
 from dataclasses import dataclass
 from dataclasses import field
@@ -62,6 +63,64 @@ CODING_PROVIDERS = frozenset(
 CODING_AGENTS = ("claude", "codex", "omp", "antigravity")
 # Worker-only provider type -> the one agent that may run its subscription.
 WORKER_AGENTS = {"omp": "omp", "antigravity": "antigravity"}
+
+# agy model slugs, the same shape Orca passes to ``--model`` (plugins.orca.AGY_MODEL).
+_AGY_SLUG = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")
+_GOOGLE_SEGMENT = re.compile(
+    r"^(?:google(?:-antigravity|-vertex|-ai)?|gemini|antigravity)(?:$|[-.])",
+    re.IGNORECASE,
+)
+
+
+def agy_model_slug(model: str) -> str:
+    """The slug of an agy selector (``antigravity/<slug>`` or a bare slug), else ""."""
+    slug = str(model or "").removeprefix("antigravity/")
+    if not slug or "/" in slug or not _AGY_SLUG.fullmatch(slug):
+        return ""
+    return slug
+
+
+def _google_shaped(*values: str) -> bool:
+    for value in values:
+        for segment in str(value or "").split("/"):
+            if _GOOGLE_SEGMENT.match(segment):
+                return True
+    return False
+
+
+def google_agent_refusal(agent: str, model: str = "", provider=None) -> str:
+    """'' when this coding agent may run ``model``; else why not.
+
+    A Google, Gemini or Antigravity provider or model runs only as Orca's
+    ``antigravity`` agent, which starts the unmodified ``agy`` CLI. That
+    provider is bound to that agent only. The metered Gemini API
+    (``type: google``) is a chat engine, not a coding route: this refuses it
+    as an agent pairing, not as chat.
+    """
+    agent = str(agent or "")
+    model = str(model or "")
+    provider_type = str(getattr(provider, "type", "") or "")
+    shaped = provider_type in {"google", "antigravity"} or _google_shaped(
+        model,
+        str(getattr(provider, "name", "") or ""),
+        str(getattr(provider, "account", "") or ""),
+    )
+    if agent == "antigravity":
+        if provider is not None and provider_type != "antigravity":
+            return (
+                "agent antigravity only runs the antigravity provider "
+                "(the official agy CLI)"
+            )
+        if model and not agy_model_slug(model):
+            return f"agent antigravity only takes an agy model slug, not {model!r}"
+        return ""
+    if shaped:
+        who = agent or "another agent"
+        return (
+            "Google, Gemini and Antigravity models run only through the official "
+            f"agy CLI (agent: antigravity), never through {who}"
+        )
+    return ""
 
 
 def coding_login_store(agent: str, provider: str) -> str:
@@ -549,6 +608,7 @@ def pick_agent(
         and (not p.worker_only or p.available)
         and p.enabled
         and p.name not in off
+        and not google_agent_refusal(c.agent, c.model, p)
     ]
     if not candidates:
         msg = f"No subscription provider in the {tier!r} agents tier"
