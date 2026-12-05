@@ -326,7 +326,7 @@ def _omp_terminal_model(lines: list) -> tuple[str, str]:
 
 def _stop_omp(plugin, ctx, handle, observed, selected, provenance):  # noqa: PLR0913
     _set_launch_model(ctx, observed, provenance)
-    plugin.end_worker(handle["dispatch"], "running")
+    plugin.end_worker(handle["dispatch"], "running", handle)
     msg = f"Omp launched {observed} instead of selected {selected}; worker stopped"
     raise RuntimeError(msg)
 
@@ -1323,6 +1323,7 @@ class OrcaPlugin(BotPlugin):
         user, or without ``WORKER_CHAT_TOOLS_URL``. A failure here does not
         start the worker with a broader scope: nothing is written.
         """
+        from django_ergo.bots.worker_chat_access import AGENTS
         from django_ergo.bots.worker_chat_access import ChatToolsError
         from django_ergo.bots.worker_chat_access import enabled
         from django_ergo.bots.worker_chat_access import install_workspace_mcp
@@ -1337,7 +1338,7 @@ class OrcaPlugin(BotPlugin):
         url = tools_url()
         if user is None or not bot_name or not url:
             return []
-        if agent not in {"claude", "claude-code", "omp"}:
+        if agent not in AGENTS:
             return []
         try:
             token = mint_token(user, uuid.uuid4().hex, bot_name)
@@ -1345,6 +1346,51 @@ class OrcaPlugin(BotPlugin):
         except ChatToolsError as exc:
             log.warning("worker chat tools were not attached: %s", exc)
             return []
+
+    def detach_worker_chat_tools(self, handle: dict | None) -> None:
+        """Remove the per-worker MCP files ``attach_worker_chat_tools`` wrote.
+
+        Only the known file names (``WORKSPACE_FILES``) under the handle's own
+        worktree, never through a symlink; an emptied ``.codex``/``.agents``
+        folder goes too. Best effort: the token also expires on its own.
+        """
+        import posixpath
+        import shlex
+
+        from django_ergo.bots.worker_chat_access import WORKSPACE_FILES
+
+        handle = handle or {}
+        root = str(handle.get("path") or "")
+        files = [f for f in handle.get("chat_tools") or [] if f in WORKSPACE_FILES]
+        if not root or not files:
+            return
+        steps = []
+        for rel in files:
+            folder = posixpath.dirname(rel)
+            steps.append(
+                f'f="$r"/{shlex.quote(rel)}; '
+                'if [ -L "$f" ]; then :; elif [ -f "$f" ]; then rm -f -- "$f"; fi'
+            )
+            if folder:
+                steps.append(f'rmdir -- "$r"/{shlex.quote(folder)} 2>/dev/null || true')
+        script = f"r=$(realpath -e -- {shlex.quote(root)}) || exit 0; " + "; ".join(
+            steps
+        )
+        argv = (
+            ["ssh", "-o", "BatchMode=yes", self.files_host, script]
+            if self.files_host
+            else ["sh", "-c", script]
+        )
+        try:
+            subprocess.run(  # noqa: S603 — fixed script; paths are shell-quoted
+                argv,
+                capture_output=True,
+                timeout=self.timeout,
+                check=False,
+                env=scrubbed_env(),
+            )
+        except Exception as exc:  # noqa: BLE001 — the worker is finished either way
+            log.warning("worker chat tools were not removed: %s", exc)
 
     def _launch_agent(self, ctx, spec, worktree, worktree_path) -> dict:
         """Create the Orca task and worker for ``spec``; the manager's handle."""
@@ -1372,7 +1418,7 @@ class OrcaPlugin(BotPlugin):
                 msg = "Claude folder trust requires a resolved worktree path"
                 raise ValueError(msg)
             self.seed_claude_trust(worktree, worktree_path)
-        self.attach_worker_chat_tools(ctx, spec.agent, worktree_path or "")
+        chat_tools = self.attach_worker_chat_tools(ctx, spec.agent, worktree_path or "")
         task_id, run_id, mailbox, receipt = self.dispatch(ctx, *args)
         dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
         if not dispatch_id:
@@ -1390,6 +1436,7 @@ class OrcaPlugin(BotPlugin):
             else "",
             "agent": spec.agent,
             "launched_at": time.time(),
+            **({"chat_tools": chat_tools} if chat_tools else {}),
         }
 
     def capture_native_history(
@@ -1595,7 +1642,7 @@ class OrcaPlugin(BotPlugin):
             ctx.state["omp_unverified_checks"] = checks
             waited = checks >= OMP_MODEL_CHECK_LIMIT
         if waited:
-            self.end_worker(handle["dispatch"], "running")
+            self.end_worker(handle["dispatch"], "running", handle)
             msg = "Omp did not record its provider/model in its session log; worker stopped"
             raise RuntimeError(msg)
 
@@ -1703,7 +1750,7 @@ class OrcaPlugin(BotPlugin):
             # instruction arriving during this final check is unsent, not a
             # reason to reopen the watcher and mail an already-settled worker.
             close_agent_mail(ctx.worker.pk, "Orca worker settled before delivery")
-            self.end_worker(dispatch, status)
+            self.end_worker(dispatch, status, handle)
             body = (report or {}).get("body") or ""
             if status == "failed" and not body:
                 failure = (shown.get("dispatch") or {}).get(
@@ -1738,12 +1785,15 @@ class OrcaPlugin(BotPlugin):
             progress += f" · agent terminal {ctx.state.get('terminal')}; failing it if it stays that way"
         return AgentCheck("running", progress=progress, questions=questions)
 
-    def end_worker(self, dispatch: str, status: str) -> str:
+    def end_worker(self, dispatch: str, status: str, handle: dict | None = None) -> str:
         """Close a finished worker's agent terminal, or each one stays open (an
         idle agent CLI holding its memory) until someone closes it by hand.
         ``worker-release`` once Orca has settled the dispatch (it archives the
         output first, so worker-read still works), else ``worker-stop``. Best
-        effort: says what happened."""
+        effort: says what happened. With ``handle``, its per-worker chat-tools
+        files are removed too."""
+        if handle:
+            self.detach_worker_chat_tools(handle)
         command = "worker-release" if status in SETTLED else "worker-stop"
         try:
             self.cli_json(["orchestration", command, "--dispatch", dispatch])
@@ -1795,7 +1845,7 @@ class OrcaPlugin(BotPlugin):
         if not reason:
             return
         agent = handle.get("agent") or "coding"
-        self.end_worker(handle["dispatch"], status)
+        self.end_worker(handle["dispatch"], status, handle)
         msg = (
             f"The {agent} agent stopped without reporting done: {reason}. "
             "Start it again with ergo_agent_start if the task still needs doing."
@@ -1833,7 +1883,7 @@ class OrcaPlugin(BotPlugin):
         ctx.state["screen"] = verdict.snapshot.to_dict()
         line = f" Its screen: {verdict.evidence}" if verdict.evidence else ""
         if verdict.fatal:
-            self.end_worker(handle["dispatch"], "running")
+            self.end_worker(handle["dispatch"], "running", handle)
             msg = (
                 f"The {agent or 'agent'} worker is {verdict.state.replace('_', ' ')} "
                 f"({verdict.reason}); it was stopped.{line} Fix the cause and start "
@@ -2459,7 +2509,7 @@ class OrcaAgents(AgentManager):
         )
 
     def stop(self, handle: dict) -> str:
-        return self.plugin.end_worker(handle.get("dispatch", ""), "")
+        return self.plugin.end_worker(handle.get("dispatch", ""), "", handle)
 
     def log(self, worker, handle: dict) -> dict | None:
         return self.plugin.worker_log(worker)

@@ -34,7 +34,7 @@ class _OmpPlugin:
     def omp_session_models(self, _handle):
         return self.used
 
-    def end_worker(self, dispatch, status):
+    def end_worker(self, dispatch, status, handle=None):
         self.stopped.append((dispatch, status))
 
 

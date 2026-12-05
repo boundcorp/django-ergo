@@ -35,6 +35,21 @@ PURPOSE = "chat_history_read"
 MAX_WORKER_ID = 200
 SCRIPT_NAME = "ergo-worker-chat-mcp.py"
 SERVER_NAME = "ergo-chats"
+# Per-worker files each agent loads from the worktree (docs/worker-tools.md).
+# Codex reads a trusted project's .codex/config.toml; agy reads
+# <workspace>/.agents/mcp_config.json. Both were checked live on devbox.
+CODEX_CONFIG = ".codex/config.toml"
+AGY_CONFIG = ".agents/mcp_config.json"
+AGENTS = {"claude", "claude-code", "omp", "codex", "antigravity", "agy"}
+# Every path install_workspace_mcp can write: the only ones cleanup removes.
+WORKSPACE_FILES = (
+    SCRIPT_NAME,
+    "ergo-worker-mcp.json",
+    ".mcp.json",
+    "mcp.json",
+    CODEX_CONFIG,
+    AGY_CONFIG,
+)
 # omp 18.12.6 disables a project mcp.json whose $schema is not this exact URL.
 OMP_MCP_SCHEMA = (
     "https://raw.githubusercontent.com/can1357/oh-my-pi/main/"
@@ -277,16 +292,37 @@ def server_spec(script_path: str, token: str, url: str) -> dict:
     }
 
 
+def _toml_string(value: str) -> str:
+    """A TOML basic string (JSON string escapes are valid TOML)."""
+    return json.dumps(str(value))
+
+
+def codex_config(spec: dict) -> str:
+    """Codex ``[mcp_servers]`` table. The tools are read-only, so calls are
+    pre-approved; otherwise ``codex exec`` refuses them under approval
+    ``never`` and the TUI asks on every call."""
+    lines = [
+        "# Written by Ergo for one Orca worker; removed when the worker ends.",
+        f"[mcp_servers.{SERVER_NAME}]",
+        f"command = {_toml_string(spec['command'])}",
+        "args = [" + ", ".join(_toml_string(a) for a in spec["args"]) + "]",
+        'default_tools_approval_mode = "approve"',
+        "",
+        f"[mcp_servers.{SERVER_NAME}.env]",
+    ]
+    lines += [f"{key} = {_toml_string(value)}" for key, value in spec["env"].items()]
+    return "\n".join(lines) + "\n"
+
+
 def workspace_files(
     agent: str, token: str, url: str, script_path: str
 ) -> dict[str, str]:
     """Files this agent auto-loads, plus the proxy and an agent-agnostic spec.
 
-    Codex and agy return nothing: no per-worker config those CLIs load was
-    verified, and a user-global file must not receive the token. See
-    docs/worker-tools.md.
+    Every file is inside the worktree; nothing user-global. An unknown agent
+    gets nothing. See docs/worker-tools.md.
     """
-    if agent not in {"claude", "claude-code", "omp"}:
+    if agent not in AGENTS:
         return {}
     spec = server_spec(script_path, token, url)
     claude = json.dumps({"mcpServers": {SERVER_NAME: spec}}, indent=2) + "\n"
@@ -296,6 +332,10 @@ def workspace_files(
     }
     if agent in {"claude", "claude-code"}:
         files[".mcp.json"] = claude
+    elif agent == "codex":
+        files[CODEX_CONFIG] = codex_config(spec)
+    elif agent in {"antigravity", "agy"}:
+        files[AGY_CONFIG] = claude
     else:
         files["mcp.json"] = (
             json.dumps(

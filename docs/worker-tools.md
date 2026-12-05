@@ -25,7 +25,11 @@ skill passes to `MessageHistoryToolkit` as `source_loader` and
 (`bots/registry.py`).
 
 - `ergo_chat_history_sources` lists that user's sessions with the starting
-  bot, and no other bot's chats.
+  bot, and no other bot's chats. Each line names the bot the chat belongs
+  to. It pages (`limit`, default 50, and `offset`), newest activity first,
+  and filters by title (`query`).
+- `ergo_chat_history_search` without `source_id` searches every source in
+  that same scope, newest first, up to `limit` hits.
 - `ergo_chat_history_open_link` opens another of that user's chats only when
   `linked_source` would. A `private: true` bot's chats stay closed to every
   other bot, household bots included. A session under a privacy policy is
@@ -66,23 +70,54 @@ without the tools.
 
 ## Where each agent reads MCP
 
-Checked on devbox 2026-12-05. Versions: Claude Code 2.1.337, Codex CLI
-0.171.0, omp 18.12.6, agy 1.5.23. No credential file was opened.
+Checked live on devbox 2026-12-05. Versions: Claude Code 2.1.337, Codex CLI
+0.171.0, omp 18.12.6, agy 1.5.23. No credential file was opened, and no
+user-global config (`~/.claude`, `~/.codex/config.toml`, `~/.gemini`) is
+written.
 
-| Agent | What Ergo writes | Verified | Not wired, and why |
-|---|---|---|---|
-| Claude Code | `.mcp.json` in the worktree, plus the proxy. Folder trust is the existing `seed_claude_trust` (`hasTrustDialogAccepted`). | In a temp `HOME`, a trusted folder's `claude mcp list` and `claude mcp get` started the stdio command from `.mcp.json` (health check, not "Pending"). Trust alone was enough; the extra approval keys were not required for that check. | A live Orca worker session was not started. `worker-start` has no `--mcp-config`; the project file is what this Claude loads. |
-| omp | `mcp.json` in the worktree, `$schema` set to omp's mcp schema URL, plus the proxy. | `omp config get mcp.enableProjectConfig` is true ("Load .mcp.json/mcp.json from project root"). omp 18.12.6's binary disables a project file whose `$schema` is not that URL. | The binary was not observed spawning the server (no headless list command that connects without a model turn). |
-| Codex | Nothing. | `codex mcp list` with an isolated `CODEX_HOME` loaded `$CODEX_HOME/config.toml` and did not load a project `.codex/config.toml`. `worker-start --help` has no `-c` and no env flag. | A per-worker token must not be written to `~/.codex`. No verified per-run config Orca passes. |
-| agy | Nothing. | `agy mcp list` in a directory that contained `.agents/mcp_config.json` printed "No MCP servers configured." The binary's documented store is `~/.gemini/config/mcp_config.json`. That file was not read and is not written. | Interactive and `--print` workspace load were not verified. A `--print` check would start a model turn. Do not guess. |
+| Agent | What Ergo writes in the worktree | Verified |
+|---|---|---|
+| Claude Code | `.mcp.json`. Folder trust is the existing `seed_claude_trust` (`hasTrustDialogAccepted`). | A Claude worker listed and called the tools (322 sources). |
+| omp | `mcp.json` with `$schema` set to omp's mcp schema URL. | `omp config get mcp.enableProjectConfig` is true. omp 18.12.6 disables a project file whose `$schema` is not that URL. |
+| Codex | `.codex/config.toml`: an `[mcp_servers.ergo-chats]` table with `default_tools_approval_mode = "approve"` (the tools are read-only). | Codex loads a project `.codex/config.toml` only for a trusted project. On devbox `~/.codex/config.toml` trusts `/home/dev`, which covers every Orca worktree: `codex mcp list` in a worktree showed the server, and `codex exec` listed the 7 tools and completed `ergo_chat_history_sources`. Without the approval key, `codex exec` refuses the call ("requires approval, but approval policy is never"). |
+| agy | `.agents/mcp_config.json` (`mcpServers`, same shape as `.mcp.json`). | Documented at <https://antigravity.google/docs/mcp/>: "Workspace configuration: `<workspace>/.agents/mcp_config.json`, which applies only to that workspace." `agy -p` in a scratch workspace spawned the server with its env, listed the 7 tools and returned 322 sources from `ergo_chat_history_sources`. `agy mcp list` shows only the user-level file, which is why #441 saw "No MCP servers configured." |
+
+Every agent also gets the proxy (`ergo-worker-chat-mcp.py`) and
+`ergo-worker-mcp.json` (the same spec, for reference).
 
 `OrcaPlugin._launch_agent` calls `attach_worker_chat_tools` after Claude
-folder trust and before `worker-start`. Claude and omp get the files.
-Codex and agy get none.
+folder trust and before `worker-start`, and keeps the written paths in the
+worker handle (`chat_tools`). `end_worker` (settled, stopped or failed)
+calls `detach_worker_chat_tools`, which removes only those known file names
+under the handle's worktree, never through a symlink, plus an emptied
+`.codex` or `.agents` folder. The token also expires after its TTL.
+
+Caveats:
+
+- agy asks before every MCP tool call ("MCP tools default to Ask",
+  <https://antigravity.google/docs/permissions/>). Headless `-p` refuses
+  the call unless an allow rule such as `mcp(ergo-chats/*)` covers it; the
+  live check passed it for that session only with `--settings`. An
+  interactive agy worker shows the approval prompt on its first call. No
+  documented workspace file holds allow rules, and Orca's `worker-start`
+  takes no agent arguments, so Ergo does not pre-approve them.
+- On devbox, `~/.gemini/antigravity-cli/settings.json` does not exist yet,
+  so interactive agy stops at its first-run screens (color scheme and so
+  on) before any MCP use. That is the existing workspace-trust item in
+  [antigravity.md](antigravity.md), not part of this.
+- Codex needs the worktree to be trusted. A host whose Codex config does
+  not trust the worktree's path ignores `.codex/config.toml`.
+- A repository that already tracks one of these files (for example its own
+  `.agents/mcp_config.json`) has it overwritten for the worker's lifetime and
+  removed afterwards.
+- The files are untracked in the worktree. A worker that runs
+  `git add -A` could commit them; the token in them expires after
+  `WORKER_CHAT_TOOLS_TTL_SECONDS`.
 
 ## Smoke test
 
-Start a Claude or omp worker from the storytime bot. Have it call
+Start a worker of each agent from the storytime bot
+(`orca_start_worker(..., agent="codex")`, `agent="antigravity"`, and so on). Have it call
 `ergo_chat_history_sources`. It should list storytime chats for that user
 and not list ficsit or personal chats: sources are only the starting bot's
 sessions, and personal is `private: true`, so `open_link` to a personal
