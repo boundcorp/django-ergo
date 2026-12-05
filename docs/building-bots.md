@@ -280,7 +280,7 @@ providers of type `claude` (`five_hour`, `weekly`, and scoped windows such as
 `weekly_fable`), `openai-codex` those of type `openai` (Codex reports only
 `weekly` on some plans), and `xai-oauth` matching `type: omp` worker providers
 by their `account`. Google Antigravity is not in omp's report: with
-`DJANGO_ERGO["AGY_USAGE_COMMAND"]` set, the sync runs the agy CLI's own usage
+`DJANGO_ERGO["AGY_USAGE_COMMAND"]` set (Ergonaut reads `ERGONAUT_AGY_USAGE_COMMAND`), the sync runs the agy CLI's own usage
 report at most every `AGY_USAGE_MIN_SECONDS` for `type: antigravity` providers
 (see [Google Antigravity (agy)](antigravity.md)). Grok's `weekly_credits` applies across its models; an
 explicit model scope restricts only that model/product. Accounts with no
