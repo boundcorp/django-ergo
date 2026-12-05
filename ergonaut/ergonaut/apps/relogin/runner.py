@@ -45,6 +45,7 @@ CANT_READ = "Could not read the login URL from the CLI."
 NO_PROMPT = "The CLI didn't ask for a code where expected, so nothing was sent."
 RELAY_FAILED = "The sign-in callback could not be delivered to the login."
 WRONG_PORT = "The login is not listening on its usual callback port (is another login running?)."
+WRONG_PAGE = "The sign-in link doesn't send its code to the expected page, so it wasn't shown."
 UNREACHABLE = "Could not reach the login host over ssh."
 CRASHED = "The re-login stopped on an internal error."
 
@@ -291,11 +292,19 @@ def drive(session: ReloginSession, store: stores.Store, proc: Remote, relay) -> 
                 and parsing.redirect_uri(shown.url) != f"http://localhost:{store.port}/callback"
             ):
                 return "failed", WRONG_PORT  # the CLI moved its callback; the paste couldn't reach it
+            if store.code_page and parsing.redirect_uri(shown.url) != store.code_page:
+                return "failed", WRONG_PAGE  # e.g. a localhost callback this page can't complete
             if shown.seconds:
                 deadline = min(deadline, now + timedelta(seconds=shown.seconds))
             handoff.show(
                 session.pk,
-                {"url": shown.url, "code": shown.code, "state": shown.state, "expires_at": deadline.timestamp()},
+                {
+                    "url": shown.url,
+                    "code": shown.code,
+                    # A code page shows the bare code; only `<code>#<state>` codes are bound here.
+                    "state": None if store.code_page else shown.state,
+                    "expires_at": deadline.timestamp(),
+                },
                 ttl=(deadline - now).total_seconds() + 30,
             )
             _update(session.pk, state="waiting", expires_at=deadline)

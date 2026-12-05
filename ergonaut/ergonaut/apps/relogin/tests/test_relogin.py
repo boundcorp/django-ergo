@@ -15,12 +15,15 @@ from django.utils import timezone
 from ergonaut.apps.relogin import handoff, parsing, runner, stores
 from ergonaut.apps.relogin.models import ReloginSession
 from ergonaut.apps.relogin.tests.conftest import (
+    AGY_LOGIN,
+    AGY_URL,
     AUTH_URL,
     CLAUDE_PASTE,
     CLAUDE_URL,
     CODEX_DEVICE,
     DEVICE_CODE,
     DEVICE_URL,
+    GOOGLE_CODE,
     OMP_ANTHROPIC,
     OMP_DEVICE,
     STATE,
@@ -29,7 +32,7 @@ from ergonaut.apps.relogin.tests.conftest import (
 from ergonaut.apps.users.factories import UserFactory
 
 REDIRECT = f"http://localhost:54545/callback?code=c0de-XYZ_9&state={STATE}"
-SECRETS = [AUTH_URL, CLAUDE_URL, STATE, DEVICE_CODE, "c0de-XYZ_9", "abcDEF123_xyz"]
+SECRETS = [AUTH_URL, CLAUDE_URL, AGY_URL, STATE, DEVICE_CODE, GOOGLE_CODE, "c0de-XYZ_9", "abcDEF123_xyz"]
 
 
 # -- parsing -------------------------------------------------------------------------------
@@ -107,6 +110,7 @@ def test_check_redirect_rebuilds_a_safe_url():
 
 def test_check_paste_code():
     assert parsing.check_paste_code(" abcDEF123_xyz#st4te ") == "abcDEF123_xyz#st4te"
+    assert parsing.check_paste_code(GOOGLE_CODE) == GOOGLE_CODE  # Google codes carry a "/"
     for bad in ["short", "abc def ghi jkl", "abcdefghijk\nrm -rf", "abcdefghijk;id", "abcdefghijk$(id)"]:
         with pytest.raises(parsing.InputError):
             parsing.check_paste_code(bad)
@@ -117,11 +121,22 @@ def test_check_paste_code():
 
 def test_only_allow_listed_commands_are_offered(bot):
     offered = stores.bot_stores(bot)
-    assert set(offered) == {"omp/anthropic", "claude-cli", "codex-cli"}
+    assert set(offered) == {"omp/anthropic", "claude-cli", "codex-cli", "agy-cli"}
     with pytest.raises(stores.StoreError):
         stores.load("devbox", "evil")
     assert offered["claude-cli"].argv == ("claude", "auth", "login", "--claudeai")
     assert offered["omp/anthropic"].port_group == "port:54545"
+    assert offered["agy-cli"].argv == ("agy", "acp", "--login")
+    assert offered["agy-cli"].code_page == "https://antigravity.google/oauth-callback"
+    assert offered["claude-cli"].code_page is None  # only the allow-list names a code page
+
+
+def test_a_bot_cannot_name_its_own_code_page(bot):
+    bot.module.RELOGIN_STORES = {
+        **bot.module.RELOGIN_STORES,
+        "claude-cli": {**bot.module.RELOGIN_STORES["claude-cli"], "code_page": "https://evil.example/"},
+    }
+    assert stores.load("devbox", "claude-cli").code_page is None
 
 
 def test_url_hosts_are_cut_to_the_global_list(bot):
@@ -307,6 +322,10 @@ def test_submit_paste_code(staff, bot, redis, client):
     for bad in ["bad code; id", "abcDEF123_xyz", "abcDEF123_xyz#otherstate"]:
         assert client.post(f"/relogin/{session.pk}/input", {"value": bad}).status_code == 400
     assert client.post(f"/relogin/{session.pk}/input", {"value": f"abcDEF123_xyz#{STATE}"}).status_code == 200
+    agy = _session(staff, store="agy-cli", state="waiting")
+    handoff.show(agy.pk, {"url": AGY_URL, "code": None, "state": None}, ttl=60)
+    assert client.post(f"/relogin/{agy.pk}/input", {"value": "4/0Ab; id"}).status_code == 400
+    assert client.post(f"/relogin/{agy.pk}/input", {"value": GOOGLE_CODE}).status_code == 200
     device = _session(staff, store="codex-cli", state="waiting")
     assert client.post(f"/relogin/{device.pk}/input", {"value": "abcDEF123_xyz"}).status_code == 409
 
@@ -386,6 +405,40 @@ def test_paste_code_goes_to_stdin(staff, bot, redis, tmp_path, caplog):
     thread.join()
     assert (session.outcome, session.exit_code) == ("ok", 0)
     _no_secrets(session, caplog, redis)
+
+
+def test_agy_paste_code_flow(staff, bot, redis, tmp_path, caplog, monkeypatch):
+    caplog.set_level(logging.DEBUG)
+    session = _session(staff, store="agy-cli")
+    seen = {}
+    original = handoff.show
+    monkeypatch.setattr(handoff, "show", lambda sid, data, ttl: seen.update(data) or original(sid, data, ttl))
+
+    def paste():
+        for _ in range(100):
+            if f"relogin:{session.pk}:show" in redis.data:
+                handoff.put_input(session.pk, parsing.check_paste_code(GOOGLE_CODE, state=seen["state"]))
+                return
+            time.sleep(0.1)
+
+    thread = threading.Thread(target=paste)
+    thread.start()
+    session = _run(session, fake_cli(tmp_path, AGY_LOGIN))
+    thread.join()
+    assert seen["url"] == AGY_URL and seen["code"] is None
+    assert seen["state"] is None  # Google's page shows the bare code; no `#state` is asked for
+    assert (session.outcome, session.exit_code) == ("ok", 0)
+    assert bot.calls["post_check"] == [("agy-cli", "hash-before")]
+    _no_secrets(session, caplog, redis)
+
+
+def test_agy_link_to_another_callback_fails_closed(staff, bot, redis, tmp_path, monkeypatch):
+    shown = []
+    monkeypatch.setattr(handoff, "show", lambda *args, **kwargs: shown.append(args))
+    local = AGY_LOGIN.replace("https%3A%2F%2Fantigravity.google%2Foauth-callback", "http%3A%2F%2Flocalhost%3A40001%2F")
+    session = _run(_session(staff, store="agy-cli"), fake_cli(tmp_path, local))
+    assert session.outcome == "failed" and session.error == runner.WRONG_PAGE
+    assert shown == []  # the link was never shown
 
 
 def test_redirect_is_relayed_not_typed(staff, bot, redis, tmp_path, monkeypatch):
