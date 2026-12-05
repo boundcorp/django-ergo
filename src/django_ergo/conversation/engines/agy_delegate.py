@@ -124,16 +124,33 @@ def user_event(prompt: str) -> bytes:
 def step_of(event: dict) -> dict | None:
     """A short record of an interim agy event, for progress and the call's metadata.
 
-    Only the event's kind and a tool name are kept: agy's own text is not fed
-    into any Ergo model loop."""
+    Only the event's kind, a tool name and a status are kept: agy's own text is
+    not fed into any Ergo model loop. agy 1.5.23 nests the tool under
+    ``step_update`` (``tool_info.parameters.ToolName`` is the bot's tool when
+    agy wraps it in ``call_mcp_tool``). The flat keys are what the test double
+    emits.
+    """
     kind = str(event.get("event") or event.get("type") or "")
     if not kind or kind == "result":
         return None
+    nested = event.get("step_update")
+    nested = nested if isinstance(nested, dict) else {}
+    info = nested.get("tool_info")
+    info = info if isinstance(info, dict) else {}
+    params = info.get("parameters")
+    params = params if isinstance(params, dict) else {}
+    tool = params.get("ToolName") or nested.get("tool_name") or event.get("tool")
+    if not isinstance(tool, str) or not tool:
+        tool = event.get("tool_name") or event.get("name") or ""
+    status = nested.get("state") or event.get("status") or ""
+    step_type = nested.get("step_type") or event.get("step_type") or ""
     step = {"event": kind}
-    for key in ("tool", "tool_name", "name", "step_type", "status"):
-        value = event.get(key)
-        if isinstance(value, str) and value:
-            step[key] = value[:120]
+    if isinstance(tool, str) and tool:
+        step["tool"] = tool[:120]
+    if isinstance(status, str) and status:
+        step["status"] = status[:120]
+    if isinstance(step_type, str) and step_type:
+        step["step_type"] = step_type[:120]
     return step
 
 
@@ -141,8 +158,9 @@ class AgyDelegateEngine(ClaudeAPIEngine):
     """agy runs the whole turn; see the module docstring.
 
     Config: ``owner`` (the subscription holder, required), ``model`` (an agy
-    slug), ``timeout_seconds``, ``instructions_via`` (``rules`` or
-    ``prompt``), ``history_messages``, ``command`` (default
+    slug), ``timeout_seconds``, ``instructions_via`` (``prompt`` by default;
+    headless agy does not load workspace rules; or ``rules``),
+    ``history_messages``, ``command`` (default
     ``DJANGO_ERGO["AGY_DELEGATE_COMMAND"]``), ``usage_targets`` (the
     ``ProviderUsage`` rows of the ``antigravity`` account).
     """
@@ -157,7 +175,7 @@ class AgyDelegateEngine(ClaudeAPIEngine):
         self.agy_model = str(config.get("model") or "")
         self.owner = str(config.get("owner") or "")
         self.timeout = float(config.get("timeout_seconds") or 600)
-        self.instructions_via = str(config.get("instructions_via") or "rules")
+        self.instructions_via = str(config.get("instructions_via") or "prompt")
         self.history_messages = int(config.get("history_messages") or 40)
         self.command = str(config.get("command") or "")
         self.usage_targets = list(config.get("usage_targets") or [])

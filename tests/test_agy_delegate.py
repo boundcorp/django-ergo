@@ -39,6 +39,34 @@ User = get_user_model()
 OWNER = "lee@example.com"
 FAKE_AGY = Path(__file__).parent / "fixtures" / "fake_agy.py"
 
+
+def test_real_agy_stream_json_keeps_the_tool_name_and_the_result():
+    """agy 1.5.23 on devbox, 2026-12-05. Conversation id redacted. No network."""
+    from django_ergo.conversation.engines.agy_delegate import DelegateResult
+    from django_ergo.conversation.engines.agy_delegate import _take_result
+    from django_ergo.conversation.engines.agy_delegate import step_of
+
+    path = Path(__file__).parent / "fixtures" / "agy_stream_json_1_5_23.jsonl"
+    events = [json.loads(line) for line in path.read_text().splitlines() if line]
+    steps = [step for event in events if (step := step_of(event))]
+    assert {
+        "event": "step_update",
+        "tool": "ping",
+        "status": "DONE",
+        "step_type": "tool",
+    } in steps
+    assert any(
+        step.get("tool") == "run_command" and step.get("status") == "ERROR"
+        for step in steps
+    )
+    taken = DelegateResult(status="error")
+    _take_result(taken, events[-1]["result"])
+    assert taken.status == "ok"
+    assert taken.conversation_id == "00000000-0000-4000-8000-000000000001"
+    assert taken.usage["input_tokens"] == 13525
+    assert "pong" in taken.response
+
+
 FICSIT_YAML = f"""
     name: ficsit
     description: Blueprint manager
@@ -204,7 +232,8 @@ async def test_agy_runs_the_turn_and_calls_the_bots_tools_over_mcp(tmp_path, agy
     assert started["argv"][-2:] == ["--model", "gemini-4-neon-high"]
     assert started["settings"]["permissions"]["allow"] == ["mcp(ergo/*)"]
     assert "command(*)" in started["settings"]["permissions"]["deny"]
-    assert "You manage Satisfactory blueprints." in started["rules"]
+    assert started["rules"] == ""
+    assert "You manage Satisfactory blueprints." in started["prompt"]
     assert "How many eggs?" in started["prompt"]
     assert {"pantry_count", "add_to_list", "send_reply"} <= set(listed["tools"])
     assert json.loads(counted["result"]["content"][0]["text"]) == {
