@@ -11,6 +11,7 @@ import json
 import time
 from datetime import UTC
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 import yaml
@@ -88,6 +89,23 @@ def envelope(data=None, **extra):
             **extra,
         }
     )
+
+
+def test_real_agy_usage_json_parses_without_halting():
+    """agy 1.5.23 ``agy usage --json`` on devbox, 2026-12-05. No account id in it."""
+    text = (Path(__file__).parent / "fixtures" / "agy_usage_1_5_23.json").read_text()
+    account = parse_agy_report(text, NOW)
+    assert account.error == ""
+    assert set(account.windows) == {
+        "weekly",
+        "five_hour",
+        "weekly_3p",
+        "five_hour_3p",
+    }
+    assert account.windows["five_hour"]["used"] == 0.0
+    assert account.windows["weekly"]["used"] == 0.0
+    # Claude/GPT buckets are reported, not disabled, with an epoch reset.
+    assert account.windows["five_hour_3p"]["resets_at"] == 0.0
 
 
 def provider_data(**agy):

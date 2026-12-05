@@ -122,10 +122,12 @@ sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` for the call; over ssh, prefix it with
 - The parser accepts the `agy -p /usage` print envelope
   (`status: SUCCESS`, `command.name: usage`, `command.data.groups[].buckets[]`
   with `id`, `window` (`5h` or `weekly`), `remaining_fraction`, `reset_time`
-  and `disabled`). Orca verified this shape against agy 1.2.11. The parser
-  also accepts the same `groups` object printed bare, which is what we expect
-  `agy usage --json` to print. That second shape is unverified until agy is
-  installed (see [Open questions](#open-questions)).
+  and `disabled`). Orca verified this shape against agy 1.2.11. agy 1.5.23's
+  `agy usage --json` prints this same envelope, not a bare `groups` object
+  (fixture `tests/fixtures/agy_usage_1_5_23.json`, devbox 2026-12-05). The
+  read had `num_turns: 0`, an empty `conversation_id` and zero token counts,
+  so it does not halt polling. A later model turn does move the Gemini
+  buckets. The parser also accepts a bare `groups` object.
 - The Gemini group maps to the router's `five_hour` and `weekly` windows.
   Other groups get a suffix, for example `five_hour_3p` for Claude and GPT
   inside Antigravity. A disabled bucket is unmetered, so it is left out, never
@@ -269,18 +271,20 @@ google:
 
 ## Open questions
 
-- **`agy usage --json` output.** Google's docs (read 2026-12-02) document only
-  the `/usage` slash command. agy 1.5.23 does have `agy usage [--json |
-  --output-format text|json|stream-json]` ("Show account quota usage"). Its
-  signed-in output is unverified until Lee signs in; add it as a fixture then.
+- **`agy usage --json` output.** Verified on devbox 2026-12-05 with agy
+  1.5.23. It prints the print envelope, with `num_turns: 0` and an empty
+  `conversation_id`. Fixture: `tests/fixtures/agy_usage_1_5_23.json`.
+  Claude/GPT buckets are present and not `disabled`, with `reset_time` at
+  the Unix epoch (recorded as 0% used; pace ignores a reset that has passed).
 - **Orca's own Antigravity usage meter.** When the meter is on, Orca reads
-  agy's native credential to work out which account a reading belongs to. We
-  haven't checked whether it does this with no saved accounts. To be safe, keep
-  Orca's Antigravity usage meter off on devbox (Settings → usage), never save
-  agy accounts in Orca, and rely on Ergo's `agy usage` instead.
-- **Workspace trust and permissions.** Check that a fresh Orca worktree doesn't
-  stop at agy's workspace-trust prompt. Orca's `antigravity` agent rules handle
-  the TUI, but this is unverified on devbox.
+  agy's native credential to work out which account a reading belongs to. On
+  2026-12-05 devbox's stored status bar still lists `antigravity`, and Orca's
+  stored agent flag for it is `--dangerously-skip-permissions`. Ergo does not
+  pass that flag. Keep the meter off, never save agy accounts in Orca, and
+  rely on Ergo's `agy usage` instead.
+- **Workspace trust.** A fresh temp directory in `agy --print=` did not stop
+  at a trust prompt (2026-12-05). An Orca worktree's TUI trust prompt is
+  still unverified.
 - **Token counts for Costs.** The usage scanner doesn't read agy's conversation
   files. Agy workers show no per-model token counts until there's a supported,
   credential-free source (for example Orca's `nativeUsageIdentity`, or a
