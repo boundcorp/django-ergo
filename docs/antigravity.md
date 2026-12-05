@@ -219,12 +219,14 @@ command. ergo-bots' devbox bot declares the `agy-cli` store; its post-check runs
    `antigravity-cli-auto-updater-…run.app` and checks the sha512 in the manifest).
 3. Sign in (see [Signing in](#signing-in)), then check
    `agy usage --json` and `agy models`.
-4. In ergo-bots: `providers.yaml` already has the `google-ai` provider
-   (`enabled: false`) and tier candidates. Set it to `enabled: true`, or
-   toggle it on the Routing page. Add `antigravity` to the devbox Orca plugin's
-   `agents`.
-5. In Ergonaut's settings, set `DJANGO_ERGO["AGY_USAGE_COMMAND"]` to run on
-   devbox, for example
+4. In ergo-bots: `providers.yaml` has the `google-ai` provider and tier
+   candidates, and the devbox Orca plugin lists `antigravity`. Routing still
+   skips it until the provider is enabled, agy is signed in, and its usage
+   report is fresh.
+5. In Ergonaut, set `ERGONAUT_AGY_USAGE_COMMAND`. That becomes
+   `DJANGO_ERGO["AGY_USAGE_COMMAND"]`. Empty means agy never runs. The command
+   must run on devbox, where agy is signed in, for example over the same ssh
+   route the re-login page uses:
    `ssh -o BatchMode=yes <devbox ssh alias> env AGY_CLI_DISABLE_AUTO_UPDATE=true ~/.local/bin/agy usage --json`.
 6. Allow `agy` to run Orca's reporting commands without a prompt. Add
    `"permissions": {"allow": ["command(orca orchestration)"]}` to

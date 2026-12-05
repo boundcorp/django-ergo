@@ -242,6 +242,9 @@ DJANGO_ERGO = {
     # Voice notes and other audio are transcribed with OpenAI when there's a key.
     "VOICE_OPENAI_API_KEY_ENV": os.environ.get("VOICE_OPENAI_API_KEY_ENV", ""),
     "OPENAI_API_KEY_ENV": OPENAI_API_KEY_ENV,
+    # Empty keeps agy usage off. Ergonaut's configmap sets this to run on devbox;
+    # the library never reads agy's credential files.
+    "AGY_USAGE_COMMAND": os.environ.get("ERGONAUT_AGY_USAGE_COMMAND", "").strip(),
     "AUDIO_TRANSCRIBER": (
         "django_ergo.conversation.attachments.openai_transcriber"
         if os.environ.get(os.environ.get("VOICE_OPENAI_API_KEY_ENV") or OPENAI_API_KEY_ENV or "OPENAI_API_KEY")
