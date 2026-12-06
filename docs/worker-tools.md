@@ -92,6 +92,22 @@ calls `detach_worker_chat_tools`, which removes only those known file names
 under the handle's worktree, never through a symlink, plus an emptied
 `.codex` or `.agents` folder. The token also expires after its TTL.
 
+The files are written before agy starts: `dispatch` starts agy in its own
+terminal (#447) only after `attach_worker_chat_tools` returns. agy lists a
+workspace server's tools under `# ergo-chats` / `Lazy:` in its prompt and
+declares only `call_mcp_tool` (`ServerName`, `ToolName`, `Arguments`), so
+the tools never appear in agy's tool list by name. Worker 635851a1
+(2026-12-06) had the server loaded and `call_mcp_tool` declared, looked for
+`ergo_chat_history_*` among its tools and reported them missing. For agy,
+`_launch_agent` therefore appends `AGY_BRIEF_NOTE` (`brief_note`) to the
+brief when the tools are attached: call them with `call_mcp_tool`.
+
+agy itself caches each connected server's tool schemas in
+`~/.gemini/antigravity-cli/mcp/<server>/<tool>.json` (its prompt says to
+read them before `call_mcp_tool`). That folder is agy's cache, not config;
+Ergo doesn't write it, and an MCP server is never registered user-globally
+(`~/.gemini/config/mcp_config.json` stays empty).
+
 Caveats:
 
 - agy asks before every MCP tool call by default ("MCP tools default to

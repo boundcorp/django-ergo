@@ -59,6 +59,21 @@ READ_ONLY_TOOLS = (
     "ergo_chat_history_search",
 )
 AGENTS = {"claude", "claude-code", "omp", "codex", "antigravity", "agy"}
+# agy lists a workspace server's tools as "Lazy:" names under "# ergo-chats" in
+# its prompt, not as tools of their own; the model reaches them only through
+# agy's call_mcp_tool. On 2026-12-06 an agy worker (635851a1) had the server
+# loaded and call_mcp_tool declared, looked for ergo_chat_history_* in its tool
+# list, didn't find them and reported the tools missing. The brief says how.
+AGY_BRIEF_NOTE = (
+    "Ergo chat history (read-only): this worktree's `ergo-chats` MCP server "
+    "has ergo_chat_history_sources, _search, _read, _around, _by_date, _tail "
+    "and _open_link. agy loads them lazily: they appear under `# ergo-chats` / "
+    "`Lazy:` in your MCP servers list, not as separate tools. Call them with "
+    'call_mcp_tool, e.g. {"ServerName": "ergo-chats", "ToolName": '
+    '"ergo_chat_history_sources", "Arguments": {"limit": 20}}. Each schema is '
+    "in agy's app data dir at mcp/ergo-chats/<tool>.json. These calls are "
+    "pre-approved. Don't report the tools missing without trying call_mcp_tool."
+)
 # Every path install_workspace_mcp can write: the only ones cleanup removes.
 WORKSPACE_FILES = (
     SCRIPT_NAME,
@@ -422,6 +437,12 @@ def workspace_files(
             + "\n"
         )
     return files
+
+
+def brief_note(agent: str) -> str:
+    """Text to add to a worker's brief once its chat tools are attached: how
+    agy reaches lazy MCP tools. Other agents list the tools natively."""
+    return AGY_BRIEF_NOTE if agent in {"antigravity", "agy"} else ""
 
 
 def install_workspace_mcp(

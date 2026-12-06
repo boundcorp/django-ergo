@@ -1562,7 +1562,6 @@ class OrcaPlugin(BotPlugin):
                 **({"supersedes_worker_id": supersedes} if supersedes else {}),
             },
         )
-        args = (brief, worktree, spec.agent, spec.title, spec.model, spec.effort)
         if spec.agent in {"claude", "antigravity"}:
             if not worktree_path:
                 msg = f"{spec.agent} folder trust requires a resolved worktree path"
@@ -1571,7 +1570,14 @@ class OrcaPlugin(BotPlugin):
                 self.seed_claude_trust(worktree, worktree_path)
             else:
                 self.seed_agy_trust(worktree, worktree_path)
+        # The MCP files are in the worktree before agy starts (dispatch starts it).
         chat_tools = self.attach_worker_chat_tools(ctx, spec.agent, worktree_path or "")
+        if chat_tools:
+            from django_ergo.bots.worker_chat_access import brief_note
+
+            if note := brief_note(spec.agent):
+                brief += "\n\n" + note
+        args = (brief, worktree, spec.agent, spec.title, spec.model, spec.effort)
         task_id, run_id, mailbox, receipt = self.dispatch(ctx, *args)
         dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
         if not dispatch_id:
