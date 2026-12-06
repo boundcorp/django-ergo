@@ -158,7 +158,11 @@ Ergonaut's usage sync (`bots.usage_sync.sync_agy_usage`) runs the operator's
 `DJANGO_ERGO["AGY_USAGE_COMMAND"]`. The command is empty by default, so agy
 never runs. It runs only when a provider of type `antigravity` exists, and at
 most once every `AGY_USAGE_MIN_SECONDS` (10 minutes), even though the sync
-itself runs every 5 minutes.
+itself runs every 5 minutes. The check allows a tenth of that interval, so agy
+runs on every second 5-minute tick. Before, a tick landing milliseconds early
+was skipped, agy ran every 15 minutes (the router's staleness limit), and after
+a beat restart `routing.prefer` passed over a stale google-ai (a tier-low start
+went to Claude at 04:55:23 UTC on 2026-12-06).
 
 The recommended command is `agy usage --json`, which needs agy 1.5.22 or later.
 Older agy versions can use `agy -p /usage --output-format json --print-timeout 20s`

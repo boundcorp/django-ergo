@@ -509,7 +509,12 @@ def sync_agy_usage(
     if old.get("halted") and old.get("command") == command:
         return accounts  # stays halted until the operator changes the command
     every = float(getattr(api_settings, "AGY_USAGE_MIN_SECONDS", 600) or 0)
-    if now - float(old.get("attempted_at") or 0) < every:
+    # Beat starts syncs exactly 300 s apart and `now` is each sync's start, so a
+    # strict 600 s check skipped the second tick on milliseconds of jitter and
+    # agy ran every 900 s: the router's USAGE_STALE_SECONDS. A beat restart then
+    # left Google's windows stale and routing.prefer silently passed it over
+    # (2026-12-06 04:55:23 tier-low start went to Claude). Allow a tenth.
+    if now - float(old.get("attempted_at") or 0) < every - every / 10:
         return accounts
     timeout = float(getattr(api_settings, "AGY_USAGE_TIMEOUT", 45) or 45)
     try:
