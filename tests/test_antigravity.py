@@ -614,8 +614,45 @@ def test_sync_stores_agy_windows_and_throttles_calls(agy_settings, agy_installed
     )
     assert calls == [1]
     assert state.accounts["antigravity"]["fetched_at"] == NOW
-    sync_usage(found, fetch=lambda: {"reports": []}, now=NOW + 601, fetch_agy=fetch_agy)
+    # The second five-minute tick runs agy even when it lands a hair early:
+    # `now` is each sync's start, and beat's ticks jitter by milliseconds.
+    sync_usage(
+        found, fetch=lambda: {"reports": []}, now=NOW + 599.99, fetch_agy=fetch_agy
+    )
     assert calls == [1, 1]
+
+
+@pytest.mark.django_db
+def test_agy_usage_stays_fresh_for_routing_prefer_across_beat_ticks(
+    agy_settings, agy_installed
+):
+    """On 2026-12-06 agy refreshed only every 900 s (a strict 600 s throttle
+    against 300 s ticks), equal to USAGE_STALE_SECONDS; a beat restart then
+    left google-ai stale at 04:55:23 and routing.prefer chose Claude."""
+    from django_ergo.bots import routing
+
+    found = Providers.from_dict(provider_data())
+    # Beat's ticks, the ones agy should run on landing 5 ms early.
+    ticks = [NOW + 300 * i - 0.005 * (i > 0 and i % 2 == 0) for i in range(7)]
+    observed = []
+    for tick in ticks:
+        sync_usage(found, fetch=lambda: {"reports": []}, now=tick, fetch_agy=envelope)
+        window = ProviderUsage.objects.get(provider="google-ai").windows["weekly"]
+        observed.append(window["observed_at"])
+    # agy runs on every second tick: a reading is never older than 600 s at a
+    # tick, which leaves a full tick (and a beat restart) of margin before 900 s.
+    assert [round(t - o) for t, o in zip(ticks, observed, strict=True)] == [
+        0,
+        300,
+        0,
+        300,
+        0,
+        300,
+        0,
+    ]
+    assert max(t - o for t, o in zip(ticks, observed, strict=True)) + 300 < (
+        routing.USAGE_STALE_SECONDS
+    )
 
 
 @pytest.mark.django_db
