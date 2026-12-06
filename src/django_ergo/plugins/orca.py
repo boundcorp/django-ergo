@@ -184,6 +184,18 @@ SHELL_PROMPT = re.compile(
 )
 # How long after launch a bare prompt may still be the shell starting the agent.
 AGENT_START_GRACE_SECONDS = 20
+# agy's input box once it is signed in and ready: "> Auto mode: edits & safe
+# commands auto-approved (shift+tab to cycle)" (the mode name varies). While its
+# login loads, agy first draws a bare ">" box, then can flash "You are currently
+# not signed in. Select login method: > 1. Google OAuth"; Orca's tui-idle check
+# passes on either, so a paste then lands in the wrong screen (start_agy_terminal).
+AGY_READY_LINE = re.compile(r"^\s*>\s+\S.*\(shift\+tab to cycle\)", re.I)
+AGY_NOT_READY = re.compile(
+    r"not signed in|select login method|google oauth|trust the contents", re.I
+)
+AGY_READY_TIMEOUT_SECONDS = 90
+AGY_READY_POLL_SECONDS = 1.0
+AGY_READY_READS = 2  # consecutive ready screens before Orca may paste
 MAX_OUTPUT_CHARS = 40_000  # about 10k tokens; a 26-worktree list is ~28k compact
 TARGET_FLAGS = ("--environment", "--pairing-code")
 ARGS_SCHEMA = {
@@ -353,6 +365,22 @@ def agent_blocked(lines: list, *, checked_in: bool, launched_at: float | None) -
     if clean and started and SHELL_PROMPT.match(clean[-1].strip()):
         return f"the agent exited to a shell prompt ({clean[-1].strip()[:80]})"
     return ""
+
+
+def agy_screen(lines: list) -> list[str]:
+    """A terminal read's non-blank lines without ANSI codes (bottom last)."""
+    clean = [ANSI.sub("", str(line)).rstrip() for line in lines]
+    return [line for line in clean if line.strip()]
+
+
+def agy_ready(screen: list[str]) -> bool:
+    """agy's signed-in input box is at the bottom (below it only its footer)
+    and no sign-in or trust menu is drawn there. Only the bottom counts: an
+    earlier sign-in flash can stay in the scrollback above the banner."""
+    bottom = screen[-4:]
+    return any(AGY_READY_LINE.match(line) for line in bottom) and not (
+        AGY_NOT_READY.search("\n".join(bottom))
+    )
 
 
 def screen_note(screen: dict | None) -> str:
@@ -1088,6 +1116,13 @@ class OrcaPlugin(BotPlugin):
         if not task_id or not stored or stored.get("spec") != full_spec:
             msg = "Orca task spec could not be verified in full; no worker launched"
             raise ValueError(msg)
+        launch = self.launch_model_args(worktree, agent, model, effort)
+        agy_terminal = ""
+        if agent == "antigravity":
+            # Orca would paste the preamble as soon as its tui-idle check passes,
+            # which agy's transient sign-in screen satisfies. Start agy here, wait
+            # for its ready input box, then hand Orca that terminal.
+            agy_terminal = self.start_agy_terminal(worktree, title)
         args = [
             "orchestration",
             "worker-start",
@@ -1095,16 +1130,25 @@ class OrcaPlugin(BotPlugin):
             task_id,
             "--worktree",
             worktree,
-            "--agent",
-            agent,
+            *(["--terminal", agy_terminal] if agy_terminal else ["--agent", agent]),
             "--run",
             run_id,
             "--from",
             mailbox,
+            *launch,
         ]
-        args += self.launch_model_args(worktree, agent, model, effort)
-        checkpoint("worker_start")
-        receipt = self.cli_json(args)
+        checkpoint(
+            "worker_start",
+            handle={"agy_terminal": agy_terminal} if agy_terminal else None,
+        )
+        try:
+            receipt = self.cli_json(args)
+        except Exception:
+            if agy_terminal:
+                self.stop_agy_terminal(agy_terminal)
+            raise
+        if agy_terminal:
+            receipt = {**receipt, "ergoAgyTerminal": agy_terminal}
         dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
         known = {"dispatch": dispatch_id} if dispatch_id else {}
         if "nativeUsageIdentity" in receipt:
@@ -1124,6 +1168,84 @@ class OrcaPlugin(BotPlugin):
         tail of the preamble (no dispatch capability) and the paste's Enter
         answered the dialog. agy itself writes this list when trust is accepted."""
         self.seed_folder_trust(worktree, path, "agy")
+
+    def start_agy_terminal(self, worktree: str, title: str) -> str:
+        """Start agy in a new terminal of ``worktree``; its handle once agy is ready.
+
+        Ready means agy's signed-in input box ("> Auto mode: ... (shift+tab to
+        cycle)") is the bottom of the screen on ``AGY_READY_READS`` reads in a
+        row, with no sign-in or trust screen under it. On 2026-12-06 Orca's own
+        ``--agent antigravity`` start pasted the preamble while agy still showed
+        "You are currently not signed in. Select login method: > 1. Google
+        OAuth"; the paste's Enter hit that menu and the task never arrived.
+        Raises (and stops agy) if it isn't ready in time."""
+        created = self.cli_json(
+            [
+                "terminal",
+                "create",
+                "--worktree",
+                worktree,
+                "--title",
+                f"agy: {title}"[:80],
+                "--command",
+                "agy",
+            ]
+        )
+        handle = _first_key(created, ("handle", "terminalHandle")) or _first_key(
+            created.get("terminal") or {}, ("handle", "terminalHandle")
+        )
+        if not handle:
+            msg = f"Orca made no agy terminal: {json.dumps(created)[:300]}"
+            raise ValueError(msg)
+        deadline = time.monotonic() + AGY_READY_TIMEOUT_SECONDS
+        ready, last = 0, []
+        while True:
+            try:
+                read = self.cli_json(
+                    ["terminal", "read", "--terminal", handle, "--limit", "40"]
+                )
+                last = agy_screen((read.get("terminal") or {}).get("tail") or [])
+            except Exception as exc:  # noqa: BLE001 — retried until the deadline
+                log.info("agy terminal %s not readable yet: %s", handle, exc)
+                last = []
+            ready = ready + 1 if agy_ready(last) else 0
+            if ready >= AGY_READY_READS:
+                return handle
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(AGY_READY_POLL_SECONDS)
+        self.stop_agy_terminal(handle)
+        shown = " / ".join(line.strip() for line in last[-3:])[:200]
+        signed_out = AGY_NOT_READY.search("\n".join(last[-6:]))
+        reason = (
+            "agy isn't signed in or is at a dialog"
+            if signed_out
+            else "agy never showed its input box"
+        )
+        msg = f"{reason} after {AGY_READY_TIMEOUT_SECONDS}s; no task was sent (screen: {shown})"
+        raise ValueError(msg)
+
+    def stop_agy_terminal(self, handle: str) -> None:
+        """Quit agy in a terminal Ergo started: two interrupts end agy and its
+        shell. Orca's worker-release keeps a terminal it didn't create, and
+        ``terminal close`` can't close a background handle. Best effort."""
+        for _ in range(2):
+            try:
+                self.cli_json(
+                    [
+                        "terminal",
+                        "send",
+                        "--terminal",
+                        handle,
+                        "--interrupt",
+                        "--text",
+                        "\x03",
+                    ]
+                )
+            except Exception as exc:  # noqa: BLE001 — already gone is fine
+                log.info("agy terminal %s: interrupt not sent: %s", handle, exc)
+                return
+            time.sleep(0.5)
 
     def seed_folder_trust(self, worktree: str, path: str, agent: str) -> None:
         """Seed ``agent``'s folder trust (Claude or agy) for a known Orca worktree."""
@@ -1466,6 +1588,11 @@ class OrcaPlugin(BotPlugin):
             "agent": spec.agent,
             "launched_at": time.time(),
             **({"chat_tools": chat_tools} if chat_tools else {}),
+            **(
+                {"agy_terminal": receipt["ergoAgyTerminal"]}
+                if receipt.get("ergoAgyTerminal")
+                else {}
+            ),
             **(
                 {"launch_receipt": AGY_DEFAULT_MODEL_RECEIPT}
                 if spec.agent == "antigravity"
@@ -1834,6 +1961,10 @@ class OrcaPlugin(BotPlugin):
         except Exception as exc:  # noqa: BLE001 — the worker is finished either way
             log.warning("Orca %s for %s failed: %s", command, dispatch, exc)
             return f"Couldn't close its terminal: {exc}"
+        finally:
+            # Orca keeps a terminal it didn't create (start_agy_terminal's).
+            if handle and handle.get("agy_terminal"):
+                self.stop_agy_terminal(handle["agy_terminal"])
         return "Its agent terminal is closed."
 
     def agent_terminal(self, shown: dict) -> tuple[str, str]:
