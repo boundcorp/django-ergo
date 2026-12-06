@@ -118,12 +118,35 @@ def describe(schedule: RecurringWake) -> dict:
     }
 
 
-def list_schedules(session: ConversationSession | None) -> list[dict]:
+def list_schedules(
+    session: ConversationSession | None,
+    *,
+    active_only: bool = False,
+    now: datetime | None = None,
+) -> list[dict]:
     if session is None:
         return []
-    return [
-        describe(schedule) for schedule in RecurringWake.objects.filter(session=session)
-    ]
+    schedules = RecurringWake.objects.filter(session=session)
+    if active_only:
+        now = _time(now)
+        outstanding = RecurringWakeOccurrence.objects.filter(
+            schedule_id=OuterRef("pk"), status__in=OUTSTANDING
+        )
+        schedules = (
+            schedules.filter(status__in=LIVE)
+            .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+            .filter(
+                (
+                    (
+                        Q(max_occurrences__isnull=True)
+                        | Q(occurrences__lt=F("max_occurrences"))
+                    )
+                    & Q(invocations__lt=INVOCATION_LIMIT)
+                )
+                | Exists(outstanding)
+            )
+        )
+    return [describe(schedule) for schedule in schedules]
 
 
 def _notify(session: ConversationSession) -> None:
@@ -638,6 +661,7 @@ def validate_delivery(  # noqa: C901, PLR0911, PLR0912, PLR0915 — claim state 
             )
             if schedule is not None:
                 _block(schedule, "Recurring wake occurrence missing", now)
+                _notify(session)
             record_event(
                 "finished",
                 key=f"finished:{message.metadata['recurring_occurrence']}",
@@ -660,6 +684,7 @@ def validate_delivery(  # noqa: C901, PLR0911, PLR0912, PLR0915 — claim state 
             return False
         if claim and schedule.invocations >= INVOCATION_LIMIT:
             _stop_for_outcome(schedule, "invocation_limit", now)
+            _notify(session)
             return False
         valid = (
             schedule.status == Status.ACTIVE
@@ -684,6 +709,7 @@ def validate_delivery(  # noqa: C901, PLR0911, PLR0912, PLR0915 — claim state 
                 schedule.status = Status.CANCELLED
                 schedule.blocked_reason = ""
                 _save(schedule, now)
+                _notify(session)
             elif (
                 schedule.expires_at is not None
                 and now >= schedule.expires_at
@@ -692,6 +718,7 @@ def validate_delivery(  # noqa: C901, PLR0911, PLR0912, PLR0915 — claim state 
                 schedule.status = Status.COMPLETED
                 schedule.blocked_reason = ""
                 _save(schedule, now)
+                _notify(session)
             return False
         if claim:
             schedule.invocations += 1
@@ -763,6 +790,7 @@ def _fire(  # noqa: C901, PLR0911, PLR0912, PLR0915 — atomic sweep state machi
                 schedule.status = Status.COMPLETED
                 schedule.blocked_reason = ""
                 _save(schedule, now)
+                _notify(session)
             return None
         scheduled_for = _advance(schedule, now)
         if outstanding.exists():

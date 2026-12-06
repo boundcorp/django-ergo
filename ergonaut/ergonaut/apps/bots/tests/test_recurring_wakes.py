@@ -7,7 +7,7 @@ from django.contrib.auth import get_user_model
 from django.core.serializers.json import DjangoJSONEncoder
 from django.utils import timezone
 from django_ergo.bots import recurring_wakes, webhooks
-from django_ergo.conversation.models import ConversationSession
+from django_ergo.conversation.models import ConversationSession, RecurringWake, RecurringWakeOccurrence
 
 from ergonaut.api import stream
 from ergonaut.apps.bots.loading import load_registry
@@ -77,15 +77,129 @@ def test_owner_can_list_pause_resume_and_cancel(client, thread):
     assert listed.json()[0]["interval_seconds"] == 300
     assert listed.json()[0]["max_occurrences"] == 12
 
-    for action, status in (("pause", "paused"), ("resume", "active"), ("cancel", "cancelled")):
+    for action, status in (("pause", "paused"), ("resume", "active")):
         response = control(client, thread, schedule["id"], action)
         assert response.status_code == 200
         assert response.json()["id"] == schedule["id"]
         assert response.json()["status"] == status
         assert client.get(url).json()[0]["status"] == status
+        assert client.get(f"/api/sessions/{thread.id}").json()["recurring_wakes"][0]["status"] == status
+
+    cancelled = control(client, thread, schedule["id"], "cancel")
+    assert cancelled.status_code == 200
+    assert cancelled.json()["id"] == schedule["id"]
+    assert cancelled.json()["status"] == "cancelled"
+    # Cancelled schedules no longer appear in UI session or recurring-wakes list.
+    assert client.get(url).json() == []
+    assert client.get(f"/api/sessions/{thread.id}").json()["recurring_wakes"] == []
+
     response = control(client, thread, schedule["id"], "resume")
     assert response.status_code == 409
     assert response.json()["detail"]
+
+
+@pytest.mark.django_db
+def test_ui_filters_out_finished_schedules_and_keeps_paused_and_blocked(client, thread):
+    now = timezone.now()
+    active = RecurringWake.objects.create(
+        session=thread,
+        bot_name="kitchen",
+        note="Active check",
+        status="active",
+        interval_seconds=300,
+        next_run_at=now + timedelta(minutes=5),
+        expires_at=now + timedelta(hours=2),
+    )
+    paused = RecurringWake.objects.create(
+        session=thread,
+        bot_name="kitchen",
+        note="Paused check",
+        status="paused",
+        interval_seconds=300,
+        next_run_at=now + timedelta(minutes=5),
+        expires_at=now + timedelta(hours=2),
+    )
+    blocked = RecurringWake.objects.create(
+        session=thread,
+        bot_name="kitchen",
+        note="Blocked check",
+        status="blocked",
+        blocked_reason="approval required",
+        interval_seconds=300,
+        next_run_at=now + timedelta(minutes=5),
+        expires_at=now + timedelta(hours=2),
+    )
+    # Finished schedules that must not appear in UI responses:
+    RecurringWake.objects.create(
+        session=thread,
+        bot_name="kitchen",
+        note="Completed check",
+        status="completed",
+        interval_seconds=300,
+        next_run_at=now + timedelta(minutes=5),
+        max_occurrences=1,
+        occurrences=1,
+    )
+    RecurringWake.objects.create(
+        session=thread,
+        bot_name="kitchen",
+        note="Cancelled check",
+        status="cancelled",
+        interval_seconds=300,
+        next_run_at=now + timedelta(minutes=5),
+        max_occurrences=3,
+    )
+    # Expired even before fire_due() sweeps status to completed:
+    RecurringWake.objects.create(
+        session=thread,
+        bot_name="kitchen",
+        note="Expired before sweep",
+        status="active",
+        interval_seconds=300,
+        next_run_at=now + timedelta(minutes=5),
+        expires_at=now - timedelta(seconds=1),
+    )
+    # Hit max_occurrences with no outstanding occurrence:
+    RecurringWake.objects.create(
+        session=thread,
+        bot_name="kitchen",
+        note="Exhausted max occurrences",
+        status="active",
+        interval_seconds=300,
+        next_run_at=now + timedelta(minutes=5),
+        max_occurrences=2,
+        occurrences=2,
+    )
+    # Hit max_occurrences, but final occurrence is still running -> stays visible until finished:
+    final_running = RecurringWake.objects.create(
+        session=thread,
+        bot_name="kitchen",
+        note="Final occurrence in flight",
+        status="active",
+        interval_seconds=300,
+        next_run_at=now + timedelta(minutes=5),
+        max_occurrences=2,
+        occurrences=2,
+    )
+    occurrence = RecurringWakeOccurrence.objects.create(
+        schedule=final_running,
+        scheduled_for=now,
+        dispatched_at=now,
+        status="delivered",
+    )
+
+    expected_ids = [str(active.id), str(paused.id), str(blocked.id), str(final_running.id)]
+    listed = client.get(f"/api/sessions/{thread.id}/recurring-wakes").json()
+    session_rows = client.get(f"/api/sessions/{thread.id}").json()["recurring_wakes"]
+    assert [row["id"] for row in listed] == expected_ids
+    assert [row["id"] for row in session_rows] == expected_ids
+    assert {row["status"] for row in listed} == {"active", "paused", "blocked"}
+
+    # Once the final occurrence finishes, final_running disappears too.
+    occurrence.status = "answered"
+    occurrence.save(update_fields=["status"])
+    listed_after = client.get(f"/api/sessions/{thread.id}/recurring-wakes").json()
+    assert [row["id"] for row in listed_after] == [str(active.id), str(paused.id), str(blocked.id)]
 
 
 @pytest.mark.django_db
@@ -135,4 +249,21 @@ def test_stream_sends_recurring_changes_without_messages(client, thread):
     update = stream._snapshot(thread.id, -1, seen)
     assert update[0] == []
     assert update[-1]["recurring_wakes"][0]["status"] == "paused"
+    assert "recurring_wakes" not in stream._snapshot(thread.id, -1, seen)[-1]
+
+    # Cancelling pushes an empty recurring_wakes list live over SSE so the panel disappears.
+    assert control(client, thread, schedule["id"], "cancel").status_code == 200
+    cleared = stream._snapshot(thread.id, -1, seen)
+    assert cleared[0] == []
+    assert cleared[-1]["recurring_wakes"] == []
+    assert "recurring_wakes" not in stream._snapshot(thread.id, -1, seen)[-1]
+
+    # Expiry pushes an empty list live over SSE even before fire_due() sweeps it.
+    expiring = schedule_for(thread)
+    added = stream._snapshot(thread.id, -1, seen)
+    assert [row["id"] for row in added[-1]["recurring_wakes"]] == [expiring["id"]]
+    RecurringWake.objects.filter(pk=expiring["id"]).update(expires_at=timezone.now() - timedelta(seconds=1))
+    expired = stream._snapshot(thread.id, -1, seen)
+    assert expired[0] == []
+    assert expired[-1]["recurring_wakes"] == []
     assert "recurring_wakes" not in stream._snapshot(thread.id, -1, seen)[-1]

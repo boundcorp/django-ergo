@@ -104,7 +104,7 @@ def _snapshot(session_id, after: int, seen: dict):
         ("prs", session_prs(session)),
         ("todos", get_todos(session)),
         ("wakes", pending_wakes(session)),
-        ("recurring_wakes", list_schedules(session)),
+        ("recurring_wakes", list_schedules(session, active_only=True)),
     ):
         key = json.dumps(value, cls=DjangoJSONEncoder)
         if seen.get(name) != key:
