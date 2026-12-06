@@ -1354,7 +1354,7 @@ def session_detail(
             "workers": workers_out(session),
             "todos": get_todos(session),
             "wakes": pending_wakes(session),
-            "recurring_wakes": recurring_wakes.list_schedules(session),
+            "recurring_wakes": recurring_wakes.list_schedules(session, active_only=True),
             "inbox": [
                 {"id": item.get("id", ""), "text": item.get("text", ""), "files": len(item.get("attachment_ids") or [])}
                 for item in peek_inbox(session.id)
@@ -1382,7 +1382,7 @@ def recurring_wake_session(request, session_id: str) -> ConversationSession:
 
 @router.get("/sessions/{session_id}/recurring-wakes")
 def list_recurring_wakes(request, session_id: str):
-    return recurring_wakes.list_schedules(recurring_wake_session(request, session_id))
+    return recurring_wakes.list_schedules(recurring_wake_session(request, session_id), active_only=True)
 
 
 @router.post("/sessions/{session_id}/recurring-wakes/{schedule_id}")

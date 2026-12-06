@@ -1389,3 +1389,92 @@ def test_ordinary_worker_result_does_not_acquire_a_recurring_restriction(
         metadata={"thread_message": str(message.pk)},
     )
     assert create(session, now).status == "active"
+
+
+def test_list_schedules_active_only_filters_done_schedules(session, now):
+    active = create(
+        session, now, expires_at=now + timedelta(hours=1), max_occurrences=3
+    )
+    paused = create(
+        session, now, expires_at=now + timedelta(hours=1), max_occurrences=3
+    )
+    recurring_wakes.control(session, paused.pk, "pause", now=now)
+    blocked = RecurringWake.objects.create(
+        session=session,
+        bot_name="test-bot",
+        note="Blocked schedule",
+        status="blocked",
+        blocked_reason="failed",
+        interval_seconds=60,
+        next_run_at=now + timedelta(minutes=1),
+        max_occurrences=3,
+    )
+    cancelled = RecurringWake.objects.create(
+        session=session,
+        bot_name="test-bot",
+        note="Cancelled schedule",
+        status="cancelled",
+        interval_seconds=60,
+        next_run_at=now + timedelta(minutes=1),
+        max_occurrences=3,
+    )
+    completed = RecurringWake.objects.create(
+        session=session,
+        bot_name="test-bot",
+        note="Completed schedule",
+        status="completed",
+        interval_seconds=60,
+        next_run_at=now + timedelta(minutes=1),
+        max_occurrences=1,
+        occurrences=1,
+    )
+    expired = RecurringWake.objects.create(
+        session=session,
+        bot_name="test-bot",
+        note="Expired before sweep",
+        status="active",
+        interval_seconds=60,
+        next_run_at=now + timedelta(minutes=1),
+        expires_at=now,
+    )
+    exhausted = RecurringWake.objects.create(
+        session=session,
+        bot_name="test-bot",
+        note="Hit max occurrences",
+        status="active",
+        interval_seconds=60,
+        next_run_at=now + timedelta(minutes=1),
+        max_occurrences=2,
+        occurrences=2,
+    )
+    capped = RecurringWake.objects.create(
+        session=session,
+        bot_name="test-bot",
+        note="Hit invocation cap",
+        status="active",
+        interval_seconds=60,
+        next_run_at=now + timedelta(minutes=1),
+        max_occurrences=20,
+        invocations=recurring_wakes.INVOCATION_LIMIT,
+    )
+
+    all_ids = {item["id"] for item in recurring_wakes.list_schedules(session)}
+    assert all_ids == {
+        str(s.pk)
+        for s in (
+            active,
+            paused,
+            blocked,
+            cancelled,
+            completed,
+            expired,
+            exhausted,
+            capped,
+        )
+    }
+
+    live_ids = [
+        item["id"]
+        for item in recurring_wakes.list_schedules(session, active_only=True, now=now)
+    ]
+    assert live_ids == [str(active.pk), str(paused.pk), str(blocked.pk)]

@@ -24,7 +24,7 @@ control for that boundary.
 Archive cancels schedules permanently; reopening the chat does not reactivate
 them. Deleting a chat cascades its schedules and occurrence records.
 
-The chat displays next run, expiry/count, interval, status and blocking reason.
+The chat displays a collapsible one-line summary of live recurring checks (collapsed by default and remembered per session in local storage) that expands to show next run, expiry/count, interval, status, blocking reason and controls.
 An active schedule can temporarily show `thread_busy`, `awaiting_approval` or
 `previous_occurrence_outstanding`; checks coalesce until the thread becomes free.
 Intervals are best-effort eligibility, not a real-time guarantee. The minimum
@@ -71,8 +71,11 @@ ordinary thread-message delivery/recovery configured.
 The owner-scoped API supports `GET /api/sessions/{id}/recurring-wakes` and
 `POST /api/sessions/{id}/recurring-wakes/{schedule_id}` with
 `{"action": "pause" | "resume" | "cancel"}`. Existing bot access checks apply;
-unknown schedules return 404 and invalid transitions return 409. Session JSON and
-SSE include `recurring_wakes` so controls do not require a new chat message.
+unknown schedules return 404 and invalid transitions return 409. Session JSON,
+`GET /api/sessions/{id}/recurring-wakes`, and SSE include only live
+(`active`, `paused`, `blocked`, non-expired, non-exhausted) schedules in
+`recurring_wakes` so controls do not require a new chat message and finished
+schedules disappear live and on reload.
 
 ## Durability and timing
 

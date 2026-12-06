@@ -44,7 +44,7 @@ import { AttachmentView, isAudio, replySuggestions, Transcript } from '../compon
 import { ModelLink, MobileSessionBar, SessionTitle, SuggestionChips, ThreadOptions } from '../components/ChatChrome'
 import { TodoButton, TodoList } from '../components/TodoList'
 import { WakeNotice } from '../components/WakeNotice'
-import { RecurringWakeNotice } from '../components/RecurringWakeNotice'
+import { isLiveRecurringWake, RecurringWakeNotice } from '../components/RecurringWakeNotice'
 import { usePersistedFlag } from '../persistedFlag'
 import { useSessionUsage } from '../components/UsageSparkline'
 import { UsageHistory } from '../components/UsageHistory'
@@ -475,7 +475,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
               ...(prs ? { prs } : {}),
               ...(todos ? { todos } : {}),
               ...(wakes ? { wakes } : {}),
-              ...(recurring_wakes ? { recurring_wakes } : {}),
+              ...(recurring_wakes !== undefined ? { recurring_wakes } : {}),
             }
           : d,
       )
@@ -1254,7 +1254,9 @@ export function Chat({ onChange }: { onChange: () => void }) {
               d && d.session.id === id
                 ? {
                     ...d,
-                    recurring_wakes: (d.recurring_wakes ?? []).map(row => (row.id === schedule.id ? schedule : row)),
+                    recurring_wakes: (d.recurring_wakes ?? [])
+                      .map(row => (row.id === schedule.id ? schedule : row))
+                      .filter(isLiveRecurringWake),
                   }
                 : d,
             )
