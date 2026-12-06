@@ -385,6 +385,155 @@ def test_disabled_or_uninstalled_agy_is_never_picked(monkeypatch):
     assert pick_agent(found, "low", ("codex",)).provider == "chatgpt"
 
 
+# -- routing.prefer ---------------------------------------------------------------
+
+
+def preferring(**rules):
+    """Claude, Codex and agy in ``low``; Claude has the best pace score."""
+    data = provider_data()
+    data["agents"]["low"] = [
+        {"agent": "claude", "model": "claude-sonnet-5-5", "provider": "claude"},
+        {"agent": "codex", "model": "gpt-6-luna", "provider": "chatgpt"},
+        NEON,
+    ]
+    data["routing"] = {
+        **data.get("routing", {}),
+        "limits": [
+            {"provider": "google-ai", "window": "five_hour", "max_used": 85},
+            {"provider": "google-ai", "window": "weekly", "max_used": 95},
+        ],
+        **rules,
+    }
+    return Providers.from_dict(data)
+
+
+def agy_ready(monkeypatch, **windows):
+    fresh_logins(monkeypatch)
+    UsageSync.objects.update_or_create(
+        pk=1,
+        defaults={
+            "accounts": {"antigravity": {"error": "", "fetched_at": time.time()}}
+        },
+    )
+    # Claude: spare weekly quota close to reset, the pick without a preference.
+    record_usage_windows("claude", {"weekly": paced(10, hours_left=6)})
+    record_usage_windows("chatgpt", {"weekly": paced(40)})
+    record_usage_windows(
+        "google-ai",
+        windows
+        or {"weekly": paced(60), "five_hour": paced(20, hours_left=4, period="5h")},
+    )
+
+
+@pytest.mark.django_db
+def test_prefer_picks_eligible_agy_over_a_better_pace(monkeypatch, agy_installed):
+    agy_ready(monkeypatch)
+    assert pick_agent(preferring(), "low").provider == "claude"  # today
+    found = preferring(prefer=["google-ai"])
+    receipt = {}
+    choice = pick_agent(found, "low", receipt=receipt)
+    assert (choice.agent, choice.provider) == ("antigravity", "google-ai")
+    reason = routing.pick_reason(
+        "google-ai", routing.current_usage(), found.routing.rules, choice.model
+    )
+    assert "preferred (routing.prefer)" in reason
+
+
+@pytest.mark.parametrize(
+    "windows",
+    [
+        # exhausted
+        {"weekly": paced(100)},
+        # five-hour window at its configured limit (85%)
+        {"weekly": paced(60), "five_hour": paced(86, hours_left=0.5, period="5h")},
+        # weekly window at its configured limit (95%)
+        {"weekly": paced(96, hours_left=2)},
+        # five-hour window more than ten points ahead of pace
+        {"weekly": paced(30), "five_hour": paced(60, hours_left=4, period="5h")},
+        # a stale reading
+        {"weekly": {**paced(30), "observed_at": time.time() - 20 * 60}},
+    ],
+    ids=["exhausted", "five-hour-limit", "weekly-limit", "short-pace", "stale"],
+)
+@pytest.mark.django_db
+def test_ineligible_agy_falls_back_to_the_normal_choice(
+    monkeypatch, agy_installed, windows
+):
+    agy_ready(monkeypatch, **windows)
+    found = preferring(prefer=["google-ai"])
+    assert pick_agent(found, "low").provider == "claude"
+    # With Claude near its own limit, the normal choice is Codex.
+    record_usage_windows("claude", {"weekly": paced(99)})
+    assert pick_agent(found, "low").provider == "chatgpt"
+
+
+@pytest.mark.django_db
+def test_a_failed_or_stale_agy_login_ignores_the_preference(monkeypatch, agy_installed):
+    agy_ready(monkeypatch)
+    found = preferring(prefer=["google-ai"])
+    fresh_logins(monkeypatch, {"agy-cli": "Antigravity CLI login is missing"})
+    assert pick_agent(found, "low").provider == "claude"
+    fresh_logins(monkeypatch)
+    UsageSync.objects.filter(pk=1).update(
+        accounts={"antigravity": {"error": "", "fetched_at": time.time() - 4 * 3600}}
+    )
+    assert pick_agent(found, "low").provider == "claude"
+
+
+@pytest.mark.django_db
+def test_explicit_agent_or_model_wins_over_the_preference(monkeypatch, agy_installed):
+    from django.contrib.auth.models import User
+
+    from django_ergo.bots import pools
+    from django_ergo.bots.definition import BotDefinition
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.bots.runtime import Bot
+    from django_ergo.conversation.models import ConversationSession
+
+    agy_ready(monkeypatch)
+    found = preferring(prefer=["google-ai"])
+    # A manager that can't run agy keeps its own candidates.
+    assert pick_agent(found, "low", ("claude", "codex")).provider == "claude"
+    registry = BotRegistry()
+    registry.providers = found
+    bot = Bot(BotDefinition.from_dict({"name": "devbox", "engine": {}}))
+    registry.add(bot)
+    session = ConversationSession.objects.create(
+        user=User.objects.create(username="lee"),
+        bot_name="devbox",
+        engine_type="claude",
+        transport_type="cli",
+    )
+    # A tier alone follows the preference ...
+    assert pools.select_agent(bot, session, tier="low").choice.agent == "antigravity"
+    # ... an explicit agent narrows the tier to it ...
+    decision = pools.select_agent(bot, session, tier="low", agent="codex")
+    assert decision.choice.agent == "codex"
+    # ... and an explicit model is not routed at all.
+    assert (
+        pools.select_agent(bot, session, model="claude-sonnet-5-5", agent="claude")
+        is None
+    )
+
+
+@pytest.mark.django_db
+def test_compiled_routing_text_keeps_the_yaml_preference(monkeypatch, agy_installed):
+    from django_ergo.conversation.models import RoutingPolicy
+    from django_ergo.conversation.models import RoutingText
+
+    agy_ready(monkeypatch)
+    found = preferring(prefer=["google-ai"])
+    RoutingText.objects.create(text="Keep Claude under 90% weekly.")
+    RoutingPolicy.objects.create(
+        source_sha=routing.text_sha("Keep Claude under 90% weekly."),
+        source="Keep Claude under 90% weekly.",
+        rules={"limits": [], "soft_preferences": {}, "prefer": ["claude"]},
+    )
+    assert routing.active_rules(found.routing).prefer == ["google-ai"]
+    assert pick_agent(found, "low").provider == "google-ai"
+    assert routing.active_rules(preferring().routing).prefer == []
+
+
 # -- usage ---------------------------------------------------------------------
 
 

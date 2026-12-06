@@ -2654,7 +2654,14 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     msg = f"Coding model {model!r}: its provider is switched off"
                     raise PoolRefusal(PROVIDER_DISABLED, msg, consumer=CODING)
             return None
-        choice = routing.pick_agent(scoped, tier, manager_agents, receipt=receipt)
+        # An explicit agent narrows the tier, as in a pool (routing.prefer
+        # and pace only choose among what the request allows).
+        runnable = (
+            tuple(a for a in manager_agents if a == agent) or (agent,)
+            if agent
+            else manager_agents
+        )
+        choice = routing.pick_agent(scoped, tier, runnable, receipt=receipt)
         legacy = legacy_pool(bot_providers.providers)
         decision = Decision(
             consumer=CODING,
