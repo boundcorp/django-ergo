@@ -1182,7 +1182,7 @@ class OrcaPlugin(BotPlugin):
         ctx: ToolContext,
         spec: str,
         worktree: str,
-        agent: str = "codex",
+        agent: str = "",
         title: str = "",
         model: str = "",
         effort: str = "",
@@ -2311,7 +2311,7 @@ class OrcaPlugin(BotPlugin):
                 },
                 "agent": {
                     "type": "string",
-                    "description": "codex, claude or omp (default codex)",
+                    "description": "Optional agent pin: codex, claude, omp or antigravity (default codex without a tier)",
                 },
                 "title": {
                     "type": "string",
@@ -2354,7 +2354,7 @@ class OrcaPlugin(BotPlugin):
             ctx: ToolContext,
             spec: str,
             worktree: str,
-            agent: str = "codex",
+            agent: str = "",
             title: str = "",
             model: str = "",
             effort: str = "",
