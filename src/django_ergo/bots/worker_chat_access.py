@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from django.core import signing
 from django.utils import timezone
 
+from django_ergo.conversation.engines import agy_workspace
 from django_ergo.settings import api_settings
 
 if TYPE_CHECKING:
@@ -40,11 +41,11 @@ SERVER_NAME = "ergo-chats"
 # Codex reads a trusted project's .codex/config.toml; agy reads
 # <workspace>/.agents/mcp_config.json. Both were checked live on devbox.
 CODEX_CONFIG = ".codex/config.toml"
-AGY_CONFIG = ".agents/mcp_config.json"
+AGY_CONFIG = agy_workspace.MCP_CONFIG
 # agy asks before every MCP call and has no workspace allow-list; a workspace
 # PreToolUse hook (https://antigravity.google/docs/hooks/) may answer
 # "auto_approve". Ours does so only for this server's read-only tools.
-AGY_HOOKS = ".agents/hooks.json"
+AGY_HOOKS = agy_workspace.HOOKS
 AGY_HOOK_NAME = "ergo-chat-tools-approve"
 APPROVE_FLAG = "--agy-approve"
 # The tools the agy hook pre-approves: every one is a read (TOOL_NAMES in
@@ -368,17 +369,9 @@ def agy_hooks(script_path: str) -> str:
     """agy's workspace ``hooks.json``: one PreToolUse hook on lazy MCP calls
     (``call_mcp_tool``) that pre-approves only the read-only chat tools."""
     command = f"python3 {shlex.quote(script_path)} {APPROVE_FLAG}"
-    hooks = {
-        AGY_HOOK_NAME: {
-            "PreToolUse": [
-                {
-                    "matcher": "call_mcp_tool",
-                    "hooks": [{"type": "command", "command": command, "timeout": 10}],
-                }
-            ]
-        }
-    }
-    return json.dumps(hooks, indent=2) + "\n"
+    return agy_workspace.pre_tool_use_hooks(
+        AGY_HOOK_NAME, command, matcher="call_mcp_tool"
+    )
 
 
 def workspace_files(

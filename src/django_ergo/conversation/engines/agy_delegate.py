@@ -28,6 +28,7 @@ import contextlib
 import json
 import logging
 import os
+import shlex
 import signal
 import sys
 import tempfile
@@ -37,6 +38,7 @@ from dataclasses import field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from django_ergo.conversation.engines import agy_workspace
 from django_ergo.conversation.engines.claude_api import ClaudeAPIEngine
 
 if TYPE_CHECKING:
@@ -49,7 +51,10 @@ BRIDGE_SCRIPT = Path(__file__).with_name("agy_mcp_bridge.py")
 MCP_SERVER_NAME = "ergo"
 # agy's own tools are off: the turn may only use the bot's tools over MCP.
 # Names from agy's permission rules as Orca uses them (stablyai/orca,
-# source-control-read-only-policy.ts AG_DENIES); unverified on devbox.
+# source-control-read-only-policy.ts AG_DENIES). Checked live with agy 1.5.25
+# on devbox (2026-12-05): a shell command, a file read and a file write were
+# denied. They don't cover ``search_web``, so the turn's PreToolUse hook
+# (``agy_mcp_bridge --hook``) denies every tool but this server's.
 AGY_DENY = [
     "read_file(*)",
     "write_file(*)",
@@ -58,7 +63,9 @@ AGY_DENY = [
     "execute_url(*)",
 ]
 RULES_FILE = Path(".agents") / "rules" / "ergo-bot.md"
-MCP_CONFIG_FILE = Path(".agents") / "mcp_config.json"
+MCP_CONFIG_FILE = Path(agy_workspace.MCP_CONFIG)
+HOOKS_FILE = Path(agy_workspace.HOOKS)
+HOOK_NAME = "ergo-delegate-guard"
 KILL_GRACE_SECONDS = 5.0
 POLL_SECONDS = 0.5
 MAX_STEPS_KEPT = 200
@@ -79,6 +86,8 @@ class DelegateResult:
     steps: list[dict] = field(default_factory=list)
     conversation_id: str = ""
     duration: float = 0.0
+    num_turns: int = 0
+    agy_status: str = ""
 
 
 def agy_settings() -> dict:
@@ -93,7 +102,8 @@ def agy_settings() -> dict:
 def write_workspace(
     root: Path, *, rules: str, socket_path: str, token: str, python: str
 ) -> None:
-    """The turn's workspace: the bot's rules and the MCP config, nothing else."""
+    """The turn's workspace: the bot's rules, the MCP config and the tool
+    guard hook, nothing else."""
     if rules:
         (root / RULES_FILE).parent.mkdir(parents=True, exist_ok=True)
         (root / RULES_FILE).write_text(rules, encoding="utf-8")
@@ -110,6 +120,11 @@ def write_workspace(
     path = root / MCP_CONFIG_FILE
     path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     path.chmod(0o600)
+    hook = shlex.join([python, "-I", str(BRIDGE_SCRIPT), "--hook"])
+    (root / HOOKS_FILE).write_text(
+        agy_workspace.pre_tool_use_hooks(HOOK_NAME, hook, matcher=".*"),
+        encoding="utf-8",
+    )
 
 
 def user_event(prompt: str) -> bytes:
@@ -350,6 +365,9 @@ def _take_result(result: DelegateResult, data: dict) -> None:
     )
     usage = data.get("usage")
     result.usage = usage if isinstance(usage, dict) else {}
+    result.agy_status = status
+    with contextlib.suppress(TypeError, ValueError):
+        result.num_turns = int(data.get("num_turns") or 0)
     if status == "SUCCESS":
         result.status = "ok"
     else:

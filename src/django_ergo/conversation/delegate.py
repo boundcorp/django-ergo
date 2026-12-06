@@ -361,6 +361,10 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
             "status": outcome.status,
             "seconds": round(outcome.duration, 3),
             "conversation_id": outcome.conversation_id,
+            # agy's own result: its status, model turns and token counts.
+            "agy_status": outcome.agy_status,
+            "num_turns": outcome.num_turns,
+            "usage": outcome.usage,
             "tool_calls": bridge.steps,
             "steps": outcome.steps,
         },
@@ -368,6 +372,11 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
     usage = outcome.usage
     call.input_tokens += int(usage.get("input_tokens") or 0)
     call.output_tokens += int(usage.get("output_tokens") or 0)
+    # agy 1.5.25: total_tokens = input + output, so thinking is inside output.
+    call.reasoning_tokens += int(usage.get("thinking_tokens") or 0)
+    call.cache_read_input_tokens += int(usage.get("cache_read_tokens") or 0)
+    call.turns_used = outcome.num_turns
+    # cost_usd stays unset: the turn is on the agy subscription, not metered.
     call.model_name = engine.agy_model or "agy"
 
     if outcome.status == "stopped":

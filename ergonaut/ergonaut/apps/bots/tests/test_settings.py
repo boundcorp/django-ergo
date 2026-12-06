@@ -35,6 +35,26 @@ def test_agy_usage_command_comes_from_the_environment(monkeypatch):
         importlib.reload(project)
 
 
+def test_agy_delegate_is_off_unless_the_environment_turns_it_on(monkeypatch):
+    try:
+        with monkeypatch.context() as env:
+            env.delenv("ERGONAUT_AGY_DELEGATE", raising=False)
+            env.delenv("ERGONAUT_AGY_DELEGATE_COMMAND", raising=False)
+            reloaded = importlib.reload(project)
+            assert reloaded.DJANGO_ERGO["AGY_DELEGATE_ENABLED"] is False
+            assert reloaded.DJANGO_ERGO["AGY_DELEGATE_COMMAND"] == "agy"
+            for value in ("", "0", "false", "off", "no", "maybe"):
+                env.setenv("ERGONAUT_AGY_DELEGATE", value)
+                assert importlib.reload(project).DJANGO_ERGO["AGY_DELEGATE_ENABLED"] is False
+            env.setenv("ERGONAUT_AGY_DELEGATE", " True ")
+            env.setenv("ERGONAUT_AGY_DELEGATE_COMMAND", " /home/dev/.local/bin/agy ")
+            reloaded = importlib.reload(project)
+            assert reloaded.DJANGO_ERGO["AGY_DELEGATE_ENABLED"] is True
+            assert reloaded.DJANGO_ERGO["AGY_DELEGATE_COMMAND"] == "/home/dev/.local/bin/agy"
+    finally:
+        importlib.reload(project)
+
+
 def test_worker_chat_tools_default_on_and_follow_the_environment(monkeypatch):
     key = "ERGONAUT_WORKER_CHAT_TOOLS"
     try:
