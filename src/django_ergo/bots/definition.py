@@ -63,6 +63,10 @@ bot.yaml::
       include: [skillbuilder]          # skills from Ergo's library (bots.skills)
       exclude: [skillbuilder]          # leave out some of DJANGO_ERGO["DEFAULT_SKILLS"]
       defaults: true                   # false: none of the default skills
+    tags:                              # thread tags; see docs/tags.md
+      include: [kind, priority, project]
+      extend:
+        kind: {values: {question: "Quick one-off ask"}}
     tools: [tools/tandoor.py]
     tables: [tables.py]                # BotTable models (see django_ergo.bots.tables)
     toolkits: ["myapp.toolkits:make_toolkit"]   # factory(ctx) -> Toolkit
@@ -94,6 +98,9 @@ from dataclasses import field
 from pathlib import Path
 from typing import Any
 
+from django_ergo.bots.tags import TagError
+from django_ergo.bots.tags import TagOverlay
+from django_ergo.bots.tags import parse_bot_tags
 from django_ergo.conversation.history import Granularity
 from django_ergo.conversation.models import CompactionMode
 from django_ergo.conversation.models import normalize_compaction_mode
@@ -264,6 +271,7 @@ class BotDefinition:
     skill_includes: list[str] = field(default_factory=list)
     skill_excludes: list[str] = field(default_factory=list)
     use_default_skills: bool = True
+    tags: TagOverlay = field(default_factory=TagOverlay)
 
     def __post_init__(self):
         from django_ergo.openai_env import default_engine_is_openai
@@ -371,6 +379,7 @@ class BotDefinition:
             tool_results_in_context=_optional_int(data, "tool_results_in_context"),
             tool_results_tokens=_optional_int(data, "tool_results_tokens"),
             raw=data,
+            tags=_tags(data.get("tags")),
         )
 
     @classmethod
@@ -400,6 +409,13 @@ def _optional_int(data: dict, key: str) -> int | None:
     except (TypeError, ValueError):
         msg = f"{key} must be a number, not {value!r}"
         raise BotDefinitionError(msg) from None
+
+
+def _tags(value) -> TagOverlay:
+    try:
+        return parse_bot_tags(value)
+    except TagError as exc:
+        raise BotDefinitionError(str(exc)) from exc
 
 
 def _mapping(data: dict, key: str) -> dict:
