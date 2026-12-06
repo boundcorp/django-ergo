@@ -1159,3 +1159,59 @@ def test_ending_an_agy_worker_quits_the_terminal_ergo_started(tmp_path, monkeypa
     assert len(sends) == 2
     plugin.end_worker("ctx_2", "completed", {})
     assert len([c for c in calls if c[:2] == ["terminal", "send"]]) == 2
+
+
+@pytest.mark.django_db
+def test_agy_brief_says_lazy_chat_tools_go_through_call_mcp_tool(tmp_path, monkeypatch):
+    """Worker 635851a1 (2026-12-06) had ergo-chats loaded as lazy tools and
+    call_mcp_tool declared, but reported the tools missing: the brief now says
+    how to call them, and the files are written before agy starts."""
+    from types import SimpleNamespace
+
+    from django_ergo.bots.worker_chat_access import AGY_BRIEF_NOTE
+    from django_ergo.bots.worker_chat_access import AGY_CONFIG
+    from django_ergo.bots.worker_chat_access import READ_ONLY_TOOLS
+    from django_ergo.bots.worker_chat_access import SERVER_NAME
+    from tests.test_bot_plugins import orca_bot
+
+    _, _, plugin = orca_bot(
+        tmp_path,
+        config="environment: devbox, executable: orca-test, "
+        "agents: [codex, antigravity]",
+    )
+    events = []
+    monkeypatch.setattr(plugin, "launch_context", lambda ctx, spec: ("brief", {}, ""))
+    monkeypatch.setattr(plugin, "seed_agy_trust", lambda *a: None)
+    monkeypatch.setattr(
+        plugin,
+        "attach_worker_chat_tools",
+        lambda ctx, agent, path: events.append(("attach", agent)) or [AGY_CONFIG],
+    )
+
+    def dispatch(ctx, brief, *args):
+        events.append(("dispatch", brief))
+        return "task_1", "run_1", "term_1", {"dispatchId": "ctx_1"}
+
+    monkeypatch.setattr(plugin, "dispatch", dispatch)
+    spec = SimpleNamespace(agent="antigravity", model="", effort="", title="t")
+    handle = plugin._launch_agent(None, spec, "id:wt", "/wt")
+    assert handle["chat_tools"] == [AGY_CONFIG]
+    assert events[0] == ("attach", "antigravity")
+    brief = events[1][1]
+    assert brief.startswith("brief\n\n")
+    assert AGY_BRIEF_NOTE in brief
+    assert "call_mcp_tool" in brief
+    assert f'"ServerName": "{SERVER_NAME}"' in brief
+    assert '"ToolName": "ergo_chat_history_sources"' in brief
+    for tool in READ_ONLY_TOOLS:
+        assert tool.removeprefix("ergo_chat_history") in brief
+
+    # Without attached tools agy gets no note; other agents never do.
+    events.clear()
+    monkeypatch.setattr(plugin, "attach_worker_chat_tools", lambda *a: [])
+    plugin._launch_agent(None, spec, "id:wt", "/wt")
+    assert events == [("dispatch", "brief")]
+    monkeypatch.setattr(plugin, "attach_worker_chat_tools", lambda *a: [".x"])
+    codex = SimpleNamespace(agent="codex", model="", effort="", title="t")
+    plugin._launch_agent(None, codex, "id:wt", "/wt")
+    assert events[-1] == ("dispatch", "brief")
