@@ -69,6 +69,24 @@ files host, which adds the worktree (it must be a known Orca worktree under
 login, and agy itself appends to the same list when someone accepts the dialog.
 The script also drops entries for Orca worktrees that no longer exist, and keeps
 every other key and entry. Ergo never opens agy's credential files.
+
+**The task goes in only once agy's input box is ready.** While its login
+loads, agy first draws a bare `>` box and can flash "You are currently not
+signed in. Select login method: > 1. Google OAuth". Orca's `tui-idle` check
+passes on both, so `worker-start --agent antigravity` could paste the preamble
+into the wrong screen: on 2026-12-06 (worker 6402dd4f, `agy-e2e-verify`) agy
+then showed its signed-in prompt with no task. So for antigravity,
+`OrcaPlugin.dispatch` starts agy itself (`terminal create --command agy`, via
+`start_agy_terminal`), reads the terminal every second until the bottom of the
+screen shows the signed-in input line (`> Auto mode: ... (shift+tab to
+cycle)`) on two reads in a row with no sign-in menu, and only then runs
+`worker-start --terminal <that terminal>`, so Orca pastes into a ready box.
+If agy isn't ready within 90 seconds, Ergo quits it and fails the launch
+before any task is sent. Orca's `worker-release` keeps a terminal it didn't
+create (and `terminal close` can't close a background handle), so
+`end_worker` quits agy with two interrupts, which ends its terminal too. The
+handle keeps the terminal as `agy_terminal`.
+
 **The model is agy's default.** Orca's `worker-start` refuses `--model`
 for antigravity ("Agent antigravity does not support launch-time model
 selection"; its help lists `--model` for Claude, Codex and Cursor only). agy

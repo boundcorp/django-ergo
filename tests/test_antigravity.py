@@ -1004,3 +1004,158 @@ def test_orca_tier_without_agent_prefers_agy_after_short_window_reset(
     record_usage_windows("google-ai", {"weekly": paced(100)})
     tool.function(ctx, "Work", "path:/work", tier="low")
     assert choices == ["antigravity", "codex", "claude"]
+
+
+# -- agy gets the task only once its input box is ready -----------------------
+
+AGY_BANNER = [
+    "      ▄▀▀▄        Antigravity CLI 1.5.25",
+    "     ▀▀▀▀▀▀       someone@example.com",
+    "─" * 40,
+]
+AGY_BARE_BOX = [*AGY_BANNER, ">", "─" * 40, "? for shortcuts"]
+AGY_SIGNED_OUT = [
+    *AGY_BANNER,
+    "You are currently not signed in.",
+    "Select login method:",
+    "> 1. Google OAuth",
+]
+AGY_READY = [
+    *AGY_BANNER,
+    " ┃ Auto is now the default agent mode",
+    "─" * 40,
+    "\x1b[2m> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\x1b[0m",
+    "─" * 40,
+    "? for shortcuts                                  auto · Gemini 4 Neon · high",
+]
+
+
+@pytest.mark.parametrize(
+    ("screen", "ready"),
+    [
+        (AGY_BARE_BOX, False),  # drawn before its login has loaded
+        (AGY_SIGNED_OUT, False),  # the transient sign-in menu (worker 6402dd4f)
+        (AGY_READY, True),
+        # An earlier sign-in flash left in the scrollback doesn't count.
+        ([*AGY_SIGNED_OUT, *AGY_READY], True),
+        ([*AGY_READY, "Select login method:", "> 1. Google OAuth"], False),
+        ([], False),
+    ],
+)
+def test_agy_ready_needs_the_signed_in_input_box(screen, ready):
+    from django_ergo.plugins.orca import agy_ready
+    from django_ergo.plugins.orca import agy_screen
+
+    assert agy_ready(agy_screen(screen)) is ready
+
+
+def _agy_dispatch_env(tmp_path, monkeypatch, screens):
+    from tests.test_bot_plugins import orca_bot
+
+    _, _, plugin = orca_bot(
+        tmp_path,
+        config="environment: devbox, executable: orca-test, agents: [antigravity]",
+    )
+    monkeypatch.setattr(plugin, "mailbox", lambda *_: ("mailbox", "run"))
+    monkeypatch.setattr("django_ergo.plugins.orca.time.sleep", lambda _s: None)
+    calls, stored = [], {}
+    screens = list(screens)
+
+    def cli(args):
+        calls.append(args)
+        if args[:2] == ["orchestration", "task-create"]:
+            stored["spec"] = args[args.index("--spec") + 1]
+            return {"taskId": "task"}
+        if args[:2] == ["orchestration", "task-list"]:
+            return {"tasks": [{"id": "task", "spec": stored["spec"]}]}
+        if args[:2] == ["terminal", "create"]:
+            return {"terminal": {"handle": "term_agy"}}
+        if args[:2] == ["terminal", "read"]:
+            return {"terminal": {"tail": screens.pop(0) if screens else AGY_SIGNED_OUT}}
+        if args[:2] == ["terminal", "send"]:
+            return {}
+        if args[:2] == ["orchestration", "worker-start"]:
+            return {"dispatchId": "ctx_1"}
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    return plugin, calls
+
+
+@pytest.mark.django_db
+def test_antigravity_worker_start_waits_for_agys_input_box(tmp_path, monkeypatch):
+    plugin, calls = _agy_dispatch_env(
+        tmp_path,
+        monkeypatch,
+        [AGY_BARE_BOX, AGY_SIGNED_OUT, AGY_READY, AGY_SIGNED_OUT, AGY_READY, AGY_READY],
+    )
+    *_, receipt = plugin.dispatch(None, "do it", "id:wt", "antigravity", "t")
+    create = next(c for c in calls if c[:2] == ["terminal", "create"])
+    assert create[create.index("--command") + 1] == "agy"
+    assert create[create.index("--worktree") + 1] == "id:wt"
+    reads = [c for c in calls if c[:2] == ["terminal", "read"]]
+    assert len(reads) == 6  # two ready screens in a row, never just one
+    start = calls[-1]
+    assert start[:2] == ["orchestration", "worker-start"]
+    assert calls.index(reads[-1]) < len(calls) - 1
+    # Orca reuses the ready terminal: it pastes into agy's box, no second agy.
+    assert start[start.index("--terminal") + 1] == "term_agy"
+    assert "--agent" not in start
+    assert "--model" not in start
+    assert receipt["ergoAgyTerminal"] == "term_agy"
+    assert not [c for c in calls if c[:2] == ["terminal", "send"]]
+
+
+@pytest.mark.django_db
+def test_agy_that_never_gets_ready_gets_no_task(tmp_path, monkeypatch):
+    from django_ergo.plugins import orca as orca_module
+
+    clock = iter(range(0, 10_000, 30))
+    monkeypatch.setattr(orca_module.time, "monotonic", lambda: next(clock))
+    plugin, calls = _agy_dispatch_env(tmp_path, monkeypatch, [])
+    with pytest.raises(ValueError, match="isn't signed in.*no task was sent"):
+        plugin.dispatch(None, "do it", "id:wt", "antigravity", "t")
+    assert not [c for c in calls if c[:2] == ["orchestration", "worker-start"]]
+    sends = [c for c in calls if c[:2] == ["terminal", "send"]]
+    assert len(sends) == 2
+    assert all("--interrupt" in c and "term_agy" in c for c in sends)
+
+
+@pytest.mark.django_db
+def test_a_failed_worker_start_stops_the_agy_it_started(tmp_path, monkeypatch):
+    from django_ergo.plugins.orca import OrcaError
+
+    plugin, calls = _agy_dispatch_env(tmp_path, monkeypatch, [AGY_READY, AGY_READY])
+    fake = plugin.cli_json
+
+    def cli(args):
+        if args[:2] == ["orchestration", "worker-start"]:
+            calls.append(args)
+            msg = "orca worker-start failed"
+            raise OrcaError(msg, "")
+        return fake(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    with pytest.raises(OrcaError):
+        plugin.dispatch(None, "do it", "id:wt", "antigravity", "t")
+    assert len([c for c in calls if c[:2] == ["terminal", "send"]]) == 2
+
+
+@pytest.mark.django_db
+def test_ending_an_agy_worker_quits_the_terminal_ergo_started(tmp_path, monkeypatch):
+    plugin, calls = _agy_dispatch_env(tmp_path, monkeypatch, [])
+    fake = plugin.cli_json
+
+    def cli(args):
+        if args[:1] == ["orchestration"]:
+            calls.append(args)
+            return {}
+        return fake(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    plugin.end_worker("ctx_1", "completed", {"agy_terminal": "term_agy"})
+    assert calls[0][:2] == ["orchestration", "worker-release"]
+    sends = [c for c in calls if c[:2] == ["terminal", "send"]]
+    assert len(sends) == 2
+    plugin.end_worker("ctx_2", "completed", {})
+    assert len([c for c in calls if c[:2] == ["terminal", "send"]]) == 2
