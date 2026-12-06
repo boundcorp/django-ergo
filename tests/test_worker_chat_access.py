@@ -589,3 +589,87 @@ def test_agy_hook_pre_approves_only_the_read_only_chat_tools(tmp_path):
     )
     assert decide("not json") == "allow"
     assert decide({"toolCall": "x"}) == "allow"
+
+
+@pytest.mark.django_db
+def test_proxy_call_mode_reads_the_spec_beside_it_and_runs_one_read(tmp_path):
+    """agy can build its first prompt before it starts ergo-chats (workers
+    635851a1, fd93ed56); `call` runs a tool from a shell with the same token."""
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", 0))
+            body = json.loads(self.rfile.read(length))
+            seen.append((self.headers.get("Authorization"), body))
+            payload = json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"content": [{"type": "text", "text": "2 sources"}]},
+                }
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, fmt, *args):
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/"
+    lee = User.objects.create_user(username="lee", email="lee@example.com")
+    workspace = tmp_path / "wt"
+    with override_settings(DJANGO_ERGO={**ON, "WORKER_CHAT_TOOLS_URL": url}):
+        token = mint_token(lee, "w-1", "storytime")
+        write_workspace_mcp(workspace, "antigravity", token, url)
+
+    try:
+        script = workspace / "ergo-worker-chat-mcp.py"
+        proc = subprocess.run(
+            [
+                "python3",
+                str(script),
+                "call",
+                "ergo_chat_history_sources",
+                '{"limit": 2}',
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env={"PATH": os.environ.get("PATH", "")},
+        )
+        refused = subprocess.run(
+            ["python3", str(script), "call", "ergo_bot_send", "{}"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+            env={"PATH": os.environ.get("PATH", "")},
+        )
+    finally:
+        server.shutdown()
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout == "2 sources\n"
+    assert token not in proc.stdout + proc.stderr
+    assert seen == [
+        (
+            f"Bearer {token}",
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "ergo_chat_history_sources",
+                    "arguments": {"limit": 2},
+                },
+            },
+        )
+    ]
+    assert refused.returncode == 2
+    assert "usage" in refused.stderr
+    assert len(seen) == 1
