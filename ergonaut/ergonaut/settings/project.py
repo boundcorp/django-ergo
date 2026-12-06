@@ -245,6 +245,11 @@ DJANGO_ERGO = {
     # Empty keeps agy usage off. Ergonaut's configmap sets this to run on devbox;
     # the library never reads agy's credential files.
     "AGY_USAGE_COMMAND": os.environ.get("ERGONAUT_AGY_USAGE_COMMAND", "").strip(),
+    # The agy delegate engine (django-ergo docs/agy-delegate-engine.md). Off unless
+    # ERGONAUT_AGY_DELEGATE is 1/true/yes/on; a bot also needs delegate.enabled and
+    # must pass the owner-only guard. The command is the unmodified agy binary.
+    "AGY_DELEGATE_ENABLED": (os.environ.get("ERGONAUT_AGY_DELEGATE", "").strip().lower() in {"1", "true", "yes", "on"}),
+    "AGY_DELEGATE_COMMAND": os.environ.get("ERGONAUT_AGY_DELEGATE_COMMAND", "").strip() or "agy",
     # On unless ERGONAUT_WORKER_CHAT_TOOLS is 0/false/off. The URL is this
     # server; workers reach it with a per-worker token, not a database secret.
     "WORKER_CHAT_TOOLS_ENABLED": (
