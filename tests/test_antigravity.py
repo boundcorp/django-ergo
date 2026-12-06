@@ -942,3 +942,65 @@ def test_errors_drop_links_and_only_real_auth_failures_mean_signed_out(
         found, fetch=lambda: {"reports": []}, now=NOW + 700, fetch_agy=ssh_failed
     )
     assert not state.accounts["antigravity"]["error"].startswith("agy isn't signed in")
+
+
+@pytest.mark.django_db
+def test_orca_tier_without_agent_prefers_agy_after_short_window_reset(
+    tmp_path, monkeypatch, agy_installed
+):
+    from types import SimpleNamespace
+
+    from django.contrib.auth.models import User
+
+    from django_ergo.bots import agents
+    from django_ergo.bots import pools
+    from django_ergo.bots import workers
+    from django_ergo.bots.definition import BotDefinition
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.bots.runtime import Bot
+    from django_ergo.bots.tools import ToolContext
+    from django_ergo.conversation.models import ConversationSession
+    from tests.test_bot_plugins import orca_bot
+
+    # At the incident, the old 5h reading had expired; weekly was still fresh.
+    agy_ready(
+        monkeypatch,
+        weekly=paced(0.2),
+        five_hour={
+            **paced(0.8, hours_left=1, period="5h"),
+            "resets_at": time.time() - 1,
+        },
+    )
+    registry = BotRegistry()
+    registry.providers = preferring(prefer=["google-ai"])
+    bot = Bot(BotDefinition.from_dict({"name": "devbox", "engine": {}}))
+    registry.add(bot)
+    user = User.objects.create(username="orca-tier")
+    session = ConversationSession.objects.create(
+        user=user, bot_name="devbox", engine_type="claude", transport_type="cli"
+    )
+    ctx = ToolContext(bot=bot, session=session, user=user)
+    _, _, plugin = orca_bot(tmp_path)
+    tool = next(t for t in plugin._tools() if t.name == "orca_start_worker")
+    choices = []
+
+    def start(ctx, spec, manager):
+        decision = pools.select_agent(
+            ctx.bot,
+            ctx.session,
+            tier=spec.tier,
+            agent=spec.agent,
+            manager_agents=("claude", "codex", "antigravity"),
+        )
+        choices.append(decision.choice.agent)
+        return SimpleNamespace(
+            args={"handle": dict.fromkeys(("run", "task", "dispatch", "worktree"), "")}
+        )
+
+    monkeypatch.setattr(agents, "start", start)
+    monkeypatch.setattr(workers, "describe", lambda worker: {})
+    tool.function(ctx, "Work", "path:/work", tier="low")
+    tool.function(ctx, "Work", "path:/work", tier="low", agent="codex")
+    record_usage_windows("google-ai", {"weekly": paced(100)})
+    tool.function(ctx, "Work", "path:/work", tier="low")
+    assert choices == ["antigravity", "codex", "claude"]
