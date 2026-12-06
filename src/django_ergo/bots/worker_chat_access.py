@@ -36,6 +36,8 @@ PURPOSE = "chat_history_read"
 MAX_WORKER_ID = 200
 SCRIPT_NAME = "ergo-worker-chat-mcp.py"
 SERVER_NAME = "ergo-chats"
+# The agent-agnostic spec every worker gets beside the proxy (token in env).
+SPEC_NAME = "ergo-worker-mcp.json"
 # Per-worker files each agent loads from the worktree (docs/worker-tools.md).
 # Codex reads a trusted project's .codex/config.toml; agy reads
 # <workspace>/.agents/mcp_config.json. Both were checked live on devbox.
@@ -61,23 +63,29 @@ READ_ONLY_TOOLS = (
 AGENTS = {"claude", "claude-code", "omp", "codex", "antigravity", "agy"}
 # agy lists a workspace server's tools as "Lazy:" names under "# ergo-chats" in
 # its prompt, not as tools of their own; the model reaches them only through
-# agy's call_mcp_tool. On 2026-12-06 an agy worker (635851a1) had the server
-# loaded and call_mcp_tool declared, looked for ergo_chat_history_* in its tool
-# list, didn't find them and reported the tools missing. The brief says how.
+# agy's call_mcp_tool. agy also starts workspace MCP servers only when the first
+# conversation starts, so the first prompt can be built before ergo-chats is up:
+# then neither the list nor call_mcp_tool is there. On 2026-12-06 agy workers
+# 635851a1 and fd93ed56 both reported the tools missing. The brief says how to
+# call them, with the proxy's `call` mode (same token, same read-only tools) as
+# a shell fallback.
 AGY_BRIEF_NOTE = (
     "Ergo chat history (read-only): this worktree's `ergo-chats` MCP server "
     "has ergo_chat_history_sources, _search, _read, _around, _by_date, _tail "
     "and _open_link. agy loads them lazily: they appear under `# ergo-chats` / "
-    "`Lazy:` in your MCP servers list, not as separate tools. Call them with "
-    'call_mcp_tool, e.g. {"ServerName": "ergo-chats", "ToolName": '
-    '"ergo_chat_history_sources", "Arguments": {"limit": 20}}. Each schema is '
-    "in agy's app data dir at mcp/ergo-chats/<tool>.json. These calls are "
-    "pre-approved. Don't report the tools missing without trying call_mcp_tool."
+    "`Lazy:` in your MCP servers list, not as separate tools. If you have "
+    'call_mcp_tool, call them with it, e.g. {"ServerName": "ergo-chats", '
+    '"ToolName": "ergo_chat_history_sources", "Arguments": {"limit": 20}}. '
+    "If call_mcp_tool or the list is missing (agy can start the server after "
+    "your first prompt was built), run the same tools from the worktree root: "
+    "`python3 ergo-worker-chat-mcp.py call ergo_chat_history_sources "
+    "'{\"limit\": 20}'` (any tool name, arguments as one JSON object; it "
+    "prints the result). Don't report the tools missing before trying both."
 )
 # Every path install_workspace_mcp can write: the only ones cleanup removes.
 WORKSPACE_FILES = (
     SCRIPT_NAME,
-    "ergo-worker-mcp.json",
+    SPEC_NAME,
     ".mcp.json",
     "mcp.json",
     CODEX_CONFIG,
@@ -109,6 +117,7 @@ import urllib.request
 URL = os.environ.get("ERGO_CHAT_TOOLS_URL", "")
 TOKEN = os.environ.get("ERGO_CHAT_TOOLS_TOKEN", "")
 SERVER = "__SERVER__"
+SPEC = "__SPEC__"
 READ_ONLY = set(__READ_ONLY__)
 
 
@@ -138,6 +147,33 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _post(request, url, token):
+    """One JSON-RPC request to Ergonaut; its response dict, or an error dict."""
+    unavailable = {"code": -32000, "message": "chat tools unavailable"}
+    outgoing = urllib.request.Request(
+        url,
+        data=json.dumps(request).encode(),
+        headers={
+            "Authorization": "Bearer " + token,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(
+            outgoing, timeout=120
+        ) as resp:
+            payload = json.loads(resp.read().decode())
+    except Exception:
+        return {"error": unavailable}
+    if not isinstance(payload, dict) or (
+        "result" not in payload and "error" not in payload
+    ):
+        return {"error": unavailable}
+    return payload
+
+
 def _send(req_id, result=None, error=None):
     body = {"jsonrpc": "2.0", "id": req_id}
     if error is not None:
@@ -149,7 +185,6 @@ def _send(req_id, result=None, error=None):
 
 
 def main():
-    opener = urllib.request.build_opener(_NoRedirect)
     for line in sys.stdin:
         line = line.strip()
         if not line:
@@ -166,48 +201,74 @@ def main():
                 error={"code": -32000, "message": "worker chat tools are off"},
             )
             continue
-        data = json.dumps(request).encode()
-        outgoing = urllib.request.Request(
-            URL,
-            data=data,
-            headers={
-                "Authorization": "Bearer " + TOKEN,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with opener.open(outgoing, timeout=120) as resp:
-                payload = json.loads(resp.read().decode())
-        except Exception:
-            _send(
-                request["id"],
-                error={"code": -32000, "message": "chat tools unavailable"},
-            )
-            continue
-        if not isinstance(payload, dict) or (
-            "result" not in payload and "error" not in payload
-        ):
-            _send(
-                request["id"],
-                error={"code": -32000, "message": "chat tools unavailable"},
-            )
-            continue
+        payload = _post(request, URL, TOKEN)
         payload["jsonrpc"] = "2.0"
         payload["id"] = request["id"]
         sys.stdout.write(json.dumps(payload) + "\n")
         sys.stdout.flush()
 
 
+def call(argv):
+    """`python3 ergo-worker-chat-mcp.py call <tool> ['<json args>']`: one
+    read-only tool call from a shell, for an agent whose MCP client didn't
+    load the server. Prints the tool's text; exit 1 on an error. The token
+    comes from the env, else from the spec file beside this script."""
+    if not argv or argv[0] not in READ_ONLY:
+        sys.stderr.write("usage: call <tool> ['<json args>']; tools: ")
+        sys.stderr.write(", ".join(sorted(READ_ONLY)) + "\n")
+        return 2
+    try:
+        arguments = json.loads(argv[1]) if len(argv) > 1 else {}
+    except ValueError:
+        arguments = None
+    if not isinstance(arguments, dict):
+        sys.stderr.write("arguments must be one JSON object\n")
+        return 2
+    url, token = URL, TOKEN
+    if not url or not token:
+        spec = os.path.join(os.path.dirname(os.path.abspath(__file__)), SPEC)
+        try:
+            with open(spec) as fh:
+                env = json.load(fh)["mcpServers"][SERVER]["env"]
+            url = env["ERGO_CHAT_TOOLS_URL"]
+            token = env["ERGO_CHAT_TOOLS_TOKEN"]
+        except (OSError, ValueError, KeyError, TypeError):
+            sys.stderr.write("worker chat tools are off\n")
+            return 1
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": argv[0], "arguments": arguments},
+    }
+    payload = _post(request, url, token)
+    if "error" in payload:
+        error = payload["error"]
+        message = error.get("message") if isinstance(error, dict) else error
+        sys.stderr.write(str(message) + "\n")
+        return 1
+    result = payload.get("result") or {}
+    content = result.get("content") if isinstance(result, dict) else None
+    texts = [
+        str(item.get("text", ""))
+        for item in content or []
+        if isinstance(item, dict) and item.get("type") == "text"
+    ]
+    sys.stdout.write("\n".join(texts) + "\n")
+    return 1 if isinstance(result, dict) and result.get("isError") else 0
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["__FLAG__"]:
         approve_hook()
+    elif sys.argv[1:2] == ["call"]:
+        sys.exit(call(sys.argv[2:]))
     else:
         main()
 '''.replace("__SERVER__", SERVER_NAME)
     .replace("__READ_ONLY__", repr(READ_ONLY_TOOLS))
     .replace("__FLAG__", APPROVE_FLAG)
+    .replace("__SPEC__", SPEC_NAME)
 )
 
 
@@ -410,7 +471,7 @@ def workspace_files(
     claude = json.dumps({"mcpServers": {SERVER_NAME: spec}}, indent=2) + "\n"
     files = {
         SCRIPT_NAME: PROXY_SOURCE,
-        "ergo-worker-mcp.json": claude,
+        SPEC_NAME: claude,
     }
     if agent in {"claude", "claude-code"}:
         files[".mcp.json"] = claude

@@ -102,6 +102,20 @@ the tools never appear in agy's tool list by name. Worker 635851a1
 `_launch_agent` therefore appends `AGY_BRIEF_NOTE` (`brief_note`) to the
 brief when the tools are attached: call them with `call_mcp_tool`.
 
+agy also starts workspace MCP servers only when its first conversation
+starts (worker fd93ed56: proxy spawned at 04:55:50Z, the same moment the
+task was submitted), so the first prompt can be built before ergo-chats is
+up, and then neither the `Lazy:` list nor `call_mcp_tool` is declared. The
+brief's fallback is the proxy's shell mode, run from the worktree root:
+
+```sh
+python3 ergo-worker-chat-mcp.py call ergo_chat_history_sources '{"limit": 20}'
+```
+
+It accepts only the 7 read-only tool names, takes the token from its env or
+else from `ergo-worker-mcp.json` beside it (the same per-worker token), posts
+one `tools/call` and prints the tool's text. It never prints the token.
+
 agy itself caches each connected server's tool schemas in
 `~/.gemini/antigravity-cli/mcp/<server>/<tool>.json` (its prompt says to
 read them before `call_mcp_tool`). That folder is agy's cache, not config;

@@ -1163,9 +1163,9 @@ def test_ending_an_agy_worker_quits_the_terminal_ergo_started(tmp_path, monkeypa
 
 @pytest.mark.django_db
 def test_agy_brief_says_lazy_chat_tools_go_through_call_mcp_tool(tmp_path, monkeypatch):
-    """Worker 635851a1 (2026-12-06) had ergo-chats loaded as lazy tools and
-    call_mcp_tool declared, but reported the tools missing: the brief now says
-    how to call them, and the files are written before agy starts."""
+    """Workers 635851a1 and fd93ed56 (2026-12-06) reported the tools missing:
+    the brief says to use call_mcp_tool, or the proxy's shell `call` mode when
+    agy built its prompt before starting the server. Files precede agy."""
     from types import SimpleNamespace
 
     from django_ergo.bots.worker_chat_access import AGY_BRIEF_NOTE
@@ -1203,6 +1203,7 @@ def test_agy_brief_says_lazy_chat_tools_go_through_call_mcp_tool(tmp_path, monke
     assert "call_mcp_tool" in brief
     assert f'"ServerName": "{SERVER_NAME}"' in brief
     assert '"ToolName": "ergo_chat_history_sources"' in brief
+    assert "python3 ergo-worker-chat-mcp.py call ergo_chat_history_sources" in brief
     for tool in READ_ONLY_TOOLS:
         assert tool.removeprefix("ergo_chat_history") in brief
 
