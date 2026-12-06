@@ -149,6 +149,10 @@ sets `AGY_CLI_DISABLE_AUTO_UPDATE=true` for the call; over ssh, prefix it with
   Until all of these hold, routing skips it and picks another subscription.
   An explicit `agent: antigravity` start without a tier still requires the
   `agy-cli` login check.
+- **Preferring agy.** `routing: {prefer: [google-ai]}` in providers.yaml
+  picks agy at every tier that lists it while it is admitted, its usage is
+  fresh and its windows are under their limits; otherwise the pace score
+  picks as usual (docs/building-bots.md, "routing.prefer").
 
 **Why poll rather than check only on demand.** A quota read is the same call
 the `agy` TUI makes for `/usage`, and Orca's own status bar makes it more often

@@ -11,6 +11,9 @@ cap the best non-exhausted, short-window-safe candidate remains eligible.
 callbacks, carrying timing metadata separately. Legacy tier lists, aliases,
 explicit models, percentage limits and custom router signatures still work.
 ``routing.soft_preferences`` adds a bounded, optional fractional-score nudge.
+``routing.prefer`` (provider names, in order) picks a listed provider outright
+while it is eligible: past its login check, with fresh usage on every window,
+under its limits and not pace-blocked. Otherwise the pace score decides.
 Picks and the Routing page expose the same pace calculation and reasons.
 """
 
@@ -138,6 +141,10 @@ class Limit(BaseModel):
 class RoutingRules(BaseModel):
     limits: list[Limit] = Field(default_factory=list)
     soft_preferences: dict[str, float] = Field(default_factory=dict)
+    prefer: list[str] = Field(
+        default_factory=list,
+        description="Set in providers.yaml only; never compiled from routing text",
+    )
 
 
 @dataclass
@@ -238,7 +245,10 @@ def active_rules(routing: Routing) -> RoutingRules:
             .first()
         )
         if compiled is not None:
-            return RoutingRules.model_validate(compiled)
+            # routing.prefer is a providers.yaml switch: the text never sets it.
+            rules = RoutingRules.model_validate(compiled)
+            rules.prefer = list(routing.rules.prefer)
+            return rules
     return routing.rules
 
 
@@ -354,12 +364,62 @@ def pace_score(
     return min(weekly, default=0.0) + min(short, default=0.0) + preference
 
 
+def usage_fresh(provider: str, usage: dict, model: str = "", now: float | None = None):
+    """Every applicable window was observed within USAGE_STALE_SECONDS (and
+    there is at least one): a preference never rests on an old reading."""
+    now = time.time() if now is None else now
+    details = getattr(usage, "windows", usage).get(provider, {})
+    names = applicable_usage(provider, usage, model)
+    if not names:
+        return False
+    for name in names:
+        window = details.get(name)
+        observed = window.get("observed_at") if isinstance(window, dict) else None
+        if observed is None or now - observed > USAGE_STALE_SECONDS:
+            return False
+    return True
+
+
+def preferred(  # noqa: PLR0913
+    candidates: list,
+    provider_of,
+    usage: dict,
+    rules: RoutingRules,
+    model_of=lambda c: "",
+    now: float | None = None,
+) -> list:
+    """The candidates of the first ``rules.prefer`` provider that is eligible:
+    fresh usage, not pace-blocked and under every limit. Empty means no
+    preference applies and the pace score decides as usual."""
+    for name in rules.prefer:
+        ready = [
+            c
+            for c in candidates
+            if provider_of(c) == name
+            and usage_fresh(name, usage, model_of(c), now)
+            and not why_over(name, usage, rules, model_of(c))
+        ]
+        if ready:
+            return ready
+    return []
+
+
 def pick_reason(
     provider: str, usage: dict, rules: RoutingRules, model: str = ""
 ) -> str:
     windows = list(_paced_windows(provider, usage, model, time.time()))
     if not windows:
         return f"chose {provider}: pace unavailable; capability/cost tie-break"
+    if provider in rules.prefer and preferred(
+        [provider], str, usage, rules, lambda _c: model
+    ):
+        name, _window, pace = next((w for w in windows if w[0] == "weekly"), windows[0])
+        return (
+            f"chose {provider}: preferred (routing.prefer) and eligible, "
+            f"{name.replace('_', ' ')} {pace['used_frac'] * 100:.0f}% used, "
+            f"resets in {pace['hours_to_reset']:.1f}h "
+            f"(score {pace_score(provider, usage, rules, model):.2f})"
+        )
     # Explain the weekly budget first; short-window constraints are separate.
     name, _window, pace = next((w for w in windows if w[0] == "weekly"), windows[0])
     delta = pace["pace_delta"]
@@ -399,7 +459,8 @@ def choose(  # noqa: PLR0913 - preserve custom-router/current contract, add cand
     current=None,
     model_of=lambda c: "",
 ):
-    """Best pace among safe candidates; cache affinity breaks exact ties only."""
+    """Best pace among safe candidates; cache affinity breaks exact ties only.
+    An eligible ``rules.prefer`` provider narrows the field to its candidates."""
     if not candidates:
         return None
     from django.utils.module_loading import import_string
@@ -422,6 +483,7 @@ def choose(  # noqa: PLR0913 - preserve custom-router/current contract, add cand
     if not eligible:
         return None
     clock = time.time()  # All candidates share one instant, including exact ties.
+    eligible = preferred(ok, provider_of, usage, rules, model_of, clock) or eligible
     picked = max(
         eligible,
         key=lambda c: (

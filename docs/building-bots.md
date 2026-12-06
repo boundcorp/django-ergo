@@ -220,6 +220,7 @@ agents:               # coding agents (ergo_agent_start tier=...), subscriptions
     - {agent: claude, model: claude-fable-5-1, effort: high, provider: anthropic}
 routing:
   soft_preferences: {}  # optional fractional-score nudges, bounded to +/-0.1
+  prefer: []            # optional provider names picked outright while eligible
   limits:              # optional backwards-compatible used-percentage caps
     - {provider: "*", window: five_hour, max_used: 95}
 ```
@@ -317,6 +318,19 @@ and more than ten percentage points ahead of short-window pace excludes
 the account even when its weekly budget is healthy. Exhausted windows
 always exclude. A bounded `soft_preferences` nudge is optional and defaults
 to no provider preference.
+
+`routing.prefer` is an explicit, ordered list of provider names, e.g.
+`prefer: [google-ai]`. While the first listed provider with a candidate in
+the tier is eligible, the router picks among that provider's candidates and
+ignores the pace score of the others. Eligible means it passed the login
+check (coding agents), every applicable usage window was observed within the
+last 15 minutes, no window is exhausted or more than ten points ahead of
+short-window pace, and every window is under its limit (`limits`, else 98%).
+Otherwise the next listed provider is tried, then the normal pace choice.
+It only narrows the candidates a request already allows, so an explicit
+agent or model, or a manager that can't run that agent, still wins. Only
+providers.yaml sets it: compiled routing text keeps the YAML value. Delete
+the line to undo it.
 
 Unknown/stale timing earns no urgency bonus. Known used percentages still
 enforce caps and exhaustion; windows past reset are omitted until refreshed.

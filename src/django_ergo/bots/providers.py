@@ -70,6 +70,8 @@ docs/antigravity.md). Its ``agents`` entries use ``agent: antigravity`` and an
 ``antigravity/<agy model slug>`` selector, e.g.
 ``antigravity/gemini-4-neon-high``. Availability means ``agy`` is installed;
 routing also needs a fresh ``agy-cli`` login check and usage report.
+``routing: {prefer: [google-ai]}`` picks such a provider outright while it is
+eligible (``bots.routing.preferred``).
 
 ``private_pools`` lists API-billed models that only named bots may use (see
 ``conversation.inference_policy`` and docs/bots.md, "Private inference")::
