@@ -9,11 +9,17 @@ their tools, print stream-json events and a final ``result``.
 Env: ``FAKE_AGY_PLAN`` (JSON file: a list of steps), ``FAKE_AGY_LOG`` (JSON
 lines it appends to). Steps: ``{"call": name, "arguments": {...}}``,
 ``{"sleep": seconds}``, ``{"reply": text}``, ``{"fail": message}``,
-``{"read_login": true}`` (reads $HOME/.gemini, as the real agy reads its own login).
+``{"read_login": true}`` (reads $HOME/.gemini, as the real agy reads its own login),
+``{"agy_tool": name}`` (one of agy's own tools, e.g. ``search_web``; it only
+"runs" if the workspace hooks allow it). Like agy 1.5.25, each tool call first
+goes through the PreToolUse hooks in ``.agents/hooks.json``; an MCP call is
+``call_mcp_tool`` with ``ServerName``/``ToolName``.
 """
 
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import time
@@ -52,6 +58,32 @@ class Mcp:
         return json.loads(self.proc.stdout.readline())["result"]
 
 
+def pre_tool_use(name, args):
+    """Run the workspace PreToolUse hooks like agy; the denying reason, or ""."""
+    hooks_path = Path(".agents/hooks.json")
+    if not hooks_path.exists():
+        return ""
+    event = {"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}}
+    for group in json.loads(hooks_path.read_text()).values():
+        for entry in group.get("PreToolUse", []):
+            if not re.fullmatch(entry["matcher"], name):
+                continue
+            for hook in entry["hooks"]:
+                done = subprocess.run(
+                    shlex.split(hook["command"]),
+                    input=json.dumps(event),
+                    capture_output=True,
+                    text=True,
+                    timeout=hook.get("timeout", 10),
+                    check=False,
+                )
+                decision = json.loads(done.stdout or "{}")
+                log({"hook": name, "decision": decision})
+                if decision.get("decision") == "deny":
+                    return decision.get("reason") or "denied"
+    return ""
+
+
 def main():
     args = sys.argv[1:]
     settings = json.loads(args[args.index("--settings") + 1])
@@ -78,11 +110,20 @@ def main():
     for step in plan:
         if "call" in step:
             emit({"event": "step_update", "tool": step["call"], "status": "running"})
+            denied = pre_tool_use(
+                "call_mcp_tool", {"ServerName": "ergo", "ToolName": step["call"]}
+            )
+            if denied:
+                log({"call": step["call"], "denied": denied})
+                continue
             result = server.request(
                 "tools/call",
                 {"name": step["call"], "arguments": step.get("arguments", {})},
             )
             log({"call": step["call"], "result": result})
+        elif "agy_tool" in step:
+            denied = pre_tool_use(step["agy_tool"], {})
+            log({"agy_tool": step["agy_tool"], "ran": not denied, "denied": denied})
         elif "sleep" in step:
             time.sleep(step["sleep"])
         elif "reply" in step:

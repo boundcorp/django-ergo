@@ -1,8 +1,9 @@
 # agy delegate engine (design and prototype)
 
 Status: prototype, off by default. Headless behavior was checked on devbox
-with agy 1.5.23 on 2026-12-05 (see [What was verified](#what-was-verified-agy-1523-devbox-2026-12-05)).
-It is not turned on.
+with agy 1.5.23 and again with 1.5.25 on 2026-12-05 (see
+[What was verified](#what-was-verified-agy-1525-devbox-2026-12-05)).
+It is not turned on. The rollout plan is [agy-delegate-plan.md](agy-delegate-plan.md).
 Read [antigravity.md](antigravity.md) first: it covers the terms and the
 worker route.
 
@@ -12,7 +13,7 @@ agy may run a bot's turn only if **agy owns the whole turn**. Ergo starts the
 unmodified `agy` once per turn and gives it three things:
 
 - the conversation as a prompt,
-- the bot's instructions as a workspace rule,
+- the bot's instructions (in the prompt; headless agy ignores workspace rules),
 - an MCP server that runs the bot's own tools.
 
 Ergo then takes agy's final reply. Ergo never sends agy a model request, a
@@ -46,19 +47,34 @@ request.
    - the owner-only guard (below);
    - the quota gate (below);
    - no budgeted turns, because agy's requests can't be metered per call.
-2. **Workspace:** a fresh private temp dir with only two files:
-   - the bot's instructions in the prompt (`instructions_via: prompt`, the
-     default; headless agy 1.5.23 does not load `.agents/rules/*.md`).
-     `rules` still writes `.agents/rules/ergo-bot.md` for a later agy that
-     loads it;
-   - `.agents/mcp_config.json`: one stdio server, `ergo`, which is
-     `agy_mcp_bridge.py <socket>` with a per-turn token.
+2. **Workspace:** a fresh private temp dir with only Ergo's files:
+   - the bot's instructions go in the prompt (`instructions_via: prompt`, the
+     default; headless agy 1.5.23 and 1.5.25 do not load
+     `.agents/rules/*.md`). `rules` still writes `.agents/rules/ergo-bot.md`
+     for a later agy that loads it;
+   - `.agents/mcp_config.json` (mode 600): one stdio server, `ergo`, which is
+     `agy_mcp_bridge.py <socket>` with a per-turn token in its env;
+   - `.agents/hooks.json`: a PreToolUse hook on every tool (`matcher: .*`),
+     `agy_mcp_bridge.py --hook`. It answers `allow` (defer to `--settings`)
+     only for `call_mcp_tool` on the `ergo` server and `deny` for anything
+     else, including bad input. It is the same workspace-hook mechanism the
+     coding workers use to pre-approve chat-history tools (#443); the file is
+     built by the shared `engines.agy_workspace.pre_tool_use_hooks`.
+
+   The temp dir is not added to agy's `trustedWorkspaces` and needs no
+   folder-trust seed (#444): headless `--print=` doesn't show the trust
+   screen and loads the workspace's MCP config and hooks anyway (1.5.25).
+   There is no TUI, so the input-box wait that Orca's worker launch needs
+   (#447) doesn't apply either: the prompt is one stream-json line on stdin.
 3. **agy:** `agy --print= --input-format=stream-json --output-format=stream-json --settings <json> [--model <slug>]`
    is run in that directory, with one `{"event":"user",...}` line on stdin.
    This is the invocation Orca uses (stablyai/orca
    `commit-message-agent-specs-secondary.ts`). `--settings` allows
    `mcp(ergo/*)` and denies agy's own `read_file`, `write_file`, `command`,
-   `read_url` and `execute_url`, so the bot's tools are its only tools.
+   `read_url` and `execute_url`. Those rules don't cover every agy tool
+   (`search_web` ran under them on 1.5.25, and a `search_web(*)` deny is
+   ignored), so the hook above is what makes the bot's tools agy's only
+   tools. agy runs a tool whose hook crashes, so both layers stay.
 4. **Bridge:** agy starts the relay. The relay forwards `tools/list` and
    `tools/call` over a Unix socket to the Ergo process that runs the turn.
    That process runs each call through the same `_Run.run_tool` and
@@ -67,8 +83,9 @@ request.
 5. **End:** the reply is the bot's output tool (`send_reply`) if agy called it
    over MCP. Otherwise agy's final `result.response` text is taken as a plain
    reply. The call stores `metadata.delegate` with the tool calls and their
-   outcomes, agy's step events, the duration and the conversation id. agy's
-   text is never fed into another model loop.
+   outcomes, agy's step events, the duration, the conversation id, agy's
+   `status`, `num_turns` and `usage`. agy's text is never fed into another
+   model loop.
 
 ## Tool gates, approvals, budget, timeouts and attachments
 
@@ -168,15 +185,46 @@ separate account. The turn is refused unless all of these hold:
 Lee decided on 2026-12-03 that 90% used is the halt point. Workers get no
 reserved share of the bucket.
 
-The turn's token counts come from `result.usage` when agy reports them and
-go on the call; cost stays 0, because it's a subscription. The usage sync
-keeps its 10-minute cadence. The prototype doesn't re-poll after each turn.
+The turn's token counts come from `result.usage` and go on the call:
+`input_tokens`, `output_tokens` (agy's `total_tokens` is input plus output, so
+thinking is inside output), `reasoning_tokens` (agy's `thinking_tokens`),
+`cache_read_input_tokens` and `turns_used` (`num_turns`). `cost_usd` stays
+unset, because it's a subscription. The usage sync keeps its 10-minute
+cadence and the prototype doesn't re-poll after each turn. agy's usage
+report lags a turn: a reading seconds after a turn showed no change, and the
+next reading a few minutes later did.
+
+## Where agy runs
+
+`AgyDelegateEngine` starts `DJANGO_ERGO["AGY_DELEGATE_COMMAND"]` (default
+`agy`) as a child of the Ergo process that runs the turn, and the MCP relay
+reaches Ergo over a Unix socket in the turn's temp dir. agy therefore has to
+be on that host. On Ergonaut that is a pod in the `ergonaut` namespace, not
+devbox. Every Ergonaut pod mounts devbox's home (`devbox-home` at
+`/home/dev`, `HOME=/home/dev`), so `/home/dev/.local/bin/agy` exists there
+but is not on `PATH`, and the agy usage sync instead reaches agy over ssh to
+devbox (`ERGONAUT_AGY_USAGE_COMMAND`).
+
+So before the flag goes on in Ergonaut, Lee picks one:
+
+- **agy in the Ergonaut pod** (`ERGONAUT_AGY_DELEGATE_COMMAND=/home/dev/.local/bin/agy`).
+  No code change. agy reads its own login from the shared home, the same
+  files devbox's agy uses; Ergo still reads none of them. Not yet run in a
+  pod: whether agy's login works there (it may keep tokens in a keyring that
+  isn't in the pod), and whether two hosts refreshing one login conflict.
+- **agy on devbox over ssh.** Keeps agy on the one host where it is signed
+  in, like the usage sync. Needs a change: the command becomes an ssh
+  wrapper, the turn's workspace must be on devbox, and the relay's socket
+  must be forwarded (`ssh -R`) or replaced. Not built.
 
 ## Turning it on (prototype)
 
 All three must be true:
 
 1. Host: `DJANGO_ERGO["AGY_DELEGATE_ENABLED"] = True`. The default is off.
+   In Ergonaut that is `ERGONAUT_AGY_DELEGATE=true` (unset, empty or
+   anything but 1/true/yes/on stays off), with `ERGONAUT_AGY_DELEGATE_COMMAND`
+   for the agy path (see [Where agy runs](#where-agy-runs)).
 2. Bot: `delegate: {agent: antigravity, enabled: true, owner: <email>}` and
    `permissions: {users: [<email>]}`.
 3. An enabled `type: antigravity` provider whose usage report is fresh.
@@ -186,6 +234,40 @@ Satisfactory blueprint files, so the stakes are low. Its ergo-bots config is
 added with `enabled: false`, and `permissions.users` is left commented out
 until Lee turns it on.
 
+
+## What was verified (agy 1.5.25, devbox, 2026-12-05)
+
+Re-run for #437 before merge, Hydrogen low. The Ergo-path checks are
+`tests/test_agy_delegate_live.py` (`ERGO_LIVE_AGY=1`; skipped otherwise),
+which run `Bot.ask` against a local test database with the real agy.
+
+- **Rules:** still not loaded headless. With the same planted instruction
+  ("end every reply with PINEAPPLE"), `instructions_via: prompt` answered
+  "Hi! PINEAPPLE" and `rules` answered "Hi!". The default stays `prompt`.
+- **Permissions:** the `mcp(ergo/*)` allow is only in the turn's
+  `--settings`; agy's global `settings.json` has no allow rules. With the
+  turn's `--settings` and hook, `search_web`, `run_command`, and `read_file`
+  of `.agents/mcp_config.json` and of `ergo.sock` were all denied ("tool
+  call denied by pre-tool hook"), the MCP call ran, and the bridge token
+  never appeared in agy's output. Without the hook, `search_web` ran; a
+  hook that exits non-zero lets the tool run.
+- **Accounting:** a pantry turn completed in 10 s with one agy process:
+  `metadata.delegate` had `status: ok`, `agy_status: SUCCESS`,
+  `num_turns: 1`, a `conversation_id` and `usage`; the call had the same
+  token counts and `cost_usd` unset. An agy that called `send_reply` ended
+  the turn; the plain-text path is covered by the fake-agy tests (agy
+  1.5.25 still called `send_reply` when asked to answer in plain text).
+- **Quota halt:** with a Gemini window set to 93% used, the turn was refused
+  (`policy`, "the Gemini weekly window is 93% used") and no agy process
+  started.
+- **Workspace trust:** fresh temp dirs never stopped at a trust screen and
+  were not added to `trustedWorkspaces`.
+- agy 1.5.25 lazy-loads MCP tools: before `call_mcp_tool` it tries
+  `read_file` on its own schema cache
+  (`~/.gemini/antigravity-cli/mcp/ergo/<tool>.json`). That read is denied
+  (one error step) and the call still goes through. The cache is keyed by
+  server name, so two concurrent delegated turns share it; harmless while
+  only ficsit is delegated.
 
 ## What was verified (agy 1.5.23, devbox, 2026-12-05)
 

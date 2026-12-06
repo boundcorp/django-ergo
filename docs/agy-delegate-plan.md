@@ -19,6 +19,15 @@ Run these on devbox with agy 1.5.23 (or newer), one Hydrogen-low turn each,
 on ficsit only, flag on in a local settings override that is not committed.
 Stop if any check fails. Do not pass `--dangerously-skip-permissions`.
 
+**Done 2026-12-05 on agy 1.5.25, all three passed** (details in
+[agy-delegate-engine.md](agy-delegate-engine.md#what-was-verified-agy-1525-devbox-2026-12-05);
+rerun with `ERGO_LIVE_AGY=1 pytest tests/test_agy_delegate_live.py -s`).
+They ran through `Bot.ask` on a local test database with a ficsit-shaped
+bot, not in Ergonaut. Check 2 found that `--settings` does not deny
+`search_web`; #437 now adds a default-deny PreToolUse hook. What only
+production can show: whether agy runs in an Ergonaut pod at all (see
+"Where agy runs" in the engine doc).
+
 1. **System prompt via rules.** Already failed on 2026-12-05: headless agy
    did not follow `.agents/rules/ergo-bot.md`. The prototype default is
    `instructions_via: prompt`, which did follow a planted sentence. Before
@@ -43,10 +52,13 @@ Stop if any check fails. Do not pass `--dangerously-skip-permissions`.
 ## Rollout order
 
 1. Land #437 still default-off. CI only. No Ergonaut setting change.
-2. **ficsit only.** Lee-only, blueprint files, low stakes. Set
+2. **ficsit only.** Lee-only, blueprint files, low stakes. First decide where
+   agy runs for Ergonaut turns (engine doc, "Where agy runs"). Then set
    `permissions.users` to Lee's email, `delegate.owner` to that same email,
-   `delegate.enabled: true` in ergo-bots, and
-   `AGY_DELEGATE_ENABLED=true` on Ergonaut. One chat, Lee watching.
+   `delegate.enabled: true` in ergo-bots, and on Ergonaut
+   `ERGONAUT_AGY_DELEGATE=true` plus `ERGONAUT_AGY_DELEGATE_COMMAND` (the
+   `ergonaut-config` configmap in boundcorp/infra-octo). One chat, Lee
+   watching.
 3. Next bots, only after ficsit has a week of turns with no guard refusal
    surprise and no tool that needed a human approval: owner-only bots with
    no Telegram plugin and no household audience. Not kitchen. Not the root
@@ -91,6 +103,43 @@ message, not a second model call inside the failed turn:
 - Workers already fall through the router when the antigravity candidate
   is stale or halted (`docs/antigravity.md`). Leave that path. Do not add
   a worker fallback that calls agy as a model.
+
+### Design: pre-start fallback (next PR after #437)
+
+Not built in #437. Proposed title: "feat: agy delegate falls back to the
+bot's engine before agy starts".
+
+- **Where it plugs in:** `Bot.engine_spec` calls
+  `bots.delegate.delegate_engine_spec(bot)`. Give it the session and a
+  `delegate.fallback: engine` key (default `none`, today's behavior). With
+  `engine`, it runs the same gate `run_delegated` runs first
+  (`quota_refusal` on the `antigravity` account: unread, stale, halted,
+  login error, or a window at 90%) and returns `None` when the gate is
+  closed, so `engine_spec` continues to the bot's own `engine:` (Claude)
+  exactly as on main. agy never starts.
+- **What does not fall back:** the per-bot owner guard (a config error
+  stays a `PolicyError`), and anything after agy's process started:
+  timeout, non-SUCCESS, crash, stop. Those keep failing the turn. The one
+  start-time case that may fall back is the spawn itself failing
+  (`FileNotFoundError`/`PermissionError` from `create_subprocess_exec`),
+  because nothing ran. It would surface as a new `DelegateUnavailable` that
+  `run_structured_call` turns into one `_loop` run on the bot's engine.
+- **Record:** the turn's call gets `metadata.delegate_skipped =
+  {"reason": ..., "engine": ...}`, so the 90% gate firing is countable
+  (the plan's "how often the 90% gate fired").
+- **Sessions:** messages are engine-neutral and `_session_engine` already
+  switches a session's engine per turn, so a chat can alternate between agy
+  and Claude turns. The Claude turn compacts as usual; a delegated turn
+  skips compaction.
+- **Race:** `run_delegated` keeps its own guards. If the gate closes
+  between selection and start, the turn is refused (`policy`) as today,
+  not re-routed.
+- **Open question for Lee:** should a chat that fails the per-turn owner
+  check (another human in the thread) also fall back to Claude rather than
+  be refused? That is main's behavior for that chat, and agy never starts.
+- **Tests:** gate closed (each of the four quota reasons) gives the
+  `claude` spec and no agy process; spawn failure falls back once;
+  timeout and non-SUCCESS don't; fallback `none` keeps today's refusal.
 
 ## Latency
 

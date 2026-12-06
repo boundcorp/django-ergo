@@ -36,8 +36,12 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
   account. Live on devbox 2026-12-05 (agy 1.5.23): workspace MCP works in
   headless mode, `command(*)` and `read_file(*)` denies hold, a fresh temp
   dir does not stop at workspace trust, and `.agents/rules` is not loaded
-  (default is now `instructions_via: prompt`). Still off: ficsit is not
-  enabled, and chat UI progress from step events is not wired.
+  (default is now `instructions_via: prompt`). Re-checked on 1.5.25 with
+  `tests/test_agy_delegate_live.py`; a PreToolUse hook now denies agy's own
+  tools (`search_web` slipped past `--settings`). Still off: ficsit is not
+  enabled, where agy runs for Ergonaut turns is undecided (engine doc), the
+  pre-start Claude fallback is the next PR (agy-delegate-plan.md), and chat
+  UI progress from step events is not wired.
   Lee's open questions are decided in the design doc (2026-12-03).
 - [x] **Generic cost ledger core**: immutable economic/source identities, owner-scoped
   Decimal/currency projections, revised estimates and authoritative settlement,

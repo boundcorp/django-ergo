@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import sys
 import textwrap
@@ -222,7 +223,13 @@ async def test_agy_runs_the_turn_and_calls_the_bots_tools_over_mcp(tmp_path, agy
     result = await bot.ask(root, "How many eggs?")
 
     assert result.text == "4 eggs."
-    started, listed, counted, replied = agy.log()
+    entries = agy.log()
+    started, listed, counted, replied = [e for e in entries if "hook" not in e]
+    # Each MCP call passed the turn's PreToolUse guard first.
+    assert [e["decision"]["decision"] for e in entries if "hook" in e] == [
+        "allow",
+        "allow",
+    ]
     # The unmodified CLI, headless stream-json, Ergo's MCP tools only.
     assert started["argv"][:3] == [
         "--print=",
@@ -535,6 +542,237 @@ async def test_the_engine_never_serves_a_model_request():
     with pytest.raises(DelegateOnlyError):
         async for _ in engine.respond(None):
             pass
+
+
+# -- hard rules (docs/agy-delegate-plan.md) ---------------------------------------
+#
+# 1. Only the unmodified official agy CLI: no model proxy, no -p shim that
+#    an external agent loop drives, no --dangerously-skip-permissions.
+# 2. Ergo never reads agy's credentials (test_ergo_never_reads_agys_login).
+# 3. Owner-only, failing closed: kitchen, the root household bot and any
+#    multi-user chat are refused before agy starts.
+# 4. Off by default: with AGY_DELEGATE_ENABLED unset, a bot runs as on main.
+
+FORBIDDEN_AGY_FLAGS = (
+    "--dangerously-skip-permissions",
+    "--conversation",
+    "--resume",
+    "-r",
+    "--continue",
+    "-c",
+    "--prompt",
+    "-p",
+    "--remote-agent",
+    "--prompt-interactive",
+    "-i",
+)
+
+
+def test_agy_is_started_unmodified_with_the_prompt_on_stdin():
+    from django_ergo.conversation.engines.agy_delegate import user_event
+
+    engine = AgyDelegateEngine({"owner": OWNER, "command": "/opt/agy/bin/agy"})
+    argv = engine.argv()
+    assert argv[0] == "/opt/agy/bin/agy"  # the binary itself, no wrapper
+    # Empty --print selects stream-json input: the prompt is never in argv.
+    assert argv[1:4] == [
+        "--print=",
+        "--input-format=stream-json",
+        "--output-format=stream-json",
+    ]
+    assert not set(argv) & set(FORBIDDEN_AGY_FLAGS)
+    settings = json.loads(argv[argv.index("--settings") + 1])
+    assert settings["permissions"]["allow"] == ["mcp(ergo/*)"]
+    assert {"command(*)", "read_file(*)", "write_file(*)"} <= set(
+        settings["permissions"]["deny"]
+    )
+    event = json.loads(user_event("hello"))
+    assert event["message"]["content"] == [{"type": "text", "text": "hello"}]
+
+
+async def test_every_model_request_entry_point_is_refused():
+    engine = AgyDelegateEngine({"owner": OWNER})
+    assert engine.spend_adapter is None
+    with pytest.raises(DelegateOnlyError):
+        engine._get_client()
+    with pytest.raises(DelegateOnlyError):
+        await engine.generate([])
+    with pytest.raises(DelegateOnlyError):
+        async for _ in engine.send(None, "hi"):
+            pass
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_a_delegated_turn_never_enters_ergos_model_loop(
+    tmp_path, agy, monkeypatch
+):
+    """agy owns the loop: Ergo's structured loop (model requests, tool results
+    fed back) is never run for a delegated turn."""
+
+    async def no_loop(run):
+        msg = "a delegated turn entered Ergo's model loop"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr("django_ergo.conversation.structured._loop", no_loop)
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan(reply("ok"))
+    result = await bot.ask(await owner_chat(bot), "Hi")
+    assert result.text == "ok"
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_agys_own_tools_are_denied_by_the_turn_hook(tmp_path, agy):
+    """agy 1.5.25's --settings deny rules don't cover search_web; the turn's
+    PreToolUse hook denies every agy tool but the ergo MCP server's."""
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan(
+        {"agy_tool": "search_web"},
+        {"agy_tool": "run_command"},
+        {"agy_tool": "read_file"},
+        {"call": "pantry_count", "arguments": {"item": "eggs"}},
+        reply("4 eggs."),
+    )
+    result = await bot.ask(await owner_chat(bot), "How many eggs?")
+    assert result.text == "4 eggs."
+    own = {e["agy_tool"]: e for e in agy.log() if "agy_tool" in e}
+    assert set(own) == {"search_web", "run_command", "read_file"}
+    assert not any(e["ran"] for e in own.values())
+    assert "not available in an Ergo bot turn" in own["search_web"]["denied"]
+    counted = next(e for e in agy.log() if e.get("call") == "pantry_count")
+    assert "result" in counted
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        {"toolCall": {"name": "search_web", "args": {"query": "x"}}},
+        {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "other"}}},
+        {"toolCall": {"name": "call_mcp_tool", "args": None}},
+        {"toolCall": "garbage"},
+        {},
+        [],
+        None,
+    ],
+)
+def test_the_turn_hook_fails_closed(event):
+    """agy runs a tool whose hook errors, so the hook never errors: it denies."""
+    from django_ergo.conversation.engines.agy_mcp_bridge import hook_decision
+
+    assert hook_decision(event)["decision"] == "deny"
+    ours = {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "ergo"}}}
+    assert hook_decision(ours)["decision"] == "allow"
+
+
+def test_the_workspace_holds_only_ergos_files(tmp_path):
+    from django_ergo.conversation.engines.agy_delegate import write_workspace
+
+    write_workspace(
+        tmp_path, rules="", socket_path="/s/ergo.sock", token="tok", python="/py"
+    )
+    files = sorted(
+        str(p.relative_to(tmp_path)) for p in tmp_path.rglob("*") if p.is_file()
+    )
+    assert files == [".agents/hooks.json", ".agents/mcp_config.json"]
+    hooks = json.loads((tmp_path / ".agents/hooks.json").read_text())
+    (entry,) = hooks["ergo-delegate-guard"]["PreToolUse"]
+    assert entry["matcher"] == ".*"
+    assert entry["hooks"][0]["command"].endswith("agy_mcp_bridge.py --hook")
+    assert "tok" not in (tmp_path / ".agents/hooks.json").read_text()
+    assert stat.S_IMODE((tmp_path / ".agents/mcp_config.json").stat().st_mode) == 0o600
+
+
+OTHER = "guest@example.com"
+
+
+@pytest.mark.parametrize(
+    ("delegate", "users", "why"),
+    [
+        ("{agent: antigravity, enabled: true}", f"[{OWNER}]", "owner is required"),
+        (
+            f"{{agent: antigravity, enabled: true, owner: {OWNER}}}",
+            "[]",
+            "permissions.users must be exactly",
+        ),
+        (
+            f"{{agent: antigravity, enabled: true, owner: {OWNER}}}",
+            f"[{OWNER}, {OTHER}]",
+            "permissions.users must be exactly",
+        ),
+        (
+            f"{{agent: antigravity, enabled: true, owner: {OTHER}}}",
+            f"[{OWNER}]",
+            "permissions.users must be exactly",
+        ),
+    ],
+)
+def test_a_bot_that_isnt_owner_only_fails_closed(tmp_path, agy, delegate, users, why):
+    """The refusal raises from engine_spec: no silent fallback to another engine."""
+    bot = load_bot(
+        tmp_path,
+        f"""
+        name: ficsit
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        tools: [tools/pantry.py]
+        delegate: {delegate}
+        permissions: {{users: {users}}}
+        """,
+    )
+    with pytest.raises(PolicyError, match=why):
+        bot.engine_spec()
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_an_unknown_author_kind_is_refused(tmp_path, agy):
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan(reply("should not run"))
+    root = await owner_chat(bot)
+    await add_message(
+        root,
+        "user",
+        [{"block_type": "text", "text": "hi"}],
+        author={"kind": "slack_user", "ref": "U123"},
+    )
+    result = await bot.ask(root, "Hi")
+    assert result.call.error_category == "policy"
+    assert "another participant (slack_user)" in result.call.error
+    assert agy.log() == []
+
+
+def test_the_turn_guard_refuses_without_an_owner_or_a_user():
+    from django_ergo.conversation.delegate import owner_only_refusal
+
+    session = SimpleNamespace(user=None, user_id=None)
+    assert owner_only_refusal(session, OWNER)
+    assert owner_only_refusal(session, "")
+
+
+def test_off_by_default_the_bot_runs_exactly_as_on_main(tmp_path, settings):
+    """With AGY_DELEGATE_ENABLED unset, a delegate-enabled bot gets the same
+    engine as the same bot without a delegate block."""
+    from django_ergo.settings import DEFAULTS
+
+    assert DEFAULTS["AGY_DELEGATE_ENABLED"] is False
+    settings.DJANGO_ERGO = {
+        k: v
+        for k, v in (getattr(settings, "DJANGO_ERGO", {}) or {}).items()
+        if k != "AGY_DELEGATE_ENABLED"
+    }
+    delegated = load_bot(tmp_path / "a", FICSIT_YAML)
+    without = re.sub(r"\n    delegate:\n(?:      .*\n)+", "\n", FICSIT_YAML)
+    assert "delegate" not in without
+    plain = load_bot(tmp_path / "b", without)
+    assert delegated.definition.delegate["enabled"] is True
+    assert delegate_engine_spec(delegated) is None
+    assert delegated.engine_spec() == plain.engine_spec()
+
+
+def test_a_bot_with_delegate_disabled_ignores_the_host_flag(tmp_path, agy):
+    bot = load_bot(tmp_path, FICSIT_YAML.replace("enabled: true", "enabled: false"))
+    assert delegate_engine_spec(bot) is None
+    assert bot.engine_spec().engine_type == "claude"
 
 
 def sync(fn):
