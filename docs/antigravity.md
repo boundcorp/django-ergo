@@ -53,6 +53,22 @@ terminal of the worktree and gives it the task. Orca's preamble tells the agent
 to report through `orca orchestration` commands. `agy` then works the task with
 its own agent loop, tools, permissions and model calls. Ergo's watcher reads the
 dispatch status, the inbox and the terminal, the same as for the other agents.
+
+**Folder trust comes first.** In a folder it hasn't trusted, agy opens at "Do
+you trust the contents of this project?" instead of its prompt. Orca still
+pastes the task once its ready check passes. The dialog lost the start of the
+paste, and the paste's Enter answered the dialog. In the first live worker
+(2026-12-06, `agy-live-check`), agy got only the last 3,393 characters of the
+preamble: no task or dispatch ID, and no dispatch capability, so Orca rejected
+its `worker_done`. When agy trusts the folder, the whole paste arrives: a 9 KB
+bracketed paste was submitted intact. So `OrcaPlugin._launch_agent` calls
+`seed_agy_trust` before `worker-start`. It runs `orca_trust.py --agy` on the
+files host, which adds the worktree (it must be a known Orca worktree under
+`/home/dev/orca/workspaces`) to `trustedWorkspaces` in
+`~/.gemini/antigravity-cli/settings.json`. That is agy's settings file, not its
+login, and agy itself appends to the same list when someone accepts the dialog.
+The script also drops entries for Orca worktrees that no longer exist, and keeps
+every other key and entry. Ergo never opens agy's credential files.
 **The model is agy's default.** Orca's `worker-start` refuses `--model`
 for antigravity ("Agent antigravity does not support launch-time model
 selection"; its help lists `--model` for Claude, Codex and Cursor only). agy
@@ -293,9 +309,6 @@ google:
   haven't checked whether it does this with no saved accounts. To be safe, keep
   Orca's Antigravity usage meter off on devbox (Settings → usage), never save
   agy accounts in Orca, and rely on Ergo's `agy usage` instead.
-- **Workspace trust and permissions.** Check that a fresh Orca worktree doesn't
-  stop at agy's workspace-trust prompt. Orca's `antigravity` agent rules handle
-  the TUI, but this is unverified on devbox.
 - **Token counts for Costs.** The usage scanner doesn't read agy's conversation
   files. Agy workers show no per-model token counts until there's a supported,
   credential-free source (for example Orca's `nativeUsageIdentity`, or a

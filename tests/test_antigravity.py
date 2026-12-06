@@ -691,8 +691,16 @@ def test_antigravity_launch_records_agys_default_and_skips_the_omp_guard(
     dispatched = []
     monkeypatch.setattr(plugin, "launch_context", lambda ctx, spec: ("brief", {}, ""))
     monkeypatch.setattr(plugin, "attach_worker_chat_tools", lambda *a: [])
+    trusted = []
+    monkeypatch.setattr(
+        plugin,
+        "seed_agy_trust",
+        lambda worktree, path: trusted.append((worktree, path)),
+    )
 
     def dispatch(ctx, *args):
+        # agy must trust the folder before Orca starts it and pastes the task.
+        assert trusted == [("id:wt", "/wt")]
         dispatched.append(args)
         return "task_1", "run_1", "term_1", {"dispatchId": "ctx_1"}
 
