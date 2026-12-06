@@ -1114,6 +1114,19 @@ class OrcaPlugin(BotPlugin):
 
     def seed_claude_trust(self, worktree: str, path: str) -> None:
         """Trust only a registered Orca repo's worktree, before interactive Claude starts."""
+        self.seed_folder_trust(worktree, path, "Claude")
+
+    def seed_agy_trust(self, worktree: str, path: str) -> None:
+        """Add a registered Orca repo's worktree to agy's ``trustedWorkspaces``.
+
+        Without it agy opens at "Do you trust this folder?", Orca's ready check
+        still passes, and the task paste goes to that dialog: agy kept only the
+        tail of the preamble (no dispatch capability) and the paste's Enter
+        answered the dialog. agy itself writes this list when trust is accepted."""
+        self.seed_folder_trust(worktree, path, "agy")
+
+    def seed_folder_trust(self, worktree: str, path: str, agent: str) -> None:
+        """Seed ``agent``'s folder trust (Claude or agy) for a known Orca worktree."""
         shown = self.cli_json(["worktree", "show", "--worktree", worktree])
         info = shown.get("worktree") or shown
         repos = self.cli_json(["repo", "list"])
@@ -1123,19 +1136,20 @@ class OrcaPlugin(BotPlugin):
             or info["repoId"] not in known
             or info.get("path") != path
         ):
-            msg = "Claude folder trust requires a known Orca worktree"
+            msg = f"{agent} folder trust requires a known Orca worktree"
             raise ValueError(msg)
         script = Path(__file__).with_name("orca_trust.py").read_text(encoding="utf-8")
+        mode = ["--agy"] if agent == "agy" else []
         argv = (
             [
                 "ssh",
                 "-o",
                 "BatchMode=yes",
                 self.files_host,
-                f"python3 - {shlex.quote(path)}",
+                shlex.join(["python3", "-", *mode, path]),
             ]
             if self.files_host
-            else ["python3", "-", path]
+            else ["python3", "-", *mode, path]
         )
         proc = subprocess.run(  # noqa: S603 — fixed script; path passed as data
             argv,
@@ -1147,7 +1161,7 @@ class OrcaPlugin(BotPlugin):
             env=scrubbed_env(),
         )
         if proc.returncode:
-            msg = "Could not seed Claude folder trust for known Orca worktree"
+            msg = f"Could not seed {agent} folder trust for known Orca worktree"
             raise ValueError(msg)
 
     def forget_mailbox(self, ctx: ToolContext) -> bool:
@@ -1427,11 +1441,14 @@ class OrcaPlugin(BotPlugin):
             },
         )
         args = (brief, worktree, spec.agent, spec.title, spec.model, spec.effort)
-        if spec.agent == "claude":
+        if spec.agent in {"claude", "antigravity"}:
             if not worktree_path:
-                msg = "Claude folder trust requires a resolved worktree path"
+                msg = f"{spec.agent} folder trust requires a resolved worktree path"
                 raise ValueError(msg)
-            self.seed_claude_trust(worktree, worktree_path)
+            if spec.agent == "claude":
+                self.seed_claude_trust(worktree, worktree_path)
+            else:
+                self.seed_agy_trust(worktree, worktree_path)
         chat_tools = self.attach_worker_chat_tools(ctx, spec.agent, worktree_path or "")
         task_id, run_id, mailbox, receipt = self.dispatch(ctx, *args)
         dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))

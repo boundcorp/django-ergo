@@ -1,5 +1,6 @@
 """Regression checks for worker login admission and launch identity."""
 
+import json
 from datetime import UTC
 from datetime import datetime
 from unittest.mock import MagicMock
@@ -14,6 +15,7 @@ from django_ergo.bots.routing import coding_login_store
 from django_ergo.bots.routing import pick_agent
 from django_ergo.plugins.orca import OrcaPlugin
 from django_ergo.plugins.orca import agent_blocked
+from django_ergo.plugins.orca_trust import seed_agy_trust
 from django_ergo.plugins.orca_trust import seed_trust
 
 
@@ -164,7 +166,6 @@ def test_explicit_orca_start_checks_login_before_side_effects(
 
 
 def _omp_session(path, cwd, model, *, provider=None, fallback=False, mtime=None):  # noqa: PLR0913
-    import json
     import os
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -230,8 +231,6 @@ def test_omp_session_log_reports_provider_and_model_for_this_launch(
 
 
 def test_claude_trust_seed_preserves_settings_and_rejects_outside_path(tmp_path):
-    import json
-
     root = tmp_path / "workspaces"
     worktree = root / "repo" / "branch"
     worktree.mkdir(parents=True)
@@ -252,6 +251,44 @@ def test_claude_trust_seed_preserves_settings_and_rejects_outside_path(tmp_path)
     with pytest.raises(ValueError, match="outside Orca workspaces"):
         seed_trust(str(outside), root=root, home=home)
     assert json.loads(target.read_text()) == saved
+
+
+def test_agy_trust_adds_the_worktree_and_drops_gone_orca_worktrees(tmp_path):
+    root = tmp_path / "workspaces"
+    worktree = root / "repo" / "agy-new"
+    worktree.mkdir(parents=True)
+    gone = root / "repo" / "deleted"
+    elsewhere = tmp_path / "elsewhere"  # not ours: kept even though it is missing
+    home = tmp_path / "home"
+    target = home / ".gemini" / "antigravity-cli" / "settings.json"
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        json.dumps({"theme": "dark", "trustedWorkspaces": [str(gone), str(elsewhere)]})
+    )
+    target.chmod(0o600)
+    seed_agy_trust(str(worktree), root=root, home=home)
+    assert json.loads(target.read_text()) == {
+        "theme": "dark",
+        "trustedWorkspaces": [str(elsewhere), str(worktree)],
+    }
+    assert target.stat().st_mode & 0o777 == 0o600
+    seed_agy_trust(str(worktree), root=root, home=home)  # idempotent
+    assert json.loads(target.read_text())["trustedWorkspaces"] == [
+        str(elsewhere),
+        str(worktree),
+    ]
+    with pytest.raises(ValueError, match="outside Orca workspaces"):
+        seed_agy_trust(str(elsewhere.parent), root=root, home=home)
+
+
+def test_agy_trust_creates_settings_when_agy_has_none(tmp_path):
+    root = tmp_path / "workspaces"
+    worktree = root / "repo" / "agy-new"
+    worktree.mkdir(parents=True)
+    home = tmp_path / "home"
+    seed_agy_trust(str(worktree), root=root, home=home)
+    target = home / ".gemini" / "antigravity-cli" / "settings.json"
+    assert json.loads(target.read_text()) == {"trustedWorkspaces": [str(worktree)]}
 
 
 CLAUDE_TRUST = [

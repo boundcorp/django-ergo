@@ -85,8 +85,8 @@ written.
 Every agent also gets the proxy (`ergo-worker-chat-mcp.py`) and
 `ergo-worker-mcp.json` (the same spec, for reference).
 
-`OrcaPlugin._launch_agent` calls `attach_worker_chat_tools` after Claude
-folder trust and before `worker-start`, and keeps the written paths in the
+`OrcaPlugin._launch_agent` calls `attach_worker_chat_tools` after Claude or
+agy folder trust (`seed_agy_trust`, see `docs/antigravity.md`) and before `worker-start`, and keeps the written paths in the
 worker handle (`chat_tools`). `end_worker` (settled, stopped or failed)
 calls `detach_worker_chat_tools`, which removes only those known file names
 under the handle's worktree, never through a symlink, plus an emptied
