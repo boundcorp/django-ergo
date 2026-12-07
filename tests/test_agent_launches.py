@@ -365,3 +365,647 @@ def test_journal_protects_individual_watcher_but_allows_chat_deletion(launch_env
     launch_env[0].session.delete()
     assert not Worker.objects.exists()
     assert not AgentLaunch.objects.exists()
+
+
+# -- Reconciled pre-dispatch recovery, fencing & subscription fallback -------
+
+
+class _FakeOrcaPredispatch:
+    def __init__(self):
+        self.calls = []
+        self.state = {
+            "tasks": {},
+            "dispatch": None,
+            "workers": [],
+            "agy_fail": True,
+            "worker_start_error": None,
+            "worker_start_result": None,
+            "dispatch_show_override": None,
+            "task_list_override": None,
+            "worker_list_override": None,
+            "start_count": 0,
+        }
+
+    def start_agy(self, worktree, title):
+        self.calls.append(["_agy_start", worktree, title])
+        if self.state["agy_fail"]:
+            msg = "agy never showed its input box after 90s; no task was sent"
+            raise ValueError(msg)
+        return "term_agy_ready"
+
+    def stop_agy(self, handle):
+        self.calls.append(["_agy_stop", handle])
+
+    def _worker_start(self, args):
+        self.state["start_count"] += 1
+        if self.state["worker_start_error"] is not None:
+            raise self.state["worker_start_error"]
+        task_id = args[args.index("--task") + 1]
+        task = self.state["tasks"][task_id]
+        if task["status"] != "ready":
+            msg = f"Task {task_id} is {task['status']}; only a ready Task can start."
+            raise OrcaError(msg, "task_not_startable")
+        dispatch_id = f"ctx_{self.state['start_count']}"
+        task["status"] = "dispatched"
+        self.state["dispatch"] = {"id": dispatch_id, "task_id": task_id}
+        self.state["workers"].append({"dispatchId": dispatch_id, "taskId": task_id})
+        if self.state["worker_start_result"] is not None:
+            return self.state["worker_start_result"]
+        return {"dispatchId": dispatch_id, "taskId": task_id}
+
+    def cli(self, args):
+        self.calls.append(list(args))
+        cmd = tuple(args[:2])
+        if cmd == ("orchestration", "task-create"):
+            task_id = f"task_{len(self.state['tasks']) + 1}"
+            self.state["tasks"][task_id] = {
+                "id": task_id,
+                "run_id": args[args.index("--run") + 1],
+                "status": "ready",
+                "result": None,
+                "completed_at": None,
+                "spec": args[args.index("--spec") + 1],
+            }
+            return {"taskId": task_id}
+        if cmd == ("orchestration", "task-list"):
+            override = self.state["task_list_override"]
+            return (
+                override
+                if override is not None
+                else {"tasks": list(self.state["tasks"].values())}
+            )
+        if cmd == ("orchestration", "dispatch-show"):
+            override = self.state["dispatch_show_override"]
+            return (
+                override
+                if override is not None
+                else {"dispatch": self.state["dispatch"]}
+            )
+        if cmd == ("orchestration", "worker-list"):
+            override = self.state["worker_list_override"]
+            return (
+                override
+                if override is not None
+                else {"workers": list(self.state["workers"])}
+            )
+        if cmd == ("orchestration", "worker-start"):
+            return self._worker_start(args)
+        raise AssertionError(args)
+
+
+@pytest.fixture
+def predispatch_env(tmp_path, monkeypatch, workers):  # noqa: F811
+    """Fake Orca runtime modeling task state, dispatch-show, worker-list & agy."""
+    bot, _, plugin = orca_bot(tmp_path)
+    plugin.manager.agents = ("codex", "claude", "omp", "antigravity")
+    user = get_user_model().objects.create(username="recovery-owner")
+    session = async_to_sync(bot.main_session)(user)
+    ctx = ToolContext(bot=bot, session=session, user=user)
+    monkeypatch.setattr("django_ergo.bots.routing.coding_login_error", lambda _: "")
+    monkeypatch.setattr(plugin, "seed_agy_trust", lambda *_: None)
+    monkeypatch.setattr(plugin, "seed_claude_trust", lambda *_: None)
+    monkeypatch.setattr(
+        plugin, "resolved_worktree", lambda _: ("id:repo::/work", "/work")
+    )
+    monkeypatch.setattr(plugin, "mailbox", lambda *_: ("term_mail", "run_1"))
+    fake = _FakeOrcaPredispatch()
+    monkeypatch.setattr(plugin, "start_agy_terminal", fake.start_agy)
+    monkeypatch.setattr(plugin, "stop_agy_terminal", fake.stop_agy)
+    monkeypatch.setattr(plugin, "cli_json", fake.cli)
+    return ctx, plugin, fake.calls, fake.state
+
+
+def _fail_agy_predispatch(env, key="predispatch-1", brief="Fix studio integration"):
+    ctx, plugin, _, _ = env
+    with pytest.raises(ValueError, match="no task was sent"):
+        plugin.start_worker(
+            ctx,
+            brief,
+            "path:/work",
+            agent="antigravity",
+            title="Studio integration",
+            launch_key=key,
+        )
+    return AgentLaunch.objects.get(key=key)
+
+
+def test_predispatch_ready_no_dispatch_recovers_once_without_new_task(predispatch_env):
+    ctx, plugin, calls, state = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env)
+    assert intent.status == "recovery_needed"
+    assert intent.evidence["phase"] == "agy_starting"
+    assert intent.handle["task"] == "task_1"
+    assert "dispatch" not in intent.handle
+    assert state["start_count"] == 0
+
+    # Simulate legacy production-shaped row (phase=task_verification, no new
+    # attempt_id/request_id fields in evidence, matching Studio e0f41650).
+    intent.evidence = {
+        "phase": "task_verification",
+        "worktree": intent.evidence["worktree"],
+        "external_spec_hash": intent.evidence["external_spec_hash"],
+        "approval_reference": {},
+        "automatically_approved": False,
+    }
+    intent.save(update_fields=["evidence", "updated_at"])
+
+    state["agy_fail"] = False
+    recovered = plugin.start_worker(
+        ctx,
+        "Fix studio integration",
+        "path:/work",
+        agent="antigravity",
+        title="Studio integration",
+        launch_key="predispatch-1",
+    )
+    assert recovered["orca"]["task"] == "task_1"
+    assert recovered["orca"]["dispatch"] == "ctx_1"
+    assert Worker.objects.count() == 1
+    assert sum(c[:2] == ["orchestration", "task-create"] for c in calls) == 1
+    ws_calls = [c for c in calls if c[:2] == ["orchestration", "worker-start"]]
+    assert len(ws_calls) == 1
+    assert "--retry-request" in ws_calls[0]
+    req_id = ws_calls[0][ws_calls[0].index("--retry-request") + 1]
+    intent.refresh_from_db()
+    assert intent.status == "watching"
+    assert intent.worker_id is not None
+    assert intent.evidence["worker_start_request_id"] == req_id
+
+    # Replaying after recovery is idempotent: zero new Orca calls.
+    before = list(calls)
+    again = plugin.recover_launch(ctx, "predispatch-1")
+    assert again["id"] == recovered["id"]
+    assert calls == before
+
+
+def test_inflight_or_crashed_launching_status_fails_closed_even_when_task_ready(
+    predispatch_env,
+):
+    """Phase snapshot alone is insufficient: status=launching must fail closed."""
+    ctx, plugin, calls, state = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env)
+    intent.status = "launching"
+    intent.evidence = {**intent.evidence, "phase": "task_verification"}
+    intent.save(update_fields=["status", "evidence", "updated_at"])
+
+    state["agy_fail"] = False
+    before = list(calls)
+    with pytest.raises(ValueError, match="Do not issue a replacement start"):
+        plugin.start_worker(
+            ctx,
+            "Fix studio integration",
+            "path:/work",
+            agent="antigravity",
+            title="Studio integration",
+            launch_key="predispatch-1",
+        )
+    with pytest.raises(ValueError, match="Do not issue a replacement start"):
+        plugin.recover_launch(ctx, "predispatch-1")
+    assert calls == before
+    assert Worker.objects.count() == 0
+
+    # Same for an abandoned/crashed recovery attempt (status=recovering).
+    intent.status = "recovering"
+    intent.save(update_fields=["status", "updated_at"])
+    with pytest.raises(ValueError, match="Do not issue a replacement start"):
+        plugin.recover_launch(ctx, "predispatch-1")
+    assert calls == before
+
+
+def test_stale_caller_fenced_at_worker_start_effect_boundary(predispatch_env):
+    """A paused attempt whose ownership changed is fenced before worker-start."""
+    from django_ergo.bots import agent_launches
+
+    ctx, plugin, calls, state = predispatch_env
+    state["agy_fail"] = False
+
+    orig_agy = plugin.start_agy_terminal
+
+    def hijack_during_agy(worktree, title):
+        handle = orig_agy(worktree, title)
+        intent = AgentLaunch.objects.get(key="fenced-1")
+        intent.evidence = {**intent.evidence, "active_attempt_id": "other-owner"}
+        intent.save(update_fields=["evidence", "updated_at"])
+        return handle
+
+    plugin.start_agy_terminal = hijack_during_agy
+    with pytest.raises(ValueError, match="caller fenced"):
+        plugin.start_worker(
+            ctx,
+            "Fenced launch",
+            "path:/work",
+            agent="antigravity",
+            launch_key="fenced-1",
+        )
+    # worker-start was never reached; active ownership was not clobbered.
+    assert state["start_count"] == 0
+    assert not any(c[:2] == ["orchestration", "worker-start"] for c in calls)
+    intent = AgentLaunch.objects.get(key="fenced-1")
+    assert intent.evidence["active_attempt_id"] == "other-owner"
+    assert intent.status == "launching"
+    # Direct checkpoint with stale attempt raises LaunchFencedError.
+    token = agent_launches._current.set(
+        agent_launches._ActiveLaunch(intent.pk, "wrong-attempt", "req-x")
+    )
+    try:
+        with pytest.raises(agent_launches.LaunchFencedError):
+            agent_launches.checkpoint("worker_start")
+    finally:
+        agent_launches._current.reset(token)
+
+
+def test_concurrent_recovery_single_winner_postgresql(predispatch_env):
+    """Real PostgreSQL row-lock concurrency: 4 simultaneous recoverers -> 1 winner."""
+    import threading
+
+    from django.db import connection
+    from django.db import connections
+
+    assert connection.vendor == "postgresql"
+    ctx, plugin, calls, state = predispatch_env
+    _fail_agy_predispatch(predispatch_env, key="concurrent-1")
+    state["agy_fail"] = False
+
+    barrier = threading.Barrier(4)
+    outcomes = []
+    lock = threading.Lock()
+
+    def attempt():
+        barrier.wait()
+        try:
+            res = plugin.recover_launch(
+                ctx,
+                "concurrent-1",
+                agent="codex",
+                reason="concurrent subscription fallback",
+            )
+            with lock:
+                outcomes.append(("ok", res["orca"]["dispatch"]))
+        except ValueError as exc:
+            with lock:
+                outcomes.append(("err", str(exc)))
+        finally:
+            connections.close_all()
+
+    threads = [threading.Thread(target=attempt) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # Exactly one worker-start executed; every caller either got that single
+    # dispatch (if arriving after commit) or failed closed while recovering.
+    assert state["start_count"] == 1
+    assert Worker.objects.count() == 1
+    assert sum(c[:2] == ["orchestration", "task-create"] for c in calls) == 1
+    assert sum(c[:2] == ["orchestration", "worker-start"] for c in calls) == 1
+    wins = [d for kind, d in outcomes if kind == "ok"]
+    assert len(wins) >= 1
+    assert set(wins) == {"ctx_1"}
+    errs = [msg for kind, msg in outcomes if kind == "err"]
+    assert len(wins) + len(errs) == 4
+    assert all("requires recovery" in msg for msg in errs)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_error"),
+    [
+        (
+            lambda ctx, plugin, state: state["tasks"]["task_1"].update(
+                spec="tampered spec"
+            ),
+            "spec hash mismatch",
+        ),
+        (
+            lambda ctx, plugin, state: state["tasks"]["task_1"].update(
+                run_id="run_other"
+            ),
+            "belongs to Run",
+        ),
+        (
+            lambda ctx, plugin, state: setattr(
+                plugin,
+                "resolved_worktree",
+                lambda _: ("id:repo::/different-worktree", "/different-worktree"),
+            ),
+            "Worktree mismatch",
+        ),
+        (
+            lambda ctx, plugin, state: state.update(
+                task_list_override={"tasks": [], "nextCursor": "page-2"}
+            ),
+            "truncated before locating",
+        ),
+        (
+            lambda ctx, plugin, state: state.update(
+                worker_list_override={"workers": [], "truncated": True}
+            ),
+            "worker-list returned an incomplete response",
+        ),
+        (
+            lambda ctx, plugin, state: state.update(dispatch_show_override={}),
+            "dispatch-show returned an incomplete response",
+        ),
+    ],
+)
+def test_predispatch_mismatched_or_incomplete_observations_fail_closed(
+    predispatch_env, mutate, expected_error
+):
+    ctx, plugin, _, state = predispatch_env
+    _fail_agy_predispatch(predispatch_env)
+    state["agy_fail"] = False
+    mutate(ctx, plugin, state)
+    with pytest.raises(ValueError, match=expected_error):
+        plugin.recover_launch(ctx, "predispatch-1")
+    assert state["start_count"] == 0
+    assert Worker.objects.count() == 0
+
+
+def test_predispatch_tampered_journal_request_fails_closed(predispatch_env):
+    ctx, plugin, calls, state = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env)
+    req = dict(intent.request)
+    req["spec"] = {**req["spec"], "brief": "Tampered brief"}
+    intent.request = req
+    intent.save(update_fields=["request"])
+    before = list(calls)
+    with pytest.raises(ValueError, match="different spec or authorization scope"):
+        plugin.recover_launch(ctx, "predispatch-1")
+    assert calls == before
+    assert state["start_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("setup_dispatched", "expected_error"),
+    [
+        (
+            lambda state: state.update(
+                dispatch={"id": "ctx_existing", "task_id": "task_1"}
+            ),
+            "already has Orca dispatch ctx_existing",
+        ),
+        (
+            lambda state: state["tasks"]["task_1"].update(status="dispatched"),
+            "not 'ready'",
+        ),
+        (
+            lambda state: state["tasks"]["task_1"].update(result="already done"),
+            "already has execution results",
+        ),
+        (
+            lambda state: state["workers"].append(
+                {"dispatchId": "ctx_seen", "taskId": "task_1"}
+            ),
+            "already appears in Orca worker-list",
+        ),
+    ],
+)
+def test_predispatch_already_dispatched_fails_closed_and_stays_blocked(
+    predispatch_env, setup_dispatched, expected_error
+):
+    ctx, plugin, _, state = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env)
+    state["agy_fail"] = False
+    setup_dispatched(state)
+    with pytest.raises(ValueError, match=expected_error):
+        plugin.recover_launch(ctx, "predispatch-1")
+    assert state["start_count"] == 0
+    assert Worker.objects.count() == 0
+    intent.refresh_from_db()
+    assert intent.evidence["phase"] == "recovery_blocked"
+    # Even if state later cleared, recovery_blocked stays permanently fenced.
+    with pytest.raises(ValueError, match="phase=recovery_blocked"):
+        plugin.recover_launch(ctx, "predispatch-1")
+
+
+def test_failure_during_recovery_pre_vs_post_worker_start_no_effect_replay(
+    predispatch_env,
+):
+    ctx, plugin, calls, state = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env, key="fail-during-rec")
+
+    # Failure #1 during recovery: agy times out again BEFORE worker_start.
+    with pytest.raises(ValueError, match="no task was sent"):
+        plugin.recover_launch(ctx, "fail-during-rec")
+    assert state["start_count"] == 0
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+    assert intent.evidence["phase"] == "agy_starting"
+    assert "active_attempt_id" not in intent.evidence
+
+    # Failure #2 during recovery: crosses worker_start then fails with unknown
+    # outcome (no dispatchId returned). Must NEVER replay worker-start again!
+    state["agy_fail"] = False
+    state["worker_start_error"] = OrcaError(
+        "connection dropped after worker-start", "operation_unknown"
+    )
+    with pytest.raises(ValueError, match="connection dropped"):
+        plugin.recover_launch(ctx, "fail-during-rec")
+    assert state["start_count"] == 1
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+    assert intent.evidence["phase"] == "worker_start"
+
+    # Subsequent recovery MUST fail closed with zero additional worker-start!
+    state["worker_start_error"] = None
+    before = list(calls)
+    with pytest.raises(ValueError, match="Do not issue a replacement start"):
+        plugin.recover_launch(ctx, "fail-during-rec")
+    assert calls == before
+    assert state["start_count"] == 1
+    assert Worker.objects.count() == 0
+
+
+def test_operation_unknown_dispatch_data_is_recorded_and_fails_closed(
+    predispatch_env, monkeypatch
+):
+    import subprocess
+
+    ctx, plugin, _, state = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env, key="op-unknown")
+    state["agy_fail"] = False
+    orig_cli = plugin.cli_json
+
+    def cli_with_real_ws(args):
+        if args[:2] == ["orchestration", "worker-start"]:
+            return type(plugin).cli_json(plugin, args)
+        return orig_cli(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_with_real_ws)
+    body = {
+        "ok": False,
+        "error": {
+            "code": "operation_unknown",
+            "message": "Worker start was accepted as Dispatch ctx_uncertain before restart",
+            "data": {"dispatchId": "ctx_uncertain", "requestId": "req-1"},
+        },
+    }
+    monkeypatch.setattr(
+        "django_ergo.plugins.orca.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            [], 1, stdout=json.dumps(body), stderr=""
+        ),
+    )
+    with pytest.raises(ValueError, match="operation_unknown|accepted as Dispatch"):
+        plugin.recover_launch(ctx, "op-unknown")
+    intent.refresh_from_db()
+    assert intent.evidence["phase"] == "worker_error"
+    assert intent.evidence["worker_error_code"] == "operation_unknown"
+    assert intent.evidence["operation_unknown_dispatch"] == "ctx_uncertain"
+    assert "dispatch" not in intent.handle
+    # Must stay blocked and never replay.
+    with pytest.raises(ValueError, match="Do not issue a replacement start"):
+        plugin.recover_launch(ctx, "op-unknown")
+
+
+def test_subscription_fallback_refuses_paid_and_unauthenticated_paths(
+    predispatch_env, monkeypatch
+):
+    from django_ergo.bots import pools
+    from django_ergo.bots.providers import Provider
+    from django_ergo.bots.providers import Providers
+
+    ctx, plugin, calls, _ = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env, key="sub-fallback-guard")
+    before = list(calls)
+
+    # Refuses provider change without an explicit reason.
+    with pytest.raises(ValueError, match="explicit reason"):
+        plugin.recover_launch(ctx, "sub-fallback-guard", agent="codex")
+    assert calls == before
+
+    # Refuses metered/paid provider fallback with zero journal/Orca effects.
+    metered_providers = Providers(
+        providers={
+            "openai": Provider(name="openai", type="openai", billing="metered"),
+            "codex": Provider(name="codex", type="codex", billing="subscription"),
+        }
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            plugin.manager, "routing_providers", lambda _ctx, _spec: metered_providers
+        )
+        with pytest.raises(ValueError, match="metered"):
+            plugin.recover_launch(
+                ctx,
+                "sub-fallback-guard",
+                agent="omp",
+                model="openai/gpt-5",
+                reason="try paid api",
+            )
+    assert calls == before
+    intent.refresh_from_db()
+    assert "provider_fallbacks" not in intent.evidence
+
+    # Also refuses if pools.select_agent returns a metered decision.
+    metered_decision = pools.Decision(
+        consumer=pools.CODING,
+        pool="paid",
+        route="openai/gpt-5",
+        billing=pools.METERED,
+        choice=None,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(pools, "select_agent", lambda *a, **kw: metered_decision)
+        with pytest.raises(ValueError, match="metered"):
+            plugin.recover_launch(
+                ctx,
+                "sub-fallback-guard",
+                agent="codex",
+                reason="paid pool should be refused",
+            )
+    assert calls == before
+
+    # Refuses fallback if subscription login health fails.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "django_ergo.bots.routing.coding_login_error",
+            lambda store: "codex logged out" if store == "codex-cli" else "",
+        )
+        with pytest.raises(ValueError, match="codex logged out"):
+            plugin.recover_launch(
+                ctx,
+                "sub-fallback-guard",
+                agent="codex",
+                reason="agy readiness timeout",
+            )
+    assert calls == before
+
+
+def test_subscription_fallback_preserves_original_intent_and_journals_change(
+    predispatch_env,
+):
+    ctx, plugin, calls, _ = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env, key="sub-fallback")
+    orig_request = json.loads(json.dumps(intent.request))
+    orig_hash = intent.spec_hash
+
+    recovered = plugin.recover_launch(
+        ctx,
+        "sub-fallback",
+        agent="codex",
+        reason="agy readiness timeout; fallback to working subscription codex",
+    )
+    assert recovered["recovered"] is True
+    assert recovered["orca"]["task"] == "task_1"
+    assert recovered["orca"]["dispatch"] == "ctx_1"
+    assert recovered["provider_fallback"]["billing_mode"] == "subscription"
+    assert recovered["provider_fallback"]["from"]["agent"] == "antigravity"
+    assert recovered["provider_fallback"]["to"]["agent"] == "codex"
+    ws = [c for c in calls if c[:2] == ["orchestration", "worker-start"]]
+    assert len(ws) == 1
+    assert ws[0][ws[0].index("--agent") + 1] == "codex"
+    assert ws[0][ws[0].index("--task") + 1] == "task_1"
+    assert sum(c[:2] == ["orchestration", "task-create"] for c in calls) == 1
+
+    # Original immutable intent request and spec_hash remain untouched; fallback
+    # is explicitly journaled in evidence and dispatch_receipt.
+    intent.refresh_from_db()
+    assert intent.request == orig_request
+    assert intent.spec_hash == orig_hash
+    assert len(intent.evidence["provider_fallbacks"]) == 1
+    fb = intent.evidence["provider_fallbacks"][0]
+    assert fb["from"]["agent"] == "antigravity"
+    assert fb["to"]["agent"] == "codex"
+    assert fb["billing_mode"] == "subscription"
+    assert "agy readiness timeout" in fb["reason"]
+    assert fb["authorized_by"] == str(ctx.user.pk)
+    worker = Worker.objects.get()
+    assert (
+        worker.state["dispatch_receipt"]["provider_fallback"]["to"]["agent"] == "codex"
+    )
+    assert worker.state["dispatch_receipt"]["billing_mode"] == "subscription"
+
+
+def test_registration_failure_during_recovery_attaches_watcher_without_replay(
+    predispatch_env, monkeypatch
+):
+    ctx, plugin, calls, state = predispatch_env
+    _fail_agy_predispatch(predispatch_env, key="rec-reg-fail")
+    original_start = WorkerStarter.start
+
+    def broken(*args, **kwargs):
+        msg = "watcher db error during recovery"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(WorkerStarter, "start", broken)
+    with pytest.raises(ValueError, match="watcher db error during recovery"):
+        plugin.recover_launch(
+            ctx, "rec-reg-fail", agent="codex", reason="subscription fallback"
+        )
+    intent = AgentLaunch.objects.get(key="rec-reg-fail")
+    assert intent.status == "recovery_needed"
+    assert intent.handle["dispatch"] == "ctx_1"
+    assert intent.worker_id is None
+    assert state["start_count"] == 1
+    before = list(calls)
+
+    # Restoring WorkerStarter attaches the watcher with zero additional Orca calls.
+    monkeypatch.setattr(WorkerStarter, "start", original_start)
+    recovered = plugin.recover_launch(ctx, "rec-reg-fail")
+    assert recovered["orca"]["dispatch"] == "ctx_1"
+    assert calls == before
+    assert Worker.objects.count() == 1
+    intent.refresh_from_db()
+    assert intent.status == "watching"
+    assert intent.worker_id is not None

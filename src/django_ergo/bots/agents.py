@@ -287,11 +287,42 @@ def start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:
     return _start(ctx, spec, found.name)
 
 
-def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # noqa: C901, PLR0915
-    """Start an agent and the Worker that watches it.
+@sync_execution(wait=True)
+def recover_launch(
+    ctx: ToolContext,
+    launch_key: str,
+    manager: str = "",
+    *,
+    fallback=None,
+) -> Worker:
+    """Recover an existing Orca AgentLaunch by key, with optional subscription fallback."""
+    forbid("start an agent")
+    if ctx.session is None:
+        msg = "Agents belong to a chat"
+        raise ValueError(msg)
+    from django_ergo.bots.agent_launches import recover
+    from django_ergo.bots.model_choice import AGENT
+    from django_ergo.bots.model_choice import check
 
-    With ``spec.tier``, the agent, model and effort come from providers.yaml's
-    ``agents`` tiers, on the subscription with the best safe pace score."""
+    if fallback is not None and fallback.model:
+        check(ctx.bot, fallback.model, AGENT)
+    found = manager_for(ctx.bot, manager, ctx)
+    if found.name != "orca":
+        msg = f"Launch recovery is supported only for the orca manager, not {found.name!r}"
+        raise ValueError(msg)
+    return recover(ctx, launch_key, found, fallback=fallback)
+
+
+def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
+    ctx: ToolContext,
+    spec: AgentSpec,
+    found: AgentManager,
+    *,
+    allow_metered: bool = True,
+    record_pick: bool = True,
+) -> tuple[dict | None, str | None, dict, str]:
+    """Validate routing, pool policy and subscription guardrails before side effects."""
+    from django_ergo.bots import pools
     from django_ergo.bots.model_choice import AGENT
     from django_ergo.bots.model_choice import check
 
@@ -305,9 +336,7 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # n
     }
     routing_receipt: dict = {}
     spec.model = check(ctx.bot, spec.model, AGENT)  # before any side effect
-    found = manager_for(ctx.bot, manager, ctx)
     providers = found.routing_providers(ctx, spec)
-    from django_ergo.bots import pools
 
     # The active pool (and privacy) decide: a tier picks within the pool, an
     # explicit model must be one of its routes, a metered route needs a
@@ -319,18 +348,31 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # n
         model=spec.model,
         agent=spec.agent,
         manager_agents=found.agents,
-        confinable=found.metered_confinement,
-        spend_bounded=found.metered_spend_bound,
+        confinable=found.metered_confinement if allow_metered else False,
+        spend_bounded=found.metered_spend_bound if allow_metered else False,
         providers=providers,
         receipt=routing_receipt,
     )
+    if (
+        not allow_metered
+        and decision is not None
+        and (
+            decision.metered
+            or decision.billing == pools.METERED
+            or decision.reserved_usd is not None
+        )
+    ):
+        msg = "Subscription-only recovery refuses metered/paid routes"
+        raise ValueError(msg)
     choice = decision.choice if decision is not None else None
     if choice is not None:
         spec.agent, spec.model = choice.agent, choice.model
         spec.effort = choice.effort or spec.effort
         check(ctx.bot, spec.model, AGENT)
     spec.confinement = (
-        pools.confinement(ctx.bot, decision) if decision is not None else None
+        pools.confinement(ctx.bot, decision)
+        if allow_metered and decision is not None
+        else None
     )
     spec.agent = spec.agent or found.default_agent
     if found.agents and spec.agent not in found.agents:
@@ -339,12 +381,24 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # n
         )
         raise ValueError(msg)
     from django_ergo.bots.routing import CODING_AGENTS
+    from django_ergo.bots.routing import coding_login_error
+    from django_ergo.bots.routing import coding_login_store
     from django_ergo.bots.routing import google_agent_refusal
 
     if spec.agent not in CODING_AGENTS:
         msg = f"Coding agent {spec.agent!r} is not on the provider allowlist"
         raise ValueError(msg)
     bound = providers.providers.get(choice.provider) if choice is not None else None
+    if not allow_metered:
+        if bound is not None and getattr(bound, "metered", False):
+            msg = f"Subscription-only recovery refuses metered provider {choice.provider!r}"
+            raise ValueError(msg)
+        if spec.model and "/" in spec.model:
+            prefix = spec.model.partition("/")[0]
+            named = providers.providers.get(prefix)
+            if named is not None and getattr(named, "metered", False):
+                msg = f"Subscription-only recovery refuses metered provider {prefix!r}"
+                raise ValueError(msg)
     if refusal := google_agent_refusal(spec.agent, spec.model, bound):
         raise ValueError(refusal)
     if spec.agent == "omp":
@@ -359,8 +413,14 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # n
         ):
             msg = "Omp coding workers require an explicit allowed provider/model"
             raise ValueError(msg)
+    if not allow_metered and not spec.tier:
+        provider = spec.model.partition("/")[0] if spec.agent == "omp" else ""
+        store = coding_login_store(spec.agent, provider)
+        if error := coding_login_error(store):
+            msg = f"{store}: {error}"
+            raise ValueError(msg)
     spec.title = (spec.title or spec.brief.strip().splitlines()[0])[:120]
-    if choice is not None and spec.tier:
+    if record_pick and choice is not None and spec.tier:
         from django_ergo.bots.routing import record_agent_pick
 
         record_agent_pick(
@@ -390,10 +450,14 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # n
             "launch_model_provenance": "not reported by manager",
             "billing_mode": decision.billing
             if decision is not None and not decision.legacy
-            else "unknown",
+            else ("subscription" if not allow_metered else "unknown"),
             "billing_mode_provenance": "pool route metadata"
             if decision is not None and not decision.legacy
-            else "not independently verified",
+            else (
+                "subscription fallback guardrail"
+                if not allow_metered
+                else "not independently verified"
+            ),
             **(
                 {
                     "pool": decision.pool,
@@ -409,13 +473,23 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:  # n
             ),
         },
     }
+    return authority, supersedes, state, f"{spec.agent}: {spec.title}"
+
+
+def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:
+    """Start an agent and the Worker that watches it.
+
+    With ``spec.tier``, the agent, model and effort come from providers.yaml's
+    ``agents`` tiers, on the subscription with the best safe pace score."""
+    found = manager_for(ctx.bot, manager, ctx)
+    authority, supersedes, state, title = resolve_launch_route(ctx, spec, found)
     from django_ergo.bots.agent_launches import prepare
 
     # The journal's watch state carries the pool receipt (pool, route,
     # decision, reservation) before the manager runs, so a crashed launch is
     # recovered with its original authority and a reservation is never
     # released here: whether a failed start reached the provider is unknown.
-    prepare(state, f"{spec.agent}: {spec.title}")
+    prepare(state, title)
     handle = found.start(ctx, spec)
     if spec.confinement:
         handle["confinement"] = spec.confinement
