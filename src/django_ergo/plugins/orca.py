@@ -541,12 +541,38 @@ def _first_path(value):
     return None
 
 
+# Orca worker-start error codes that deterministically prove Orca rejected the
+# request before creating a dispatch or pasting the task into the terminal.
+_SAFE_PRE_DISPATCH_ORCA_ERRORS = frozenset(
+    {
+        "task_not_startable",
+        "task_not_found",
+        "invalid_argument",
+        "terminal_worktree_mismatch",
+        "terminal_not_found",
+        "terminal_handle_stale",
+        "consumer_fenced",
+        "orchestration_migration_required",
+    }
+)
+
+
 class OrcaError(ValueError):
     """An Orca CLI command failed; ``code`` is Orca's error code, when it gave one."""
 
-    def __init__(self, message: str, code: str = ""):
+    def __init__(self, message: str, code: str = "", *, dispatch_id: str = ""):
         super().__init__(message)
         self.code = code
+        self.dispatch_id = dispatch_id
+
+
+def _can_safely_stop_agy(exc: Exception) -> bool:
+    """True only when Orca deterministically proved no dispatch was created."""
+    return (
+        isinstance(exc, OrcaError)
+        and exc.code in _SAFE_PRE_DISPATCH_ORCA_ERRORS
+        and not exc.dispatch_id
+    )
 
 
 class OrcaPlugin(BotPlugin):
@@ -933,6 +959,8 @@ class OrcaPlugin(BotPlugin):
         except ValueError:
             payload = {}
         if proc.returncode or payload.get("ok") is False:
+            details = payload.get("error") or {}
+            recorded_dispatch = ""
             if args[:2] == ["orchestration", "worker-start"]:
                 from django_ergo.bots.agent_launches import checkpoint
 
@@ -941,11 +969,26 @@ class OrcaPlugin(BotPlugin):
                 known = {"dispatch": dispatch_id} if dispatch_id else {}
                 if "nativeUsageIdentity" in result:
                     known["nativeUsageIdentity"] = result["nativeUsageIdentity"]
-                checkpoint("worker_error", handle=known)
-            details = payload.get("error") or {}
+                err_extra = {}
+                if details.get("code"):
+                    err_extra["worker_error_code"] = str(details["code"])
+                err_data = details.get("data") or {}
+                unknown_dispatch = (
+                    _first_key(err_data, ("dispatchId", "dispatch_id"))
+                    if isinstance(err_data, dict)
+                    else ""
+                )
+                if unknown_dispatch:
+                    err_extra["operation_unknown_dispatch"] = unknown_dispatch
+                recorded_dispatch = dispatch_id or unknown_dispatch or ""
+                checkpoint("worker_error", handle=known, **err_extra)
             error = details.get("message") or (proc.stderr or proc.stdout).strip()[:600]
             msg = f"orca {' '.join(command_of(args))} failed: {error}"
-            raise OrcaError(msg, str(details.get("code") or ""))
+            raise OrcaError(
+                msg,
+                str(details.get("code") or ""),
+                dispatch_id=recorded_dispatch,
+            )
         return payload.get("result", payload)
 
     def mailbox(self, ctx: ToolContext, worktree: str) -> tuple[str, str]:
@@ -1122,7 +1165,11 @@ class OrcaPlugin(BotPlugin):
             # Orca would paste the preamble as soon as its tui-idle check passes,
             # which agy's transient sign-in screen satisfies. Start agy here, wait
             # for its ready input box, then hand Orca that terminal.
+            checkpoint("agy_starting")
             agy_terminal = self.start_agy_terminal(worktree, title)
+        from django_ergo.bots.agent_launches import current_worker_start_request_id
+
+        request_id = current_worker_start_request_id()
         args = [
             "orchestration",
             "worker-start",
@@ -1135,16 +1182,42 @@ class OrcaPlugin(BotPlugin):
             run_id,
             "--from",
             mailbox,
+            *(["--retry-request", request_id] if request_id else []),
             *launch,
         ]
-        checkpoint(
-            "worker_start",
-            handle={"agy_terminal": agy_terminal} if agy_terminal else None,
+        ws_handle = {"agy_terminal": agy_terminal} if agy_terminal else None
+        receipt = self._invoke_worker_start(
+            args,
+            agy_terminal=agy_terminal,
+            ws_handle=ws_handle,
+            request_id=request_id,
         )
+        return task_id, run_id, mailbox, receipt
+
+    def _invoke_worker_start(
+        self,
+        args: list[str],
+        *,
+        agy_terminal: str,
+        ws_handle: dict | None,
+        request_id: str,
+    ) -> dict:
+        from django_ergo.bots.agent_launches import checkpoint
+
         try:
-            receipt = self.cli_json(args)
+            checkpoint(
+                "worker_start",
+                handle=ws_handle or None,
+                **({"worker_start_request_id": request_id} if request_id else {}),
+            )
         except Exception:
             if agy_terminal:
+                self.stop_agy_terminal(agy_terminal)
+            raise
+        try:
+            receipt = self.cli_json(args)
+        except Exception as exc:
+            if agy_terminal and _can_safely_stop_agy(exc):
                 self.stop_agy_terminal(agy_terminal)
             raise
         if agy_terminal:
@@ -1154,7 +1227,7 @@ class OrcaPlugin(BotPlugin):
         if "nativeUsageIdentity" in receipt:
             known["nativeUsageIdentity"] = receipt["nativeUsageIdentity"]
         checkpoint("worker_response", handle=known)
-        return task_id, run_id, mailbox, receipt
+        return receipt
 
     def seed_claude_trust(self, worktree: str, path: str) -> None:
         """Trust only a registered Orca repo's worktree, before interactive Claude starts."""
@@ -1342,6 +1415,370 @@ class OrcaPlugin(BotPlugin):
             },
         }
 
+    def recover_launch(  # noqa: PLR0913
+        self,
+        ctx: ToolContext,
+        launch_key: str,
+        agent: str = "",
+        model: str = "",
+        effort: str = "",
+        tier: str = "",
+        reason: str = "",
+    ) -> dict:
+        """``orca_recover_launch``: recover a stalled pre-dispatch or watch-needed launch."""
+        from django_ergo.bots import agents
+        from django_ergo.bots.agent_launches import ProviderFallback
+        from django_ergo.bots.workers import describe
+
+        fallback = (
+            ProviderFallback(
+                agent=agent,
+                model=model,
+                effort=effort,
+                tier=tier,
+                reason=reason,
+                authorized_by=str(getattr(ctx.user, "pk", "") or ""),
+            )
+            if (agent or model or effort or tier)
+            else None
+        )
+        worker = agents.recover_launch(
+            ctx, launch_key, self.manager.name, fallback=fallback
+        )
+        handle = worker.args["handle"]
+        out = {
+            **describe(worker),
+            "launch_key": handle.get("launch_key", ""),
+            "recovered": True,
+            "orca": {
+                key: handle[key] for key in ("run", "task", "dispatch", "worktree")
+            },
+        }
+        receipt = (worker.state or {}).get("dispatch_receipt") or {}
+        if receipt.get("provider_fallback"):
+            out["provider_fallback"] = receipt["provider_fallback"]
+        return out
+
+    def _task_list_full(self, run_id: str, mailbox: str) -> dict:
+        listing = ["orchestration", "task-list", "--run", run_id, "--from", mailbox]
+        try:
+            return self.cli_json([*listing, "--full"])
+        except OrcaError as exc:
+            if "Unknown flag --full" not in str(exc):
+                raise
+            return self.cli_json(listing)
+
+    def _verify_predispatch_worktree(
+        self, orig_spec: AgentSpec, worktree: str, path: str, evidence: dict
+    ) -> str:
+        from django_ergo.bots.agent_launches import PredispatchBlockedError
+
+        if evidence.get("worktree") and evidence["worktree"] != worktree:
+            msg = "AgentLaunch worktree evidence does not match recorded handle"
+            raise PredispatchBlockedError(msg)
+        if self.scoped_repositories is not None:
+            expected_repo = self.scoped_repositories.get(orig_spec.workspace)
+            if not expected_repo or evidence.get("repo") != expected_repo:
+                msg = "Scoped workspace or repository no longer matches original launch"
+                raise PredispatchBlockedError(msg)
+            target_selector = worktree
+            label = "Scoped worktree"
+        else:
+            target_selector = orig_spec.workspace
+            label = "Worktree"
+        # Call worktree show directly for both path: and id: selectors so
+        # transient CLI/timeout errors fail closed without bricking the row
+        # to recovery_blocked, and id: selectors are still verified live.
+        shown_wt = self.cli_json(["worktree", "show", "--worktree", target_selector])
+        if not isinstance(shown_wt, dict):
+            msg = "Orca worktree show returned an incomplete response; recovery refused"
+            raise TypeError(msg)
+        wt_id = _first_key(shown_wt, ("id", "worktreeId"))
+        wt_path = _first_path(shown_wt)
+        if not wt_id:
+            msg = "Orca worktree show returned no worktree identity; recovery refused"
+            raise ValueError(msg)
+        resolved_selector = f"id:{wt_id}"
+        if resolved_selector != worktree:
+            msg = (
+                f"{label} mismatch for launch recovery: expected {worktree!r}, "
+                f"got {resolved_selector!r}"
+            )
+            raise PredispatchBlockedError(msg)
+        if path and wt_path and wt_path != path:
+            msg = f"{label} path mismatch: expected {path!r}, got {wt_path!r}"
+            raise PredispatchBlockedError(msg)
+        return path or wt_path or ""
+
+    def _verify_predispatch_task(
+        self,
+        ctx: ToolContext,
+        orig_spec: AgentSpec,
+        verified: dict,
+        expected_hash: str,
+    ) -> None:
+        from django_ergo.bots.agent_launches import PredispatchBlockedError
+
+        task_id = verified["task"]
+        run_id = verified["run"]
+        mailbox = verified["mailbox"]
+        tasks = self._task_list_full(run_id, mailbox)
+        if not isinstance(tasks, dict) or not isinstance(tasks.get("tasks"), list):
+            msg = "Orca task-list returned an incomplete response; recovery refused"
+            raise TypeError(msg)
+        stored = next(
+            (
+                row
+                for row in tasks["tasks"]
+                if isinstance(row, dict) and row.get("id") == task_id
+            ),
+            None,
+        )
+        if not stored:
+            if tasks.get("nextCursor"):
+                msg = f"Orca task-list truncated before locating {task_id}; recovery refused"
+                raise ValueError(msg)
+            msg = f"Task {task_id} was not found in Run {run_id}; pre-dispatch recovery refused"
+            raise PredispatchBlockedError(msg)
+        task_run = stored.get("run_id") or stored.get("runId") or tasks.get("runId")
+        if task_run != run_id:
+            msg = f"Task {task_id} belongs to Run {task_run!r}, not {run_id!r}"
+            raise PredispatchBlockedError(msg)
+        if (
+            stored.get("status") != "ready"
+            or stored.get("result") is not None
+            or stored.get("completed_at") is not None
+        ):
+            msg = (
+                f"Task {task_id} status is {stored.get('status')!r} (not 'ready') or "
+                "already has execution results; pre-dispatch recovery refused"
+            )
+            raise PredispatchBlockedError(msg)
+        stored_spec = stored.get("spec")
+        if (
+            stored.get("spec_truncated")
+            or not isinstance(stored_spec, str)
+            or not stored_spec
+        ):
+            msg = f"Orca task-list returned incomplete or truncated spec for {task_id}; recovery refused"
+            raise ValueError(msg)
+        actual_hash = hashlib.sha256(stored_spec.encode("utf-8")).hexdigest()
+        expected_brief, _, _ = self.launch_context(ctx, orig_spec)
+        if actual_hash != expected_hash:
+            msg = f"Task {task_id} spec hash mismatch; pre-dispatch recovery refused"
+            raise PredispatchBlockedError(msg)
+        if (
+            not stored_spec.startswith(expected_brief)
+            or instruction_protocol.CHECKPOINT_GUIDANCE not in stored_spec
+        ):
+            msg = f"Task {task_id} spec does not match original launch request"
+            raise PredispatchBlockedError(msg)
+
+    def _verify_predispatch_workers(self, task_id: str, run_id: str) -> None:
+        from django_ergo.bots.agent_launches import PredispatchBlockedError
+
+        listed_workers = self.cli_json(
+            ["orchestration", "worker-list", "--run", run_id]
+        )
+        if (
+            not isinstance(listed_workers, dict)
+            or not isinstance(listed_workers.get("workers"), list)
+            or listed_workers.get("truncated")
+            or listed_workers.get("nextCursor")
+        ):
+            msg = "Orca worker-list returned an incomplete response; recovery refused"
+            raise ValueError(msg)
+        for row in listed_workers["workers"]:
+            row_task = (
+                row.get("taskId")
+                or row.get("task_id")
+                or (row.get("dispatch") or {}).get("task_id")
+            )
+            if row_task == task_id:
+                row_dispatch = (
+                    row.get("dispatchId") or row.get("dispatch_id") or "unknown"
+                )
+                msg = (
+                    f"Task {task_id} already appears in Orca worker-list "
+                    f"({row_dispatch}); pre-dispatch recovery refused"
+                )
+                raise PredispatchBlockedError(msg)
+
+    def verify_predispatch(
+        self, ctx: ToolContext, orig_spec: AgentSpec, intent
+    ) -> dict:
+        """Authoritatively verify the exact Orca task is ready with no dispatch."""
+        from django_ergo.bots.agent_launches import PredispatchBlockedError
+
+        handle = intent.handle or {}
+        evidence = intent.evidence or {}
+        task_id = str(handle.get("task") or "")
+        run_id = str(handle.get("run") or "")
+        mailbox = str(handle.get("mailbox") or "")
+        worktree = str(handle.get("worktree") or "")
+        path = str(handle.get("path") or "")
+        expected_hash = str(evidence.get("external_spec_hash") or "")
+        if not (task_id and run_id and mailbox and worktree and expected_hash):
+            msg = "Incomplete AgentLaunch journal identities; pre-dispatch recovery refused"
+            raise PredispatchBlockedError(msg)
+
+        path = self._verify_predispatch_worktree(orig_spec, worktree, path, evidence)
+        shown_dispatch = self.cli_json(
+            ["orchestration", "dispatch-show", "--task", task_id, "--from", mailbox]
+        )
+        if not isinstance(shown_dispatch, dict) or "dispatch" not in shown_dispatch:
+            msg = "Orca dispatch-show returned an incomplete response; recovery refused"
+            raise ValueError(msg)
+        if shown_dispatch["dispatch"] is not None:
+            existing = (
+                _first_key(
+                    shown_dispatch["dispatch"], ("id", "dispatchId", "dispatch_id")
+                )
+                or "unknown"
+            )
+            msg = f"Task {task_id} already has Orca dispatch {existing}; pre-dispatch recovery refused"
+            raise PredispatchBlockedError(msg)
+
+        verified = {
+            "task": task_id,
+            "run": run_id,
+            "mailbox": mailbox,
+            "worktree": worktree,
+            "path": path,
+        }
+        self._verify_predispatch_task(ctx, orig_spec, verified, expected_hash)
+        self._verify_predispatch_workers(task_id, run_id)
+        return verified
+
+    def _prepare_recovery_environment(
+        self, ctx: ToolContext, effective_spec: AgentSpec, worktree: str, path: str
+    ) -> tuple[list[str], list[str], str]:
+        from django_ergo.bots.agent_launches import checkpoint
+
+        if effective_spec.agent in {"claude", "antigravity"}:
+            if not path:
+                msg = f"{effective_spec.agent} folder trust requires a resolved worktree path"
+                raise ValueError(msg)
+            if effective_spec.agent == "claude":
+                self.seed_claude_trust(worktree, path)
+            else:
+                self.seed_agy_trust(worktree, path)
+        chat_tools = self.attach_worker_chat_tools(ctx, effective_spec.agent, path)
+        launch = self.launch_model_args(
+            worktree, effective_spec.agent, effective_spec.model, effective_spec.effort
+        )
+        agy_terminal = ""
+        if effective_spec.agent == "antigravity":
+            checkpoint("agy_starting")
+            agy_terminal = self.start_agy_terminal(worktree, effective_spec.title)
+        return chat_tools, launch, agy_terminal
+
+    def recover_predispatch_agent(
+        self,
+        ctx: ToolContext,
+        orig_spec: AgentSpec,
+        effective_spec: AgentSpec,
+        intent,
+        *,
+        on_verified=None,
+    ) -> dict:
+        """Verify existing ready task in Orca and dispatch it once with fencing."""
+        from django_ergo.bots.agent_launches import assert_owned
+        from django_ergo.bots.agent_launches import current_worker_start_request_id
+        from django_ergo.bots.agent_launches import sync_selected_state
+
+        verified = self.verify_predispatch(ctx, orig_spec, intent)
+        # Re-check row ownership after external Orca reads and BEFORE recording
+        # telemetry, mutating watch_state, or writing host/worktree files.
+        assert_owned(forbid_dispatch=True)
+        if on_verified is not None:
+            on_verified()
+        if self.scoped_repositories is not None:
+            self.manager.routing_providers(ctx, effective_spec)
+            if (
+                effective_spec.agent not in self.manager.agents
+                or not effective_spec.model
+            ):
+                msg = "Scoped launch recovery requires an allowed agent and admitted subscription model"
+                raise ValueError(msg)
+            if effective_spec.agent in {"claude", "codex"}:
+                effective_spec.model = (
+                    effective_spec.model.partition("/")[2] or effective_spec.model
+                )
+            sync_selected_state(
+                effective_spec.agent, effective_spec.model, effective_spec.effort
+            )
+
+        task_id, run_id, mailbox = (
+            verified["task"],
+            verified["run"],
+            verified["mailbox"],
+        )
+        worktree, worktree_path = verified["worktree"], verified["path"]
+        chat_tools, launch, agy_terminal = self._prepare_recovery_environment(
+            ctx, effective_spec, worktree, worktree_path
+        )
+        request_id = current_worker_start_request_id()
+        args = [
+            "orchestration",
+            "worker-start",
+            "--task",
+            task_id,
+            "--worktree",
+            worktree,
+            *(
+                ["--terminal", agy_terminal]
+                if agy_terminal
+                else ["--agent", effective_spec.agent]
+            ),
+            "--run",
+            run_id,
+            "--from",
+            mailbox,
+            *(["--retry-request", request_id] if request_id else []),
+            *launch,
+        ]
+        ws_handle = {
+            "agent": effective_spec.agent,
+            "selected_model": effective_spec.model
+            if effective_spec.agent == "omp"
+            else "",
+            **({"chat_tools": list(chat_tools)} if chat_tools else {}),
+            **({"agy_terminal": agy_terminal} if agy_terminal else {}),
+        }
+        receipt = self._invoke_worker_start(
+            args,
+            agy_terminal=agy_terminal,
+            ws_handle=ws_handle,
+            request_id=request_id,
+        )
+        dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
+        if not dispatch_id:
+            msg = f"worker-start gave no dispatch id: {json.dumps(receipt)[:400]}"
+            raise ValueError(msg)
+        return {
+            "dispatch": dispatch_id,
+            "run": run_id,
+            "mailbox": mailbox,
+            "task": task_id,
+            "worktree": worktree,
+            "path": worktree_path,
+            "selected_model": ws_handle["selected_model"],
+            "agent": effective_spec.agent,
+            "launched_at": time.time(),
+            **({"chat_tools": chat_tools} if chat_tools else {}),
+            **(
+                {"agy_terminal": receipt["ergoAgyTerminal"]}
+                if receipt.get("ergoAgyTerminal")
+                else {}
+            ),
+            **(
+                {"launch_receipt": AGY_DEFAULT_MODEL_RECEIPT}
+                if effective_spec.agent == "antigravity"
+                else {}
+            ),
+        }
+
     def start_agent(self, ctx: ToolContext, spec: AgentSpec) -> dict:
         # Size the complete authority context before creating even a worktree.
         brief, _, _ = self.launch_context(ctx, spec)
@@ -1371,6 +1808,9 @@ class OrcaPlugin(BotPlugin):
                 raise ValueError(msg)
             if spec.agent in {"claude", "codex"}:
                 spec.model = spec.model.partition("/")[2] or spec.model
+            from django_ergo.bots.agent_launches import sync_selected_state
+
+            sync_selected_state(spec.agent, spec.model, spec.effort)
             import uuid
 
             from django_ergo.bots.agent_launches import checkpoint
@@ -1573,6 +2013,7 @@ class OrcaPlugin(BotPlugin):
         # The MCP files are in the worktree before agy starts (dispatch starts it).
         chat_tools = self.attach_worker_chat_tools(ctx, spec.agent, worktree_path or "")
         if chat_tools:
+            checkpoint("launch_prepared", handle={"chat_tools": list(chat_tools)})
             from django_ergo.bots.worker_chat_access import brief_note
 
             if note := brief_note(spec.agent):
@@ -2514,6 +2955,63 @@ class OrcaPlugin(BotPlugin):
                 launch_key,
             )
 
+        @bot_tool(
+            name="orca_recover_launch",
+            takes_context=True,
+            description=(
+                "Recover a stalled Orca AgentLaunch in this chat by its exact launch_key, "
+                "preserving the original verified task, spec, worktree and Run without creating "
+                "duplicate tasks. Optionally switches to an existing working subscription provider "
+                "(no paid/metered path) with an explicit journaled reason."
+            ),
+            parameters={
+                "launch_key": {
+                    "type": "string",
+                    "description": "Exact launch_key of the stalled AgentLaunch in this chat",
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "Optional subscription fallback agent: codex, claude, omp or antigravity",
+                },
+                "model": {
+                    "type": "string",
+                    "description": "Optional subscription fallback model id or provider/model selector",
+                },
+                "effort": {
+                    "type": "string",
+                    "description": "Optional reasoning effort for fallback model",
+                },
+                "tier": {
+                    "type": "string",
+                    "description": "Optional subscription agents tier (replaces agent/model/effort)",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Required when changing provider/model/tier: why the authorized subscription fallback is used",
+                },
+            },
+            required=["launch_key"],
+            requires_approval=self.approve_changes,
+        )
+        def recover_launch(  # noqa: PLR0913
+            ctx: ToolContext,
+            launch_key: str,
+            agent: str = "",
+            model: str = "",
+            effort: str = "",
+            tier: str = "",
+            reason: str = "",
+        ) -> dict:
+            return plugin.recover_launch(
+                ctx,
+                launch_key,
+                agent=agent,
+                model=model,
+                effort=effort,
+                tier=tier,
+                reason=reason,
+            )
+
         return [
             read.__bot_tool__,
             run.__bot_tool__,
@@ -2521,6 +3019,7 @@ class OrcaPlugin(BotPlugin):
             upload.__bot_tool__,
             screenshot.__bot_tool__,
             start_worker.__bot_tool__,
+            recover_launch.__bot_tool__,
             *instruction_protocol.tools(self),
         ]
 
@@ -2625,6 +3124,19 @@ class OrcaAgents(AgentManager):
 
     def start(self, ctx, spec: AgentSpec) -> dict:
         return self.plugin.start_agent(ctx, spec)
+
+    def recover_predispatch(
+        self,
+        ctx,
+        orig_spec: AgentSpec,
+        effective_spec: AgentSpec,
+        intent,
+        *,
+        on_verified=None,
+    ) -> dict:
+        return self.plugin.recover_predispatch_agent(
+            ctx, orig_spec, effective_spec, intent, on_verified=on_verified
+        )
 
     def check(self, ctx, handle: dict) -> AgentCheck:
         return self.plugin.check(ctx, handle)

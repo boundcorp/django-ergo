@@ -1169,7 +1169,7 @@ def test_a_failed_worker_start_stops_the_agy_it_started(tmp_path, monkeypatch):
         if args[:2] == ["orchestration", "worker-start"]:
             calls.append(args)
             msg = "orca worker-start failed"
-            raise OrcaError(msg, "")
+            raise OrcaError(msg, "task_not_startable")
         return fake(args)
 
     monkeypatch.setattr(plugin, "cli_json", cli)
