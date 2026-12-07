@@ -237,3 +237,287 @@ def test_gate_losing_lease_during_observation_preserves_replacement(monkeypatch)
     assert "lease expired" in result
     assert AdmissionDrain.objects.get(pk=1).owner == replacement[0]
     drain.release(replacement[0])
+
+
+def test_voice_sessions_block_idle_and_refuse_admission_while_draining(session, settings, monkeypatch):
+    from django.utils import timezone
+    from ninja.errors import HttpError
+
+    from ergonaut.api import realtime_voice
+    from ergonaut.apps.bots.models import RealtimeVoiceSession
+
+    settings.REALTIME_VOICE_ENABLED = True
+    settings.REALTIME_VOICE_STANDBY_ENABLED = True
+    settings.REALTIME_VOICE_USERS = {session.user.get_username()}
+    monkeypatch.setattr(realtime_voice, "get_bot", lambda *a: object())
+
+    voice = RealtimeVoiceSession.objects.create(chat=session, user=session.user, state={})
+    # Claim before drain: active live bridge must block busy(draining=True).
+    assert realtime_voice.claim_bridge(voice.id, "claim-1") is True
+    assert f"voice {voice.id}" in wait_idle.busy(workers=False, draining=True)
+
+    # Acquire drain lease: existing call remains visible, new claims & API admissions fail closed.
+    token = lease()
+    assert f"voice {voice.id}" in wait_idle.busy(workers=False, draining=True)
+    second = RealtimeVoiceSession.objects.create(chat=session, user=session.user, state={})
+    assert realtime_voice.claim_bridge(second.id, "claim-2") is False
+
+    class FakeRequest:
+        auth = session.user
+
+    # Session creation refused with 503 while draining.
+    with pytest.raises(HttpError) as create_exc:
+        realtime_voice.create_session(FakeRequest(), realtime_voice.CreateIn(chat_id=str(session.id)))
+    assert create_exc.value.status_code == 503
+
+    # Token issuance refused with 503 while draining.
+    with pytest.raises(HttpError) as exc_info:
+        realtime_voice.token(FakeRequest(), str(second.id))
+    assert exc_info.value.status_code == 503
+
+    # Standby voice session does not block drain (no live bridge), and resume is refused while draining.
+    RealtimeVoiceSession.objects.filter(pk=voice.pk).update(standby_state="standby", standby_at=timezone.now())
+    assert f"voice {voice.id}" not in wait_idle.busy(workers=False, draining=True)
+    with pytest.raises(HttpError) as resume_exc:
+        realtime_voice.resume_session(FakeRequest(), str(voice.id))
+    assert resume_exc.value.status_code == 503
+
+    # Expired bridge lease no longer blocks idle.
+    RealtimeVoiceSession.objects.filter(pk=voice.pk).update(
+        standby_state="live",
+        state={
+            "_voice_bridge_lease": {
+                "claim_id": "claim-1",
+                "seen_at": (timezone.now() - timedelta(minutes=5)).isoformat(),
+            }
+        },
+    )
+    assert f"voice {voice.id}" not in wait_idle.busy(workers=False, draining=True)
+
+    # After release, claim_bridge succeeds again.
+    assert drain.release(token)
+    assert realtime_voice.claim_bridge(second.id, "claim-2") is True
+
+
+def test_voice_claim_bridge_serializes_concurrently_with_drain_acquire(session, settings):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import close_old_connections
+
+    from ergonaut.api import realtime_voice
+    from ergonaut.apps.bots.models import RealtimeVoiceSession
+
+    settings.REALTIME_VOICE_ENABLED = True
+    settings.REALTIME_VOICE_USERS = {session.user.get_username()}
+
+    for idx in range(5):
+        voice = RealtimeVoiceSession.objects.create(chat=session, user=session.user, state={})
+
+        def try_claim(vid=voice.id, cid=f"c-{idx}"):
+            close_old_connections()
+            try:
+                return realtime_voice.claim_bridge(vid, cid)
+            finally:
+                close_old_connections()
+
+        def try_acquire():
+            close_old_connections()
+            try:
+                return drain.acquire(timedelta(seconds=30), timedelta(seconds=60))
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_claim = pool.submit(try_claim)
+            f_acq = pool.submit(try_acquire)
+            claimed = f_claim.result(timeout=5)
+            token = f_acq.result(timeout=5)
+        assert token is not None
+        try:
+            active = wait_idle.active_voice_sessions(draining=True)
+            if claimed:
+                # If claim won before lease acquisition, idle observer MUST see it.
+                assert str(voice.id) in active
+            else:
+                # If lease won first, claim MUST have been refused and bridge_started_at left None.
+                voice.refresh_from_db()
+                assert voice.bridge_started_at is None
+                assert str(voice.id) not in active
+        finally:
+            drain.release(token)
+            RealtimeVoiceSession.objects.filter(pk=voice.pk).update(status="ended")
+
+
+def test_sessionless_call_illustration_and_queued_dispatches_detected_by_wait_idle(session, monkeypatch):
+    from django_ergo.conversation.models import StructuredCall
+
+    from ergonaut.apps.bots.models import IllustrationJob
+
+    call = StructuredCall.objects.create(kind="standalone", session=None, user_id=session.user_id, request="work")
+    assert f"call {call.id}" in wait_idle.busy(workers=False, draining=True)
+    call.status = "completed"
+    call.save(update_fields=["status"])
+    assert f"call {call.id}" not in wait_idle.busy(workers=False, draining=True)
+
+    job = IllustrationJob.objects.create(
+        session=session,
+        user=session.user,
+        request_key="rk-1",
+        snapshot_digest="d" * 64,
+        as_of_line=1,
+        evidence={},
+        status=IllustrationJob.Status.RUNNING,
+    )
+    assert f"illustration {job.id}" in wait_idle.busy(workers=False, draining=True)
+    job.status = IllustrationJob.Status.SUCCEEDED
+    job.save(update_fields=["status"])
+    assert f"illustration {job.id}" not in wait_idle.busy(workers=False, draining=True)
+
+    class FakeRedis:
+        def __init__(self, keys):
+            self.keys = keys
+
+        def exists(self, key):
+            return key in self.keys
+
+        def scan_iter(self, pattern="*"):
+            return iter(self.keys)
+
+    monkeypatch.setattr(
+        tasks,
+        "redis_client",
+        lambda: FakeRedis({f"ergonaut:turn:{session.id}:pending:turn"}),
+    )
+    # Non-draining wait sees queued dispatches; draining wait fences them via admission_drain.
+    assert f"queued turn:{session.id}" in wait_idle.busy(workers=False, draining=False)
+    assert f"queued turn:{session.id}" not in wait_idle.busy(workers=False, draining=True)
+
+
+def test_runpod_illustration_and_name_thread_defer_while_draining(session, monkeypatch):
+    from django_ergo.plugins.runpod import native as runpod_native
+
+    from ergonaut.api import illustrate
+
+    token = lease()
+    monkeypatch.setattr(runpod_native, "reconcile_once", lambda: pytest.fail("runpod ran while draining"))
+    assert tasks.reconcile_runpod.run() == {"deferred": "draining"}
+
+    monkeypatch.setattr(illustrate, "run_illustration_job", lambda *a: pytest.fail("illustration ran while draining"))
+    with pytest.raises(Retry):
+        tasks.generate_illustration.run("job-1", "tok-1")
+
+    called = []
+    monkeypatch.setattr(
+        tasks, "loaded_bot", lambda *a: called.append("bot") or pytest.fail("name_thread ran while draining")
+    )
+    with pytest.raises(Retry):
+        tasks.name_thread.run(str(session.id), "hello")
+    assert called == []
+    drain.release(token)
+
+
+def test_fenced_upgrader_preflight_skips_lease_when_not_ready(monkeypatch, tmp_path):
+    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
+    from ergonaut.upgrades import github
+
+    acquired = []
+    orig_acquire = drain.acquire
+
+    def spy_acquire(*a, **k):
+        acquired.append(True)
+        return orig_acquire(*a, **k)
+
+    class NotReadyFenced(upgrades.Upgrader):
+        name = "fenced"
+        supports_fenced_rollout = True
+
+        def current_version(self):
+            return "a" * 40
+
+        def prepare_release(self, release):
+            raise upgrades.NotReady("image still building")
+
+        def upgrade_fenced(self, release, *, renew, log=print):
+            raise AssertionError("should not run")
+
+    monkeypatch.setattr(drain, "acquire", spy_acquire)
+    monkeypatch.setattr(upgrades, "_state_path", lambda: tmp_path / "upgrade.json")
+    monkeypatch.setattr(github, "latest", lambda *a: RELEASE)
+    monkeypatch.setattr(github, "compare", lambda *a: "ahead")
+    monkeypatch.setattr(upgrades, "load_upgrader", lambda: NotReadyFenced())
+
+    result = upgrades.run(wait_timeout=1, quiet_for=0, poll=0.01)
+    assert "isn't ready" in result
+    assert acquired == []
+    assert AdmissionDrain.objects.get(pk=1).owner is None
+
+
+def test_fenced_upgrader_holds_lease_during_rollout_and_resumes_deferred_work(session, monkeypatch, tmp_path):
+    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
+    from ergonaut.upgrades import github
+
+    sid = str(session.pk)
+    tasks.push_message(sid, "arrived during rollout")
+    dispatched = []
+    monkeypatch.setattr(tasks.run_turn, "delay", lambda *a: dispatched.append(a))
+
+    observed = {}
+
+    class FencedOk(upgrades.Upgrader):
+        name = "fenced-ok"
+        supports_fenced_rollout = True
+
+        def current_version(self):
+            return "a" * 40
+
+        def upgrade_fenced(self, release, *, renew, log=print):
+            observed["is_draining"] = drain.is_draining()
+            observed["renew_ok"] = renew()
+            # Concurrent admission attempt while rollout is in progress MUST be refused.
+            with drain.execution() as admitted:
+                observed["concurrent_admitted"] = admitted
+            return f"rolled out {release.tag} verified"
+
+    monkeypatch.setattr(upgrades, "_state_path", lambda: tmp_path / "upgrade.json")
+    monkeypatch.setattr(github, "latest", lambda *a: RELEASE)
+    monkeypatch.setattr(github, "compare", lambda *a: "ahead")
+    monkeypatch.setattr(upgrades, "load_upgrader", lambda: FencedOk())
+
+    result = upgrades.run(wait_timeout=1, quiet_for=0, poll=0.01)
+    assert result == "rolled out v1.2.0 verified"
+    assert observed == {"is_draining": True, "renew_ok": True, "concurrent_admitted": False}
+    assert AdmissionDrain.objects.get(pk=1).owner is None
+    assert not drain.is_draining()
+    assert dispatched and dispatched[0][0] == sid
+
+
+def test_fenced_upgrader_failure_releases_lease_and_resumes_work(session, monkeypatch, tmp_path):
+    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
+    from ergonaut.upgrades import github
+
+    sid = str(session.pk)
+    tasks.push_message(sid, "preserved across rollback")
+    dispatched = []
+    monkeypatch.setattr(tasks.run_turn, "delay", lambda *a: dispatched.append(a))
+
+    class FencedBoom(upgrades.Upgrader):
+        name = "fenced-boom"
+        supports_fenced_rollout = True
+
+        def current_version(self):
+            return "a" * 40
+
+        def upgrade_fenced(self, release, *, renew, log=print):
+            assert renew() is True
+            raise RuntimeError("rollout timed out; rolled back")
+
+    monkeypatch.setattr(upgrades, "_state_path", lambda: tmp_path / "upgrade.json")
+    monkeypatch.setattr(github, "latest", lambda *a: RELEASE)
+    monkeypatch.setattr(github, "compare", lambda *a: "ahead")
+    monkeypatch.setattr(upgrades, "load_upgrader", lambda: FencedBoom())
+
+    with pytest.raises(RuntimeError, match="rolled back"):
+        upgrades.run(wait_timeout=1, quiet_for=0, poll=0.01)
+    assert AdmissionDrain.objects.get(pk=1).owner is None
+    assert upgrades.load_state()["status"] == "failed"
+    assert dispatched and dispatched[0][0] == sid

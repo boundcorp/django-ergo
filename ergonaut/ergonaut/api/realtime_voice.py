@@ -212,8 +212,10 @@ def claim_bridge(voice_id, claim_id=None):
     """Atomically claim the initial job or one explicitly resumed job."""
     if not getattr(settings, "REALTIME_VOICE_ENABLED", False):
         return False
-    field = get_user_model().USERNAME_FIELD
-    with transaction.atomic():
+    from django_ergo.bots import admission_drain
+
+    def _claim():
+        field = get_user_model().USERNAME_FIELD
         session = (
             RealtimeVoiceSession.objects.select_for_update()
             .filter(
@@ -248,6 +250,12 @@ def claim_bridge(voice_id, claim_id=None):
         session.standby_state = "live"
         session.save(update_fields=["state", "standby_state", "bridge_claim_id"])
         return True
+
+    if admission_drain.enabled():
+        admitted, claimed = admission_drain.admit(_claim)
+        return bool(admitted and claimed)
+    with transaction.atomic():
+        return _claim()
 
 
 def begin_standby_close(voice_id, claim_id):
@@ -1069,6 +1077,15 @@ def create_session(request, data: CreateIn):
         except ValueError as exc:
             raise HttpError(409, str(exc)) from None
     state["voice_mode"] = data.mode
+    from django_ergo.bots import admission_drain
+
+    if admission_drain.enabled():
+        admitted, created = admission_drain.admit(
+            lambda: RealtimeVoiceSession.objects.create(chat=chat, user=request.auth, state=state)
+        )
+        if not admitted:
+            raise HttpError(503, "Ergonaut is draining for an upgrade; please retry shortly")
+        return session_out(created)
     return session_out(RealtimeVoiceSession.objects.create(chat=chat, user=request.auth, state=state))
 
 
@@ -1110,23 +1127,38 @@ def request_standby(request, session_id: str):
 def resume_session(request, session_id: str):
     session = owned_session(request.auth, session_id)
     require_standby(request.auth)
-    with transaction.atomic():
-        session = RealtimeVoiceSession.objects.select_for_update().get(pk=session.pk)
-        if session.status != "active" or session.standby_state != "standby" or not session.bridge_started_at:
+    from django_ergo.bots import admission_drain
+
+    def _resume():
+        locked = RealtimeVoiceSession.objects.select_for_update().get(pk=session.pk)
+        if locked.status != "active" or locked.standby_state != "standby" or not locked.bridge_started_at:
             raise HttpError(409, "Resume unavailable")
         now = timezone.now()
-        session.standby_state, session.resumed_at = "resuming", now
-        session.state = {
-            **session.state,
-            "_voice_bridge_lease": {"claim_id": session.bridge_claim_id, "seen_at": now.isoformat()},
+        locked.standby_state, locked.resumed_at = "resuming", now
+        locked.state = {
+            **locked.state,
+            "_voice_bridge_lease": {"claim_id": locked.bridge_claim_id, "seen_at": now.isoformat()},
         }
-        session.save(update_fields=["standby_state", "resumed_at", "state"])
+        locked.save(update_fields=["standby_state", "resumed_at", "state"])
+        return locked
+
+    if admission_drain.enabled():
+        admitted, resumed = admission_drain.admit(_resume)
+        if not admitted:
+            raise HttpError(503, "Ergonaut is draining for an upgrade; please retry shortly")
+        return session_out(resumed)
+    with transaction.atomic():
+        session = _resume()
     return session_out(session)
 
 
 @router.post("/realtime-voice/sessions/{session_id}/token")
 def token(request, session_id: str):
     session = owned_session(request.auth, session_id)
+    from django_ergo.bots import admission_drain
+
+    if admission_drain.is_draining():
+        raise HttpError(503, "Ergonaut is draining for an upgrade; please retry shortly")
     if session.status != "active":
         raise HttpError(409, "Voice session ended")
     if bridge_lease_expired(session):

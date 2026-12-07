@@ -76,3 +76,19 @@ def test_worker_chat_tools_default_on_and_follow_the_environment(monkeypatch):
                 assert importlib.reload(project).DJANGO_ERGO["WORKER_CHAT_TOOLS_ENABLED"] is False
     finally:
         importlib.reload(project)
+
+
+def test_admission_drain_environment_toggle_is_opt_in(monkeypatch):
+    key = "ERGONAUT_ADMISSION_DRAIN"
+    try:
+        with monkeypatch.context() as env:
+            env.delenv(key, raising=False)
+            assert importlib.reload(project).DJANGO_ERGO["ADMISSION_DRAIN_ENABLED"] is False
+            for value in ("1", "true", "yes", "on", "True"):
+                env.setenv(key, value)
+                assert importlib.reload(project).DJANGO_ERGO["ADMISSION_DRAIN_ENABLED"] is True
+            for value in ("", "0", "false", "off", "no"):
+                env.setenv(key, value)
+                assert importlib.reload(project).DJANGO_ERGO["ADMISSION_DRAIN_ENABLED"] is False
+    finally:
+        importlib.reload(project)

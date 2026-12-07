@@ -28,7 +28,9 @@ import json
 import logging
 import os
 import subprocess
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -77,12 +79,35 @@ class Upgrader:
     """
 
     name = "upgrader"
+    supports_fenced_rollout = False
 
     def current_version(self) -> str | None:
         """The commit SHA running now; override if the default lookup can't see it."""
         return current_version()
 
+    def prepare_release(self, release: Release) -> None:
+        """Optional pre-flight before acquiring an admission drain lease.
+
+        Raise ``NotReady`` if the release artifact isn't published yet so
+        admission is never paused for an unavailable build.
+        """
+
     def upgrade(self, release: Release) -> str:
+        raise NotImplementedError
+
+    def upgrade_fenced(
+        self,
+        release: Release,
+        *,
+        renew: Callable[[], bool],
+        log: Callable[[str], None] = logger.info,
+    ) -> str:
+        """Roll forward while holding an active admission drain lease.
+
+        Must call ``renew()`` before mutating deployment state and while waiting
+        for target revision readiness across required roles, and roll back on
+        timeout/failure before returning or raising.
+        """
         raise NotImplementedError
 
 
@@ -301,7 +326,19 @@ def _run(
         from django_ergo.bots import admission_drain
 
         if admission_drain.enabled():
-            return prepare_drain(wait_timeout=wait_timeout, quiet_for=quiet_for, poll=poll, workers=workers, log=log)
+            if not getattr(upgrader, "supports_fenced_rollout", False):
+                return prepare_drain(
+                    wait_timeout=wait_timeout, quiet_for=quiet_for, poll=poll, workers=workers, log=log
+                )
+            return fenced_upgrade(
+                upgrader,
+                release,
+                wait_timeout=wait_timeout,
+                quiet_for=quiet_for,
+                poll=poll,
+                workers=workers,
+                log=log,
+            )
         if not wait_until_idle(timeout=wait_timeout, quiet_for=quiet_for, poll=poll, workers=workers, log=log):
             return f"{release.tag} is waiting: {'turns or workers are' if workers else 'turns are'} still running"
         save_state(status="upgrading", at=time.time(), error="", release=asdict(release), sha=release.sha)
@@ -405,3 +442,141 @@ def prepare_drain(*, wait_timeout, quiet_for, poll, workers, log):
         return "admission drained; upgrade deferred: fenced rollout handoff is not implemented"
     finally:
         drain.release(token)
+
+
+class _LeaseRenewer:
+    """Keep an admission drain lease alive across blocking rollout calls."""
+
+    def __init__(self, token, ttl, *, interval: float = 8.0):
+        self.token = token
+        self.ttl = ttl
+        self.interval = max(0.05, min(interval, ttl.total_seconds() / 3.0))
+        self.lost = threading.Event()
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def renew(self) -> bool:
+        from django.db import close_old_connections
+        from django_ergo.bots import admission_drain as drain
+
+        if self.lost.is_set():
+            return False
+        with self._lock:
+            if self.lost.is_set():
+                return False
+            try:
+                ok = bool(drain.renew(self.token, self.ttl))
+            except Exception:  # noqa: BLE001 — DB loss means ownership cannot be asserted
+                logger.warning("Admission drain lease renewal failed", exc_info=True)
+                ok = False
+            finally:
+                close_old_connections()
+            if not ok:
+                self.lost.set()
+            return ok
+
+    def _run(self) -> None:
+        from django.db import connection
+
+        while not self._stop.wait(self.interval):
+            try:
+                if not self.renew():
+                    return
+            finally:
+                connection.close()
+
+    def __enter__(self) -> _LeaseRenewer:
+        self._thread = threading.Thread(target=self._run, name="ergonaut-drain-renew", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
+def _resume_deferred_work() -> None:
+    """Best-effort immediate redispatch of work deferred while draining."""
+    with contextlib.suppress(Exception):
+        from ergonaut.apps.bots import tasks
+
+        tasks.redispatch_inboxes(older_than=0)
+    with contextlib.suppress(Exception):
+        from django_ergo.bots import messaging
+
+        messaging.redispatch_waiting(older_than=0)
+
+
+def fenced_upgrade(
+    upgrader: Upgrader,
+    release: Release,
+    *,
+    wait_timeout: float,
+    quiet_for: float,
+    poll: float,
+    workers: bool,
+    log,
+    rollout_budget: float = 600,
+) -> str:
+    """Acquire drain lease, wait for idle, execute fenced rollout with renewal, and release."""
+    from datetime import timedelta
+
+    from django_ergo.bots import admission_drain as drain
+
+    from ergonaut.apps.bots.management.commands.wait_idle import busy, wait_until_idle
+
+    try:
+        upgrader.prepare_release(release)
+    except NotReady as exc:
+        save_state(status="waiting", at=time.time(), error=str(exc)[:500])
+        return f"{release.tag} isn't ready: {exc}"
+
+    maximum = min(max(wait_timeout + quiet_for + rollout_budget + 60, 60), 1800)
+    ttl = timedelta(seconds=30)
+    token = drain.acquire(ttl, timedelta(seconds=maximum))
+    if token is None:
+        return "another admission drain is active"
+    try:
+
+        def renew_and_observe(*, workers=True):
+            if not drain.renew(token, ttl):
+                raise NotReady("admission drain lease expired")
+            return busy(workers=workers, draining=True)
+
+        try:
+            idle = wait_until_idle(
+                timeout=min(wait_timeout, maximum - 1),
+                quiet_for=quiet_for,
+                poll=min(max(poll, 0.01), 5),
+                workers=workers,
+                log=log,
+                observe=renew_and_observe,
+            )
+        except NotReady as exc:
+            save_state(status="waiting", at=time.time(), error=str(exc)[:500])
+            return f"admission drain lease expired; upgrade deferred ({exc})"
+        if not idle:
+            return "admission drain timed out; queued work retained"
+        if not drain.renew(token, ttl):
+            return "admission drain lease expired; upgrade deferred"
+        remaining = busy(workers=workers, draining=True)
+        if remaining:
+            return f"{release.tag} is waiting: {', '.join(remaining)}"
+        save_state(status="upgrading", at=time.time(), error="", release=asdict(release), sha=release.sha)
+        try:
+            with _LeaseRenewer(token, ttl) as renewer:
+                message = upgrader.upgrade_fenced(release, renew=renewer.renew, log=log)
+        except NotReady as exc:
+            save_state(status="waiting", at=time.time(), error=str(exc)[:500])
+            return f"{release.tag} isn't ready: {exc}"
+        except Exception as exc:
+            logger.exception("fenced upgrade to %s failed", release.tag)
+            save_state(status="failed", at=time.time(), error=str(exc)[:500])
+            raise
+        save_state(status="started", at=time.time(), message=message or "")
+        return message or f"upgrading to {release.tag}"
+    finally:
+        if drain.release(token):
+            _resume_deferred_work()

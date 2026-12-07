@@ -205,6 +205,10 @@ ERGONAUT_DEBUG_USERS = {name.strip() for name in os.environ.get("ERGONAUT_DEBUG_
 OPENAI_API_KEY_ENV = os.environ.get("ERGONAUT_OPENAI_API_KEY_ENV", "").strip()
 
 DJANGO_ERGO = {
+    # Bounded admission drain lease for safe fenced rollouts (docs/admission-drain.md).
+    "ADMISSION_DRAIN_ENABLED": (
+        os.environ.get("ERGONAUT_ADMISSION_DRAIN", "").strip().lower() in {"1", "true", "yes", "on"}
+    ),
     # Opt in only after migration 0045 has been applied.
     "LIFECYCLE_EVENTS_ENABLED": (
         os.environ.get("ERGONAUT_LIFECYCLE_EVENTS", "").strip().lower() in {"1", "true", "yes", "on"}

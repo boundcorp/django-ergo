@@ -82,11 +82,70 @@ def running_local_jobs() -> list[str]:
     return sorted(found)
 
 
+def running_sessionless_calls() -> list[str]:
+    """In-progress standalone StructuredCalls that have no ConversationSession."""
+    from django_ergo.bots.messaging import running_turn
+    from django_ergo.conversation.models import StructuredCall
+
+    ids = StructuredCall.objects.filter(running_turn(), session__isnull=True).values_list("id", flat=True)
+    return sorted(str(cid) for cid in ids)
+
+
+def active_voice_sessions(*, draining: bool = False) -> list[str]:
+    """Live realtime voice sessions that a voice-bridge restart would disconnect."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from ergonaut.api.realtime_voice import BRIDGE_LEASE_SECONDS, bridge_lease_expired
+    from ergonaut.apps.bots.models import RealtimeVoiceSession
+
+    now = timezone.now()
+    found = []
+    rows = RealtimeVoiceSession.objects.filter(status="active").exclude(standby_state="standby")
+    for row in rows:
+        if row.bridge_started_at is not None:
+            if not bridge_lease_expired(row, now):
+                found.append(str(row.id))
+        elif not draining and row.created_at and row.created_at >= now - timedelta(seconds=BRIDGE_LEASE_SECONDS):
+            found.append(str(row.id))
+    return sorted(found)
+
+
+def active_illustrations() -> list[str]:
+    """In-flight standalone illustration generation jobs."""
+    from ergonaut.apps.bots.models import IllustrationJob
+
+    ids = IllustrationJob.objects.filter(status=IllustrationJob.Status.RUNNING).values_list("id", flat=True)
+    return sorted(str(iid) for iid in ids)
+
+
+def queued_dispatches() -> list[str]:
+    """Turn or thread-message dispatches currently queued in Redis."""
+    from ergonaut.apps.bots import tasks
+
+    client = tasks.redis_client()
+    if client is None:
+        return []
+    found = set()
+    for key in client.scan_iter("ergonaut:turn:*:pending:*"):
+        name = key.decode() if isinstance(key, bytes) else key
+        parts = name.split(":")
+        if len(parts) == 5 and parts[0] == "ergonaut" and parts[1] == "turn" and parts[3] == "pending":
+            found.add(f"{parts[4]}:{parts[2]}")
+    return sorted(found)
+
+
 def busy(*, workers: bool = True, draining: bool = False) -> list[str]:
     """What would be cut off by a restart now; empty when idle."""
     from django_ergo.bots.admission_drain import enabled, executions_active
 
     items = [f"turn {sid}" for sid in running_sessions()]
+    items += [f"call {cid}" for cid in running_sessionless_calls()]
+    items += [f"voice {vid}" for vid in active_voice_sessions(draining=draining)]
+    items += [f"illustration {iid}" for iid in active_illustrations()]
+    if not draining:
+        items += [f"queued {qid}" for qid in queued_dispatches()]
     if enabled() and executions_active():
         items.append("admitted execution")
     if workers:
