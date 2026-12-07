@@ -133,6 +133,7 @@ class ToolContext:
             and "telegram_actor" not in turn
             and "telegram_reply_target" not in turn
             and "service_actor" not in turn
+            and "untrusted_envelope" not in turn
             and isinstance(author, dict)
             and author.get("kind") == "django_user"
             and author.get("ref") == str(user_id)

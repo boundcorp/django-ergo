@@ -36,6 +36,7 @@ import json
 import logging
 import threading
 import traceback
+import uuid
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from typing import Any
@@ -183,33 +184,68 @@ class Again:
     progress: str = ""
 
 
-def _worker_envelope_metadata(worker: Worker) -> dict:
+def _worker_seal_binding(worker: Worker) -> dict:
+    return {
+        "bot": worker.bot_name,
+        "session": str(worker.session_id),
+        "worker": str(worker.pk),
+        "function": worker.function,
+    }
+
+
+def worker_envelope(worker: Worker) -> dict:
+    """The verified actor/reply envelope a worker runs under.
+
+    A worker started by an enveloped turn carries the envelope sealed to that
+    worker (``start``). If the seal no longer verifies (tampered row, another
+    worker's seal, rotated ``SECRET_KEY``), the worker gets the fail-closed
+    ``untrusted_envelope`` marker: restricted, no actor, no reply target.
+    """
     from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import untrusted_envelope
     from django_ergo.bots.policy_review import verify_envelope_signature
 
     worker_args = worker.args or {}
-    raw = worker_args.get(TELEGRAM_ENVELOPE_ARG)
-    sig = worker_args.get(TELEGRAM_ENVELOPE_SIG_ARG)
-    if isinstance(raw, dict) and verify_envelope_signature(raw, sig):
-        env = envelope_from_metadata(raw)
-        if env:
-            return env
-    origin = worker.originating_message
+    if TELEGRAM_ENVELOPE_ARG in worker_args or TELEGRAM_ENVELOPE_SIG_ARG in worker_args:
+        raw = worker_args.get(TELEGRAM_ENVELOPE_ARG)
+        sig = worker_args.get(TELEGRAM_ENVELOPE_SIG_ARG)
+        if isinstance(raw, dict) and verify_envelope_signature(
+            raw, sig, purpose="worker", binding=_worker_seal_binding(worker)
+        ):
+            env = envelope_from_metadata(raw)
+            if env:
+                return env
+        logger.warning("Worker %s envelope failed its integrity check", worker.pk)
+        return untrusted_envelope("worker_seal_invalid", worker=str(worker.pk))
+    origin = getattr(worker, "originating_message", None)
     if origin is not None and origin.recipient_session_id == worker.session_id:
         return envelope_from_metadata(origin.metadata)
     return {}
 
 
+_worker_envelope_metadata = worker_envelope
+
+
+def _require_trusted_envelope(env: dict) -> dict:
+    """A worker whose provenance failed its integrity check never runs."""
+    from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+
+    if UNTRUSTED_ENVELOPE_KEY in env:
+        msg = "worker provenance failed its integrity check; not running it"
+        raise PermissionError(msg)
+    return env
+
+
 def _worker_trusted_envelope(worker: Worker):
     from django_ergo.bots.policy_review import TrustedEnvelope
 
-    return TrustedEnvelope.seal(_worker_envelope_metadata(worker))
+    return TrustedEnvelope.for_worker(worker)
 
 
 class WorkerContext:
     """What a worker function gets as ``ctx``."""
 
-    def __init__(self, bot: Bot, worker: Worker, *, turn_envelope: dict | None = None):
+    def __init__(self, bot: Bot, worker: Worker):
         from django_ergo.bots.tools import ToolContext
 
         self.bot = bot
@@ -221,7 +257,7 @@ class WorkerContext:
             bot=bot,
             session=worker.session,
             user=self.user,
-            turn=dict(turn_envelope or _worker_envelope_metadata(worker)),
+            turn=dict(worker_envelope(worker)),
         )
         self._progress_events = 0
 
@@ -461,8 +497,9 @@ def start(  # noqa: PLR0913
         if explicitly_resolved(locked_session):
             msg = "Reopen the resolved thread before starting a worker"
             raise ValueError(msg)
-        from django_ergo.bots.policy_review import sign_envelope
+        from django_ergo.bots.policy_review import _seal_envelope
 
+        worker_id = uuid.uuid4()
         clean_args = {
             k: v
             for k, v in dict(args or {}).items()
@@ -474,7 +511,29 @@ def start(  # noqa: PLR0913
                 TELEGRAM_ENVELOPE_SIG_ARG,
             )
         }
+        # The envelope comes only from the runtime's own record of the executing
+        # turn (its StructuredCall, the ThreadMessage it answers, or the verified
+        # envelope of the worker step/task running now), never from ``args``. It
+        # is sealed to this worker row, so it cannot be replayed onto another.
+        sealed = (
+            {
+                TELEGRAM_ENVELOPE_ARG: envelope,
+                TELEGRAM_ENVELOPE_SIG_ARG: _seal_envelope(
+                    envelope,
+                    purpose="worker",
+                    binding={
+                        "bot": bot.name,
+                        "session": str(session.pk),
+                        "worker": str(worker_id),
+                        "function": function,
+                    },
+                ),
+            }
+            if envelope
+            else {}
+        )
         worker = Worker.objects.create(
+            id=worker_id,
             session=session,
             bot_name=bot.name,
             title=(title or function)[:200],
@@ -483,14 +542,7 @@ def start(  # noqa: PLR0913
                 **clean_args,
                 **({PRIVACY_ARG: privacy_origin} if privacy_origin else {}),
                 **({POLICY_ARG: policy} if policy else {}),
-                **(
-                    {
-                        TELEGRAM_ENVELOPE_ARG: envelope,
-                        TELEGRAM_ENVELOPE_SIG_ARG: sign_envelope(envelope),
-                    }
-                    if envelope
-                    else {}
-                ),
+                **sealed,
             },
             notify=notify,
             recurring_origin=recurring_origin or None,
@@ -644,7 +696,7 @@ def _run(worker_id: str, registry=None) -> str:
         from django_ergo.bots import pools
         from django_ergo.bots.policy_review import current_envelope
 
-        env_dict = _worker_envelope_metadata(worker)
+        env_dict = _require_trusted_envelope(worker_envelope(worker))
         env_token = current_envelope.set(env_dict or None)
         try:
             with (

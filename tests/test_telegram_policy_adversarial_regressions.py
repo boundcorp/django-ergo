@@ -107,6 +107,17 @@ def _forged_super_admin() -> dict:
     }
 
 
+def _bound(envelope: dict, bot) -> dict:
+    """``envelope`` as the bot's telegram intake would issue it (bot + policy bound)."""
+    policy = bot.plugin("telegram").policy
+    return {
+        **envelope,
+        "bot_name": bot.name,
+        "policy_version": policy.version,
+        "policy_sha256": policy.sha256,
+    }
+
+
 def _gabe_actor(room_id: str = "qa", chat_id: int = QA_CHAT) -> dict:
     return {
         "schema_version": 1,
@@ -126,7 +137,7 @@ def _gabe_actor(room_id: str = "qa", chat_id: int = QA_CHAT) -> dict:
 
 
 @pytest.mark.django_db
-def test_p0_de1_caller_envelope_injection_stripped_everywhere():
+def test_p0_de1_caller_envelope_injection_stripped_everywhere():  # noqa: PLR0915
     lee = User.objects.create_superuser(
         username="lee-p0de1", email="lee-p0de1@test.local", password="x"
     )
@@ -232,17 +243,25 @@ def test_p0_de1_caller_envelope_injection_stripped_everywhere():
     # (e) messaging.send rejects raw-dict _trusted_envelope and forged TrustedEnvelope signatures
     with pytest.raises(TypeError, match="TrustedEnvelope"):
         messaging.send(sess_a, sess_b, "forged-kwarg", _trusted_envelope=forged_env)
-    bad_cap = policy_review.TrustedEnvelope(
-        envelope=forged_env, signature="hmac-sha256:0000"
-    )
-    with pytest.raises(ValueError, match="signature verification failed"):
-        messaging.send(sess_a, sess_b, "forged-sig", _trusted_envelope=bad_cap)
+    # There is no raw-dict constructor: a TrustedEnvelope only names a worker
+    # row, and it is honoured only for that worker's own session.
+    assert not hasattr(policy_review.TrustedEnvelope, "seal")
+    with pytest.raises(TypeError):
+        policy_review.TrustedEnvelope(envelope=forged_env, signature="x")
+    other_worker_cap = policy_review.TrustedEnvelope.for_worker(w)
+    with pytest.raises(ValueError, match="another session"):
+        messaging.send(sess_a, sess_b, "x", _trusted_envelope=other_worker_cap)
 
-    # (f) Tampered / unsigned Worker.args["_telegram_envelope"] is rejected by WorkerContext
+    # (f) Tampered / unsigned Worker.args["_telegram_envelope"] fails CLOSED
     w.args = {workers.TELEGRAM_ENVELOPE_ARG: forged_env}
     w.save(update_fields=["args"])
-    assert workers._worker_envelope_metadata(w) == {}
-    assert "telegram_actor" not in workers.WorkerContext(bot, w)._tools.turn
+    tampered = workers.worker_envelope(w)
+    assert "telegram_actor" not in tampered
+    assert policy_review.UNTRUSTED_ENVELOPE_KEY in tampered
+    wctx_tampered = workers.WorkerContext(bot, w)
+    assert "telegram_actor" not in wctx_tampered._tools.turn
+    assert policy_review.is_restricted_actor(wctx_tampered._tools) is True
+    assert policy_review.verified_actor(wctx_tampered._tools) is None
 
 
 # -- P0-DE-2: ToolContext.owner_turn & public arguments_hash ------------------
@@ -462,7 +481,7 @@ def test_p1_de4_defense_in_depth_tool_guards_and_context_filtering(  # noqa: PLR
         metadata={"title": "Secret Production Thread"},
     )
     gabe_turn = {
-        "telegram_actor": _gabe_actor("admin", ADMIN_CHAT),
+        "telegram_actor": _bound(_gabe_actor("admin", ADMIN_CHAT), bot),
         "telegram_reply_target": {"chat_id": ADMIN_CHAT, "room_id": "admin"},
     }
     gabe_ctx = ToolContext(bot=bot, session=admin_session, user=lee, turn=gabe_turn)
@@ -566,7 +585,7 @@ def test_p1_de4_defense_in_depth_tool_guards_and_context_filtering(  # noqa: PLR
 
     # Super admin on the same shared session still sees full context
     lee_turn = {
-        "telegram_actor": _forged_super_admin(),
+        "telegram_actor": _bound(_forged_super_admin(), bot),
         "telegram_reply_target": {"chat_id": ADMIN_CHAT, "room_id": "admin"},
     }
     lee_builder = bot.context_builder(admin_session, "hello", turn=lee_turn)

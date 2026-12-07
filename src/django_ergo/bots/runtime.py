@@ -1670,7 +1670,7 @@ class Bot:
         """
         ctx = self.tool_context(session)
         ctx.turn = dict(turn or {})
-        skills = skillset or self.skillset(session)
+        skills = skillset or self.skillset(session, turn=turn)
         builder = ContextBuilder(budget_tokens=self.definition.budget_tokens)
         from django_ergo.bots.orchestrator import chat_identity
 
@@ -1893,6 +1893,7 @@ class Bot:
                 "telegram_actor",
                 "telegram_reply_target",
                 "service_actor",
+                "untrusted_envelope",
             ):
                 if key in (thread_message.metadata or {}):
                     metadata[key] = thread_message.metadata[key]
@@ -2009,6 +2010,10 @@ class Bot:
         resume_turn = envelope_from_metadata(call.metadata)
         if resume_turn:
             resume_turn["resumed"] = True
+            # A delegated turn stays delegated when resumed (policy authorization
+            # reads its delegated request messages).
+            if thread_message := (call.metadata or {}).get("thread_message"):
+                resume_turn["thread_message"] = thread_message
         toolkits, builder = await self._prepare(
             session, "", incoming=False, turn=resume_turn or None
         )

@@ -379,7 +379,7 @@ def send(  # noqa: C901, PLR0912, PLR0913 - provenance and inherited execution r
         if not isinstance(_trusted_envelope, TrustedEnvelope):
             msg = "_trusted_envelope must be a verified TrustedEnvelope instance"
             raise TypeError(msg)
-        trusted_env = _trusted_envelope.verified_dict()
+        trusted_env = _trusted_envelope.verified_dict(recipient)
     cause_env = envelope_from_metadata(cause.metadata if cause else None)
     active_env = active_turn_envelope(sender) if sender is not None else {}
     for env_key, env_val in {**trusted_env, **cause_env, **active_env}.items():

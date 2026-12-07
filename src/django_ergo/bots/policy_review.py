@@ -58,10 +58,21 @@ POLICY_AUDIT_KEY = "policy_reviews"
 DEFAULT_NON_SUPER_ADMIN_SKILLS = ("attachments", "telegram")
 DEFAULT_REVIEW_EXEMPT_TOOLS = ("ergo_telegram_message",)
 ANONYMOUS_TELEGRAM_IDS = frozenset({"1087968824", "777000", "136817688"})
-ENVELOPE_KEYS = ("telegram_actor", "telegram_reply_target", "service_actor")
+# Set (instead of an actor) when persisted provenance failed its integrity
+# check: the turn is restricted and has no verified actor. Never "no envelope".
+UNTRUSTED_ENVELOPE_KEY = "untrusted_envelope"
+ENVELOPE_KEYS = (
+    "telegram_actor",
+    "telegram_reply_target",
+    "service_actor",
+    UNTRUSTED_ENVELOPE_KEY,
+)
+ENVELOPE_SEAL_VERSION = "ergo-envelope-v2"
+ENVELOPE_SEAL_PURPOSES = frozenset({"worker", "task"})
 
-# ContextVar populated during background @bot_task execution so tasks inherit
-# the originating turn's immutable actor/reply envelope without reading session.user.
+# ContextVar set only by the runtime, after verifying a sealed envelope: a
+# worker step (``workers.run_step``) or a background task (``background.execute``).
+# Tasks and workers inherit the originating turn's actor/reply envelope this way.
 current_envelope: ContextVar[dict | None] = ContextVar(
     "ergo_current_turn_envelope", default=None
 )
@@ -468,9 +479,32 @@ def policy_for_bot(bot: Bot | None) -> RolePolicy | None:
     return policy if isinstance(policy, RolePolicy) else None
 
 
-def _verified_telegram_actor(
-    raw: Any, policy: RolePolicy | None
+def _issuing_telegram_plugin(bot: Bot | None, bot_name: str):
+    """The live telegram plugin of the bot that issued an actor envelope."""
+    if bot is None or not bot_name:
+        return None
+    issuer = bot
+    if bot_name != getattr(bot, "name", None):
+        registry = getattr(bot, "registry", None)
+        bots = getattr(registry, "bots", None)
+        issuer = bots.get(bot_name) if isinstance(bots, dict) else None
+        if issuer is None:
+            return None
+    plugin_fn = getattr(issuer, "plugin", None)
+    return plugin_fn("telegram") if callable(plugin_fn) else None
+
+
+def _verified_telegram_actor(  # noqa: C901, PLR0911
+    raw: Any, bot: Bot | None
 ) -> VerifiedActor | None:
+    """Re-validate a persisted ``telegram_actor`` against the issuing bot's LIVE config.
+
+    Checked on every use (not only at intake): the bot that issued it still
+    exists, the numeric user is still configured with exactly this role, the
+    policy version and hash are the current ones, and a room-bound envelope
+    names a configured room and one of its chat IDs. A removed or demoted
+    user, a policy change, or an envelope from an unknown bot fails closed.
+    """
     if not isinstance(raw, dict):
         return None
     if raw.get("verified") is not True or raw.get("channel") != "telegram":
@@ -487,93 +521,172 @@ def _verified_telegram_actor(
     role = str(raw.get("role") or "").strip()
     if not role:
         return None
-    if policy is not None:
+    bot_name = str(raw.get("bot_name") or "")
+    plugin = _issuing_telegram_plugin(bot, bot_name)
+    if plugin is None:
+        return None
+    user_entry_for = getattr(plugin, "user_entry_for", None)
+    entry = user_entry_for(actor_id) if callable(user_entry_for) else None
+    if entry is None or entry.role != role:
+        return None
+    policy = getattr(plugin, "policy", None)
+    if isinstance(policy, RolePolicy):
         if role not in policy.roles:
             return None
-        is_super = policy.is_super_admin(role)
-        policy_version = policy.version
-        policy_sha256 = policy.sha256
-    else:
-        is_super = bool(raw.get("is_super_admin") is True and role == "super_admin")
-        policy_version = str(raw.get("policy_version") or "")
-        policy_sha256 = str(raw.get("policy_sha256") or "")
+        if (
+            raw.get("policy_version") != policy.version
+            or raw.get("policy_sha256") != policy.sha256
+        ):
+            return None
+    room_id = raw.get("room_id")
+    if room_id is not None:
+        rooms = getattr(plugin, "rooms", None) or {}
+        room = rooms.get(room_id)
+        if room is None:
+            return None
+        chats = {
+            str(room.chat_id),
+            str(plugin.room_active_chat_id(room)),
+            *(str(c) for c in room.legacy_chat_ids),
+        }
+        if str(raw.get("chat_id")) not in chats:
+            return None
     return VerifiedActor(
         kind="telegram_user",
         actor_id=actor_id,
         role=role,
-        is_super_admin=is_super,
-        room_id=raw.get("room_id"),
+        is_super_admin=bool(plugin.is_super_admin_role(role)),
+        room_id=room_id,
         chat_id=raw.get("chat_id"),
         message_id=raw.get("message_id"),
         is_topic_message=bool(raw.get("is_topic_message") is True),
         message_thread_id=raw.get("message_thread_id"),
-        label=str(raw.get("label") or raw.get("display_name") or actor_id),
-        bot_name=str(raw.get("bot_name") or ""),
-        policy_version=policy_version,
-        policy_sha256=policy_sha256,
+        label=str(entry.label or raw.get("label") or actor_id),
+        bot_name=bot_name,
+        policy_version=str(raw.get("policy_version") or ""),
+        policy_sha256=str(raw.get("policy_sha256") or ""),
     )
 
 
-def sign_envelope(envelope: dict) -> str:
-    """Compute an HMAC-SHA256 proof over a runtime-verified actor/reply envelope."""
-    clean = envelope_from_metadata(envelope)
-    digest = hmac.new(
-        str(settings.SECRET_KEY).encode(),
-        json.dumps(clean, sort_keys=True, separators=(",", ":"), default=str).encode(),
-        hashlib.sha256,
+def _seal_payload(purpose: str, binding: dict, envelope: dict) -> str:
+    return json.dumps(
+        {
+            "v": ENVELOPE_SEAL_VERSION,
+            "purpose": purpose,
+            "binding": {str(k): str(v) for k, v in binding.items()},
+            "envelope": envelope_from_metadata(envelope),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+
+
+def _seal_envelope(envelope: dict, *, purpose: str, binding: dict) -> str:
+    """Runtime-internal: seal an envelope the runtime itself just read from
+    its persisted turn record, bound to where it is stored.
+
+    Called only by ``workers.start`` (purpose ``worker``, bound to bot,
+    session, worker id and function) and ``BotTasks.start`` (purpose ``task``,
+    bound to bot and task name). The MAC is domain-separated per purpose and
+    version (``salted_hmac``), so a seal never verifies for another purpose,
+    bot, session, worker or task. Never call it on a caller-supplied dict.
+    """
+    from django.utils.crypto import salted_hmac
+
+    if purpose not in ENVELOPE_SEAL_PURPOSES:
+        msg = f"Unknown envelope seal purpose {purpose!r}"
+        raise ValueError(msg)
+    mac = salted_hmac(
+        f"django_ergo.bots.policy_review.{ENVELOPE_SEAL_VERSION}.{purpose}",
+        _seal_payload(purpose, binding, envelope),
+        algorithm="sha256",
     ).hexdigest()
-    return f"hmac-sha256:{digest}"
+    return f"{ENVELOPE_SEAL_VERSION}:{mac}"
 
 
-def verify_envelope_signature(envelope: dict, signature: str) -> bool:
-    """Constant-time check that ``envelope`` matches its runtime HMAC proof."""
+def verify_envelope_signature(
+    envelope: Any, signature: Any, *, purpose: str, binding: dict
+) -> bool:
+    """Constant-time check of a runtime seal for exactly this purpose and binding.
+
+    A tampered envelope, another binding, or a rotated ``SECRET_KEY`` fails.
+    """
     if (
         not isinstance(envelope, dict)
         or not isinstance(signature, str)
         or not signature
+        or purpose not in ENVELOPE_SEAL_PURPOSES
     ):
         return False
-    expected = sign_envelope(envelope)
+    expected = _seal_envelope(envelope, purpose=purpose, binding=binding)
     return hmac.compare_digest(expected, signature)
+
+
+def untrusted_envelope(reason: str, **detail: str) -> dict:
+    """The fail-closed envelope for provenance that failed its integrity check."""
+    return {UNTRUSTED_ENVELOPE_KEY: {"reason": reason, **detail}}
 
 
 @dataclass(frozen=True)
 class TrustedEnvelope:
-    """Runtime-signed capability proving an envelope originated inside django-ergo.
+    """A reference to persisted runtime evidence, re-verified when it is used.
 
-    ``messaging.send`` accepts only a verified ``TrustedEnvelope`` (never a raw
-    caller dict), preventing direct-call kwarg spoofing.
+    There is no way to build one from an envelope dict: the only source is a
+    ``Worker`` row (``for_worker``), whose sealed envelope ``verified_dict``
+    re-reads from the database and re-verifies against its binding. A failed
+    check yields the fail-closed ``untrusted_envelope`` marker, never ``{}``.
     """
 
-    envelope: dict[str, Any]
-    signature: str
+    source: str
+    source_id: str
 
     @classmethod
-    def seal(cls, envelope: dict | None) -> TrustedEnvelope | None:
-        clean = envelope_from_metadata(envelope)
-        if not clean:
+    def for_worker(cls, worker) -> TrustedEnvelope | None:
+        if worker is None or getattr(worker, "pk", None) is None:
             return None
-        return cls(envelope=clean, signature=sign_envelope(clean))
+        return cls(source="worker", source_id=str(worker.pk))
 
-    def verified_dict(self) -> dict[str, Any]:
-        if not verify_envelope_signature(self.envelope, self.signature):
-            msg = "TrustedEnvelope signature verification failed"
+    def verified_dict(self, recipient=None) -> dict[str, Any]:
+        """The verified envelope; ``recipient`` must be the worker's own session."""
+        from django_ergo.bots.workers import worker_envelope
+        from django_ergo.conversation.models import Worker
+
+        if self.source != "worker":
+            msg = f"Unknown TrustedEnvelope source {self.source!r}"
             raise ValueError(msg)
-        return copy.deepcopy(self.envelope)
+        worker = (
+            Worker.objects.select_related("originating_message")
+            .filter(pk=self.source_id)
+            .first()
+        )
+        if worker is None:
+            msg = "TrustedEnvelope worker no longer exists"
+            raise ValueError(msg)
+        if recipient is not None and str(worker.session_id) != str(
+            getattr(recipient, "pk", "")
+        ):
+            msg = "TrustedEnvelope worker belongs to another session"
+            raise ValueError(msg)
+        return worker_envelope(worker)
 
 
-def verified_actor(ctx: ToolContext | None) -> VerifiedActor | None:
+def verified_actor(ctx: ToolContext | None) -> VerifiedActor | None:  # noqa: PLR0911
     """Return the verified actor for ``ctx``, or None (fail closed)."""
     if ctx is None:
         return None
     turn = ctx.turn if isinstance(getattr(ctx, "turn", None), dict) else {}
     policy = policy_for_bot(getattr(ctx, "bot", None))
+    if UNTRUSTED_ENVELOPE_KEY in turn:
+        return None  # persisted provenance failed its integrity check
     if "service_actor" in turn:
         # Service submissions (including simultaneous service_actor + telegram_actor)
         # fail closed until an authenticated service transport exists.
         return None
     if "telegram_actor" in turn:
-        return _verified_telegram_actor(turn.get("telegram_actor"), policy)
+        return _verified_telegram_actor(
+            turn.get("telegram_actor"), getattr(ctx, "bot", None)
+        )
     if "telegram_reply_target" in turn:
         # A Telegram-bound turn without a verified telegram_actor fails closed.
         return None
@@ -609,10 +722,12 @@ def is_restricted_actor(ctx: ToolContext | None) -> bool:  # noqa: PLR0911
         return False
     turn = ctx.turn if isinstance(getattr(ctx, "turn", None), dict) else {}
     policy = policy_for_bot(getattr(ctx, "bot", None))
-    if "service_actor" in turn:
+    if UNTRUSTED_ENVELOPE_KEY in turn or "service_actor" in turn:
         return True
     if "telegram_actor" in turn:
-        actor = _verified_telegram_actor(turn.get("telegram_actor"), policy)
+        actor = _verified_telegram_actor(
+            turn.get("telegram_actor"), getattr(ctx, "bot", None)
+        )
         if actor is None:
             return True
         return not actor.is_super_admin
@@ -739,6 +854,17 @@ def policy_turn_authorization(  # noqa: C901, PLR0912
             ):
                 ids.append(str(row.pk))
                 user_texts.append(text)
+                continue
+            if not provenance and (
+                (
+                    author.get("kind") == "telegram_user"
+                    and str(author.get("ref") or "").isdigit()
+                )
+                or author.get("authenticated_by") == AUTHENTICATED_BY
+            ):
+                # Another verified participant's own message in a shared room
+                # (their own turn, e.g. while this call was parked for approval):
+                # never this actor's authorization, and not a reason to fail.
                 continue
             if is_delegated and provenance.get("kind") in (
                 "forwarded",

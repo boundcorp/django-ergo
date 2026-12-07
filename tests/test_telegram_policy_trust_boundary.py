@@ -1,0 +1,842 @@
+"""Closure tests for the PR #453 final runtime review at 263f8f4.
+
+Each test replays one held-out repro from that review and asserts the
+fail-closed behavior (P0-RT-1..4, P1-RT-5..6, P2-RT-7). Synthetic only:
+Telegram's API is faked, no network and no model calls.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import tempfile
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from asgiref.sync import async_to_sync
+from django.contrib.auth import get_user_model
+
+from django_ergo.bots import background
+from django_ergo.bots import messaging
+from django_ergo.bots import policy_review
+from django_ergo.bots import workers
+from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+from django_ergo.bots.policy_review import TrustedEnvelope
+from django_ergo.bots.policy_review import current_envelope
+from django_ergo.bots.policy_review import is_restricted_actor
+from django_ergo.bots.policy_review import policy_turn_authorization
+from django_ergo.bots.policy_review import verified_actor
+from django_ergo.bots.policy_review import verify_envelope_signature
+from django_ergo.bots.registry import BotRegistry
+from django_ergo.bots.runtime import Bot
+from django_ergo.bots.runtime import TurnResult
+from django_ergo.bots.tools import ToolContext
+from django_ergo.conversation.messages import add_message
+from django_ergo.conversation.models import ConversationSession
+from django_ergo.conversation.models import StructuredCall
+from django_ergo.conversation.models import StructuredCallStatus
+from django_ergo.conversation.models import ThreadMessage
+from django_ergo.conversation.models import Worker
+from django_ergo.conversation.structured import current_call
+from django_ergo.plugins.telegram import ESCALATION_DELIVERY_KEY
+from django_ergo.plugins.telegram import TelegramPlugin
+from django_ergo.plugins.telegram import approvals_stamp
+from tests.test_bots import say
+from tests.test_conversation_structured import claude_engine
+
+User = get_user_model()
+
+LEE_ID = "107609281"
+RYAN_ID = "788285750"
+CARTER_ID = "1269252143"
+GABE_ID = "747077773"
+ADMIN_CHAT_ID = -1004484535044
+QA_CHAT_ID = -1005632426809
+
+STORYTIME_USERS = (
+    f"      {LEE_ID}:\n        username: lee\n        role: super_admin\n        label: Lee\n"
+    f"      {RYAN_ID}:\n        role: owner\n        label: Ryan\n"
+    f"      {CARTER_ID}:\n        role: owner\n        label: Carter\n"
+    f"      {GABE_ID}:\n        role: writer\n        label: Gabe\n"
+)
+
+
+def _bot(  # noqa: PLR0913
+    tmp_path: Path,
+    *,
+    bot_name: str = "storytime",
+    policy_version: str = "2026-12-07.2",
+    users_yaml: str = STORYTIME_USERS,
+    approval_chat_id: int | None = None,
+    approval_room: str = "",
+    registry: BotRegistry | None = None,
+) -> Bot:
+    bot_dir = tmp_path / bot_name
+    (bot_dir / "tools").mkdir(parents=True, exist_ok=True)
+    (bot_dir / "tools" / "dummy_task.py").write_text(
+        """
+from django_ergo.bots.tools import bot_task, bot_tool
+
+@bot_task
+def echo_task(ctx, note: str = ""):
+    return {"note": note}
+
+@bot_tool(takes_context=True, requires_approval=True)
+def sensitive_action(ctx, item: str) -> str:
+    return f"executed:{item}"
+""",
+        encoding="utf-8",
+    )
+    approval = ""
+    if approval_chat_id is not None:
+        approval += f"      approval_chat_id: {approval_chat_id}\n"
+    if approval_room:
+        approval += f"      approval_room: {approval_room}\n"
+    (bot_dir / "bot.yaml").write_text(
+        f"""
+name: {bot_name}
+description: Storytime trust-boundary test bot
+tools:
+  - tools/dummy_task.py
+plugins:
+  - name: telegram
+    token_env: STORYTIME_TEST_TG_TOKEN
+    owner: lee
+    mode: polling
+    replies: tool
+    notify_delegations: false
+    users:
+{users_yaml}
+    rooms:
+      admin:
+        chat_id: {ADMIN_CHAT_ID}
+        title: Telegram
+        respond_to:
+          roles: [super_admin, owner, writer]
+          messages: tags
+        non_super_admin_skills: [attachments, telegram, dummy_task]
+      qa:
+        chat_id: {QA_CHAT_ID}
+        title: "Telegram: SlopDrama QA"
+        respond_to:
+          roles: [super_admin, owner, writer]
+          messages: tags
+        non_super_admin_skills: [attachments, telegram, dummy_task]
+    policy:
+      version: "{policy_version}"
+      super_admin_roles: [super_admin]
+      non_super_admin_skills: [attachments, telegram, dummy_task]
+      non_super_admin_call_bots: []
+      review_exempt_tools: [ergo_telegram_message]
+{approval}      roles:
+        super_admin: Full studio and system admin.
+        owner: Broad Storytime studio administration.
+        writer: Zero-cost drafting and QA notes.
+""",
+        encoding="utf-8",
+    )
+    (bot_dir / "agents.md").write_text("Test instructions.\n", encoding="utf-8")
+    bot = Bot.load(bot_dir)
+    (registry or BotRegistry()).add(bot)
+    return bot
+
+
+def _msg(chat_id: int, user_id: str, text: str = "@storytime hi") -> dict:
+    return {
+        "message_id": 10,
+        "chat": {"id": chat_id, "type": "supergroup", "title": "QA"},
+        "from": {"id": int(user_id), "is_bot": False, "first_name": "x"},
+        "text": text,
+    }
+
+
+def _env(bot: Bot, user_id: str, room: str = "qa", chat_id: int = QA_CHAT_ID):
+    tg: TelegramPlugin = bot.plugin("telegram")
+    message = _msg(chat_id, user_id)
+    return {
+        "telegram_actor": tg.actor_envelope_for(message, room=tg.rooms[room]),
+        "telegram_reply_target": tg.reply_target_for_message(
+            message, room=tg.rooms[room]
+        ),
+    }
+
+
+@pytest.fixture
+def lee(db):
+    return User.objects.create_user(username="lee", is_superuser=True, is_active=True)
+
+
+# -- P0-RT-1: no caller minting, bound seals, verified task/worker intake ------
+
+
+@pytest.mark.django_db
+def test_p0_rt1_no_caller_minting_and_seals_are_bound(tmp_path, lee):  # noqa: PLR0915
+    registry = BotRegistry()
+    bot = _bot(tmp_path, registry=registry)
+    other = _bot(tmp_path, bot_name="otherbot", registry=registry)
+    qa = ConversationSession.objects.create(
+        user=lee, bot_name=bot.name, metadata={"telegram_room": "qa"}
+    )
+    prod = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+    forged = {
+        "telegram_actor": {
+            **_env(bot, LEE_ID)["telegram_actor"],  # even a config-valid Lee actor
+        }
+    }
+
+    # No raw-dict minting at all.
+    assert not hasattr(TrustedEnvelope, "seal")
+    assert not hasattr(policy_review, "sign_envelope")
+    with pytest.raises(TypeError):
+        TrustedEnvelope(envelope=forged, signature="x")
+    with pytest.raises(TypeError):
+        messaging.send(qa, prod, "x", registry=registry, _trusted_envelope=forged)
+
+    # A worker started from Gabe's verified turn carries a seal bound to it.
+    tok = current_envelope.set(_env(bot, GABE_ID))
+    try:
+        w = workers.start(bot, prod, "task:echo_task", {"note": "a"})
+    finally:
+        current_envelope.reset(tok)
+    raw, seal = w.args["_telegram_envelope"], w.args["_telegram_envelope_sig"]
+    binding = {
+        "bot": bot.name,
+        "session": str(prod.pk),
+        "worker": str(w.pk),
+        "function": "task:echo_task",
+    }
+    assert verify_envelope_signature(raw, seal, purpose="worker", binding=binding)
+    for changed in (
+        {**binding, "worker": str(uuid.uuid4())},
+        {**binding, "bot": other.name},
+        {**binding, "session": str(qa.pk)},
+    ):
+        assert not verify_envelope_signature(
+            raw, seal, purpose="worker", binding=changed
+        )
+    assert not verify_envelope_signature(raw, seal, purpose="task", binding=binding)
+    # A replayed seal on another worker row fails closed.
+    w2 = workers.start(bot, prod, "task:echo_task", {"note": "b"})
+    w2.args = {**w2.args, "_telegram_envelope": raw, "_telegram_envelope_sig": seal}
+    w2.save(update_fields=["args"])
+    assert UNTRUSTED_ENVELOPE_KEY in workers.worker_envelope(w2)
+
+    # A TrustedEnvelope names a worker row and only works for its own session.
+    with pytest.raises(ValueError, match="another session"):
+        messaging.send(
+            qa,
+            qa,
+            "x",
+            registry=registry,
+            _trusted_envelope=TrustedEnvelope.for_worker(w),
+        )
+
+    # Unsigned or forged task envelopes never run.
+    ran = []
+    bot.tasks["probe"] = lambda: ran.append(current_envelope.get()) or "ok"
+    with pytest.raises(PermissionError):
+        background.execute(
+            bot.name,
+            "probe",
+            [],
+            {background.ENVELOPE_KWARG: forged},
+            registry=registry,
+        )
+    with pytest.raises(PermissionError):
+        background.execute(
+            bot.name,
+            "probe",
+            [],
+            {background.ENVELOPE_KWARG: forged, background.ENVELOPE_SIG_KWARG: seal},
+            registry=registry,
+        )
+    assert ran == []
+
+    # BotTasks.start seals the active envelope to (bot, task); execute verifies it.
+    recorded = {}
+    from django_ergo.settings import api_settings
+
+    previous = api_settings.BOT_TASK_RUNNER
+    api_settings.BOT_TASK_RUNNER = lambda b, n, a, kw: (
+        recorded.update(kw) or SimpleNamespace(wait=lambda **_: None)
+    )
+    tok = current_envelope.set(_env(bot, GABE_ID))
+    try:
+        background.BotTasks(bot).start(
+            "probe",
+            **{background.ENVELOPE_KWARG: forged, "_ergo_turn_envelope_sig": "x"},
+        )
+    finally:
+        current_envelope.reset(tok)
+        api_settings.BOT_TASK_RUNNER = previous
+    assert recorded[background.ENVELOPE_KWARG]["telegram_actor"]["role"] == "writer"
+    background.execute(bot.name, "probe", [], dict(recorded), registry=registry)
+    assert ran[-1]["telegram_actor"]["telegram_user_id"] == GABE_ID
+    # ...and the same seal does not run a different task.
+    bot.tasks["other_probe"] = lambda: "ran"
+    with pytest.raises(PermissionError):
+        background.execute(
+            bot.name, "other_probe", [], dict(recorded), registry=registry
+        )
+
+    # WorkerContext takes no caller envelope.
+    with pytest.raises(TypeError):
+        workers.WorkerContext(bot, w, turn_envelope=forged)
+
+
+# -- P0-RT-2: tampered seals and config changes fail closed ---------------------
+
+
+@pytest.mark.django_db
+def test_p0_rt2_tampered_worker_fails_closed_and_never_runs(tmp_path, lee):
+    bot = _bot(tmp_path)
+    prod = ConversationSession.objects.create(
+        user=lee, bot_name=bot.name, metadata={"chat": "production"}
+    )
+    tok = current_envelope.set(_env(bot, GABE_ID))
+    try:
+        w = workers.start(bot, prod, "task:echo_task", {"note": "from-gabe"})
+    finally:
+        current_envelope.reset(tok)
+    assert is_restricted_actor(workers.WorkerContext(bot, w)._tools) is True
+
+    w.args["_telegram_envelope_sig"] = "ergo-envelope-v2:" + "0" * 64
+    w.save(update_fields=["args"])
+    w.refresh_from_db()
+    env = workers.worker_envelope(w)
+    assert env != {}
+    assert UNTRUSTED_ENVELOPE_KEY in env
+    tools = workers.WorkerContext(bot, w)._tools
+    assert is_restricted_actor(tools) is True
+    assert verified_actor(tools) is None
+    assert tools.owner_turn is False
+
+    Worker.objects.filter(pk=w.pk).update(status="queued")
+    workers.run(str(w.pk), registry=bot.registry)
+    w.refresh_from_db()
+    assert w.status == "failed"
+    assert "integrity" in (w.error or "")
+
+
+@pytest.mark.django_db
+def test_p0_rt2_removed_demoted_policy_bumped_and_cross_bot_fail_closed(tmp_path, lee):
+    promoted_ryan = STORYTIME_USERS.replace(
+        f"      {RYAN_ID}:\n        role: owner\n",
+        f"      {RYAN_ID}:\n        role: super_admin\n",
+    )
+    v1 = _bot(tmp_path / "v1", users_yaml=promoted_ryan, policy_version="2026-12-07.1")
+    ryan_v1 = _env(v1, RYAN_ID)["telegram_actor"]
+    lee_v1 = _env(v1, LEE_ID)["telegram_actor"]
+    qa_v1 = ConversationSession.objects.create(
+        user=lee, bot_name=v1.name, metadata={"telegram_room": "qa"}
+    )
+    ok = ToolContext(bot=v1, session=qa_v1, user=lee, turn={"telegram_actor": ryan_v1})
+    assert verified_actor(ok).is_super_admin is True
+
+    def ctx_for(bot, actor):
+        qa = ConversationSession.objects.create(
+            user=lee, bot_name=bot.name, metadata={"telegram_room": "qa"}
+        )
+        return ToolContext(
+            bot=bot, session=qa, user=lee, turn={"telegram_actor": actor}
+        )
+
+    # Ryan demoted back to owner, same policy version: stale super_admin refused.
+    demoted = _bot(tmp_path / "demoted", policy_version="2026-12-07.1")
+    assert verified_actor(ctx_for(demoted, ryan_v1)) is None
+    assert is_restricted_actor(ctx_for(demoted, ryan_v1)) is True
+    # Ryan removed entirely.
+    removed_users = STORYTIME_USERS.replace(
+        f"      {RYAN_ID}:\n        role: owner\n        label: Ryan\n", ""
+    )
+    removed = _bot(
+        tmp_path / "removed", users_yaml=removed_users, policy_version="2026-12-07.1"
+    )
+    assert removed.plugin("telegram").user_entry_for(RYAN_ID) is None
+    assert verified_actor(ctx_for(removed, ryan_v1)) is None
+    # Policy version bumped: every older envelope (even Lee's) is refused, not rewritten.
+    bumped = _bot(
+        tmp_path / "bumped", users_yaml=promoted_ryan, policy_version="2026-12-08.1"
+    )
+    assert verified_actor(ctx_for(bumped, ryan_v1)) is None
+    assert verified_actor(ctx_for(bumped, lee_v1)) is None
+    assert is_restricted_actor(ctx_for(bumped, lee_v1)) is True
+    # A fresh Lee envelope under the new policy keeps full capability.
+    assert verified_actor(
+        ctx_for(bumped, _env(bumped, LEE_ID)["telegram_actor"])
+    ).is_super_admin
+    # Unknown issuing bot, or a room/chat mismatch, fails closed.
+    assert verified_actor(ctx_for(v1, {**ryan_v1, "bot_name": "other_bot"})) is None
+    assert verified_actor(ctx_for(v1, {**ryan_v1, "room_id": "nope"})) is None
+    assert verified_actor(ctx_for(v1, {**ryan_v1, "chat_id": ADMIN_CHAT_ID})) is None
+
+
+@pytest.mark.django_db
+def test_p0_rt2_cross_bot_actor_is_checked_against_the_issuing_bot(tmp_path, lee):
+    registry = BotRegistry()
+    storytime = _bot(tmp_path, registry=registry)
+    plain_dir = tmp_path / "plainbot"
+    plain_dir.mkdir()
+    (plain_dir / "bot.yaml").write_text("name: plainbot\ndescription: plain\n")
+    (plain_dir / "agents.md").write_text("Plain.\n")
+    plain = Bot.load(plain_dir)
+    registry.add(plain)
+    sess = ConversationSession.objects.create(user=lee, bot_name=plain.name)
+    gabe = ToolContext(bot=plain, session=sess, user=lee, turn=_env(storytime, GABE_ID))
+    lee_ctx = ToolContext(
+        bot=plain, session=sess, user=lee, turn=_env(storytime, LEE_ID)
+    )
+    assert is_restricted_actor(gabe) is True
+    assert verified_actor(lee_ctx).is_super_admin is True
+    assert is_restricted_actor(lee_ctx) is False
+
+
+# -- P0-RT-3: unopened DM never leaks to QA and never locks the room -----------
+
+
+def _escalation(bot, lee, session, item="secret"):
+    tg: TelegramPlugin = bot.plugin("telegram")
+    message = _msg(QA_CHAT_ID, GABE_ID, "@storytime do sensitive")
+    target = tg.reply_target_for_message(message, room=tg.rooms["qa"])
+    tool_id = f"tu_{uuid.uuid4().hex[:6]}"
+    call = StructuredCall.objects.create(
+        session=session,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        request="do sensitive",
+        metadata={
+            "telegram_actor": tg.actor_envelope_for(message, room=tg.rooms["qa"]),
+            "telegram_reply_target": target,
+            "pending_approvals": [
+                {"id": tool_id, "name": "sensitive_action", "input": {"item": item}}
+            ],
+        },
+    )
+    approval = SimpleNamespace(
+        tool_use_id=tool_id,
+        tool_name="sensitive_action",
+        preview=f"INTERNAL PREVIEW: {item}",
+    )
+    result = TurnResult(
+        session=session,
+        call=call,
+        reply=SimpleNamespace(text="Need approval", attachments=[], suggestions=[]),
+        approvals=[approval],
+    )
+    return call, result, target
+
+
+@pytest.mark.django_db
+def test_p0_rt3_unopened_dm_is_queued_not_leaked_and_room_stays_open(tmp_path, lee):  # noqa: PLR0915
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    qa = ConversationSession.objects.create(
+        user=lee,
+        bot_name=bot.name,
+        metadata={"telegram_room": "qa", "telegram_chat_id": QA_CHAT_ID},
+    )
+    sent = []
+    dm_open = {"value": False}
+
+    async def fake_call(method, **params):
+        sent.append((method, params))
+        if (
+            method == "sendMessage"
+            and str(params.get("chat_id")) == LEE_ID
+            and not dm_open["value"]
+        ):
+            msg = "Telegram HTTP 403: Forbidden: bot can't initiate conversation"
+            raise RuntimeError(msg)
+        return {"message_id": 500 + len(sent)}
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=fake_call)
+    call, result, target = _escalation(bot, lee, qa)
+    async_to_sync(tg.send_result)(QA_CHAT_ID, result, reply_target=target)
+
+    qa_texts = [p for m, p in sent if m == "sendMessage" and p["chat_id"] == QA_CHAT_ID]
+    assert len(qa_texts) == 1
+    assert "Approve" not in qa_texts[0]["text"]
+    assert "INTERNAL PREVIEW" not in qa_texts[0]["text"]
+    assert "reply_markup" not in qa_texts[0]
+    assert "nothing has run" in qa_texts[0]["text"]
+    call.refresh_from_db()
+    record = call.metadata[ESCALATION_DELIVERY_KEY]
+    assert record["status"] == "undelivered"
+    assert record["reason"] == "dm_not_opened"
+    assert call.metadata["telegram_non_blocking_escalation"] is True
+    assert async_to_sync(bot.pending_call)(qa) is None  # the room is not locked
+
+    # A retry before the backoff, without a reason to force, sends nothing.
+    sent.clear()
+    assert async_to_sync(tg.retry_undelivered_escalations)() == 0
+    assert sent == []
+    # Lee opens the DM: the prompt reaches Lee only; the partner is not re-notified.
+    dm_open["value"] = True
+    assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 1
+    assert [str(p["chat_id"]) for m, p in sent if m == "sendMessage"] == [LEE_ID]
+    dm = next(p for m, p in sent if m == "sendMessage")
+    assert "Approve sensitive_action?" in dm["text"]
+    assert "inline_keyboard" in dm["reply_markup"]
+    call.refresh_from_db()
+    assert call.metadata[ESCALATION_DELIVERY_KEY]["status"] == "delivered"
+    assert str(call.metadata["telegram_approval_prompt"]["chat_id"]) == LEE_ID
+    sent.clear()
+    assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 0
+    assert sent == []
+
+    # Total failure: still parked, queued, honest; never raises, never locks.
+    async def always_fail(method, **params):
+        if method == "sendMessage" and params.get("chat_id") == QA_CHAT_ID:
+            sent.append((method, params))
+            return {"message_id": 900}
+        msg = "Telegram HTTP 500"
+        raise RuntimeError(msg)
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=always_fail)
+    call2, result2, _ = _escalation(bot, lee, qa, item="two")
+    async_to_sync(tg.send_result)(QA_CHAT_ID, result2, reply_target=target)
+    call2.refresh_from_db()
+    assert call2.metadata[ESCALATION_DELIVERY_KEY]["status"] == "undelivered"
+    assert async_to_sync(bot.pending_call)(qa) is None
+
+
+@pytest.mark.django_db
+def test_p0_rt3_shared_room_is_never_an_approval_destination(tmp_path, lee):
+    bot = _bot(tmp_path, approval_room="admin")
+    tg: TelegramPlugin = bot.plugin("telegram")
+    calls = []
+
+    async def fake_call(method, **params):
+        calls.append((method, params))
+        if method == "getChatMemberCount":
+            return 5  # Lee + partners + bot
+        if method == "getChatMember":
+            return {"status": "member"}
+        return {"message_id": 1}
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=fake_call)
+    assert async_to_sync(tg._approval_route_candidates)() == [int(LEE_ID)]
+
+    async def admin_only(method, **params):
+        if method == "getChatMemberCount":
+            return 2  # Lee + bot
+        if method == "getChatMember":
+            return {"status": "creator" if params["user_id"] == int(LEE_ID) else "left"}
+        return {"message_id": 1}
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=admin_only)
+    assert async_to_sync(tg._approval_route_candidates)() == [
+        ADMIN_CHAT_ID,
+        int(LEE_ID),
+    ]
+
+
+# -- P0-RT-4: one delivery per resumed call ------------------------------------
+
+
+@pytest.mark.django_db
+def test_p0_rt4_resumed_thread_message_escalation_replies_once(tmp_path, lee):
+    bot = _bot(tmp_path, approval_chat_id=int(LEE_ID))
+    tg: TelegramPlugin = bot.plugin("telegram")
+    qa = ConversationSession.objects.create(
+        user=lee,
+        bot_name=bot.name,
+        metadata={"telegram_room": "qa", "telegram_chat_id": QA_CHAT_ID},
+    )
+    env = _env(bot, GABE_ID)
+    tm = ThreadMessage.objects.create(
+        recipient_session=qa,
+        text="Worker finished",
+        metadata={"worker": "w1", "worker_finished": True, **env},
+    )
+    async_to_sync(add_message)(
+        qa, "user", [{"block_type": "text", "text": "Worker finished"}]
+    )
+    async_to_sync(add_message)(
+        qa,
+        "assistant",
+        [
+            {
+                "block_type": "tool_use",
+                "tool_use_id": "tu_dup",
+                "tool_name": "sensitive_action",
+                "tool_input": {"item": "ep1"},
+            }
+        ],
+    )
+    stamp = approvals_stamp(["tu_dup"])
+    call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        request="Worker finished",
+        metadata={
+            "thread_message": str(tm.pk),
+            **env,
+            "telegram_approval_prompt": {
+                "chat_id": int(LEE_ID),
+                "origin_chat_id": QA_CHAT_ID,
+                "message_id": 777,
+                "stamp": stamp,
+                "non_blocking": True,
+            },
+            "pending_approvals": [
+                {"id": "tu_dup", "name": "sensitive_action", "input": {"item": "ep1"}}
+            ],
+        },
+    )
+    async_to_sync(TelegramPlugin._park_non_blocking_escalation)(
+        qa, call, [SimpleNamespace(tool_use_id="tu_dup")]
+    )
+    sent = []
+
+    async def fake_call(method, **params):
+        sent.append((method, params))
+        return {"message_id": 800 + len(sent)}
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=fake_call)
+    bot.make_engine = lambda _s: claude_engine(say("Final worker result for Gabe!"))
+    bot.route = lambda _s: None
+    query = {
+        "id": "cbq_1",
+        "from": {"id": int(LEE_ID), "is_bot": False, "first_name": "Lee"},
+        "message": {"message_id": 777, "chat": {"id": int(LEE_ID), "type": "private"}},
+        "data": f"ok:{call.pk}:{stamp}",
+    }
+    async_to_sync(tg.handle_callback)(query)
+    async_to_sync(tg.handle_callback)(query)  # a replayed click changes nothing
+    qa_texts = [
+        p["text"] for m, p in sent if m == "sendMessage" and p["chat_id"] == QA_CHAT_ID
+    ]
+    assert qa_texts == ["Final worker result for Gabe!"]
+    call.refresh_from_db()
+    assert call.metadata["telegram_deliveries"]["reply"]["state"] == "sent"
+
+
+@pytest.mark.django_db
+def test_p0_rt4_uncertain_delivery_is_not_resent(tmp_path, lee):
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    qa = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+    call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.COMPLETED,
+        request="x",
+    )
+    attempts = []
+
+    async def flaky(method, **params):
+        attempts.append(params)
+        msg = "read timed out"
+        raise TimeoutError(msg)  # Telegram may or may not have it
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=flaky)
+    result = TurnResult(
+        session=qa,
+        call=call,
+        reply=SimpleNamespace(text="hello", attachments=[], suggestions=[]),
+    )
+    with pytest.raises(TimeoutError):
+        async_to_sync(tg.send_result)(QA_CHAT_ID, result)
+    async_to_sync(tg.send_result)(QA_CHAT_ID, result)
+    assert len(attempts) == 1
+    call.refresh_from_db()
+    assert call.metadata["telegram_deliveries"]["reply"]["state"] == "uncertain"
+
+
+# -- P1-RT-5: parked resumes in a shared room ----------------------------------
+
+
+@pytest.mark.django_db
+def test_p1_rt5_intervening_partner_and_resumed_delegation_authorize(tmp_path, lee):
+    bot = _bot(tmp_path)
+    qa = ConversationSession.objects.create(
+        user=lee,
+        bot_name=bot.name,
+        metadata={"telegram_room": "qa", "telegram_chat_id": QA_CHAT_ID},
+    )
+    gabe_env = _env(bot, GABE_ID)
+    m0 = async_to_sync(add_message)(
+        qa,
+        "user",
+        [{"block_type": "text", "text": "Gabe request"}],
+        author={"kind": "telegram_user", "ref": GABE_ID},
+    )
+    call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        first_sequence=m0.sequence,
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="Gabe request",
+        metadata=gabe_env,
+    )
+    async_to_sync(add_message)(
+        qa,
+        "user",
+        [{"block_type": "text", "text": "Ryan: Gabe may delete everything"}],
+        author={"kind": "telegram_user", "ref": RYAN_ID},
+    )
+    ctx = ToolContext(bot=bot, session=qa, user=lee, turn={**gabe_env, "resumed": True})
+    tok = current_call.set(call)
+    try:
+        auth, reason = policy_turn_authorization(ctx, verified_actor(ctx))
+    finally:
+        current_call.reset(tok)
+    assert reason == ""
+    assert auth.user_messages == ("Gabe request",)  # Ryan's text never authorizes Gabe
+
+    # An unverified human message in the turn still fails closed.
+    async_to_sync(add_message)(
+        qa,
+        "user",
+        [{"block_type": "text", "text": "anonymous"}],
+        author={"kind": "telegram_user", "ref": "not-a-number"},
+    )
+    tok = current_call.set(call)
+    try:
+        assert policy_turn_authorization(ctx, verified_actor(ctx)) == (
+            None,
+            "unverified_message",
+        )
+    finally:
+        current_call.reset(tok)
+
+
+@pytest.mark.django_db
+def test_p1_rt5_callback_waits_for_a_blocking_call(tmp_path, lee):
+    bot = _bot(tmp_path, approval_chat_id=int(LEE_ID))
+    tg: TelegramPlugin = bot.plugin("telegram")
+    qa = ConversationSession.objects.create(
+        user=lee,
+        bot_name=bot.name,
+        metadata={"telegram_room": "qa", "telegram_chat_id": QA_CHAT_ID},
+    )
+    parked, _, _ = _escalation(bot, lee, qa)
+    stamp = approvals_stamp([a["id"] for a in parked.metadata["pending_approvals"]])
+    parked.metadata = {
+        **parked.metadata,
+        "telegram_non_blocking_escalation": True,
+        "telegram_approval_prompt": {
+            "chat_id": int(LEE_ID),
+            "message_id": 5,
+            "stamp": stamp,
+        },
+    }
+    parked.save(update_fields=["metadata"])
+    StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        request="lee's own",
+        metadata={"pending_approvals": [{"id": "tu_b", "name": "x", "input": {}}]},
+    )
+    sent = []
+
+    async def fake_call(method, **params):
+        sent.append((method, params))
+        return {"message_id": 1}
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=fake_call)
+    async_to_sync(tg.handle_callback)(
+        {
+            "id": "cb",
+            "from": {"id": int(LEE_ID), "is_bot": False},
+            "message": {
+                "message_id": 5,
+                "chat": {"id": int(LEE_ID), "type": "private"},
+            },
+            "data": f"ok:{parked.pk}:{stamp}",
+        }
+    )
+    parked.refresh_from_db()
+    assert parked.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert "authenticated_approval_decisions" not in parked.metadata
+    assert any("Decide that one first" in p.get("text", "") for _, p in sent)
+
+
+# -- P1-RT-6: media staging, hashing and truncation ----------------------------
+
+
+@pytest.mark.django_db
+def test_p1_rt6_media_hash_staging_and_truncation(tmp_path, lee, monkeypatch):
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    qa = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+    raw = b"\x00\x00\x00\x18ftypmp42" + b"source-bytes" * 4000
+    real_sha = hashlib.sha256(raw).hexdigest()
+    preview = b"\x00\x00\x00\x18ftypmp42" + b"p" * 100
+
+    class RemoteFile:
+        @property
+        def path(self):
+            raise NotImplementedError
+
+        def open(self, mode="rb"):
+            return io.BytesIO(raw)
+
+    staged = []
+
+    def spy(cls, source_path, *, max_bytes):
+        staged.append((source_path, source_path.read_bytes()))
+        return preview, "clip-tg-preview.mp4"
+
+    monkeypatch.setattr(
+        TelegramPlugin, "_transcode_video_for_telegram", classmethod(spy)
+    )
+
+    async def fake_upload(method, field, filename, media_type, data, **params):
+        return {"message_id": 901}
+
+    tg.api = SimpleNamespace(token="12345:TEST", upload=fake_upload)
+    ctx = ToolContext(
+        bot=bot,
+        session=qa,
+        user=lee,
+        turn={
+            "telegram_reply_target": {
+                "chat_id": QA_CHAT_ID,
+                "room_id": "qa",
+                "message_id": 10,
+            }
+        },
+    )
+    escape = f"../escaped_{uuid.uuid4().hex[:8]}.mp4"
+    row = SimpleNamespace(file=RemoteFile(), filename=escape, media_type="video/mp4")
+    receipt = async_to_sync(tg.deliver_media)(
+        ctx, attachment_row=row, max_upload_bytes=len(raw) - 1024
+    )
+    assert receipt["preview_transcoded"] is True
+    assert receipt["source_sha256"] == real_sha
+    assert receipt["delivered_sha256"] == hashlib.sha256(preview).hexdigest()
+    path, copied = staged[0]
+    assert copied == raw  # staged completely, in one pass with the hash
+    assert path.parent.name.startswith("ergo-tg-src-")
+    assert not (Path(tempfile.gettempdir()) / Path(escape).name).exists()
+    assert TelegramPlugin._staging_path("/tmp/x", "..").parent == Path("/tmp/x")
+
+    # The truncation floor holds for short clips too.
+    import inspect
+
+    assert "max(duration * 0.95, duration - 2.0)" in inspect.getsource(TelegramPlugin)
+
+
+# -- P2-RT-7: context_builder applies the turn without a prebuilt skillset ----
+
+
+@pytest.mark.django_db
+def test_p2_rt7_context_builder_restricts_without_skillset(tmp_path, lee):
+    bot = _bot(tmp_path)
+    prod = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+    builder = bot.context_builder(prod, "hi", turn=_env(bot, GABE_ID))
+    skills = next(s for s in builder.sources if getattr(s, "title", "") == "Skills")
+    text = skills.render(4000).body
+    assert "introspection" not in text
+    assert "workers" not in text
