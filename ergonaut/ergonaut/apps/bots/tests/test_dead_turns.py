@@ -62,6 +62,47 @@ def test_without_redis_nothing_is_touched(cook, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("phase", ["approval_claimed", "result_persisted", "delegate_started"])
+def test_dead_delegate_approval_recovery_is_scheduled_only_before_continuation(cook, monkeypatch, phase):  # noqa: F811
+    session = ConversationSession.objects.create(user=cook, bot_name="ficsit")
+    row = call(session, 30)
+    StructuredCall.objects.filter(pk=row.pk).update(
+        engine_type="antigravity", metadata={"delegate_approval_recovery": {"phase": phase}}
+    )
+    queued = []
+    monkeypatch.setattr(tasks, "redis_client", lambda: Exists(set()))
+    monkeypatch.setattr(tasks.recover_delegate_approval, "delay", lambda *args: queued.append(args))
+    assert tasks.recover_dead_turns() == 1
+    row.refresh_from_db()
+    if phase == "delegate_started":
+        assert row.status == "failed"
+        assert "reconcile" in row.error
+        assert not queued
+    else:
+        assert row.status == "in_progress"
+        assert queued == [(str(session.pk), str(row.pk))]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_delegate_recovery_rechecks_admin_authority(cook, recovery, monkeypatch):  # noqa: F811
+    session = ConversationSession.objects.create(user=cook, bot_name="ficsit")
+    row = call(session, 30)
+    StructuredCall.objects.filter(pk=row.pk).update(
+        engine_type="antigravity",
+        metadata={"delegate_approval_recovery": {"phase": "approval_claimed", "decisions": {"tool": True}}},
+    )
+    bot = SimpleNamespace(
+        plugin=lambda _name: True, recover_delegate_approval=lambda *_args, **_kwargs: pytest.fail("must not execute")
+    )
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _session_id: None)
+    tasks.recover_delegate_approval.run(str(session.pk), str(row.pk))
+    row.refresh_from_db()
+    assert row.status == "failed"
+    assert "authority changed" in row.error
+
+
+@pytest.mark.django_db
 def test_stop_fails_a_dead_turn_at_once(cook, monkeypatch):  # noqa: F811
     """A worker killed mid-turn (OOM) leaves no lock; pressing stop shouldn't wait for beat."""
     session = ConversationSession.objects.create(user=cook, bot_name="kitchen")

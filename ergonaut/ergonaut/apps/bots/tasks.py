@@ -1261,6 +1261,7 @@ DEAD_TURN_MINUTES = 10
 # live turn's lock outlives its holder by at most LOCK_TTL_SECONDS.
 STOPPED_DEAD_SECONDS = 2 * LOCK_TTL_SECONDS
 DEAD_TURN_ERROR = "The turn stopped without finishing (its worker or process exited)."
+DEAD_DELEGATE_CONTINUATION_ERROR = "The delegated continuation may have started; reconcile its actions before retrying."
 
 
 def fail_dead_calls(calls) -> int:
@@ -1271,17 +1272,66 @@ def fail_dead_calls(calls) -> int:
     if redis_client() is None:
         return 0
     recovered = 0
-    for call in calls.only("id", "session_id")[:100]:
+    for call in calls.only("id", "session_id", "metadata", "engine_type")[:100]:
         if turn_running(call.session_id):
             continue
+        journal = (call.metadata or {}).get("delegate_approval_recovery") or {}
+        if call.engine_type == "antigravity" and journal.get("phase") in {"approval_claimed", "result_persisted"}:
+            recover_delegate_approval.delay(str(call.session_id), str(call.pk))
+            recovered += 1
+            continue
+        error = DEAD_TURN_ERROR
+        if call.engine_type == "antigravity" and journal.get("phase") == "delegate_started":
+            error = DEAD_DELEGATE_CONTINUATION_ERROR
         updated = StructuredCall.objects.filter(id=call.id, status="in_progress").update(
-            status="failed", error=DEAD_TURN_ERROR, updated_at=timezone.now()
+            status="failed", error=error, updated_at=timezone.now()
         )
         if updated:
             recovered += 1
             notify(call.session_id)
             queue_waiting(call.session_id)
     return recovered
+
+
+@shared_task(
+    name="ergonaut.recover_delegate_approval",
+    ignore_result=True,
+    bind=True,
+    max_retries=None,
+    time_limit=TURN_TIME_LIMIT_SECONDS,
+)
+def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
+    """Recover a durable approval under the same admission and turn lock as live turns."""
+    from django_ergo.conversation.models import ConversationSession, StructuredCall
+
+    with session_lock(session_id, wait=False) as locked:
+        if not locked:
+            raise self.retry(countdown=3)
+        session = ConversationSession.objects.select_related("user").get(pk=session_id)
+        call = StructuredCall.objects.filter(pk=call_id, session=session, status="in_progress").first()
+        if call is None:
+            return
+        bot = loaded_bot(session)
+        decisions = ((call.metadata or {}).get("delegate_approval_recovery") or {}).get("decisions") or {}
+        if isinstance(decisions, dict) and any(value is True for value in decisions.values()):
+            from ergonaut.api.bots import require_admin_for_risky_tools
+
+            try:
+                require_admin_for_risky_tools(bot, session.user)
+            except Exception:  # noqa: BLE001 — changed or unknown authority fails closed
+                StructuredCall.objects.filter(pk=call.pk, status="in_progress").update(
+                    status="failed", error="Approval authority changed before recovery; the action was not retried."
+                )
+                notify(session_id)
+                queue_waiting(session_id)
+                return
+        control = InboxControl(session)
+        try:
+            async_to_sync(bot.recover_delegate_approval)(session, call, control=control)
+        finally:
+            remove_uploads(control.uploads)
+            notify(session_id)
+    queue_waiting(session_id)
 
 
 def recover_dead_deliveries(session_id=None) -> int:
@@ -1314,7 +1364,7 @@ def recover_dead_deliveries(session_id=None) -> int:
     orphans = orphans.annotate(
         last_status=Subquery(latest.values("status")[:1]),
         last_error=Subquery(latest.values("error")[:1]),
-    ).filter(last_status="failed", last_error=DEAD_TURN_ERROR)
+    ).filter(last_status="failed", last_error__in=[DEAD_TURN_ERROR, DEAD_DELEGATE_CONTINUATION_ERROR])
     recovered = 0
     for message in orphans.select_related("recipient_session", "sender_session")[:100]:
         with session_lock(str(message.recipient_session_id), wait=False) as locked:

@@ -509,6 +509,50 @@ async def test_delegate_denied_approval_does_not_run_tool(tmp_path, agy):
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("approve", [False, True])
+async def test_removed_approval_gate_allows_denial_but_not_execution(
+    tmp_path, agy, monkeypatch, approve
+):
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    call = (await bot.ask(session, "Add milk")).call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-1",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: approve},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    await call.asave(update_fields=["metadata"])
+    monkeypatch.setattr(
+        "django_ergo.bots.tools.FunctionToolkit.requires_approval", lambda *_args: False
+    )
+    agy.plan(reply("Understood."))
+    token = authenticated_approval_batch.set(batch)
+    try:
+        await bot.resume(session, {tool_id: approve})
+    finally:
+        authenticated_approval_batch.reset(token)
+    fresh = await StructuredCall.objects.aget(pk=call.pk)
+    assert fresh.status == (
+        StructuredCallStatus.AWAITING_APPROVAL
+        if approve
+        else StructuredCallStatus.COMPLETED
+    )
+    assert not fresh.metadata.get("tool_invocations")
+
+
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("preview_raises", [False, True])
 async def test_failed_approval_preview_does_not_create_card_or_run_tool(
     tmp_path, agy, monkeypatch, preview_raises
@@ -643,6 +687,240 @@ async def test_once_dispatch_rechecks_fence_before_durable_claim(tmp_path, agy):
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "stage",
+    [
+        "unstarted_approved",
+        "unstarted_denied",
+        "claimed_unknown",
+        "completed",
+        "result_written_approved",
+        "result_written_denied",
+        "persisted_approved",
+        "persisted_denied",
+        "superseded",
+        "owner_disabled",
+        "bad_receipt",
+        "bad_batch",
+        "after_continuation",
+    ],
+)
+async def test_delegate_approval_recovers_crash_boundaries(  # noqa: C901, PLR0915
+    tmp_path, agy, monkeypatch, stage
+):
+    import hashlib
+
+    from django.utils import timezone
+
+    from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.conversation.messages import add_tool_results
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.structured import _claim_pending_review
+    from django_ergo.conversation.toolkit import approval_pending_digest
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    pending = call.metadata["pending_approvals"]
+    item = pending[0]
+    approved = stage not in {
+        "unstarted_denied",
+        "result_written_denied",
+        "persisted_denied",
+    }
+    batch = {
+        "id": "batch-1",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {item["id"]: approved},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    await call.asave(update_fields=["metadata"])
+    assert await sync(_claim_pending_review)(
+        call, pending, timezone.now(), delegate_batch=batch
+    )
+    call = await StructuredCall.objects.aget(pk=call.pk)
+    result = (
+        "approved action completed" if approved else "The user declined this tool call."
+    )
+    is_error = not approved
+    if stage in {
+        "claimed_unknown",
+        "completed",
+        "result_written_approved",
+        "persisted_approved",
+        "bad_receipt",
+    }:
+        signature = hashlib.sha256(
+            json.dumps(
+                [item["name"], item["input"]], sort_keys=True, ensure_ascii=False
+            ).encode()
+        ).hexdigest()
+        receipt = {"signature": signature, "status": "claimed"}
+        if stage != "claimed_unknown":
+            receipt.update(
+                status="completed", result=result, is_error=False, recoverable=True
+            )
+        if stage == "bad_receipt":
+            receipt["signature"] = "forged"
+        call.metadata["tool_invocations"] = {item["id"]: receipt}
+    if stage.startswith(("persisted_", "result_written_")):
+        await add_tool_results(session, [(item["id"], result, is_error)])
+        if stage.startswith("persisted_"):
+            call.metadata.pop("pending_approvals", None)
+            call.metadata["delegate_approval_recovery"]["phase"] = "result_persisted"
+    if stage == "bad_batch":
+        call.metadata["authenticated_approval_decisions"][0]["actor_id"] = "other"
+    if stage == "after_continuation":
+        call.metadata["delegate_approval_recovery"]["phase"] = "delegate_started"
+    await call.asave(update_fields=["metadata"])
+    if stage == "superseded":
+        await add_message(
+            session, "user", [{"block_type": "text", "text": "Changed request"}]
+        )
+    if stage == "owner_disabled":
+        user = await User.objects.aget(pk=session.user_id)
+        user.is_active = False
+        await user.asave(update_fields=["is_active"])
+    executed = []
+    original = FunctionToolkit.execute_tool
+
+    def execute(toolkit, name, args):
+        if name == "add_to_list":
+            executed.append(args)
+        return original(toolkit, name, args)
+
+    monkeypatch.setattr(FunctionToolkit, "execute_tool", execute)
+    agy.plan(reply("Recovered."))
+    recovered = await bot.recover_delegate_approval(session, call)
+    failed_stages = {
+        "claimed_unknown",
+        "superseded",
+        "owner_disabled",
+        "bad_receipt",
+        "bad_batch",
+        "after_continuation",
+    }
+    if stage in failed_stages:
+        assert recovered.call.status == StructuredCallStatus.FAILED
+        if stage == "claimed_unknown":
+            assert "outcome is unknown" in recovered.call.error
+    else:
+        assert recovered.call.status == StructuredCallStatus.COMPLETED
+    assert bool(executed) is (stage == "unstarted_approved")
+    assert await session.messages.filter(
+        content_blocks__tool_result_for=item["id"]
+    ).distinct().acount() == (0 if stage in failed_stages else 1)
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_crash_after_effect_before_receipt_never_reexecutes(tmp_path, agy):
+    from django.utils import timezone
+
+    from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.bots.tools import bot_tool
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.structured import _claim_pending_review
+    from django_ergo.conversation.tool_dispatch import dispatch_tool_once
+    from django_ergo.conversation.toolkit import approval_pending_digest
+
+    class ProcessLost(BaseException):
+        pass
+
+    effects = []
+
+    @bot_tool(name="add_to_list", requires_approval=True)
+    def effect(item: str):
+        effects.append(item)
+        raise ProcessLost
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    pending = call.metadata["pending_approvals"]
+    item = pending[0]
+    batch = {
+        "id": "batch-1",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {item["id"]: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    await call.asave(update_fields=["metadata"])
+    assert await sync(_claim_pending_review)(
+        call, pending, timezone.now(), delegate_batch=batch
+    )
+    call = await StructuredCall.objects.aget(pk=call.pk)
+    with pytest.raises(ProcessLost):
+        await sync(dispatch_tool_once)(
+            call,
+            item["id"],
+            item["name"],
+            item["input"],
+            [FunctionToolkit.from_functions([effect])],
+        )
+    call = await StructuredCall.objects.aget(pk=call.pk)
+    assert call.metadata["tool_invocations"][item["id"]]["status"] == "claimed"
+    result = await bot.recover_delegate_approval(session, call)
+    assert result.call.status == StructuredCallStatus.FAILED
+    assert "outcome is unknown" in result.call.error
+    assert effects == ["milk"]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegate_result_recording_is_idempotent_and_rejects_conflict(
+    tmp_path, agy
+):
+    from django.utils import timezone
+
+    from django_ergo.conversation.structured import _append_delegate_result_once
+    from django_ergo.conversation.structured import _claim_pending_review
+    from django_ergo.conversation.toolkit import approval_pending_digest
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    call = (await bot.ask(session, "Add milk")).call
+    pending = call.metadata["pending_approvals"]
+    item = pending[0]
+    batch = {
+        "id": "batch-1",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {item["id"]: False},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    await call.asave(update_fields=["metadata"])
+    assert await sync(_claim_pending_review)(
+        call, pending, timezone.now(), delegate_batch=batch
+    )
+    same = await asyncio.gather(
+        *[_append_delegate_result_once(call, item, "declined", True) for _ in range(2)]
+    )
+    assert same == [True, True]
+    assert not await _append_delegate_result_once(call, item, "different", True)
+    assert (
+        await session.messages.filter(content_blocks__tool_result_for=item["id"])
+        .distinct()
+        .acount()
+        == 1
+    )
+
+
+@pytest.mark.django_db(transaction=True)
 async def test_once_claim_serializes_against_new_session_messages(tmp_path, agy):
     import threading
 
@@ -740,7 +1018,13 @@ async def test_a_chat_of_someone_else_is_refused(tmp_path, agy):
 
 
 @pytest.mark.django_db(transaction=True)
-async def test_a_bot_started_thread_for_the_owner_runs(tmp_path, agy):
+async def test_a_bot_started_thread_for_the_owner_runs(tmp_path, agy, monkeypatch):
+    public = SimpleNamespace(
+        definition=SimpleNamespace(private=False), private_pool=None
+    )
+    monkeypatch.setattr(
+        "django_ergo.bots.webhooks.get_registry", lambda: {"devbox": public}
+    )
     await sync(quota)()
     bot = load_bot(tmp_path, FICSIT_YAML)
     agy.plan(reply("Throughput is fine."))
@@ -753,7 +1037,15 @@ async def test_a_bot_started_thread_for_the_owner_runs(tmp_path, agy):
 
 
 @pytest.mark.django_db(transaction=True)
-async def test_a_bot_started_thread_with_another_human_is_refused(tmp_path, agy):
+async def test_a_bot_started_thread_with_another_human_is_refused(
+    tmp_path, agy, monkeypatch
+):
+    public = SimpleNamespace(
+        definition=SimpleNamespace(private=False), private_pool=None
+    )
+    monkeypatch.setattr(
+        "django_ergo.bots.webhooks.get_registry", lambda: {"devbox": public}
+    )
     await sync(quota)()
     bot = load_bot(tmp_path, FICSIT_YAML)
     agy.plan(reply("should not run"))
@@ -777,6 +1069,75 @@ async def test_a_bot_started_thread_with_another_human_is_refused(tmp_path, agy)
     assert result.call.status == StructuredCallStatus.FAILED
     assert result.call.error_category == "policy"
     assert "another participant (django_user)" in result.call.error
+    assert agy.log() == []
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("origin", ["unattributed", "private_bot", "unknown_bot"])
+async def test_unverified_or_private_history_is_not_sent_to_delegate(
+    tmp_path, agy, monkeypatch, origin
+):
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    private = SimpleNamespace(
+        definition=SimpleNamespace(private=True), private_pool=None
+    )
+    monkeypatch.setattr(
+        "django_ergo.bots.webhooks.get_registry", lambda: {"personal": private}
+    )
+    author = (
+        {}
+        if origin == "unattributed"
+        else {
+            "kind": "bot",
+            "ref": "personal" if origin == "private_bot" else "unknown",
+        }
+    )
+    await add_message(
+        session,
+        "user",
+        [{"block_type": "text", "text": "not disclosed"}],
+        author=author,
+    )
+    agy.plan(reply("should not run"))
+    result = await bot.ask(session, "Continue")
+    assert result.call.status == StructuredCallStatus.FAILED
+    assert result.call.error_category == "policy"
+    assert agy.log() == []
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_unattributed_tool_result_alone_is_not_treated_as_user_text(
+    tmp_path, agy
+):
+    from django_ergo.conversation.messages import add_tool_results
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    await add_tool_results(session, [("old", "result", False)])
+    agy.plan(reply("Ready."))
+    result = await bot.ask(session, "Continue")
+    assert result.call.status == StructuredCallStatus.COMPLETED
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_unattributed_attachment_fails_closed(tmp_path, agy):
+    from django_ergo.conversation.messages import add_tool_results
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    await add_tool_results(session, [("old", "result", False)])
+    message = await session.messages.order_by("-sequence").afirst()
+    await session.attachments.acreate(
+        message_sequence=message.sequence, kind="image", media_type="image/png"
+    )
+    agy.plan(reply("should not run"))
+    result = await bot.ask(session, "Continue")
+    assert result.call.status == StructuredCallStatus.FAILED
+    assert "unverified authorship" in result.call.error
     assert agy.log() == []
 
 

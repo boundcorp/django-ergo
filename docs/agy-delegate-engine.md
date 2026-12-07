@@ -152,8 +152,13 @@ its own context across turns.
 | No reply at all | `failed` ("agy finished without a reply") |
 | Ergo crashes mid-turn | `_delegated` marks the call `failed`/`crash`; the `finally` blocks kill agy |
 
-There are no automatic retries. A retry would spend quota again on a turn
-whose tool side effects may already have happened.
+Whole delegate turns are not automatically replayed. A dead approval resume
+is recovered from its authenticated decision and tool receipt: an unstarted
+action can start once, a completed receipt can supply its result, and a
+claimed but unfinished action fails for reconciliation. Once the fresh
+delegate continuation has been reserved, a crash fails rather than replaying
+that continuation. Rich results without a safely recoverable receipt also
+fail for reconciliation. This is not a general exactly-once guarantee.
 
 ## Owner-only guard
 
@@ -172,10 +177,13 @@ terms forbid sharing an entitlement across users. The guard has two layers.
   be the chat's only human participant. It refuses unless:
   - the chat's user is the owner (username or email);
   - every human-authored user message is from that user (`kind: django_user`
-    and that user's id).
+    and that user's id);
+  - unattributed user text or attachments are absent;
+  - other bot authors resolve to known bots without private inference or private
+    bot status.
 
-  Bot (`kind: bot`) and system (`kind: system`) messages from Ergo are
-  allowed, so a thread that devbox or the root bot started for Lee can run.
+  Verified non-private bot and system messages from Ergo are allowed, so a
+  thread that devbox or the root bot started for Lee can run.
   A Telegram user, another Django user, or any other human participant
   still refuses the turn.
 
@@ -344,9 +352,10 @@ Lee answered the open questions. The design above already follows these:
 1. **Subagent use:** agreed. Keep it as designed, with agy owning the loop.
 2. **Approvals:** originally "refuse, tell the user"; superseded by the
    2026-12-07 scoped approval-continuation request above.
-3. **Bot-started threads:** allowed when Lee is the only human participant.
-   Every human-authored message must be Lee's. Bot and system messages from
-   Ergo bots are allowed. Another human's post, or another human as the
-   chat's user, is still refused. The per-bot guard is unchanged.
+3. **Bot-started threads:** allowed when Lee is the only human participant
+   and other bot authors resolve to known non-private bots. Unattributed user
+   text or attachments, private-bot content, an unknown bot, another human's
+   post, or another human as the chat's user is refused. Unattributed
+   tool-result-only messages remain valid. No historic messages are rewritten.
 4. **Context:** keep re-sending recent history. Do not pass `--conversation`.
 5. **Quota:** keep halting at 90% used. Workers get no reserved share.

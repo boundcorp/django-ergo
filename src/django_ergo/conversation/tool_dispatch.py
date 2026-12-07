@@ -232,8 +232,10 @@ def dispatch_tool_once(  # noqa: PLR0913
     # Rich results retain a bounded textual receipt instead of replaying side effects.
     try:
         receipt = json.loads(json.dumps(result))
+        recoverable = True
     except (TypeError, ValueError):
         receipt = str(result)
+        recoverable = False
     with transaction.atomic():
         row = StructuredCall.objects.select_for_update().get(pk=call.pk)
         ledger = dict((row.metadata or {}).get("tool_invocations", {}))
@@ -242,6 +244,7 @@ def dispatch_tool_once(  # noqa: PLR0913
             "status": "completed",
             "result": receipt,
             "is_error": is_error,
+            "recoverable": recoverable,
         }
         call.metadata = {**row.metadata, "tool_invocations": ledger}
         row.metadata = call.metadata

@@ -2100,6 +2100,33 @@ class Bot:
         )
         return result
 
+    @async_execution
+    async def recover_delegate_approval(
+        self, session, call, *, control=None
+    ) -> TurnResult:
+        """Recover a dead delegated approval under the host's session lock."""
+        from django_ergo.bots.recurring_reply import apply_notification_policy
+        from django_ergo.conversation.structured import recover_delegated_approval
+
+        toolkits, builder = await self._prepare(session, "", incoming=False)
+        spec = apply_notification_policy(
+            self.reply_spec(toolkits, session), call.metadata or {}
+        )
+        outcome = await recover_delegated_approval(
+            spec,
+            call,
+            engine=self.make_engine(session),
+            context_builder=builder,
+            control=control,
+        )
+        result = TurnResult.from_call(session, outcome)
+        for plugin in self.plugins:
+            await _maybe_await(plugin.after_turn(session, call.request, result))
+        await sync_to_async(messaging.finish_turn, thread_sensitive=True)(
+            self, session, result
+        )
+        return result
+
     async def serve(self) -> None:
         """Run every plugin's long-running ``serve`` (e.g. chat channels)."""
         await asyncio.gather(*(plugin.serve() for plugin in self.plugins))

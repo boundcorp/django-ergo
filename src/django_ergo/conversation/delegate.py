@@ -52,10 +52,6 @@ APPROVAL_REFUSED = (
 TOOL_LIMIT = "Not run: this turn reached its limit of {limit} tool calls."
 HISTORY_MAX_CHARS = 120_000
 RULES_MAX_CHARS = 160_000
-# Authors that are not another human. Ergo itself (nudges, schedules,
-# worker reports) and Ergo bots may start or message a thread for the
-# owner. The chat's own user is matched separately.
-OWN_AUTHOR_KINDS = {"system", "bot"}
 
 
 class DelegatePreStartFallback(Exception):  # noqa: N818
@@ -80,22 +76,48 @@ def owner_matches(user, owner: str) -> bool:
     return owner in names
 
 
-def owner_only_refusal(session: ConversationSession, owner: str) -> str:
+def owner_only_refusal(session: ConversationSession, owner: str) -> str:  # noqa: C901, PLR0911
     """Why this chat may not run on the owner's agy subscription; "" when it may.
 
-    One account, one user (Google's terms): the owner must be the chat's only
-    human participant. Bot and system messages from Ergo are allowed, so a
-    thread a bot started for the owner can run. Another human's post, or a
-    chat that belongs to someone else, is refused."""
+    The owner must be the only human participant. User content with unknown
+    authorship, and messages from private or unverified bots, fail closed.
+    Unattributed tool results do not imply an unidentified human author."""
     if not owner:
         return "the bot's delegate config names no owner"
     if not owner_matches(session.user, owner):
         return "this chat doesn't belong to the subscription holder"
+    from django.db.models import Q
+
+    unattributed = session.messages.filter(role="user").filter(
+        Q(author={}) | Q(author__isnull=True) | Q(author__kind__isnull=True)
+    )
+    if (
+        unattributed.filter(content_blocks__block_type="text").exists()
+        or session.attachments.filter(
+            message_sequence__in=unattributed.values("sequence")
+        ).exists()
+    ):
+        return "this chat contains user content with unverified authorship"
     own_ref = str(session.user_id)
+    verified_bots = set()
     for author in session.messages.filter(role="user").values_list("author", flat=True):
         author = author or {}  # noqa: PLW2901
         kind = author.get("kind")
-        if not author or kind in OWN_AUTHOR_KINDS:
+        if not author or kind == "system":
+            continue
+        if kind == "bot":
+            name = author.get("ref") or ""
+            if name == session.bot_name or name in verified_bots:
+                continue
+            from django_ergo.bots.webhooks import get_registry
+
+            registry = get_registry()
+            if not name or registry is None or name not in registry:
+                return "this chat contains content from an unverified bot"
+            source = registry.get(name)
+            if source.definition.private or source.private_pool:
+                return "this chat contains content from a private bot"
+            verified_bots.add(name)
             continue
         if kind == "django_user" and str(author.get("ref")) == own_ref:
             continue

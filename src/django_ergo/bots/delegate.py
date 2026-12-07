@@ -9,8 +9,8 @@ Google's terms forbid sharing an entitlement across users. So:
   list means everyone, and is refused);
 - no plugin may bring in a shared channel (Telegram groups and chats);
 - each turn is checked again: the owner must be the only human
-  participant (``conversation.delegate.owner_only_refusal``). Ergo bot
-  and system messages are allowed.
+  participant (``conversation.delegate.owner_only_refusal``). Unattributed
+  user content and private or unknown bot-origin content are refused.
 
 Household bots (kitchen's shared Telegram thread, the root household
 assistant) fail the first two rules.
