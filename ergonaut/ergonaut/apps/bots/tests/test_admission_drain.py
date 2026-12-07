@@ -521,3 +521,80 @@ def test_fenced_upgrader_failure_releases_lease_and_resumes_work(session, monkey
     assert AdmissionDrain.objects.get(pk=1).owner is None
     assert upgrades.load_state()["status"] == "failed"
     assert dispatched and dispatched[0][0] == sid
+
+
+def test_legacy_telegram_bootstrap_lock_preserves_active_turn_and_buffers_new_updates(session, settings):
+    """Prove bootstrap Telegram session-lock fence on legacy pods (ADMISSION_DRAIN_ENABLED=False)."""
+    from threading import Thread
+
+    from django_ergo.conversation.models import BotJob
+    from django_ergo.plugins.telegram import TelegramPlugin
+
+    settings.DJANGO_ERGO = {
+        **settings.DJANGO_ERGO,
+        "ADMISSION_DRAIN_ENABLED": False,
+        "CHANNEL_TURN_RUNNER": tasks.run_channel_turn,
+    }
+    sid = str(session.pk)
+    active_job = BotJob.objects.create(bot_name="storytime", name="tg-active", target="plugin:telegram", args={})
+    buffered_job = BotJob.objects.create(bot_name="storytime", name="tg-buffered", target="plugin:telegram", args={})
+    active_started = Event()
+    allow_active_finish = Event()
+    fence_acquired = Event()
+    release_fence = Event()
+    side_effects = []
+
+    async def active_run(control):
+        await TelegramPlugin._claim([active_job], session)
+        active_started.set()
+        await asyncio.to_thread(allow_active_finish.wait, 5)
+        side_effects.append("active-finished")
+        await TelegramPlugin._complete([active_job])
+
+    async def buffered_run(control):
+        await TelegramPlugin._claim([buffered_job], session)
+        side_effects.append("buffered-ran")
+        await TelegramPlugin._complete([buffered_job])
+
+    def hold_bootstrap_lock():
+        # Acquires the same session lock used by run_channel_turn; waits for active turn first.
+        with tasks.session_lock(sid, wait=True) as locked:
+            assert locked
+            fence_acquired.set()
+            assert release_fence.wait(5)
+
+    async def scenario():
+        active_task = asyncio.create_task(TelegramPlugin.with_session_lock(None, session, active_run))
+        await asyncio.to_thread(active_started.wait, 5)
+
+        fence_thread = Thread(target=hold_bootstrap_lock, daemon=True)
+        fence_thread.start()
+        await asyncio.sleep(0.1)
+        # Fence MUST wait for the active Telegram turn rather than interrupting it.
+        assert not fence_acquired.is_set()
+
+        allow_active_finish.set()
+        await asyncio.wait_for(active_task, 5)
+        await asyncio.to_thread(fence_acquired.wait, 5)
+        assert fence_acquired.is_set()
+        await active_job.arefresh_from_db()
+        assert active_job.status == "completed"
+        assert side_effects == ["active-finished"]
+
+        # While bootstrap lock is held, a new Telegram update stays pending with zero side effects.
+        buffered_task = asyncio.create_task(TelegramPlugin.with_session_lock(None, session, buffered_run))
+        await asyncio.sleep(0.15)
+        await buffered_job.arefresh_from_db()
+        assert buffered_job.status == "pending"
+        assert buffered_job.started_at is None
+        assert side_effects == ["active-finished"]
+
+        # Releasing the bootstrap lock lets the buffered update run cleanly ONCE.
+        release_fence.set()
+        await asyncio.to_thread(fence_thread.join, 5)
+        await asyncio.wait_for(buffered_task, 5)
+        await buffered_job.arefresh_from_db()
+        assert buffered_job.status == "completed"
+        assert side_effects == ["active-finished", "buffered-ran"]
+
+    async_to_sync(scenario)()
