@@ -959,7 +959,13 @@ class _Run:
             try:
                 if once:
                     return dispatch_tool_once(
-                        self.call, tool_id, name, args, self.toolkits
+                        self.call,
+                        tool_id,
+                        name,
+                        args,
+                        self.toolkits,
+                        fence=fence,
+                        revoked=_REVOKED,
                     )
                 return dispatch_tool(name, args, self.toolkits)
             finally:
@@ -1639,7 +1645,7 @@ async def _delegated_or_fallback(
         return await _loop(fb_run)
 
 
-async def _delegated(run: _Run) -> StructuredCallResult:
+async def _delegated(run: _Run, *, continuation=None) -> StructuredCallResult:
     """An external agent runs the whole turn (conversation.delegate)."""
     from django_ergo.conversation.delegate import DelegatePreStartFallback
     from django_ergo.conversation.delegate import run_delegated
@@ -1648,7 +1654,7 @@ async def _delegated(run: _Run) -> StructuredCallResult:
     token = current_call.set(call)
     try:
         with _observed(call):
-            return await run_delegated(run)
+            return await run_delegated(run, continuation=continuation)
     except DelegatePreStartFallback:
         raise
     except BaseException as e:
@@ -1806,6 +1812,27 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         allow_approvals=True,
         control=control,
     )
+    delegated = call.engine_type == "antigravity"
+    if delegated:
+        from django_ergo.conversation.delegate import owner_only_refusal
+
+        batch = authenticated_approval_batch.get()
+        if (
+            revalidate_digest
+            or not getattr(active, "delegates_turn", False)
+            or call.session_id is None
+            or not isinstance(batch, dict)
+            or batch.get("shown_verified") is not True
+            or str(batch.get("actor_id")) != str(session.user_id)
+            or await sync_to_async(owner_only_refusal, thread_sensitive=True)(
+                session, active.owner
+            )
+            or not await sync_to_async(_current_pending_review, thread_sensitive=True)(
+                call.pk, pending
+            )
+        ):
+            msg = "Delegated approval requires the authenticated owner and the current displayed call"
+            raise StructuredCallError(msg)
     if revalidate_digest:
         for item in pending:
             toolkit = find_toolkit(run.toolkits, item["name"])
@@ -1836,7 +1863,7 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 msg = "Pending call was not automatically approved"
                 raise StructuredCallError(msg)
     claimed_at = timezone.now()
-    if revalidate_digest:
+    if revalidate_digest or delegated:
         claimed = await sync_to_async(_claim_pending_review, thread_sensitive=True)(
             call, pending, claimed_at
         )
@@ -1914,9 +1941,24 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 else None
             )
             try:
+
+                def delegate_fence(item=item):
+                    return (
+                        callable(getattr(control, "pending", None))
+                        and control.pending()
+                    ) or not _current_pending_review(
+                        call.pk, pending, claimed=True, tool_id=item["id"]
+                    )
+
                 result, is_error = await run.run_tool(
-                    item["name"], item["input"], item["id"]
+                    item["name"],
+                    item["input"],
+                    item["id"],
+                    fence=delegate_fence if delegated else None,
+                    force_once=delegated,
                 )
+                if result is _REVOKED:
+                    result, is_error = _NOT_RUN, True
             finally:
                 approval_decision.reset(token)
         elif item.get("preview_error"):
@@ -1968,6 +2010,14 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
     await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
         call, pending, "blocker_resolved"
     )
+    if delegated:
+        return await _delegated(
+            run,
+            continuation=[
+                {"name": item["name"], "result": result, "is_error": error}
+                for item, (_, result, error) in zip(pending, results, strict=True)
+            ],
+        )
     return await _loop(run)
 
 

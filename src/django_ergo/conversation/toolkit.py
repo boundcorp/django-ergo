@@ -86,6 +86,10 @@ class Toolkit(ABC):
         """
         return False
 
+    def repeat_safe(self, tool_name: str) -> bool:
+        """Whether identical calls can run again without repeating side effects."""
+        return False
+
     def supports_pending_revalidation(self, tool_name: str) -> bool:
         """Opt in only when execution revalidates mutable authority under its own locks."""
         return False

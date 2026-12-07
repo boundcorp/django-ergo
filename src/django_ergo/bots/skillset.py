@@ -349,6 +349,11 @@ class SkillSet(Toolkit):
         found = self.owner_of(tool_name)
         return bool(found and found[1].requires_approval(tool_name))
 
+    def repeat_safe(self, tool_name: str) -> bool:
+        found = self.owner_of(tool_name)
+        checker = getattr(found[1], "repeat_safe", None) if found else None
+        return bool(callable(checker) and checker(tool_name) is True)
+
     def supports_pending_revalidation(self, tool_name: str) -> bool:
         found = self.owner_of(tool_name)
         return bool(found and found[1].supports_pending_revalidation(tool_name))

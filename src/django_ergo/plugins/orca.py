@@ -2747,6 +2747,7 @@ class OrcaPlugin(BotPlugin):
 
         @bot_tool(
             name="orca_read",
+            repeat_safe=True,
             description=(
                 "Run a read-only Orca CLI command: status, worktree ps/list/show, "
                 "terminal list/read/show, repo list/show, orchestration "

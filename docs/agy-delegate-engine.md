@@ -90,12 +90,16 @@ request.
 
 ## Tool gates, approvals, budget, timeouts and attachments
 
-- **Approvals:** a person can't be asked mid-turn, because the turn is
-  agy's. A tool that `requires_approval` runs only if its toolkit's own
-  `auto_approve` review passes, with the same fence as a normal turn.
-  Otherwise agy gets a tool error that says it needs approval and wasn't run.
-  There is no bypass and no pending-approval card. Lee decided on
-  2026-12-03 to keep "refuse, tell the user".
+- **Approvals:** a toolkit's automatic review may approve a tool with the
+  normal fence. Otherwise the delegate stops and the exact call is persisted
+  as a pending approval. A shown, authenticated owner decision resumes it
+  with an at-most-once execution receipt, then starts a fresh delegate with
+  the outcome. A call whose outcome may already have changed state is not
+  replayed. Identical tool arguments are refused for the rest of the same
+  structured call except for explicitly marked read-only tools, including
+  `orca_read` and `ergo_portfolio_status`. Other repeated reads remain a
+  conservative limitation. The 2026-12-07 instruction supersedes
+  the 2026-12-03 refusal-only decision.
 - **Tool gates:** `AllowlistToolkit` and toolkit-level permission errors
   apply unchanged, because they live in dispatch.
 - **Turn budget:** `max_turns` caps the number of **tool calls** that agy
@@ -125,11 +129,15 @@ The reliable interim channel is the bot's own `ergo_interim_reply` tool. In
 chats with reply updates turned on, agy can call it over MCP like any other
 tool.
 
-Steering messages can't be added to agy's turn: the prompt is sent once and
-stdin is closed. A message that arrives while agy is running goes into the
-history, and agy sees it on the next turn.
+Steering messages can't be added to a running agy process: the prompt is sent
+once and stdin is closed. Ergo stops that process, drains its started tools,
+and starts a fresh delegate with the steering message and recorded results.
+The existing invocation receipts prevent automatic replay of started actions.
 
-Context is that prompt's recent history (`history_messages`, default 40).
+Context is that prompt's recent history (`history_messages`, default 40),
+also bounded to 120,000 characters, keeping the newest text.
+Instructions and dynamic system context over 160,000 characters are refused
+before agy starts; they are not silently truncated.
 Lee decided on 2026-12-03 not to pass `--conversation`: agy does not keep
 its own context across turns.
 
@@ -334,7 +342,8 @@ small turns; `agy usage --json` itself stayed at `num_turns: 0`.
 Lee answered the open questions. The design above already follows these:
 
 1. **Subagent use:** agreed. Keep it as designed, with agy owning the loop.
-2. **Approvals:** keep "refuse, tell the user". No pending card.
+2. **Approvals:** originally "refuse, tell the user"; superseded by the
+   2026-12-07 scoped approval-continuation request above.
 3. **Bot-started threads:** allowed when Lee is the only human participant.
    Every human-authored message must be Lee's. Bot and system messages from
    Ergo bots are allowed. Another human's post, or another human as the

@@ -479,6 +479,15 @@ class AllowlistToolkit(Toolkit):
             tool_name in self.allowed and callable(checker) and bool(checker(tool_name))
         )
 
+    def repeat_safe(self, tool_name: str) -> bool:
+        toolkit = find_toolkit(self.toolkits, tool_name)
+        checker = getattr(toolkit, "repeat_safe", None)
+        return bool(
+            tool_name in self.allowed
+            and callable(checker)
+            and checker(tool_name) is True
+        )
+
     def render_overview(self) -> str:
         return ""
 

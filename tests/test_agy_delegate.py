@@ -7,6 +7,7 @@ through it. No real agy, login or Gemini call is involved.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
@@ -138,11 +139,11 @@ def providers():
     )
 
 
-def load_bot(tmp_path, yaml_text, name="ficsit"):
+def load_bot(tmp_path, yaml_text, name="ficsit", tools=TOOLS):
     folder = tmp_path / name
     (folder / "tools").mkdir(parents=True)
     (folder / "agents.md").write_text("You manage Satisfactory blueprints.")
-    (folder / "tools" / "pantry.py").write_text(TOOLS)
+    (folder / "tools" / "pantry.py").write_text(tools)
     (folder / "bot.yaml").write_text(textwrap.dedent(yaml_text))
     return Bot.load(folder)
 
@@ -217,6 +218,113 @@ async def bot_started_thread(bot):
 # -- a delegated turn ----------------------------------------------------------
 
 
+def test_delegate_history_bounds_large_messages_and_keeps_latest():
+    from django_ergo.conversation.delegate import HISTORY_MAX_CHARS
+    from django_ergo.conversation.delegate import render_history
+
+    messages = [
+        {"role": "user", "content": "old " * HISTORY_MAX_CHARS},
+        {"role": "user", "content": "latest instruction"},
+    ]
+    rendered = render_history(messages, 40)
+    assert len(rendered) == HISTORY_MAX_CHARS
+    assert rendered.startswith("[Earlier conversation truncated]")
+    assert rendered.endswith("user: latest instruction")
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegate_refuses_oversized_rules_before_start(
+    tmp_path, agy, monkeypatch
+):
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    monkeypatch.setattr("django_ergo.conversation.delegate.RULES_MAX_CHARS", 1)
+    result = await bot.ask(await owner_chat(bot), "Hello")
+    assert result.call.status == StructuredCallStatus.FAILED
+    assert "size limit" in result.call.error
+    assert agy.log() == []
+
+
+@pytest.mark.asyncio
+async def test_delegate_drains_inflight_bridge_handlers(tmp_path):
+    from django_ergo.conversation.delegate import DelegateToolBridge
+
+    bridge = DelegateToolBridge(None, max_calls=1)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def handle(_request):
+        started.set()
+        await release.wait()
+        return {"result": {}}
+
+    bridge.handle = handle
+    path = str(tmp_path / "bridge.sock")
+    server = await bridge.serve(path)
+    reader, writer = await asyncio.open_unix_connection(path)
+    writer.write(b"{}\n")
+    await writer.drain()
+    await started.wait()
+    server.close()
+    wait = asyncio.create_task(bridge.wait_idle())
+    await asyncio.sleep(0)
+    assert not wait.done()
+    release.set()
+    await wait
+    await server.wait_closed()
+    assert await reader.readline()
+    writer.close()
+    await writer.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_delegate_does_not_start_queued_tool_after_shutdown():
+    from django_ergo.conversation.delegate import DelegateToolBridge
+
+    bridge = DelegateToolBridge(None, max_calls=1)
+    async with bridge.lock:
+        queued = asyncio.create_task(
+            bridge.call_tool({"name": "write", "arguments": {}})
+        )
+        await asyncio.sleep(0)
+        bridge.blocked = True
+    result = await queued
+    assert result["isError"] is True
+    assert bridge.calls == 0
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("repeat_safe", [False, True])
+async def test_repeated_tool_requires_explicit_read_only_opt_in(
+    tmp_path, agy, repeat_safe
+):
+    await sync(quota)()
+    tools = TOOLS.replace(
+        '@bot_tool(description="Count',
+        f'@bot_tool(repeat_safe={repeat_safe}, description="Count',
+    )
+    bot = load_bot(tmp_path, FICSIT_YAML, tools=tools)
+    agy.plan(
+        {"call": "pantry_count", "arguments": {"item": "eggs"}},
+        {"call": "pantry_count", "arguments": {"item": "eggs"}},
+        reply("Done."),
+    )
+    await bot.ask(await owner_chat(bot), "Check twice")
+    calls = [e for e in agy.log() if e.get("call") == "pantry_count"]
+    assert calls[0]["result"]["isError"] is False
+    assert calls[1]["result"]["isError"] is (not repeat_safe)
+
+
+def test_approval_tool_cannot_opt_out_of_replay_guard():
+    from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.bots.tools import bot_tool
+
+    @bot_tool(requires_approval=True, repeat_safe=True)
+    def action():
+        pass
+
+    assert not FunctionToolkit.from_functions([action]).repeat_safe("action")
+
+
 @pytest.mark.django_db(transaction=True)
 async def test_agy_runs_the_turn_and_calls_the_bots_tools_over_mcp(tmp_path, agy):
     await sync(quota)()
@@ -273,22 +381,275 @@ async def test_plain_text_final_answer_becomes_the_reply(tmp_path, agy):
 
 
 @pytest.mark.django_db(transaction=True)
-async def test_a_tool_that_needs_approval_is_refused_not_run(tmp_path, agy):
+async def test_a_tool_that_needs_approval_pauses_and_owner_can_resume(tmp_path, agy):
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
     await sync(quota)()
     bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
     agy.plan(
         {"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}},
         reply("I couldn't add milk without your approval."),
     )
-    result = await bot.ask(await owner_chat(bot), "Add milk")
+    result = await bot.ask(session, "Add milk")
 
     refused = next(e for e in agy.log() if e.get("call") == "add_to_list")
     assert refused["result"]["isError"] is True
-    assert "needs the user's approval" in refused["result"]["content"][0]["text"]
+    assert "paused" in refused["result"]["content"][0]["text"]
     assert "added" not in refused["result"]["content"][0]["text"]
-    assert not result.needs_approval
+    assert result.needs_approval
     outcome = result.call.metadata["delegate"]["tool_calls"][0]
-    assert outcome["outcome"] == "approval_refused"
+    assert outcome["outcome"] == "approval_pending"
+    call = result.call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-1",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    await call.asave(update_fields=["metadata"])
+    agy.plan(
+        {"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}},
+        reply("Finished."),
+    )
+    token = authenticated_approval_batch.set(batch)
+    try:
+        done = await bot.resume(session, {tool_id: True})
+    finally:
+        authenticated_approval_batch.reset(token)
+    assert done.call.status == StructuredCallStatus.COMPLETED
+    repeated = [e for e in agy.log() if e.get("call") == "add_to_list"][-1]
+    assert repeated["result"]["isError"] is True
+    assert "already started" in repeated["result"]["content"][0]["text"]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "invalid", ["missing", "wrong_owner", "tampered", "not_shown", "already_claimed"]
+)
+async def test_delegate_refuses_invalid_approval(tmp_path, agy, invalid):
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-1",
+        "actor_id": "wrong" if invalid == "wrong_owner" else str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": invalid != "not_shown",
+    }
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    if invalid == "tampered":
+        call.metadata["pending_approvals"][0]["input"] = {"item": "other"}
+    if invalid == "already_claimed":
+        call.metadata["tool_invocations"] = {
+            tool_id: {"status": "claimed", "signature": "uncertain"}
+        }
+    await call.asave(update_fields=["metadata"])
+    token = authenticated_approval_batch.set(None if invalid == "missing" else batch)
+    try:
+        await bot.resume(session, {tool_id: True})
+    finally:
+        authenticated_approval_batch.reset(token)
+    fresh = await StructuredCall.objects.aget(pk=call.pk)
+    assert fresh.status == StructuredCallStatus.AWAITING_APPROVAL
+    if invalid == "already_claimed":
+        assert fresh.metadata["tool_invocations"][tool_id]["status"] == "claimed"
+    else:
+        assert not (fresh.metadata or {}).get("tool_invocations")
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegate_denied_approval_does_not_run_tool(tmp_path, agy):
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-1",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: False},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    await call.asave(update_fields=["metadata"])
+    agy.plan(reply("Understood."))
+    token = authenticated_approval_batch.set(batch)
+    try:
+        done = await bot.resume(session, {tool_id: False})
+    finally:
+        authenticated_approval_batch.reset(token)
+    assert done.call.status == StructuredCallStatus.COMPLETED
+    assert not (done.call.metadata or {}).get("tool_invocations")
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_stop_at_approval_boundary_does_not_create_card(
+    tmp_path, agy, monkeypatch
+):
+    from django_ergo.conversation.delegate import DelegateToolBridge
+
+    class Control:
+        stopped = False
+
+        def pending(self):
+            return self.stopped
+
+        async def check(self):
+            return TurnSignal(stop=self.stopped)
+
+    control = Control()
+    dispatch = DelegateToolBridge._dispatch
+
+    async def stop_after_request(bridge, *args):
+        result = await dispatch(bridge, *args)
+        if bridge.pending is not None:
+            control.stopped = True
+        return result
+
+    monkeypatch.setattr(DelegateToolBridge, "_dispatch", stop_after_request)
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    result = await bot.ask(await owner_chat(bot), "Add milk", control=control)
+    assert result.call.status == StructuredCallStatus.STOPPED
+    assert not result.call.metadata.get("pending_approvals")
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_steering_at_approval_boundary_is_answered_without_running_action(
+    tmp_path, agy, monkeypatch
+):
+    from django_ergo.conversation.delegate import DelegateToolBridge
+    from django_ergo.conversation.structured import SteeringMessage
+
+    class Control:
+        waiting = False
+
+        def pending(self):
+            return self.waiting
+
+        async def check(self):
+            if self.waiting:
+                self.waiting = False
+                return TurnSignal(
+                    messages=[SteeringMessage("Do not add milk; just acknowledge.")]
+                )
+            return TurnSignal()
+
+    control = Control()
+    dispatch = DelegateToolBridge._dispatch
+
+    async def steer_after_request(bridge, *args):
+        result = await dispatch(bridge, *args)
+        if bridge.pending is not None:
+            control.waiting = True
+            agy.plan(reply("Acknowledged."))
+        return result
+
+    monkeypatch.setattr(DelegateToolBridge, "_dispatch", steer_after_request)
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    result = await bot.ask(await owner_chat(bot), "Add milk", control=control)
+    assert result.call.status == StructuredCallStatus.COMPLETED
+    assert not result.call.metadata.get("pending_approvals")
+    assert not result.call.metadata.get("tool_invocations")
+    prompts = [e["prompt"] for e in agy.log() if "prompt" in e]
+    assert len(prompts) == 2
+    assert "Do not add milk" in prompts[1]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_once_dispatch_rechecks_fence_before_durable_claim(tmp_path, agy):
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.tool_dispatch import dispatch_tool_once
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    paused = await bot.ask(session, "Add milk")
+    marker = object()
+    result, is_error = await sync(dispatch_tool_once)(
+        paused.call,
+        "test",
+        "add_to_list",
+        {"item": "milk"},
+        [],
+        fence=lambda: True,
+        revoked=marker,
+    )
+    assert result is marker and is_error
+    fresh = await StructuredCall.objects.aget(pk=paused.call.pk)
+    assert not (fresh.metadata or {}).get("tool_invocations")
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_once_claim_serializes_against_new_session_messages(tmp_path, agy):
+    import threading
+
+    from django_ergo.conversation.tool_dispatch import dispatch_tool_once
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    paused = await bot.ask(session, "Add milk")
+    entered, release = threading.Event(), threading.Event()
+
+    def fence():
+        entered.set()
+        assert release.wait(10)
+        return False
+
+    task = asyncio.create_task(
+        asyncio.to_thread(
+            dispatch_tool_once,
+            paused.call,
+            "test-claim",
+            "unknown",
+            {},
+            [],
+            fence=fence,
+        )
+    )
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        message = asyncio.create_task(
+            add_message(session, "user", [{"block_type": "text", "text": "changed"}])
+        )
+        await asyncio.sleep(0.1)
+        assert not message.done()
+    finally:
+        release.set()
+    await asyncio.wait_for(task, 10)
+    await asyncio.wait_for(message, 10)
 
 
 @pytest.mark.django_db(transaction=True)

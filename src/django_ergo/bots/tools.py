@@ -275,6 +275,7 @@ class BotTool:
     seed: bool = False  # run before the chat's first model call (see FunctionToolkit)
     auto_approve: Callable | None = None
     revalidate_pending: bool = False
+    repeat_safe: bool = False
 
     def json_schema(self) -> dict:
         return {
@@ -437,6 +438,7 @@ def bot_tool(  # noqa: PLR0913
     requires_approval: bool = False,
     auto_approve: Callable | None = None,
     revalidate_pending: bool = False,
+    repeat_safe: bool = False,
     approval_preview: Callable | None = None,
     takes_context: bool = False,
     seed: bool = False,
@@ -451,6 +453,9 @@ def bot_tool(  # noqa: PLR0913
     ``auto_approve(ctx, tool_name, arguments, tool_id)`` may synchronously
     approve an exact call requiring approval. Anything other than True, or an
     error, leaves the usual human approval in place.
+
+    ``repeat_safe=True`` opts a read-only tool into repeated identical calls
+    in a delegated turn. Approval-gated tools can never opt out of replay guards.
     """
 
     def decorate(fn: Callable) -> Callable:
@@ -471,6 +476,7 @@ def bot_tool(  # noqa: PLR0913
             requires_approval=requires_approval,
             auto_approve=auto_approve,
             revalidate_pending=revalidate_pending,
+            repeat_safe=repeat_safe,
             approval_preview=approval_preview,
             takes_context=takes_context,
             seed=seed,
@@ -622,6 +628,10 @@ class FunctionToolkit(Toolkit):
 
     def requires_approval(self, tool_name: str) -> bool:
         return self.tools[tool_name].requires_approval
+
+    def repeat_safe(self, tool_name: str) -> bool:
+        tool = self.tools.get(tool_name)
+        return bool(tool and tool.repeat_safe is True and not tool.requires_approval)
 
     def supports_pending_revalidation(self, tool_name: str) -> bool:
         tool = self.tools.get(tool_name)

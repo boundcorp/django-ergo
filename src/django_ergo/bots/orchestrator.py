@@ -528,6 +528,7 @@ def ergo_bot_list(ctx: ToolContext) -> str:
 
 @bot_tool(
     takes_context=True,
+    repeat_safe=True,
     parameters={
         "bot": {
             "type": "string",
