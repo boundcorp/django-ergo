@@ -16,6 +16,7 @@
 | [Plugins](plugins.md)                   | Official plugins, writing your own, hooks, channels, webhooks, workers                              |
 | [Browser control](browser.md)           | The `browser` plugin, a Chrome a person can sign in to, tunnels                                     |
 | [Bot reference](bots.md)                | Every bot.yaml key and official plugin option; private inference pools                              |
+| [Thread tags](tags.md)                  | Tag vocabulary, `tags.yaml`, storage and the library filter                                          |
 | [Running Ergonaut](ergonaut.md)         | Commands, settings, the web app, reloading, containers, production, private inference               |
 | [Google Antigravity (agy)](antigravity.md) | Google's agy CLI as an Orca coding worker: terms, guardrails, quota, sign-in |
 | [Worker chat tools](worker-tools.md) | Read-only Ergonaut history tools for every Orca coding worker (Claude, omp, Codex, agy), scoped like the starting bot |
