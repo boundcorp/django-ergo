@@ -185,9 +185,12 @@ class Again:
 
 def _worker_envelope_metadata(worker: Worker) -> dict:
     from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import verify_envelope_signature
 
-    raw = (worker.args or {}).get(TELEGRAM_ENVELOPE_ARG)
-    if isinstance(raw, dict):
+    worker_args = worker.args or {}
+    raw = worker_args.get(TELEGRAM_ENVELOPE_ARG)
+    sig = worker_args.get(TELEGRAM_ENVELOPE_SIG_ARG)
+    if isinstance(raw, dict) and verify_envelope_signature(raw, sig):
         env = envelope_from_metadata(raw)
         if env:
             return env
@@ -195,6 +198,12 @@ def _worker_envelope_metadata(worker: Worker) -> dict:
     if origin is not None and origin.recipient_session_id == worker.session_id:
         return envelope_from_metadata(origin.metadata)
     return {}
+
+
+def _worker_trusted_envelope(worker: Worker):
+    from django_ergo.bots.policy_review import TrustedEnvelope
+
+    return TrustedEnvelope.seal(_worker_envelope_metadata(worker))
 
 
 class WorkerContext:
@@ -256,7 +265,6 @@ class WorkerContext:
             source_label=f"Worker: {self.worker.title}",
             registry=self.bot.registry,
             metadata={
-                **_worker_envelope_metadata(self.worker),
                 **_voice_origin_metadata(self.worker),
                 **(
                     {"recurring_origin": str(self.worker.recurring_origin)}
@@ -267,6 +275,7 @@ class WorkerContext:
                 "worker_title": self.worker.title,
                 "update": True,
             },
+            _trusted_envelope=_worker_trusted_envelope(self.worker),
         )
 
     def activity(  # noqa: PLR0913
@@ -388,6 +397,7 @@ def resolve(bot: Bot, function: str):
 PRIVACY_ARG = "_privacy_origin"
 POLICY_ARG = "_pool_policy"
 TELEGRAM_ENVELOPE_ARG = "_telegram_envelope"
+TELEGRAM_ENVELOPE_SIG_ARG = "_telegram_envelope_sig"
 
 
 def start(  # noqa: PLR0913
@@ -451,16 +461,36 @@ def start(  # noqa: PLR0913
         if explicitly_resolved(locked_session):
             msg = "Reopen the resolved thread before starting a worker"
             raise ValueError(msg)
+        from django_ergo.bots.policy_review import sign_envelope
+
+        clean_args = {
+            k: v
+            for k, v in dict(args or {}).items()
+            if k
+            not in (
+                PRIVACY_ARG,
+                POLICY_ARG,
+                TELEGRAM_ENVELOPE_ARG,
+                TELEGRAM_ENVELOPE_SIG_ARG,
+            )
+        }
         worker = Worker.objects.create(
             session=session,
             bot_name=bot.name,
             title=(title or function)[:200],
             function=function,
             args={
-                **dict(args),
+                **clean_args,
                 **({PRIVACY_ARG: privacy_origin} if privacy_origin else {}),
                 **({POLICY_ARG: policy} if policy else {}),
-                **({TELEGRAM_ENVELOPE_ARG: envelope} if envelope else {}),
+                **(
+                    {
+                        TELEGRAM_ENVELOPE_ARG: envelope,
+                        TELEGRAM_ENVELOPE_SIG_ARG: sign_envelope(envelope),
+                    }
+                    if envelope
+                    else {}
+                ),
             },
             notify=notify,
             recurring_origin=recurring_origin or None,
@@ -609,12 +639,12 @@ def _run(worker_id: str, registry=None) -> str:
         args.pop("_agent_mail_closed", None)
         carried = args.pop(PRIVACY_ARG, None) or []
         policy = args.pop(POLICY_ARG, None)
-        envelope = args.pop(TELEGRAM_ENVELOPE_ARG, None)
+        args.pop(TELEGRAM_ENVELOPE_ARG, None)
+        args.pop(TELEGRAM_ENVELOPE_SIG_ARG, None)
         from django_ergo.bots import pools
         from django_ergo.bots.policy_review import current_envelope
-        from django_ergo.bots.policy_review import envelope_from_metadata
 
-        env_dict = envelope_from_metadata(envelope)
+        env_dict = _worker_envelope_metadata(worker)
         env_token = current_envelope.set(env_dict or None)
         try:
             with (
@@ -828,7 +858,6 @@ def _finish(worker: Worker, status: str, result: Any, error: str) -> None:
         source_label=f"Worker: {worker.title}",
         registry=registry,
         metadata={
-            **_worker_envelope_metadata(worker),
             **_voice_origin_metadata(worker),
             **(
                 {"recurring_origin": str(worker.recurring_origin)}
@@ -838,10 +867,12 @@ def _finish(worker: Worker, status: str, result: Any, error: str) -> None:
             "worker": str(worker.pk),
             "worker_title": worker.title,
             "worker_finished": True,
+            "worker_status": status,
             "originating_message": str(worker.originating_message_id)
             if worker.originating_message_id
             else None,
         },
+        _trusted_envelope=_worker_trusted_envelope(worker),
     )
 
 
@@ -942,19 +973,28 @@ def describe(worker: Worker) -> dict:
 
 def worker_toolkit(bot: Bot, ctx):
     """The ``workers`` skill: list, start (the bot's @bot_task functions) and cancel."""
+    from django_ergo.bots.policy_review import is_restricted_actor
     from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.bots.tools import ToolError
     from django_ergo.bots.tools import bot_tool
 
     starter = WorkerStarter(bot, ctx.session)
 
+    def _require_unrestricted() -> None:
+        if is_restricted_actor(ctx):
+            msg = "Restricted actor turns cannot access background worker tools."
+            raise ToolError(msg)
+
     @bot_tool(name="ergo_worker_list")
     def list_workers(active_only: bool = False) -> list[dict]:
         """List the workers this chat started (long-running background work) and their status."""
+        _require_unrestricted()
         return [describe(w) for w in starter.list(active_only=active_only)]
 
     @bot_tool(name="ergo_worker_cancel")
     def cancel_worker(worker_id: str) -> str:
         """Cancel one of this chat's running workers."""
+        _require_unrestricted()
         found = next((w for w in starter.list() if str(w.pk) == str(worker_id)), None)
         if found is None:
             msg = f"No worker {worker_id} in this chat"
@@ -992,10 +1032,18 @@ def worker_toolkit(bot: Bot, ctx):
             required=["task", "title"],
         )
         def start_worker(task: str, title: str, args: dict | None = None) -> dict:
+            _require_unrestricted()
             if task not in startable:
                 msg = f"{task} can't be started here; use the tool the bot has for it"
                 raise ValueError(msg)
-            return describe(starter.start(task, title=title, **(args or {})))
+            task_args = dict(args or {})
+            reserved = sorted(
+                k for k in task_args if isinstance(k, str) and k.startswith("_")
+            )
+            if reserved:
+                msg = f"Reserved worker argument key(s) are not allowed: {', '.join(reserved)}"
+                raise ValueError(msg)
+            return describe(starter.start(task, title=title, **task_args))
 
         tools.append(start_worker)
     return FunctionToolkit([fn.__bot_tool__ for fn in tools], ctx)

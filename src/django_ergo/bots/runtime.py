@@ -1626,6 +1626,10 @@ class Bot:
         self, ctx: ToolContext, session: ConversationSession, message: str
     ) -> list[TextContextSource]:
         """@bot_context functions of the tool files, and the page actions people ran since the last reply."""
+        from django_ergo.bots.policy_review import allowed_skills_for_actor
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        allowed = allowed_skills_for_actor(ctx)
         sources = [
             TextContextSource(
                 item.title,
@@ -1633,22 +1637,24 @@ class Bot:
                 weight=item.weight,
             )
             for module in self.tool_modules
+            if allowed is None or module.path.stem in allowed
             for item in module.contexts
         ]
-        if text := page_actions.context_text(session):
-            sources.append(TextContextSource(page_actions.CONTEXT_TITLE, text))
-        from django_ergo.bots.messaging import recorded_reports
+        if not is_restricted_actor(ctx):
+            if text := page_actions.context_text(session):
+                sources.append(TextContextSource(page_actions.CONTEXT_TITLE, text))
+            from django_ergo.bots.messaging import recorded_reports
 
-        if reports := recorded_reports(session):
-            sources.append(
-                TextContextSource("Recorded reports since your last turn", reports)
-            )
+            if reports := recorded_reports(session):
+                sources.append(
+                    TextContextSource("Recorded reports since your last turn", reports)
+                )
         return sources
 
     def toolkits(self, session: ConversationSession) -> list[Toolkit]:
         return [self.skillset(session)]
 
-    def context_builder(
+    def context_builder(  # noqa: C901
         self,
         session: ConversationSession,
         message: str,
@@ -1706,7 +1712,16 @@ class Bot:
                     incoming=incoming,
                 )
             )
+        from django_ergo.bots.policy_review import allowed_skills_for_actor
+
+        allowed_skills = allowed_skills_for_actor(ctx)
         for plugin in self.plugins:
+            if (
+                allowed_skills is not None
+                and type(plugin).toolkits is not BotPlugin.toolkits
+                and plugin.skill_name not in allowed_skills
+            ):
+                continue
             for source in plugin.always_context_sources(ctx, message) or []:
                 builder.add(source)
             if type(plugin).toolkits is BotPlugin.toolkits:
@@ -1953,7 +1968,7 @@ class Bot:
         )
 
     @async_execution
-    async def resume(
+    async def resume(  # noqa: PLR0913
         self,
         session: ConversationSession,
         decisions: dict[str, bool] | bool,
@@ -1961,13 +1976,27 @@ class Bot:
         control: TurnControl | None = None,
         revalidate_call_id: str = "",
         revalidate_digest: str = "",
+        call_id: str = "",
     ) -> TurnResult:
         """Continue a turn that stopped for approval.
 
         ``decisions`` maps tool_use_id to approve/deny, or is one bool for
         every pending tool call. ``control`` works as in ``ask``.
+        When ``call_id`` is supplied, resumes that exact awaiting call (including
+        non-blocking parked escalations) instead of only the latest blocking call.
         """
-        call = await self.pending_call(session)
+        if call_id:
+            from django_ergo.conversation.models import StructuredCallStatus
+
+            call = (
+                await session.structured_calls.filter(
+                    pk=call_id, status=StructuredCallStatus.AWAITING_APPROVAL
+                )
+                .order_by("-created_at")
+                .afirst()
+            )
+        else:
+            call = await self.pending_call(session)
         if call is None:
             return TurnResult(session=session)
         if revalidate_digest and str(call.pk) != revalidate_call_id:

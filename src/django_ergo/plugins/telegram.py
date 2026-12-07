@@ -68,13 +68,18 @@ import hmac
 import http.client
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
+import shutil
 import ssl
+import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
@@ -105,6 +110,8 @@ MAX_MESSAGE = 4096
 REQUEST_TIMEOUT = 60
 MAX_DOWNLOAD_BYTES = 20_000_000
 MAX_UPLOAD_BYTES = 50_000_000
+TELEGRAM_PREVIEW_TARGET_BYTES = 45_000_000
+VIDEO_TRANSCODE_TIMEOUT = 120
 MAX_APPROVAL_PREVIEW_CHARS = 3_000
 AVATAR_SIDE = 160  # pixels: the profile photo size kept for chat avatars
 AVATAR_REFRESH = timedelta(days=1)
@@ -200,7 +207,9 @@ class TelegramAPI:
         boundary = "ergo" + secrets.token_hex(16)
         parts = []
         for key, value in params.items():
-            encoded = json.dumps(value) if isinstance(value, dict | list) else value
+            encoded = (
+                json.dumps(value) if isinstance(value, dict | list | bool) else value
+            )
             parts.append(
                 f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{encoded}\r\n'.encode()
             )
@@ -403,6 +412,16 @@ class TelegramPlugin(BotPlugin):
         self._room_active_chat: dict[str, int] = {}
         self._chat_to_room: dict[str, TelegramRoomConfig] = {}
         self._load_rooms(self.config.get("rooms"))
+        if (
+            self.policy is not None
+            and self.policy.approval_room
+            and self.policy.approval_room not in self.rooms
+        ):
+            msg = (
+                f"telegram.policy.approval_room {self.policy.approval_room!r} "
+                "is not a configured room"
+            )
+            raise ValueError(msg)
         self._api: Any = None
         self._offset = 0
         self._username: str | None = None
@@ -786,6 +805,7 @@ class TelegramPlugin(BotPlugin):
         scheduled = bool(tm_meta.get("schedule"))
         recurring = bool(tm_meta.get("recurring_wake"))
         worker_finished = bool(tm_meta.get("worker_finished"))
+        worker_update = bool(tm_meta.get("worker") and tm_meta.get("update"))
         if (
             recurring
             and getattr(result.reply, "unchanged", False)
@@ -797,10 +817,25 @@ class TelegramPlugin(BotPlugin):
             return  # An explicit quiet result must not become "(no reply)".
         if isinstance(reply_target, dict) and reply_target.get("chat_id") is not None:
             # Bind delegated/worker returns strictly to the immutable original room/topic.
-            should_send = bool(result.approvals) or (
-                self.notify_delegations
-                and self.replies == "auto"
-                and (is_reply or scheduled or recurring or worker_finished)
+            is_origin_bound_outcome = is_reply or worker_finished or worker_update
+            is_scheduled_outcome = scheduled or recurring
+            already_sent = await self._call_sent_to_telegram(session, call)
+            should_send = (
+                bool(result.approvals)
+                or (
+                    bool(result.error)
+                    and (
+                        is_origin_bound_outcome
+                        or is_scheduled_outcome
+                        or self._session_matches_reply_target(session, reply_target)
+                    )
+                )
+                or (is_origin_bound_outcome and not already_sent and bool(result.text))
+                or (
+                    is_scheduled_outcome
+                    and self.notify_delegations
+                    and self.replies == "auto"
+                )
             )
             if not should_send:
                 return
@@ -823,11 +858,149 @@ class TelegramPlugin(BotPlugin):
         except Exception:
             logger.exception("Telegram notice for %s failed", session.id)
 
+    def _session_matches_reply_target(self, session, reply_target: dict) -> bool:
+        if session is None or not isinstance(reply_target, dict):
+            return False
+        meta = session.metadata or {}
+        room_id = reply_target.get("room_id")
+        if room_id and meta.get("telegram_room") == room_id:
+            return True
+        chat_id = reply_target.get("chat_id")
+        return chat_id is not None and str(meta.get("telegram_chat_id")) == str(chat_id)
+
+    async def _call_sent_to_telegram(self, session, call) -> bool:
+        from asgiref.sync import sync_to_async
+
+        if session is None or call is None or getattr(call, "pk", None) is None:
+            return False
+        call_id = str(call.pk)
+        items = await sync_to_async(self.sent_messages, thread_sensitive=True)(session)
+        return any(str(item.get("call_id") or "") == call_id for item in items)
+
+    def _is_restricted_escalation(self, call) -> bool:
+        if self.policy is None or call is None:
+            return False
+        meta = getattr(call, "metadata", None) or {}
+        if "service_actor" in meta:
+            return True
+        if "telegram_actor" in meta:
+            actor = meta.get("telegram_actor")
+            if not isinstance(actor, dict):
+                return True
+            return actor.get("is_super_admin") is not True
+        return False
+
+    async def _approval_route_candidates(self, origin_chat_id) -> list[int]:  # noqa: C901
+        """Authorized super_admin approval destinations, preferred first."""
+        from asgiref.sync import sync_to_async
+
+        candidates: list[int] = []
+
+        def add(cid) -> None:
+            if cid is None or isinstance(cid, bool):
+                return
+            try:
+                num = int(cid)
+            except (TypeError, ValueError):
+                return
+            if num not in candidates:
+                candidates.append(num)
+
+        if self.policy is not None:
+            if self.policy.approval_chat_id is not None:
+                add(self.policy.approval_chat_id)
+            if self.policy.approval_room and self.policy.approval_room in self.rooms:
+                add(self.room_active_chat_id(self.rooms[self.policy.approval_room]))
+
+        for tid, entry in self.user_entries.items():
+            if not self.is_super_admin_role(entry.role):
+                continue
+            if entry.username:
+                user = await self.user_for(tid)
+                if user is not None:
+                    tracked = await sync_to_async(self.chat_for, thread_sensitive=True)(
+                        user
+                    )
+                    if isinstance(tracked, int) and tracked > 0:
+                        add(tracked)
+            add(tid)
+
+        add(origin_chat_id)
+        return candidates
+
+    @staticmethod
+    async def _park_non_blocking_escalation(session, call, approvals) -> None:
+        """Close pending tool_use blocks in the shared room transcript and mark
+        the escalated call non-blocking so unrelated room turns can continue."""
+        from asgiref.sync import sync_to_async
+        from django.db import transaction
+
+        from django_ergo.conversation.messages import add_message
+        from django_ergo.conversation.messages import add_tool_results
+        from django_ergo.conversation.models import StructuredCall
+        from django_ergo.conversation.models import StructuredCallStatus
+
+        if session is None or call is None or getattr(call, "pk", None) is None:
+            return
+
+        def already_parked() -> bool:
+            saved = (
+                StructuredCall.objects.filter(pk=call.pk)
+                .values_list("status", "metadata")
+                .first()
+            )
+            if not saved or saved[0] != StructuredCallStatus.AWAITING_APPROVAL:
+                return True
+            return bool((saved[1] or {}).get("deferred_tool_result_closed"))
+
+        if await sync_to_async(already_parked, thread_sensitive=True)():
+            return
+
+        await add_tool_results(
+            session,
+            [
+                (
+                    approval.tool_use_id,
+                    "Deferred pending super_admin approval (non-blocking).",
+                    False,
+                )
+                for approval in approvals
+            ],
+        )
+        await add_message(
+            session,
+            "assistant",
+            [
+                {
+                    "block_type": "text",
+                    "text": (
+                        "Sent for super_admin approval; I will follow up here "
+                        "once it is decided."
+                    ),
+                }
+            ],
+        )
+
+        def mark() -> None:
+            with transaction.atomic():
+                saved = StructuredCall.objects.select_for_update().get(pk=call.pk)
+                if saved.status != StructuredCallStatus.AWAITING_APPROVAL:
+                    return
+                saved.metadata = {
+                    **(saved.metadata or {}),
+                    "telegram_non_blocking_escalation": True,
+                    "deferred_tool_result_closed": True,
+                }
+                saved.save(update_fields=["metadata"])
+                call.metadata = saved.metadata
+
+        await sync_to_async(mark, thread_sensitive=True)()
+
     async def deliver(
         self, chat_id, result: TurnResult, *, reply_target: dict | None = None
     ) -> None:
         """A Telegram message's turn, back to its chat: the answer when replies
-        are auto, else only approval buttons and errors (the bot sends the rest)."""
+        are auto, else approval prompts, errors, and un-sent policy turn replies."""
         if self.replies == "auto" or result.approvals:
             await self.send_result(chat_id, result, reply_target=reply_target)
         elif result.error:
@@ -835,8 +1008,14 @@ class TelegramPlugin(BotPlugin):
             await self.send_text(
                 chat_id, f"Sorry, something went wrong: {result.error}", **extra
             )
+        elif (
+            self.policy is not None
+            and result.text
+            and not await self._call_sent_to_telegram(result.session, result.call)
+        ):
+            await self.send_result(chat_id, result, reply_target=reply_target)
 
-    async def send_result(
+    async def send_result(  # noqa: C901, PLR0912, PLR0915
         self, chat_id, result: TurnResult, *, reply_target: dict | None = None
     ) -> None:
         target_extra = self._delivery_extra(reply_target, include_reply_threading=True)
@@ -865,25 +1044,106 @@ class TelegramPlugin(BotPlugin):
                 previews[:MAX_APPROVAL_PREVIEW_CHARS]
                 + "\n[... preview truncated for Telegram ...]"
             )
+        call_id = result.call.id if result.call else ""
+        stamp = approvals_stamp([a.tool_use_id for a in result.approvals])
+        markup = {
+            "inline_keyboard": [
+                [
+                    {"text": "Approve", "callback_data": f"ok:{call_id}:{stamp}"},
+                    {"text": "Deny", "callback_data": f"no:{call_id}:{stamp}"},
+                ]
+            ]
+        }
+
+        if self._is_restricted_escalation(result.call):
+            call_meta = (result.call.metadata or {}) if result.call else {}
+            actor = call_meta.get("telegram_actor") or {}
+            who = (
+                f"{actor.get('label') or actor.get('display_name') or actor.get('telegram_user_id') or 'partner'}"
+                f" ({actor.get('role') or 'restricted'})"
+            )
+            where = (
+                (reply_target or {}).get("title")
+                or (reply_target or {}).get("room_id")
+                or str(chat_id)
+            )
+            admin_text = (
+                f"Approval requested by {who} in {where}:\n"
+                + (result.text + "\n\n" if result.text else "")
+                + f"Approve {names}?"
+            )
+            if previews:
+                admin_text += f"\n\n{previews}"
+            candidates = await self._approval_route_candidates(chat_id)
+            prompt_chat_id = chat_id
+            sent = None
+            for idx, dest_chat_id in enumerate(candidates):
+                extra = target_extra if str(dest_chat_id) == str(chat_id) else {}
+                try:
+                    sent = await self.send_text(
+                        dest_chat_id, admin_text, **extra, reply_markup=markup
+                    )
+                    prompt_chat_id = dest_chat_id
+                    break
+                except Exception:
+                    if idx == len(candidates) - 1:
+                        raise
+                    logger.warning(
+                        "Could not deliver super_admin escalation prompt to chat %s; trying fallback",
+                        dest_chat_id,
+                    )
+            if sent is None:
+                return
+            if result.call is not None:
+                registered = await self._save_approval_prompt(
+                    result.call,
+                    {
+                        "chat_id": prompt_chat_id,
+                        "origin_chat_id": chat_id,
+                        "message_id": sent["message_id"],
+                        "stamp": stamp,
+                        "non_blocking": True,
+                        **(
+                            {"room_id": reply_target["room_id"]}
+                            if isinstance(reply_target, dict)
+                            and reply_target.get("room_id")
+                            else {}
+                        ),
+                    },
+                )
+                if not registered:
+                    with contextlib.suppress(Exception):
+                        await self.api.call(
+                            "editMessageReplyMarkup",
+                            chat_id=prompt_chat_id,
+                            message_id=sent["message_id"],
+                            reply_markup={"inline_keyboard": []},
+                        )
+                else:
+                    await self._park_non_blocking_escalation(
+                        result.session, result.call, result.approvals
+                    )
+            if str(prompt_chat_id) != str(chat_id):
+                await self.send_text(
+                    chat_id,
+                    (
+                        "This request requires super_admin approval before it can run. "
+                        "I've sent it for review and will follow up here once it's decided."
+                    ),
+                    **target_extra,
+                )
+            return
+
         text = (result.text + "\n\n" if result.text else "") + f"Approve {names}?"
         if previews:
             text += f"\n\n{previews}"
         # The buttons name the waiting call and what it waits on, so an old
         # prompt can't approve a newer one (even in the same call).
-        call_id = result.call.id if result.call else ""
-        stamp = approvals_stamp([a.tool_use_id for a in result.approvals])
         sent = await self.send_text(
             chat_id,
             text,
             **target_extra,
-            reply_markup={
-                "inline_keyboard": [
-                    [
-                        {"text": "Approve", "callback_data": f"ok:{call_id}:{stamp}"},
-                        {"text": "Deny", "callback_data": f"no:{call_id}:{stamp}"},
-                    ]
-                ]
-            },
+            reply_markup=markup,
         )
         if result.call is not None:
             registered = await self._save_approval_prompt(
@@ -1102,7 +1362,7 @@ class TelegramPlugin(BotPlugin):
             },
             required=["attachment_id"],
         )
-        def send_file(  # noqa: C901
+        def send_file(
             ctx: ToolContext,
             attachment_id: str,
             caption: str = "",
@@ -1130,32 +1390,24 @@ class TelegramPlugin(BotPlugin):
             if not row.file:
                 msg = "This attachment has no saved file to send."
                 raise ValueError(msg)
-            if row.media_type.startswith("image/"):
-                method, field = "sendPhoto", "photo"
-            elif row.media_type.startswith("video/"):
-                method, field = "sendVideo", "video"
-            else:
-                method, field = "sendDocument", "document"
-            extra = {
-                "chat_id": link["chat_id"],
-                **plugin._delivery_extra(link, include_reply_threading=False),  # noqa: SLF001
-            }
-            if caption:
-                extra["caption"] = caption
-            if reply and link.get("message_id"):
-                extra["reply_parameters"] = {
-                    "message_id": link["message_id"],
-                    "allow_sending_without_reply": True,
-                }
-            with row.file.open("rb") as handle:
-                data = handle.read(MAX_UPLOAD_BYTES + 1)
-            if len(data) > MAX_UPLOAD_BYTES:
-                msg = "Telegram file exceeds upload limit"
-                raise ValueError(msg)
-            sent = async_to_sync(plugin.api.upload)(
-                method, field, row.filename or "file", row.media_type, data, **extra
+            receipt = async_to_sync(plugin.deliver_media)(
+                ctx,
+                attachment_row=row,
+                caption=caption,
+                reply=reply,
+                reply_target=link,
+                transcode_oversize_video=True,
             )
-            return plugin.sent_note(ctx.session, link, sent, field)
+            where = link.get("title") or link["chat_id"]
+            suffix = (
+                " (compressed Telegram preview)"
+                if receipt.get("preview_transcoded")
+                else ""
+            )
+            return (
+                f"Sent to Telegram ({where}), message {receipt['sent_message_id']}"
+                f"{suffix}."
+            )
 
         @bot_tool(
             name="ergo_telegram_delete",
@@ -1211,18 +1463,392 @@ class TelegramPlugin(BotPlugin):
 
         return [send.__bot_tool__, send_file.__bot_tool__, delete.__bot_tool__]
 
+    @staticmethod
+    def _sha256_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as fh:
+            while buf := fh.read(1024 * 1024):
+                digest.update(buf)
+        return digest.hexdigest()
+
+    @staticmethod
+    def _probe_safe_video_container(  # noqa: PLR0911
+        source_path: Path, *, env: dict[str, str]
+    ) -> tuple[str, float] | None:
+        """Verify ``source_path`` is a real local media container (never an HLS
+        playlist, concat script, or remote URL disguised as ``.mp4``)."""
+        try:
+            with source_path.open("rb") as fh:
+                head = fh.read(64)
+        except OSError:
+            return None
+        stripped = head.lstrip()
+        if not stripped or stripped.startswith(
+            (b"#EXTM3U", b"ffconcat", b"http://", b"https://", b"file://", b"<", b"{")
+        ):
+            return None
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe:
+            return None
+        try:
+            probe = subprocess.run(  # noqa: S603 — fixed argv, no shell
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-protocol_whitelist",
+                    "file",
+                    "-show_entries",
+                    "format=format_name,duration",
+                    "-of",
+                    "json",
+                    str(source_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if probe.returncode != 0:
+            return None
+        try:
+            fmt = json.loads(probe.stdout or "{}").get("format") or {}
+        except ValueError:
+            return None
+        raw_name = str(fmt.get("format_name") or "").strip().lower()
+        safe_demuxers = {
+            "mov,mp4,m4a,3gp,3g2,mj2": "mov",
+            "matroska,webm": "matroska",
+            "avi": "avi",
+            "mpegts": "mpegts",
+            "ogg": "ogg",
+            "flv": "flv",
+        }
+        demuxer = safe_demuxers.get(raw_name)
+        if not demuxer:
+            return None
+        try:
+            duration = float(fmt.get("duration") or 0.0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration <= 0:
+            return None
+        return demuxer, duration
+
+    @classmethod
+    def _transcode_video_for_telegram(  # noqa: PLR0911
+        cls, source_path: Path, *, max_bytes: int = MAX_UPLOAD_BYTES
+    ) -> tuple[bytes, str] | None:
+        """Bounded login-free >50 MB fallback: transcode a verified local media
+        container into a Telegram-playable H.264/AAC MP4 preview with
+        ``+faststart`` fitting within ``max_bytes`` without truncating duration.
+        Rejects disguised HLS/concat playlists and never invents any public
+        endpoint or credentials."""
+        from django_ergo.protected_env import scrubbed_env
+
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg or not source_path.is_file():
+            return None
+        env = scrubbed_env()
+        probed = cls._probe_safe_video_container(source_path, env=env)
+        if probed is None:
+            return None
+        demuxer, duration = probed
+        target_bytes = min(TELEGRAM_PREVIEW_TARGET_BYTES, int(max_bytes * 0.90))
+        if target_bytes <= 0:
+            return None
+        total_kbps = max(200, int((target_bytes * 8) / max(duration, 1.0) / 1000))
+        audio_threshold_kbps = 350
+        audio_kbps = 96 if total_kbps >= audio_threshold_kbps else 64
+        video_kbps = max(150, min(4000, total_kbps - audio_kbps))
+        input_flags = ["-nostdin", "-protocol_whitelist", "file", "-f", demuxer]
+        if demuxer == "mov":
+            # Prevent QuickTime external data-reference file reads.
+            input_flags.extend(["-enable_drefs", "0"])
+        with tempfile.TemporaryDirectory(prefix="ergo-tg-preview-") as tmpdir:
+            out_path = Path(tmpdir) / f"{source_path.stem}-tg-preview.mp4"
+            cmd = [
+                ffmpeg,
+                "-y",
+                *input_flags,
+                "-i",
+                str(source_path),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-b:v",
+                f"{video_kbps}k",
+                "-maxrate",
+                f"{int(video_kbps * 1.25)}k",
+                "-bufsize",
+                f"{int(video_kbps * 2)}k",
+                "-vf",
+                "scale='min(1280,iw)':-2",
+                "-pix_fmt",
+                "yuv420p",
+                "-movflags",
+                "+faststart",
+                "-c:a",
+                "aac",
+                "-b:a",
+                f"{audio_kbps}k",
+                str(out_path),
+            ]
+            try:
+                proc = subprocess.run(  # noqa: S603 — fixed argv, no shell
+                    cmd,
+                    capture_output=True,
+                    timeout=VIDEO_TRANSCODE_TIMEOUT,
+                    check=False,
+                    env=env,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if proc.returncode != 0 or not out_path.is_file():
+                return None
+            size = out_path.stat().st_size
+            if size <= 0 or size > max_bytes:
+                return None
+            out_probe = cls._probe_safe_video_container(out_path, env=env)
+            if out_probe is None:
+                return None
+            _, out_duration = out_probe
+            # Refuse silently truncated outputs (>5% and >2s shorter than source).
+            min_expected = min(duration * 0.95, max(0.0, duration - 2.0))
+            if out_duration < min_expected:
+                return None
+            return out_path.read_bytes(), out_path.name
+
+    async def deliver_media(  # noqa: C901, PLR0912, PLR0913, PLR0915
+        self,
+        ctx: ToolContext,
+        *,
+        file_path: str | Path | None = None,
+        attachment_id: str = "",
+        attachment_row: Any = None,
+        caption: str = "",
+        reply: bool = True,
+        reply_target: dict | None = None,
+        transcode_oversize_video: bool = True,
+        max_upload_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Deliver one verified media file or session attachment as an actual
+        Telegram upload strictly to the bound room/topic, returning a verified
+        positive-integer ``sent_message_id`` receipt.
+
+        Never falls back to private ``/s/...`` web links or local path strings,
+        always sets ``supports_streaming=True`` on ``sendVideo``, and for
+        oversized ``video/*`` files attempts a bounded Telegram-playable preview
+        transcode before failing honestly.
+        """
+        from asgiref.sync import sync_to_async
+
+        from django_ergo.conversation.attachments import check_snapshot_access
+        from django_ergo.conversation.attachments import find_session_file
+
+        limit = MAX_UPLOAD_BYTES if max_upload_bytes is None else int(max_upload_bytes)
+        target = (
+            reply_target
+            if isinstance(reply_target, dict)
+            else self.link_for_context(ctx)
+        )
+        chat_id = target.get("chat_id") if isinstance(target, dict) else None
+        if isinstance(chat_id, bool) or not isinstance(chat_id, int):
+            msg = "verified integer Telegram chat_id is required for media delivery"
+            raise ValueError(msg)  # noqa: TRY004
+
+        source_path: Path | None = None
+        filename = "file"
+        media_type = "application/octet-stream"
+        data: bytes | None = None
+        oversized = False
+
+        if attachment_row is None and attachment_id:
+            if str(attachment_id).startswith(("/s/", "http://", "https://")):
+                msg = (
+                    "Cannot deliver private /s/ or remote web links as Telegram media; "
+                    "pass a saved session attachment ID or uploadable local file."
+                )
+                raise ValueError(msg)
+
+            def _load_attachment():
+                found = find_session_file(ctx.session, attachment_id)
+                check_snapshot_access(found, ctx.session, transfer=True)
+                return found
+
+            attachment_row = await sync_to_async(
+                _load_attachment, thread_sensitive=True
+            )()
+
+        source_sha256 = ""
+        if attachment_row is not None:
+            if not getattr(attachment_row, "file", None):
+                msg = "This attachment has no saved file to send."
+                raise ValueError(msg)
+            filename = attachment_row.filename or "file"
+            media_type = (
+                attachment_row.media_type
+                or mimetypes.guess_type(filename)[0]
+                or "application/octet-stream"
+            )
+            with attachment_row.file.open("rb") as handle:
+                chunk = handle.read(limit + 1)
+            if len(chunk) > limit:
+                oversized = True
+                try:
+                    candidate = Path(attachment_row.file.path)
+                    if candidate.is_file():
+                        source_path = candidate
+                        source_sha256 = hashlib.sha256(
+                            candidate.read_bytes()
+                        ).hexdigest()
+                except (AttributeError, NotImplementedError, ValueError, OSError):
+                    source_path = None
+            else:
+                data = chunk
+                source_sha256 = hashlib.sha256(data).hexdigest()
+        elif file_path is not None:
+            raw_str = str(file_path)
+            if raw_str.startswith(("/s/", "http://", "https://")):
+                msg = (
+                    "Cannot deliver private /s/ or remote web links as Telegram media; "
+                    "an accessible local media file is required."
+                )
+                raise ValueError(msg)
+            path_obj = Path(file_path)
+            if not path_obj.is_file():
+                msg = "Telegram media delivery requires an existing local file."
+                raise ValueError(msg)
+            source_path = path_obj
+            filename = path_obj.name
+            media_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+            size = path_obj.stat().st_size
+            if size > limit:
+                oversized = True
+                source_sha256 = await asyncio.to_thread(self._sha256_file, path_obj)
+            else:
+                data = path_obj.read_bytes()
+                source_sha256 = hashlib.sha256(data).hexdigest()
+        else:
+            msg = (
+                "Provide either file_path or attachment_id for Telegram media delivery."
+            )
+            raise ValueError(msg)
+
+        preview_transcoded = False
+        if oversized:
+            if (
+                transcode_oversize_video
+                and media_type.startswith("video/")
+                and (source_path is not None or attachment_row is not None)
+            ):
+                transcoded = None
+                if source_path is not None:
+                    transcoded = await asyncio.to_thread(
+                        self._transcode_video_for_telegram, source_path, max_bytes=limit
+                    )
+                elif attachment_row is not None:
+                    with tempfile.TemporaryDirectory(prefix="ergo-tg-src-") as tmpdir:
+                        staged = Path(tmpdir) / (filename or "video.mp4")
+                        with (
+                            attachment_row.file.open("rb") as src_h,
+                            staged.open("wb") as dst_h,
+                        ):
+                            shutil.copyfileobj(src_h, dst_h)
+                        transcoded = await asyncio.to_thread(
+                            self._transcode_video_for_telegram, staged, max_bytes=limit
+                        )
+                if transcoded is not None:
+                    data, filename = transcoded
+                    media_type = "video/mp4"
+                    preview_transcoded = True
+            if data is None or len(data) > limit:
+                msg = (
+                    f"Telegram file exceeds upload limit ({limit} bytes) and could not "
+                    "be compressed into a Telegram-playable preview; never sending "
+                    "private /s/ links as delivered."
+                )
+                raise ValueError(msg)
+
+        if media_type.startswith("image/"):
+            method, field = "sendPhoto", "photo"
+        elif media_type.startswith("video/"):
+            method, field = "sendVideo", "video"
+        else:
+            method, field = "sendDocument", "document"
+
+        extra: dict[str, Any] = {
+            "chat_id": chat_id,
+            **self._delivery_extra(target, include_reply_threading=False),
+        }
+        if method == "sendVideo":
+            extra["supports_streaming"] = True
+        if caption:
+            extra["caption"] = caption
+        if reply and isinstance(target.get("message_id"), int):
+            extra["reply_parameters"] = {
+                "message_id": target["message_id"],
+                "allow_sending_without_reply": True,
+            }
+
+        sent = await self.api.upload(method, field, filename, media_type, data, **extra)
+        sent_id = sent.get("message_id") if isinstance(sent, dict) else None
+        if isinstance(sent_id, bool) or not isinstance(sent_id, int) or sent_id <= 0:
+            msg = (
+                f"Telegram {method} did not return a verified positive integer "
+                "message_id receipt."
+            )
+            raise RuntimeError(msg)
+        await sync_to_async(self.sent_note, thread_sensitive=True)(
+            ctx.session, target, sent, field
+        )
+        delivered_sha256 = hashlib.sha256(data).hexdigest()
+        return {
+            "delivered": True,
+            "delivery_mode": method,
+            "chat_id": chat_id,
+            "room_id": target.get("room_id") or "",
+            "message_thread_id": extra.get("message_thread_id"),
+            "reply_to_message_id": (extra.get("reply_parameters") or {}).get(
+                "message_id"
+            ),
+            "sent_message_id": sent_id,
+            "filename": filename,
+            "media_type": media_type,
+            "size_bytes": len(data),
+            "source_sha256": source_sha256 or delivered_sha256,
+            "delivered_sha256": delivered_sha256,
+            "supports_streaming": method == "sendVideo",
+            "preview_transcoded": preview_transcoded,
+        }
+
     def sent_note(self, session, link: dict, sent, kind: str) -> str:
         """Remember a message the bot sent, and say where it went (with its id)."""
+        from django_ergo.conversation.structured import current_call
+
         where = link.get("title") or link["chat_id"]
         message_id = (sent or {}).get("message_id") if isinstance(sent, dict) else None
         if message_id is None:
             return f"Sent to Telegram ({where})."
+        call = current_call.get()
+        entry: dict[str, Any] = {
+            "chat_id": link["chat_id"],
+            "message_id": message_id,
+            "kind": kind,
+        }
+        if (
+            call is not None
+            and getattr(call, "pk", None) is not None
+            and (session is None or call.session_id == session.pk)
+        ):
+            entry["call_id"] = str(call.pk)
         self._update_sent(
             session,
-            lambda items: [
-                *items,
-                {"chat_id": link["chat_id"], "message_id": message_id, "kind": kind},
-            ][-KEEP_SENT:],
+            lambda items: [*items, entry][-KEEP_SENT:],
         )
         return f"Sent to Telegram ({where}), message {message_id}."
 
@@ -2162,7 +2788,6 @@ class TelegramPlugin(BotPlugin):
         if not text and not attachments:
             return
         await self.track(sender)
-        await self.link_chat(session, messages[-1])
         author = self.author_for(sender)
         room = self.room_for_chat(chat)
         jobs = _current_job.get()
@@ -2200,6 +2825,9 @@ class TelegramPlugin(BotPlugin):
                         ),
                     )
                     return
+            # Update shared session link strictly inside the session lock and
+            # only after passing the pending-approval gate.
+            await self.link_chat(session, messages[-1])
             result = await self.bot.ask(
                 session,
                 text,
@@ -2215,7 +2843,14 @@ class TelegramPlugin(BotPlugin):
         await self.run_turn(session, run)
 
     async def handle_callback(self, query: dict) -> None:  # noqa: C901, PLR0911, PLR0912, PLR0915
+        from asgiref.sync import sync_to_async
+        from django.db import transaction
+        from django.utils import timezone
+
         from django_ergo.conversation.models import StructuredCall
+        from django_ergo.conversation.models import StructuredCallStatus
+        from django_ergo.conversation.toolkit import approval_pending_digest
+        from django_ergo.conversation.toolkit import authenticated_approval_batch
 
         await self.load_chat_migrations()
         # A saved update can outlive Telegram's callback-query acknowledgement
@@ -2229,6 +2864,7 @@ class TelegramPlugin(BotPlugin):
         sender = query.get("from") or {}
         if not sender.get("id") or sender.get("is_bot"):
             return
+        entry = None
         if self.rooms or self.policy:
             # Only verified super_admin may approve/deny pending approvals in
             # policy/room-governed bots; never let other allowed users approve Lee's call.
@@ -2246,43 +2882,62 @@ class TelegramPlugin(BotPlugin):
         calls = StructuredCall.objects.filter(
             id=call_id, session__bot_name=self.bot.name
         )
-        if room is not None:
-            if room.session_id:
-                calls = calls.filter(session_id=room.session_id)
+        if not (self.rooms or self.policy):
+            if self.target_thread:
+                calls = calls.filter(
+                    session__metadata__telegram_thread=self.target_thread
+                )
             else:
-                calls = calls.filter(session__metadata__telegram_room=room.key)
-        elif self.target_thread:
-            calls = calls.filter(session__metadata__telegram_thread=self.target_thread)
-        else:
-            # Only the person themselves can answer, never anyone else in a group chat.
-            user = await self.user_for(sender.get("id"))
-            if user is None:
-                return
-            calls = calls.filter(session__user=user)
+                # Only the person themselves can answer, never anyone else in a group chat.
+                user = await self.user_for(sender.get("id"))
+                if user is None:
+                    return
+                calls = calls.filter(session__user=user)
         call = await calls.select_related("session__user").afirst()
         if call is None:
             return
         prompt = (call.metadata or {}).get("telegram_approval_prompt") or {}
-        if (
-            prompt.get("chat_id") is not None
-            and str(prompt["chat_id"]) != str(active_chat_id)
-            and str(prompt["chat_id"]) != str(chat["id"])
-        ):
-            return
+        if prompt.get("chat_id") is not None:
+            if str(prompt["chat_id"]) not in {str(active_chat_id), str(chat["id"])}:
+                return
+        elif room is not None:
+            session_meta = call.session.metadata or {}
+            if room.session_id and str(call.session_id) != room.session_id:
+                return
+            if not room.session_id and session_meta.get("telegram_room") != room.key:
+                return
+        elif self.rooms or self.policy:
+            # No saved prompt binding on a policy bot: require a matching user session.
+            approver_check = await self.user_for(sender.get("id"))
+            if approver_check is None or call.session.user_id != approver_check.pk:
+                return
         session = call.session
         reply_target = (call.metadata or {}).get("telegram_reply_target")
         if not isinstance(reply_target, dict) or reply_target.get("chat_id") is None:
             reply_target = self.reply_target_for_message(query["message"], room=room)
         target_chat_id = reply_target["chat_id"]
         target_extra = self._delivery_extra(reply_target, include_reply_threading=False)
+        approver_user = await self.user_for(sender.get("id"))
+        approver_actor_id = (
+            str(approver_user.pk) if approver_user is not None else f"tg:{sender['id']}"
+        )
+        approver_role = (
+            entry.role if entry is not None and entry.role else "super_admin"
+        )
+        approved = action == "ok"
 
         async def run(control):
-            pending = await self.bot.pending_call(session)
-            waiting = (
-                [a["id"] for a in (pending.metadata or {}).get("pending_approvals", [])]
-                if pending
+            pending = await StructuredCall.objects.filter(
+                pk=call.pk,
+                session=session,
+                status=StructuredCallStatus.AWAITING_APPROVAL,
+            ).afirst()
+            pending_items = (
+                list((pending.metadata or {}).get("pending_approvals", []))
+                if pending is not None
                 else []
             )
+            waiting = [a["id"] for a in pending_items]
             # Retire only the clicked, authorized prompt, before slow tools run.
             # A stale prompt is retired too, without answering any newer batch.
             if message_id := query["message"].get("message_id"):
@@ -2299,20 +2954,88 @@ class TelegramPlugin(BotPlugin):
                 or approvals_stamp(waiting) != stamp
             ):
                 await self.send_text(
-                    target_chat_id,
+                    chat["id"],
                     "That request was already handled.",
-                    **target_extra,
+                    **(target_extra if str(chat["id"]) == str(target_chat_id) else {}),
                 )
                 return
-            result = await self.bot.resume(session, action == "ok", control=control)
+
+            decisions = dict.fromkeys(waiting, approved)
+
+            def _record_authenticated_batch() -> dict | None:
+                with transaction.atomic():
+                    saved = StructuredCall.objects.select_for_update().get(
+                        pk=pending.pk
+                    )
+                    if saved.status != StructuredCallStatus.AWAITING_APPROVAL:
+                        return None
+                    saved_pending = list(
+                        (saved.metadata or {}).get("pending_approvals", [])
+                    )
+                    saved_waiting = [a["id"] for a in saved_pending]
+                    if approvals_stamp(saved_waiting) != stamp:
+                        return None
+                    batch = {
+                        "id": f"telegram:{uuid.uuid4().hex}",
+                        "actor_id": approver_actor_id,
+                        "actor_channel": "telegram",
+                        "telegram_user_id": str(sender["id"]),
+                        "actor_role": approver_role,
+                        "call_id": str(saved.pk),
+                        "decisions": decisions,
+                        "pending_sha256": approval_pending_digest(saved_pending),
+                        "shown_verified": True,
+                        "approved_at": timezone.now().isoformat(),
+                    }
+                    meta = dict(saved.metadata or {})
+                    meta["authenticated_approval_decisions"] = [
+                        *list(meta.get("authenticated_approval_decisions") or []),
+                        batch,
+                    ]
+                    saved.metadata = meta
+                    saved.save(update_fields=["metadata"])
+                    return batch
+
+            batch = await sync_to_async(
+                _record_authenticated_batch, thread_sensitive=True
+            )()
+            if batch is None:
+                await self.send_text(
+                    chat["id"],
+                    "That request was already handled.",
+                    **(target_extra if str(chat["id"]) == str(target_chat_id) else {}),
+                )
+                return
+
+            token = authenticated_approval_batch.set(batch)
+            try:
+                result = await self.bot.resume(
+                    session,
+                    decisions,
+                    control=control,
+                    call_id=str(pending.pk),
+                )
+            finally:
+                authenticated_approval_batch.reset(token)
+
             if result is None or result.call is None:
                 await self.send_text(
-                    target_chat_id,
+                    chat["id"],
                     "That request was already handled.",
-                    **target_extra,
+                    **(target_extra if str(chat["id"]) == str(target_chat_id) else {}),
                 )
             else:
                 await self.deliver(target_chat_id, result, reply_target=reply_target)
+                if str(chat["id"]) != str(target_chat_id):
+                    where = (
+                        reply_target.get("title")
+                        or reply_target.get("room_id")
+                        or str(target_chat_id)
+                    )
+                    verb = "Approved" if approved else "Declined"
+                    await self.send_text(
+                        chat["id"], f"{verb} — update sent to {where}."
+                    )
 
         await self.run_turn(session, run)
 

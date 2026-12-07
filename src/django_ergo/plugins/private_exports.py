@@ -54,6 +54,10 @@ class PrivateExportsPlugin(BotPlugin):
         )
 
     def always_context_sources(self, ctx, message):
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx):
+            return []
         return [TextContextSource("Private exports", self.skill_instructions)]
 
     def _destination(self, ctx, destination):
@@ -156,6 +160,11 @@ class PrivateExportsPlugin(BotPlugin):
         )
 
     def export(self, ctx, destination, message, artifacts):
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx):
+            msg = "Restricted actor turns cannot perform private exports."
+            raise ValueError(msg)
         forbid("export private content")
         evidence = ctx.approval_decision
         if not evidence or not all(

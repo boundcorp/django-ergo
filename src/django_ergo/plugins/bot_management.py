@@ -201,9 +201,13 @@ class BotManagementPlugin(BotPlugin):
         self._repo: Path | None = None
 
     def _auto_approve_run(
-        self, _ctx, _tool_name: str, arguments: dict, _tool_id
+        self, ctx, _tool_name: str, arguments: dict, _tool_id
     ) -> bool:
         """Approve a run of a command bot.yaml lists in ``run.auto_approve``."""
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx):
+            return False
         command = (arguments or {}).get("command")
         return isinstance(command, str) and command in self.run_auto_approve
 
@@ -1042,12 +1046,23 @@ class BotManagementPlugin(BotPlugin):
         return f"Closed #{int(number)}."
 
     def toolkits(self, ctx: ToolContext) -> list[Toolkit]:
-        if not self._applies(ctx):
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx) or not self._applies(ctx):
             return []
         return [FunctionToolkit(self._tools(ctx), ctx)]
 
-    def _tools(self, ctx: ToolContext | None = None) -> list[BotTool]:  # noqa: C901 — one closure per tool
+    def _tools(self, ctx: ToolContext | None = None) -> list[BotTool]:  # noqa: C901, PLR0915 — one closure per tool
+        from django_ergo.bots.policy_review import is_restricted_actor
+        from django_ergo.bots.tools import ToolError
+
         plugin = self
+
+        def _require_unrestricted() -> None:
+            if ctx is not None and is_restricted_actor(ctx):
+                msg = "Restricted actor turns cannot access bot repository management tools."
+                raise ToolError(msg)
+
         publish_help = (
             "Commit all changes and push them to the main branch."
             if self.mode == "merge_main"
@@ -1058,11 +1073,13 @@ class BotManagementPlugin(BotPlugin):
         @bot_tool(name="ergo_config_repo_status")
         def status() -> str:
             """Show the bot repository's branch, uncommitted changes and recent commits."""
+            _require_unrestricted()
             return plugin.status()
 
         @bot_tool(name="ergo_config_repo_list")
         def list_files(path: str = ".") -> str:
             """List files in the bot repository, optionally under a folder."""
+            _require_unrestricted()
             return plugin.list_files(path)
 
         @bot_tool(
@@ -1078,11 +1095,13 @@ class BotManagementPlugin(BotPlugin):
             path: str, start_line: int | None = None, end_line: int | None = None
         ) -> str:
             """Read a file; pass line bounds for numbered output."""
+            _require_unrestricted()
             return plugin.read(path, start_line, end_line)
 
         @bot_tool(name="ergo_config_repo_grep")
         def grep(pattern: str, path: str = ".") -> str:
             """Find regex matches as path:line:text."""
+            _require_unrestricted()
             return plugin.grep(pattern, path)
 
         @bot_tool(
@@ -1092,6 +1111,7 @@ class BotManagementPlugin(BotPlugin):
         )
         def write(path: str, content: str) -> str:
             """Create or replace a file in the bot repository (unpublished until ergo_config_repo_publish)."""
+            _require_unrestricted()
             return plugin.write(path, content)
 
         @bot_tool(
@@ -1102,6 +1122,7 @@ class BotManagementPlugin(BotPlugin):
             path: str, old_text: str, new_text: str, replace_all: bool = False
         ) -> str:
             """Replace exact text in a file (unpublished until ergo_config_repo_publish)."""
+            _require_unrestricted()
             return plugin.edit(path, old_text, new_text, replace_all)
 
         @bot_tool(
@@ -1111,11 +1132,13 @@ class BotManagementPlugin(BotPlugin):
         def delete(path: str) -> str:
             """Delete a file from the bot repository (unpublished until ergo_config_repo_publish).
             To rename or move a file, write it at the new path, then delete the old one."""
+            _require_unrestricted()
             return plugin.delete(path)
 
         @bot_tool(name="ergo_config_repo_diff")
         def diff() -> str:
             """Show uncommitted changes in the bot repository."""
+            _require_unrestricted()
             return plugin.diff()
 
         @bot_tool(name="ergo_config_repo_preview")
@@ -1125,11 +1148,13 @@ class BotManagementPlugin(BotPlugin):
             Nothing is saved: the draft's tables are created in a transaction that is rolled
             back, and empty tables get sample rows, some with optional fields empty.
             """
+            _require_unrestricted()
             return plugin.preview(path)
 
         @bot_tool(name="ergo_config_repo_pull")
         def pull() -> str:
             """Update the main branch from the remote (fast-forward only)."""
+            _require_unrestricted()
             return plugin.pull()
 
         @bot_tool(
@@ -1137,6 +1162,7 @@ class BotManagementPlugin(BotPlugin):
         )
         def discard() -> str:
             """Throw away all unpublished changes."""
+            _require_unrestricted()
             return plugin.discard()
 
         @bot_tool(
@@ -1145,6 +1171,7 @@ class BotManagementPlugin(BotPlugin):
             requires_approval=self.approve_publish,
         )
         def publish(message: str, title: str = "", body: str = "") -> str:
+            _require_unrestricted()
             result = plugin.publish(message, title, body)
             if ctx is not None and ctx.session is not None:
                 _record(ctx.session, result)
@@ -1153,12 +1180,14 @@ class BotManagementPlugin(BotPlugin):
         @bot_tool(name="ergo_config_repo_prs")
         def prs() -> str:
             """List open pull requests on the bot repository."""
+            _require_unrestricted()
             return plugin.prs()
 
         @bot_tool(name="ergo_config_repo_pr_status")
         def pr_status(number: int) -> str:
             """Show a pull request's state, its checks with the failed GitHub Actions logs,
             its reviews and latest comments."""
+            _require_unrestricted()
             return plugin.pr_status(number)
 
         @bot_tool(name="ergo_config_repo_checkout_pr")
@@ -1166,6 +1195,7 @@ class BotManagementPlugin(BotPlugin):
             """Make the draft one of your own open pull requests, to fix it (failing checks,
             review comments): edit, then ergo_config_repo_publish pushes a commit to the
             same PR. Needs a draft with no unpublished changes."""
+            _require_unrestricted()
             return plugin.checkout_pr(number)
 
         @bot_tool(
@@ -1174,6 +1204,7 @@ class BotManagementPlugin(BotPlugin):
         def close_pr(number: int, comment: str = "") -> str:
             """Close one of your own pull requests (one you replaced, or that isn't wanted)
             and delete its branch; comment says why."""
+            _require_unrestricted()
             return plugin.close_pr(number, comment)
 
         names = ", ".join(
@@ -1192,6 +1223,7 @@ class BotManagementPlugin(BotPlugin):
             auto_approve=self._auto_approve_run,
         )
         def run_command(command: str, args: list[str] | None = None) -> str:
+            _require_unrestricted()
             return plugin.run_command(command, args)
 
         functions = [

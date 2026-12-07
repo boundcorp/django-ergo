@@ -329,6 +329,7 @@ def send(  # noqa: C901, PLR0912, PLR0913 - provenance and inherited execution r
     depth: int = 0,
     intent: str = "",
     request_key: str = "",
+    _trusted_envelope: object = None,
 ) -> ThreadMessage:
     """Queue a message, or store it without a turn for ``reply_mode=record``.
 
@@ -364,14 +365,24 @@ def send(  # noqa: C901, PLR0912, PLR0913 - provenance and inherited execution r
             # Restrictions follow requests and replies; this is not a recurring
             # occurrence and must not acquire quiet output or scheduler hooks.
             metadata["recurring_origin"] = origin
+    from django_ergo.bots.policy_review import ENVELOPE_KEYS
+    from django_ergo.bots.policy_review import TrustedEnvelope
     from django_ergo.bots.policy_review import active_turn_envelope
     from django_ergo.bots.policy_review import envelope_from_metadata
 
-    # Preserve immutable actor/reply provenance across delegations and replies;
-    # caller metadata cannot escalate or overwrite the active turn's actor.
+    # Unconditionally strip caller-supplied envelope keys before attaching
+    # runtime-verified provenance so callers/tools can never forge an actor.
+    for env_key in ENVELOPE_KEYS:
+        metadata.pop(env_key, None)
+    trusted_env: dict = {}
+    if _trusted_envelope is not None:
+        if not isinstance(_trusted_envelope, TrustedEnvelope):
+            msg = "_trusted_envelope must be a verified TrustedEnvelope instance"
+            raise TypeError(msg)
+        trusted_env = _trusted_envelope.verified_dict()
     cause_env = envelope_from_metadata(cause.metadata if cause else None)
     active_env = active_turn_envelope(sender) if sender is not None else {}
-    for env_key, env_val in {**cause_env, **active_env}.items():
+    for env_key, env_val in {**trusted_env, **cause_env, **active_env}.items():
         metadata[env_key] = env_val
     if (
         cause
@@ -587,6 +598,7 @@ def send_event(  # noqa: PLR0913
     registry: BotRegistry | None = None,
     metadata: dict | None = None,
     depth: int = 0,
+    _trusted_envelope: object = None,
 ) -> ThreadMessage:
     """Queue an automated notification and wake its recipient like any message."""
     metadata = {
@@ -602,7 +614,13 @@ def send_event(  # noqa: PLR0913
         },
     }
     return send(
-        None, recipient, text, registry=registry, metadata=metadata, depth=depth
+        None,
+        recipient,
+        text,
+        registry=registry,
+        metadata=metadata,
+        depth=depth,
+        _trusted_envelope=_trusted_envelope,
     )
 
 
@@ -686,7 +704,14 @@ def awaiting_approval() -> Q:
         kind=OuterRef("kind"),
         created_at__gt=OuterRef("created_at"),
     )
-    return Q(status=StructuredCallStatus.AWAITING_APPROVAL) & ~Exists(later)
+    non_blocking_clear = Q(metadata__telegram_non_blocking_escalation__isnull=True) | Q(
+        metadata__telegram_non_blocking_escalation=False
+    )
+    return (
+        Q(status=StructuredCallStatus.AWAITING_APPROVAL)
+        & non_blocking_clear
+        & ~Exists(later)
+    )
 
 
 def busy(session: ConversationSession) -> bool:

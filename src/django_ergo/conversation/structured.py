@@ -1756,8 +1756,11 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
             except Exception as exc:
                 msg = "Pending call was not automatically approved"
                 raise StructuredCallError(msg) from exc
+            allowed_ok = allowed is True or (
+                isinstance(allowed, AutoApproveDecision) and allowed.decision == "allow"
+            )
             if (
-                allowed is not True
+                not allowed_ok
                 or review_input != item["input"]
                 or await sync_to_async(control.pending, thread_sensitive=True)()
             ):
@@ -1852,14 +1855,43 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         else:
             result, is_error = "The user declined this tool call.", True
         results.append((item["id"], result, is_error))
-    await transcript.append_tool_results(results)
+    deferred_closed = bool((call.metadata or {}).get("deferred_tool_result_closed"))
+    if deferred_closed:
+        lines = []
+        by_id = {item["id"]: item for item in pending}
+        for tool_use_id, tool_result, is_err in results:
+            tool_name = (by_id.get(tool_use_id) or {}).get("name", tool_use_id)
+            if decisions.get(tool_use_id):
+                prefix = (
+                    f"[super_admin approved {tool_name}; execution error]"
+                    if is_err
+                    else f"[super_admin approved and executed {tool_name}]"
+                )
+            else:
+                prefix = f"[super_admin declined {tool_name}]"
+            lines.append(f"{prefix}\n{tool_result}")
+        await transcript.append_user(
+            "\n\n".join(lines) or "[super_admin decision recorded]",
+            system=True,
+        )
+    else:
+        await transcript.append_tool_results(results)
     # A standalone transcript is only in memory until the call row is saved;
     # session transcripts have already persisted their results above.
     fields = ["metadata"]
     if call.session_id is None:
         await transcript.finish()
         fields.append("transcript")
-    call.metadata = {k: v for k, v in call.metadata.items() if k != "pending_approvals"}
+    call.metadata = {
+        k: v
+        for k, v in call.metadata.items()
+        if k
+        not in (
+            "pending_approvals",
+            "telegram_non_blocking_escalation",
+            "deferred_tool_result_closed",
+        )
+    }
     await call.asave(update_fields=fields)
     await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
         call, pending, "resumed"

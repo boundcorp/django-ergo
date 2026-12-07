@@ -271,6 +271,12 @@ def worker_of(bot: Bot, worker: Worker) -> tuple[AgentManager, dict] | None:
 @sync_execution(wait=True)
 def start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:
     """Launch Orca once per explicit key; recover its original watcher on replay."""
+    from django_ergo.bots.policy_review import is_restricted_actor
+    from django_ergo.bots.tools import ToolError
+
+    if is_restricted_actor(ctx):
+        msg = "Restricted actor turns cannot launch coding agents."
+        raise ToolError(msg)
     forbid("start an agent")
     if ctx.session is None:
         msg = "Agents belong to a chat"
@@ -637,6 +643,10 @@ def watcher(manager: AgentManager):
 
 
 def describe_managers(bot: Bot, ctx: ToolContext) -> list[dict]:
+    from django_ergo.bots.policy_review import is_restricted_actor
+
+    if is_restricted_actor(ctx):
+        return []
     return [
         {
             "name": m.name,
@@ -662,7 +672,7 @@ wait or poll. Answer a question with ergo_agent_reply; ergo_agent_stop stops one
 """
 
 
-def agent_toolkit(bot: Bot, ctx: ToolContext):
+def agent_toolkit(bot: Bot, ctx: ToolContext):  # noqa: C901
     """The ``agents`` skill: start, answer and stop coding agents."""
     from django_ergo.bots.tools import FunctionToolkit
     from django_ergo.bots.tools import bot_tool
@@ -793,6 +803,12 @@ def agent_toolkit(bot: Bot, ctx: ToolContext):
     def reply_agent(
         ctx: ToolContext, worker_id: str, question_id: str, answer: str
     ) -> str:
+        from django_ergo.bots.policy_review import is_restricted_actor
+        from django_ergo.bots.tools import ToolError
+
+        if is_restricted_actor(ctx):
+            msg = "Restricted actor turns cannot reply to coding agents."
+            raise ToolError(msg)
         worker, manager, handle = find(worker_id)
         check_spacing(answer, "answer")
         manager.validate_reply(handle, question_id)
@@ -807,6 +823,12 @@ def agent_toolkit(bot: Bot, ctx: ToolContext):
         requires_approval=approval,
     )
     def stop_agent(ctx: ToolContext, worker_id: str) -> str:
+        from django_ergo.bots.policy_review import is_restricted_actor
+        from django_ergo.bots.tools import ToolError
+
+        if is_restricted_actor(ctx):
+            msg = "Restricted actor turns cannot stop coding agents."
+            raise ToolError(msg)
         worker, _, _ = find(worker_id)
         return cancel(worker, bot)
 

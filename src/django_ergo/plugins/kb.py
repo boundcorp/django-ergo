@@ -145,6 +145,11 @@ class ErgoKBPlugin(BotPlugin):
     def always_context_sources(
         self, ctx: ToolContext, message: str
     ) -> list[ContextSource]:
+        from django_ergo.bots.policy_review import allowed_skills_for_actor
+
+        allowed = allowed_skills_for_actor(ctx)
+        if allowed is not None and self.skill_name not in allowed:
+            return []
         # What the bot knows is in context whether or not the kb skill is loaded:
         # the root article, and articles matching the message (prefetch).
         sources = self._root_sources()

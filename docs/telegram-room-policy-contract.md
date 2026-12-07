@@ -220,28 +220,50 @@ Bot tools in `ergo-bots` (e.g., `storytime/lib/owner_evidence.py`, `storytime/to
 ### 3.2 Policy Review Helpers (`django_ergo.bots.policy_review`)
 - `verified_actor(ctx) -> VerifiedActor | None`: Deterministic verified actor extraction (fails closed on unverified/forged/missing actor).
 - `is_restricted_actor(ctx) -> bool`: Deterministic isolation check used before reads, skill loading, attachments, history, Hindsight, and orchestration.
-- `policy_for_bot(bot) -> RolePolicy | None`: Returns the bot's immutable `RolePolicy` (including `version`, `sha256`, `roles`, `super_admin_roles`).
+- `policy_for_bot(bot) -> RolePolicy | None`: Returns the bot's immutable `RolePolicy` (including `version`, `sha256`, `roles`, `super_admin_roles`, optional `approval_chat_id` / `approval_room`).
+- `arguments_hash(tool_name, arguments) -> str`: Public HMAC-SHA256 digest helper matching `StructuredCall.metadata["policy_reviews"][*]["arguments_hash"]` so bot tools (`ergo-bots`) can verify runtime audit parity without private-symbol coupling.
 - `policy_auto_approve(ctx, tool_name, arguments, tool_id) -> AutoApproveDecision`: Async automatic approval hook usable directly as `@bot_tool(requires_approval=True, auto_approve=policy_auto_approve)`.
   - On restricted-actor turns when `telegram.policy` is configured, `SkillSet` automatically routes **every actual tool** (including `requires_approval=False` effects/reads and tools declaring bespoke `auto_approve=True` hooks, excluding only skill-loader meta-tools and `policy.review_exempt_tools` which defaults to `["ergo_telegram_message"]`) through `review_tool_call`. Tools cannot bypass canonical policy review by exposing `requires_approval=False` or `auto_approve=True`, and deterministic native gates (such as `ergo_attachments_import`) cannot be weakened by the reviewer. `super_admin` turns retain all existing capabilities unchanged.
   - Returns `AutoApproveDecision(decision="allow" | "deny" | "escalate", reason=...)`:
     - `allow`: Executes immediately without interrupting `super_admin`.
     - `deny`: Returns a clean tool error (`"<tool> denied by policy: <reason>"`) to the model without pausing or pinging `super_admin`.
-    - `escalate`: Pauses for `super_admin` approval via normal Approve/Deny buttons.
+    - `escalate`: Routes interactive Approve/Deny buttons to the `super_admin`'s authorized route (`policy.approval_chat_id` -> `policy.approval_room` -> verified `super_admin` DM -> fallback), posts an honest non-blocking pending status in the originating partner room/topic, and parks the escalated call so unrelated turns in the shared room are never locked out.
   - Fails closed on any error, timeout, missing policy, invalid JSON/stop-reason, mid-review message change, or audit-write failure (never returns `allow`).
   - Appends an immutable audit entry (including `policy_version`, `policy_sha256`, `actor_id`, `actor_role`, `room_id`, `tool_name`, `arguments_hash`, `decision`, `reason`, `model`, `tool_use_id`, `message_ids`, `ms`) to `StructuredCall.metadata["policy_reviews"]`.
 
-### 3.3 Propagation Guarantees
-- `ThreadMessage` (`bots/messaging.py`): Automatically copies `telegram_actor`, `telegram_reply_target`, and `service_actor` from the active `StructuredCall` or originating `ThreadMessage` into outgoing requests, forwards, replies, and worker reports; caller metadata cannot overwrite or escalate an active turn's actor envelope.
-- `Worker` (`bots/workers.py`): Captures `telegram_actor`, `telegram_reply_target`, and `service_actor` at `workers.start()`, exposes them on `WorkerContext._tools.turn`, and propagates them back on `WorkerContext.tell()` and `_finish()` completion events.
-- `BotTasks` (`bots/background.py`): Propagates the active turn's envelope via a ContextVar into background task execution.
-- `Bot.resume()` (`bots/runtime.py`): Re-hydrates `telegram_actor`, `telegram_reply_target`, and `service_actor` from `call.metadata` into `ctx.turn` on approval resume (keeping `ctx.owner_turn == False`) so isolation and reply targeting hold across pause/resume.
+### 3.3 Media Delivery & Async Visibility Contract (`django_ergo.plugins.telegram`)
+- **Telegram-exclusive partner media primitive (`TelegramPlugin.deliver_media`):**
+  ```python
+  receipt = await plugin.deliver_media(
+      ctx,
+      file_path=...,          # OR attachment_id=...
+      caption=...,
+      reply=True,
+      reply_target=target,    # defaults to plugin.link_for_context(ctx)
+      transcode_oversize_video=True,
+  )
+  ```
+  - Strictly binds to `reply_target` (`chat_id`, `message_thread_id` only when `is_topic_message is True`, and `reply_parameters` when `reply=True`).
+  - Always passes `supports_streaming=True` on `sendVideo` (serialized as `"true"` in multipart form-data).
+  - Verifies a positive integer Telegram `message_id` receipt before returning `delivered: True` and recording the sent message in `telegram_sent` (bound to the active `call_id`).
+  - **Never falls back to private `/s/...` web links or local paths as `"delivered"`:** refuses `/s/...` or remote URL strings fail-closed.
+  - **Login-free `>50 MB` fallback (no new credential service or public endpoint):** For oversized `video/*` files, validates local container magic/demuxer with `ffprobe -protocol_whitelist file` (rejecting disguised `#EXTM3U` HLS/concat playlists and disabling MOV external `drefs`), runs a bounded `ffmpeg` preview transcode (`+faststart`, H.264/AAC MP4 fitting within `MAX_UPLOAD_BYTES` with duration truncation verification), and uploads the preview (`preview_transcoded: True`, reporting distinct `source_sha256` and `delivered_sha256`); if transcode is unavailable/fails or the file is non-video, raises `ValueError` honestly.
+- **Origin-bound async completion & failure visibility (`after_turn` / `deliver`):**
+  - Even under `replies: tool` and `notify_delegations: false`, turns carrying an immutable `telegram_reply_target` always surface `result.error` and `result.approvals`, and deliver origin-bound async/worker completions, worker progress/questions (`update=True`), and delegated replies (`is_reply=True`) whenever the turn did not already call a Telegram delivery tool in the same `StructuredCall` (preventing both silent drops and duplicate sends).
+
+### 3.4 Propagation & Anti-Spoofing Guarantees
+- `ThreadMessage` (`bots/messaging.py`): Unconditionally strips caller-supplied `ENVELOPE_KEYS` (`telegram_actor`, `telegram_reply_target`, `service_actor`) from `metadata` before attaching runtime-verified provenance from active turns, originating `ThreadMessage`s, or a cryptographically signed `TrustedEnvelope` capability (raw dict kwargs are rejected with `TypeError`).
+- `Worker` (`bots/workers.py`): Unconditionally strips `PRIVACY_ARG`, `POLICY_ARG`, `TELEGRAM_ENVELOPE_ARG`, and `TELEGRAM_ENVELOPE_SIG_ARG` from caller-supplied `args` in `workers.start()` (and rejects `_`-prefixed keys in `ergo_worker_start`), signs persisted worker envelopes with HMAC-SHA256 (`sign_envelope` / `verify_envelope_signature`), exposes verified envelopes on `WorkerContext._tools.turn`, and propagates them back via `TrustedEnvelope.seal()` on `WorkerContext.tell()` and `_finish()` completion/failure events.
+- `BotTasks` (`bots/background.py`): Unconditionally strips `PRIVACY_KWARG`, `POLICY_KWARG`, and `ENVELOPE_KWARG` before attaching the active turn's envelope via a ContextVar into background task execution.
+- `ToolContext.owner_turn` & `policy_review.verified_actor` (`bots/tools.py`, `bots/policy_review.py`): Checks key presence (`"telegram_actor" not in turn`, `"service_actor" not in turn`, `"telegram_reply_target" not in turn`, `"thread_message" not in turn`, `"message_provenance" not in turn`), requires `message_author["authenticated_by"] == "ergonaut_session"`, and denies simultaneous `service_actor` + `telegram_actor` fail-closed until an authenticated service transport exists.
+- `Bot.resume()` (`bots/runtime.py`) & `TelegramPlugin.handle_callback`: Re-hydrates `telegram_actor`, `telegram_reply_target`, `service_actor`, and `resumed: True` into `ctx.turn`, persists an atomic `authenticated_approval_decisions` batch, binds `authenticated_approval_batch` (so `ctx.approval_decision` is populated for `ergo_attachments_import` and `ergo-bots` `owner_evidence`), and supports resuming specific non-blocking parked escalations via `call_id`.
 
 ---
 
 ## 4. Deterministic Scope Isolation Matrix (Enforced Before Reads & Writes)
 
 When `is_restricted_actor(ctx)` is `True`:
-1. **Skills (`Bot.skillset`)**: Only `room.non_super_admin_skills` (or `policy.non_super_admin_skills`, default `["attachments", "telegram"]`) plus scoped `history` are visible/loadable/callable. Persisted loaded skills from `super_admin` turns on the same shared session (`local_shell`, `bash`, `bot_management`, `orca`, `agents`, `introspection`, `hindsight_memory`, `orchestration`, `workers`, `kubectl`, `browser`, etc.) are filtered out and cannot be loaded or invoked; restricted turns do not overwrite `super_admin` skill state.
+1. **Skills (`Bot.skillset`) & Execution Guards**: Only `room.non_super_admin_skills` (or `policy.non_super_admin_skills`, default `["attachments", "telegram"]`) plus scoped `history` are visible/loadable/callable. Persisted loaded skills from `super_admin` turns on the same shared session (`local_shell`, `bash`, `bot_management`, `orca`, `agents`, `introspection`, `hindsight_memory`, `orchestration`, `workers`, `kubectl`, `browser`, etc.) are filtered out and cannot be loaded or invoked; restricted turns do not overwrite `super_admin` skill state. As defense-in-depth, `local_shell`, `bash`, `bot_management`, `agents`, `introspection`, `tables`, `workers`, `private_exports`, and `orchestrator` also enforce execution-time `is_restricted_actor(ctx)` / `allowed_skills_for_actor(ctx)` checks, and `Bot._function_context_sources` / `Bot.context_builder` / `kb` / `private_exports` skip non-permitted `@bot_context`, `recorded_reports`, `page_actions`, and `always_context_sources` for restricted actors.
 2. **Chat History (`Bot.history_sources`, `Bot.linked_source`)**: Scoped strictly to `[SessionSource(ctx.session)]`; cross-room and cross-bot `session_id` links return `None`.
 3. **Attachments (`AttachmentsPlugin.session_for`, `file_for`, `auto_approve_import`, `ergo_telegram_file`)**: Cross-session reads/transfers are refused; `ergo_attachments_import` never auto-approves. Shared canonical Storytime asset handles must be delivered through explicit authorized bot wrappers.
 4. **Hindsight Memory (`HindsightMemoryPlugin`)**: `always_context_sources` prefetch, `after_turn` retain, and `memory_*` tools are skipped/refused.

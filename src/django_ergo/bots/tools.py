@@ -121,17 +121,22 @@ class ToolContext:
 
             auto_approve=lambda ctx, *_: ctx.owner_turn
         """
+        from django_ergo.bots.policy_review import AUTHENTICATED_BY
+
         turn = self.turn or {}
-        author = turn.get("message_author") or {}
+        author = turn.get("message_author")
         user_id = getattr(self.session, "user_id", None)
         return bool(
             user_id is not None
-            and not turn.get("thread_message")
-            and not turn.get("message_provenance")
-            and not turn.get("telegram_actor")
-            and not turn.get("service_actor")
+            and "thread_message" not in turn
+            and "message_provenance" not in turn
+            and "telegram_actor" not in turn
+            and "telegram_reply_target" not in turn
+            and "service_actor" not in turn
+            and isinstance(author, dict)
             and author.get("kind") == "django_user"
             and author.get("ref") == str(user_id)
+            and author.get("authenticated_by") == AUTHENTICATED_BY
         )
 
     @property

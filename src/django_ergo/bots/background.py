@@ -183,6 +183,13 @@ class BotTasks:
         from django_ergo.bots import pools
         from django_ergo.bots.policy_review import active_turn_envelope
 
+        # Unconditionally strip caller-supplied internal runtime kwargs before
+        # conditionally attaching verified runtime-derived context.
+        kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in (PRIVACY_KWARG, POLICY_KWARG, ENVELOPE_KWARG)
+        }
         if origin := pools.current_origin():
             # Persisted with the job, whichever runner (Celery) executes it.
             kwargs = {**kwargs, PRIVACY_KWARG: list(origin)}

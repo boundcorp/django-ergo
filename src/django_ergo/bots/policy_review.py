@@ -284,6 +284,8 @@ class RolePolicy:
     non_super_admin_skills: tuple[str, ...] = DEFAULT_NON_SUPER_ADMIN_SKILLS
     non_super_admin_call_bots: tuple[str, ...] = ()
     review_exempt_tools: tuple[str, ...] = DEFAULT_REVIEW_EXEMPT_TOOLS
+    approval_chat_id: int | None = None
+    approval_room: str = ""
     sha256: str = ""
 
     def __post_init__(self) -> None:
@@ -306,7 +308,7 @@ class RolePolicy:
         return bool(role and role in self.super_admin_roles)
 
     @classmethod
-    def parse(cls, raw) -> RolePolicy:  # noqa: C901
+    def parse(cls, raw) -> RolePolicy:  # noqa: C901, PLR0912, PLR0915
         if not isinstance(raw, dict):
             msg = "telegram.policy must be a mapping"
             raise ValueError(msg)  # noqa: TRY004
@@ -318,6 +320,8 @@ class RolePolicy:
             "non_super_admin_skills",
             "non_super_admin_call_bots",
             "review_exempt_tools",
+            "approval_chat_id",
+            "approval_room",
         }
         unknown = sorted(set(raw) - allowed_keys)
         if unknown:
@@ -369,6 +373,26 @@ class RolePolicy:
         ):
             msg = "telegram.policy.review_exempt_tools must be a list of tool names"
             raise ValueError(msg)
+        raw_approval_chat = raw.get("approval_chat_id")
+        approval_chat_id: int | None = None
+        if raw_approval_chat is not None:
+            if (
+                isinstance(raw_approval_chat, bool)
+                or not str(raw_approval_chat).lstrip("-").isdigit()
+            ):
+                msg = (
+                    f"telegram.policy.approval_chat_id must be a numeric Telegram ID, "
+                    f"not {raw_approval_chat!r}"
+                )
+                raise ValueError(msg)
+            approval_chat_id = int(str(raw_approval_chat))
+        raw_approval_room = raw.get("approval_room")
+        approval_room = ""
+        if raw_approval_room is not None:
+            if not isinstance(raw_approval_room, str) or not raw_approval_room.strip():
+                msg = "telegram.policy.approval_room must be a non-empty room name"
+                raise ValueError(msg)
+            approval_room = raw_approval_room.strip()
         reviewer = PolicyReviewerConfig.parse(raw.get("reviewer"))
         return cls(
             version=version,
@@ -378,6 +402,8 @@ class RolePolicy:
             non_super_admin_skills=tuple(s.strip() for s in raw_skills),
             non_super_admin_call_bots=tuple(b.strip() for b in raw_call_bots),
             review_exempt_tools=tuple(t.strip() for t in raw_exempt),
+            approval_chat_id=approval_chat_id,
+            approval_room=approval_room,
         )
 
 
@@ -488,16 +514,68 @@ def _verified_telegram_actor(
     )
 
 
+def sign_envelope(envelope: dict) -> str:
+    """Compute an HMAC-SHA256 proof over a runtime-verified actor/reply envelope."""
+    clean = envelope_from_metadata(envelope)
+    digest = hmac.new(
+        str(settings.SECRET_KEY).encode(),
+        json.dumps(clean, sort_keys=True, separators=(",", ":"), default=str).encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    return f"hmac-sha256:{digest}"
+
+
+def verify_envelope_signature(envelope: dict, signature: str) -> bool:
+    """Constant-time check that ``envelope`` matches its runtime HMAC proof."""
+    if (
+        not isinstance(envelope, dict)
+        or not isinstance(signature, str)
+        or not signature
+    ):
+        return False
+    expected = sign_envelope(envelope)
+    return hmac.compare_digest(expected, signature)
+
+
+@dataclass(frozen=True)
+class TrustedEnvelope:
+    """Runtime-signed capability proving an envelope originated inside django-ergo.
+
+    ``messaging.send`` accepts only a verified ``TrustedEnvelope`` (never a raw
+    caller dict), preventing direct-call kwarg spoofing.
+    """
+
+    envelope: dict[str, Any]
+    signature: str
+
+    @classmethod
+    def seal(cls, envelope: dict | None) -> TrustedEnvelope | None:
+        clean = envelope_from_metadata(envelope)
+        if not clean:
+            return None
+        return cls(envelope=clean, signature=sign_envelope(clean))
+
+    def verified_dict(self) -> dict[str, Any]:
+        if not verify_envelope_signature(self.envelope, self.signature):
+            msg = "TrustedEnvelope signature verification failed"
+            raise ValueError(msg)
+        return copy.deepcopy(self.envelope)
+
+
 def verified_actor(ctx: ToolContext | None) -> VerifiedActor | None:
     """Return the verified actor for ``ctx``, or None (fail closed)."""
     if ctx is None:
         return None
     turn = ctx.turn if isinstance(getattr(ctx, "turn", None), dict) else {}
     policy = policy_for_bot(getattr(ctx, "bot", None))
+    if "service_actor" in turn:
+        # Service submissions (including simultaneous service_actor + telegram_actor)
+        # fail closed until an authenticated service transport exists.
+        return None
     if "telegram_actor" in turn:
         return _verified_telegram_actor(turn.get("telegram_actor"), policy)
-    if "service_actor" in turn:
-        # Service submissions never impersonate session.user / super_admin.
+    if "telegram_reply_target" in turn:
+        # A Telegram-bound turn without a verified telegram_actor fails closed.
         return None
     if ctx.owner_turn:
         user = getattr(ctx, "user", None)
@@ -519,7 +597,7 @@ def verified_actor(ctx: ToolContext | None) -> VerifiedActor | None:
     return None
 
 
-def is_restricted_actor(ctx: ToolContext | None) -> bool:
+def is_restricted_actor(ctx: ToolContext | None) -> bool:  # noqa: PLR0911
     """Deterministic scope-isolation check enforced before reads, skills, and tools.
 
     Returns True for any non-super_admin Telegram actor, any malformed/unverified
@@ -538,6 +616,8 @@ def is_restricted_actor(ctx: ToolContext | None) -> bool:
         if actor is None:
             return True
         return not actor.is_super_admin
+    if "telegram_reply_target" in turn and policy is not None:
+        return True
     session = getattr(ctx, "session", None)
     session_meta = (getattr(session, "metadata", None) or {}) if session else {}
     if session_meta.get("telegram_room") and policy is not None:
@@ -739,13 +819,17 @@ class _PolicyOutcome:
     message_ids: list[str] = field(default_factory=list)
 
 
-def _arguments_hash(tool_name: str, arguments: dict) -> str:
+def arguments_hash(tool_name: str, arguments: dict) -> str:
+    """Compute the HMAC-SHA256 digest binding a policy audit entry to exact tool arguments."""
     digest = hmac.new(
         str(settings.SECRET_KEY).encode(),
         json.dumps([tool_name, arguments], sort_keys=True, default=str).encode(),
         hashlib.sha256,
     ).hexdigest()
     return f"hmac-sha256:{digest}"
+
+
+_arguments_hash = arguments_hash
 
 
 async def review_tool_call(

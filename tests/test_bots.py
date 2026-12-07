@@ -5110,7 +5110,12 @@ async def test_owner_turn_auto_approves_only_the_owners_own_message(tmp_path):
 def test_owner_turn_is_false_for_relayed_or_unknown_turns():
     owner = User(pk=7, username="owner")
     session = ConversationSession(user=owner, user_id=7)
-    me = {"kind": "django_user", "ref": "7", "display_name": "owner"}
+    me = {
+        "kind": "django_user",
+        "ref": "7",
+        "display_name": "owner",
+        "authenticated_by": "ergonaut_session",
+    }
 
     def ctx(turn):
         return ToolContext(session=session, user=owner, turn=turn)
@@ -5118,11 +5123,16 @@ def test_owner_turn_is_false_for_relayed_or_unknown_turns():
     assert ctx({"message_author": me}).owner_turn
     for turn in [
         {},
+        {"message_author": {k: v for k, v in me.items() if k != "authenticated_by"}},
         {"message_author": {**me, "ref": "8"}},
         {"message_author": {**me, "kind": "telegram_user"}},
         {"message_author": me, "thread_message": "abc"},
+        {"message_author": me, "thread_message": ""},
         {"message_author": me, "message_provenance": {"kind": "forwarded"}},
         {"message_author": me, "message_provenance": {"kind": "event"}},
+        {"message_author": me, "telegram_actor": {}},
+        {"message_author": me, "service_actor": {}},
+        {"message_author": me, "telegram_reply_target": {}},
     ]:
         assert not ctx(turn).owner_turn, turn
     assert not ToolContext(turn={"message_author": me}).owner_turn
