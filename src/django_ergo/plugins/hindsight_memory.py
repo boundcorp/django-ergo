@@ -20,6 +20,7 @@ from django_ergo import signals
 from django_ergo.bots.plugins import BotPlugin
 from django_ergo.bots.tools import FunctionToolkit
 from django_ergo.bots.tools import bot_tool
+from django_ergo.conversation.context import CHARS_PER_TOKEN
 from django_ergo.conversation.context import ContextSection
 from django_ergo.conversation.context import ContextSource
 from django_ergo.conversation.context import estimate_tokens
@@ -35,6 +36,16 @@ SCOPES = {"bot_first", "user"}
 TITLE = "Relevant long-term memory"
 MODELS_TITLE = "Working memory"
 MODELS_TTL = 600
+TRUNCATED_SUFFIX = " [truncated]"
+FACTS_HEADER = "Recalled facts:\n"
+SECTION_SEP = "\n\n"
+# Reserve up to half the memory budget for turn-relevant recalled facts when
+# both mental models and recalled facts are present; unused room flows to the
+# other half automatically.
+FACT_BUDGET_SHARE = 0.5
+MIN_COMBINED_MODEL_CHARS = 80
+MIN_MODEL_SNIPPET_CHARS = 24
+MIN_TRUNCATED_FACT_CHARS = 64
 # Reranker floors, tuned on the audit's probe set (docs/hindsight-memory.md).
 DEFAULT_MIN_SCORE = 0.5
 DEFAULT_MIN_SCORE_SHARED = 0.8
@@ -81,7 +92,7 @@ _DECISION = re.compile(
     re.IGNORECASE,
 )
 _WORDS = re.compile(r"[a-z0-9]+")
-_models_cache: dict[tuple[str, str], tuple[float, str]] = {}
+_models_cache: dict[tuple[str, str], tuple[float, dict | None]] = {}
 _models_lock = threading.Lock()
 
 
@@ -210,6 +221,342 @@ def _merge(first: list[dict], shared: list[dict], limit: int) -> list[dict]:
     return chosen
 
 
+def _format_model(model: dict) -> str:
+    return f"### {model['name']}\n{model['content']}"
+
+
+def _last_whitespace(text: str) -> int:
+    for idx in range(len(text) - 1, -1, -1):
+        if text[idx].isspace():
+            return idx
+    return -1
+
+
+def _trim_text(
+    text: str, max_chars: int, *, prefer_lines: bool = False
+) -> tuple[str, bool]:
+    """Deterministically trim text to <= max_chars at a clean boundary."""
+    if len(text) <= max_chars:
+        return text, False
+    if max_chars <= 0:
+        return "", True
+    if max_chars <= len(TRUNCATED_SUFFIX):
+        return text[:max_chars].rstrip(), True
+    body_limit = max_chars - len(TRUNCATED_SUFFIX)
+    prefix = text[:body_limit]
+    cut = prefix
+    if prefer_lines:
+        nl = prefix.rfind("\n")
+        if nl >= body_limit // 2:
+            cut = prefix[:nl]
+        else:
+            sp = _last_whitespace(prefix)
+            if sp >= body_limit // 2:
+                cut = prefix[:sp]
+    else:
+        sp = _last_whitespace(prefix)
+        if sp >= body_limit // 2:
+            cut = prefix[:sp]
+    cut = cut.rstrip()
+    if not cut:
+        fallback = prefix.rstrip()
+        if not fallback:
+            return "", True
+        cut = fallback
+    return cut + TRUNCATED_SUFFIX, True
+
+
+def _allocate_waterfill(sizes: list[int], budget: int) -> list[int]:
+    """Water-filling share: short items keep full size; oversized share the rest."""
+    if not sizes or budget <= 0:
+        return [0] * len(sizes)
+    alloc = [0] * len(sizes)
+    remaining = list(range(len(sizes)))
+    budget_left = budget
+    while remaining and budget_left > 0:
+        share = budget_left // len(remaining)
+        short = [i for i in remaining if sizes[i] <= share]
+        if short:
+            for i in short:
+                alloc[i] = sizes[i]
+                budget_left -= sizes[i]
+            remaining = [i for i in remaining if i not in short]
+        else:
+            rem = budget_left % len(remaining)
+            for pos, i in enumerate(remaining):
+                alloc[i] = share + (1 if pos < rem else 0)
+            budget_left = 0
+            break
+    return alloc
+
+
+def _fit_facts(
+    hits: list[dict], max_chars: int, *, prefix: str = ""
+) -> tuple[str, list[dict], list[str], bool]:
+    """Fit recalled facts in relevance order within max_chars."""
+    if not hits or max_chars <= len(prefix):
+        return "", [], [h["id"] for h in hits], bool(hits)
+    lines: list[str] = []
+    included: list[dict] = []
+    dropped_ids: list[str] = []
+    used = len(prefix)
+    any_truncated = False
+    for index, hit in enumerate(hits):
+        sep = "\n" if lines else ""
+        full_line = f"- {hit['text']}"
+        avail = max_chars - used - len(sep)
+        if len(full_line) <= avail:
+            lines.append(full_line)
+            used += len(sep) + len(full_line)
+            included.append(
+                {"id": hit["id"], "scope": hit["scope"], "text": hit["text"][:500]}
+            )
+            continue
+        any_truncated = True
+        min_needed = (
+            4 if not lines else MIN_TRUNCATED_FACT_CHARS + len(TRUNCATED_SUFFIX) + 2
+        )
+        if avail >= min_needed:
+            trimmed, _ = _trim_text(hit["text"], avail - 2, prefer_lines=False)
+            if trimmed:
+                line = f"- {trimmed}"
+                lines.append(line)
+                used += len(sep) + len(line)
+                included.append(
+                    {
+                        "id": hit["id"],
+                        "scope": hit["scope"],
+                        "text": hit["text"][:500],
+                        "truncated": True,
+                    }
+                )
+                dropped_ids.extend(h["id"] for h in hits[index + 1 :])
+                break
+        dropped_ids.extend(h["id"] for h in hits[index:])
+        break
+    if not lines:
+        return "", [], [h["id"] for h in hits], True
+    return prefix + "\n".join(lines), included, dropped_ids, any_truncated
+
+
+def _fit_models(
+    models: list[dict], max_chars: int
+) -> tuple[str, list[str], list[str], list[str], bool]:
+    """Fit mental models in configured order with fair water-filling shares."""
+    if not models or max_chars <= 0:
+        return "", [], [], [m["id"] for m in models], bool(models)
+    fulls = [_format_model(m) for m in models]
+    joined = SECTION_SEP.join(fulls)
+    if len(joined) <= max_chars:
+        return joined, [m["id"] for m in models], [], [], False
+
+    # Keep as many models (in configured order) as can fit a usable snippet.
+    kept: list[dict] = []
+    min_used = 0
+    for model in models:
+        header = f"### {model['name']}\n"
+        needed = min(len(_format_model(model)), len(header) + MIN_MODEL_SNIPPET_CHARS)
+        sep_cost = len(SECTION_SEP) if kept else 0
+        if not kept or min_used + sep_cost + needed <= max_chars:
+            kept.append(model)
+            min_used += sep_cost + needed
+        else:
+            break
+    omitted_ids = [m["id"] for m in models[len(kept) :]]
+    sep_total = (len(kept) - 1) * len(SECTION_SEP)
+    avail = max(0, max_chars - sep_total)
+    kept_fulls = [_format_model(m) for m in kept]
+    allocs = _allocate_waterfill([len(t) for t in kept_fulls], avail)
+
+    rendered_parts: list[str] = []
+    included_ids: list[str] = []
+    truncated_ids: list[str] = []
+    for model, full, share in zip(kept, kept_fulls, allocs, strict=True):
+        if share <= 0:
+            omitted_ids.append(model["id"])
+            continue
+        if len(full) <= share:
+            rendered_parts.append(full)
+            included_ids.append(model["id"])
+            continue
+        header = f"### {model['name']}\n"
+        if share > len(header):
+            trimmed_content, _ = _trim_text(
+                model["content"], share - len(header), prefer_lines=True
+            )
+            part = (
+                f"{header}{trimmed_content}"
+                if trimmed_content
+                else _trim_text(full, share, prefer_lines=False)[0]
+            )
+        else:
+            part, _ = _trim_text(full, share, prefer_lines=False)
+        if part:
+            rendered_parts.append(part)
+            included_ids.append(model["id"])
+            truncated_ids.append(model["id"])
+        else:
+            omitted_ids.append(model["id"])
+    return (
+        SECTION_SEP.join(rendered_parts),
+        included_ids,
+        truncated_ids,
+        omitted_ids,
+        True,
+    )
+
+
+def render_memory_block(
+    models: list[dict], hits: list[dict], budget_tokens: int
+) -> tuple[str, dict, bool]:
+    """Assemble models and recalled facts deterministically within budget_tokens.
+
+    Returns ``(body, meta, complete)``. Recalled facts receive a protected budget
+    share whenever both models and facts are present so oversized mental models
+    cannot truncate away turn-relevant recalled facts; unused budget from either
+    half flows automatically to the other.
+    """
+    max_chars = max(0, budget_tokens) * CHARS_PER_TOKEN
+    if max_chars <= 0 or (not models and not hits):
+        return (
+            "",
+            {
+                "ids": [],
+                "facts": [],
+                "recalled_count": len(hits),
+                "dropped_fact_ids": [h["id"] for h in hits],
+                "mental_models": [],
+                "truncated_models": [],
+                "omitted_models": [m["id"] for m in models],
+                "truncated": bool(models or hits),
+            },
+            not (models or hits),
+        )
+
+    if not models:
+        body, inc_facts, drop_ids, trunc = _fit_facts(hits, max_chars, prefix="")
+        return (
+            body,
+            {
+                "ids": [f["id"] for f in inc_facts],
+                "facts": inc_facts,
+                "recalled_count": len(hits),
+                "dropped_fact_ids": drop_ids,
+                "mental_models": [],
+                "truncated_models": [],
+                "omitted_models": [],
+                "truncated": trunc,
+            },
+            not trunc,
+        )
+
+    if not hits:
+        body, inc_models, trunc_models, omit_models, trunc = _fit_models(
+            models, max_chars
+        )
+        return (
+            body,
+            {
+                "ids": [],
+                "facts": [],
+                "recalled_count": 0,
+                "dropped_fact_ids": [],
+                "mental_models": inc_models,
+                "truncated_models": trunc_models,
+                "omitted_models": omit_models,
+                "truncated": trunc,
+            },
+            not trunc,
+        )
+
+    # Both models and recalled facts are present.
+    models_full = SECTION_SEP.join(_format_model(m) for m in models)
+    facts_full = FACTS_HEADER + "\n".join(f"- {h['text']}" for h in hits)
+    if len(models_full) + len(SECTION_SEP) + len(facts_full) <= max_chars:
+        body = f"{models_full}{SECTION_SEP}{facts_full}"
+        inc_facts = [
+            {"id": h["id"], "scope": h["scope"], "text": h["text"][:500]} for h in hits
+        ]
+        return (
+            body,
+            {
+                "ids": [h["id"] for h in hits],
+                "facts": inc_facts,
+                "recalled_count": len(hits),
+                "dropped_fact_ids": [],
+                "mental_models": [m["id"] for m in models],
+                "truncated_models": [],
+                "omitted_models": [],
+                "truncated": False,
+            },
+            True,
+        )
+
+    # Under very tiny budgets that cannot hold both a model snippet and a usable
+    # recalled fact, prioritize turn-relevant recalled facts.
+    min_combined = MIN_COMBINED_MODEL_CHARS + len(SECTION_SEP) + len(FACTS_HEADER) + 40
+    if max_chars < min_combined:
+        body, inc_facts, drop_ids, _ = _fit_facts(hits, max_chars, prefix="")
+        return (
+            body,
+            {
+                "ids": [f["id"] for f in inc_facts],
+                "facts": inc_facts,
+                "recalled_count": len(hits),
+                "dropped_fact_ids": drop_ids,
+                "mental_models": [],
+                "truncated_models": [],
+                "omitted_models": [m["id"] for m in models],
+                "truncated": True,
+            },
+            False,
+        )
+
+    usable = max_chars - len(SECTION_SEP)
+    facts_floor = int(usable * FACT_BUDGET_SHARE)
+    models_floor = usable - facts_floor
+    if len(facts_full) <= facts_floor:
+        facts_budget = len(facts_full)
+        models_budget = usable - facts_budget
+    elif len(models_full) <= models_floor:
+        models_budget = len(models_full)
+        facts_budget = usable - models_budget
+    else:
+        facts_budget = facts_floor
+        models_budget = models_floor
+
+    facts_body, inc_facts, drop_ids, facts_trunc = _fit_facts(
+        hits, facts_budget, prefix=FACTS_HEADER
+    )
+    if facts_body:
+        models_budget = max_chars - len(SECTION_SEP) - len(facts_body)
+    else:
+        models_budget = max_chars
+
+    models_body, inc_models, trunc_models, omit_models, models_trunc = _fit_models(
+        models, models_budget
+    )
+    if models_body and facts_body:
+        body = f"{models_body}{SECTION_SEP}{facts_body}"
+    else:
+        body = models_body or facts_body
+    any_trunc = facts_trunc or models_trunc or bool(omit_models) or bool(drop_ids)
+    return (
+        body,
+        {
+            "ids": [f["id"] for f in inc_facts],
+            "facts": inc_facts,
+            "recalled_count": len(hits),
+            "dropped_fact_ids": drop_ids,
+            "mental_models": inc_models,
+            "truncated_models": trunc_models,
+            "omitted_models": omit_models,
+            "truncated": any_trunc,
+        },
+        not any_trunc,
+    )
+
+
 class MemorySource(ContextSource):
     """The prefetch block. Empty when nothing clears the floors."""
 
@@ -219,19 +566,59 @@ class MemorySource(ContextSource):
         self.message = message
         self.bot = bot
         self.weight = 1.0
+        self._prefetched: dict | None = None
 
     def render(self, budget_tokens: int) -> ContextSection | None:
-        found = self.plugin.prefetch_block(self.session, self.message, self.bot)
-        if not found["text"]:
+        if budget_tokens <= 0:
             return None
-        text = found["text"]
-        if estimate_tokens(text) > budget_tokens:
-            text = text[: max(budget_tokens * 4 - 12, 0)].rstrip() + " [truncated]"
+        if self._prefetched is None:
+            self._prefetched = self.plugin.prefetch_block(
+                self.session, self.message, self.bot
+            )
+        found = self._prefetched
+        models = found.get("models") or []
+        hits = found.get("hits") or []
+        if not models and not hits:
+            if not found.get("text"):
+                return None
+            # Fallback if a test/caller monkeypatched prefetch_block with text only.
+            text, truncated = _trim_text(
+                found["text"], budget_tokens * CHARS_PER_TOKEN, prefer_lines=True
+            )
+            if not text:
+                return None
+            details = dict(found.get("details") or {})
+            details["truncated"] = truncated
+            return ContextSection(
+                TITLE,
+                text,
+                estimate_tokens(text),
+                complete=not truncated,
+                details={"hindsight": details},
+            )
+        body, meta, complete = render_memory_block(models, hits, budget_tokens)
+        if not body:
+            return None
+        details = dict(found.get("details") or {})
+        details.update(
+            ids=meta["ids"],
+            facts=meta["facts"],
+            recalled_count=meta["recalled_count"],
+            dropped_fact_ids=meta["dropped_fact_ids"],
+            truncated=meta["truncated"],
+            truncated_models=meta["truncated_models"],
+            omitted_models=meta["omitted_models"],
+        )
+        if meta["mental_models"]:
+            details["mental_models"] = meta["mental_models"]
+        else:
+            details.pop("mental_models", None)
         return ContextSection(
             TITLE,
-            text,
-            estimate_tokens(text),
-            details={"hindsight": found["details"]},
+            body,
+            estimate_tokens(body),
+            complete=complete,
+            details={"hindsight": details},
         )
 
 
@@ -453,27 +840,28 @@ class HindsightMemoryPlugin(BotPlugin):
         hits = self._recall_hits(query, self._scope(session), None, timeout, "tool")
         return "\n".join(f"- {hit['text']}" for hit in hits[: self.top_k])
 
-    def _fetch_model(self, model_id: str, timeout: float) -> str:
+    def _fetch_model(self, model_id: str, timeout: float) -> dict | None:
         key = (self.bank, model_id)
         data = _request(
             "GET", self.bank, f"mental-models/{quote(model_id, safe='')}", None, timeout
         )
         content = (data.get("content") or "").strip()
         name = data.get("name") or model_id
-        text = f"### {name}\n{content}" if content else ""
+        entry = {"id": model_id, "name": name, "content": content} if content else None
         with _models_lock:
-            _models_cache[key] = (time.monotonic(), text)
-        return text
+            _models_cache[key] = (time.monotonic(), entry)
+        return entry
 
-    def _models_text(self, deadline: float) -> tuple[str, list[str]]:
-        """Cached mental model contents. A cold fetch never waits past the deadline."""
+    def _fetch_models(self, deadline: float) -> list[dict]:
+        """Cached mental model entries in configured order; cold fetches respect deadline."""
         now = time.monotonic()
-        texts, missing, futures = [], [], []
+        by_id: dict[str, dict | None] = {}
+        missing, futures = [], []
         for model_id in self.mental_models:
             with _models_lock:
                 cached = _models_cache.get((self.bank, model_id))
             if cached and now - cached[0] < MODELS_TTL:
-                texts.append(cached[1])
+                by_id[model_id] = cached[1]
             else:
                 missing.append(model_id)
                 futures.append(
@@ -483,13 +871,24 @@ class HindsightMemoryPlugin(BotPlugin):
             done, _ = wait(futures, timeout=max(0.0, deadline - time.monotonic()))
             for model_id, future in zip(missing, futures, strict=True):
                 if future in done and not future.exception():
-                    texts.append(future.result())
+                    by_id[model_id] = future.result()
                     continue
                 with _models_lock:
                     stale = _models_cache.get((self.bank, model_id))
                 if stale:
-                    texts.append(stale[1])
-        return "\n\n".join(t for t in texts if t), list(self.mental_models)
+                    by_id[model_id] = stale[1]
+        return [
+            entry
+            for model_id in self.mental_models
+            if (entry := by_id.get(model_id)) is not None
+        ]
+
+    def _models_text(self, deadline: float) -> tuple[str, list[str]]:
+        """Cached mental model contents. A cold fetch never waits past the deadline."""
+        models = self._fetch_models(deadline)
+        return SECTION_SEP.join(_format_model(m) for m in models), [
+            m["id"] for m in models
+        ]
 
     def _start_passes(self, session, message: str) -> dict:
         """Start the recall requests: bot-scoped and shared, or one user-wide."""
@@ -531,22 +930,25 @@ class HindsightMemoryPlugin(BotPlugin):
         return _merge(got.get("bot", [])[:first_n], got.get("shared", []), limit)
 
     def prefetch_block(self, session, message: str, bot: str = "") -> dict:  # noqa: C901, PLR0912
-        """{"text", "details"}: models block plus recalled facts, within the timeout."""
+        """{"text", "details", "models", "hits"} within the timeout."""
         started = time.monotonic()
         deadline = started + self.timeout
         details: dict = {"outcome": "empty", "ids": [], "facts": []}
         try:
-            models = None
+            models_future = None
             if self.mental_models:
-                models = _recall_pool.submit(self._models_text, deadline)
+                models_future = _recall_pool.submit(self._fetch_models, deadline)
             futures = self._start_passes(session, message)
-            models_text = ""
-            if models is not None:
-                done, _ = wait([models], timeout=max(0, deadline - time.monotonic()))
-                if models in done and not models.exception():
-                    models_text = models.result()[0]
+            models_list: list[dict] = []
+            if models_future is not None:
+                done, _ = wait(
+                    [models_future], timeout=max(0, deadline - time.monotonic())
+                )
+                if models_future in done and not models_future.exception():
+                    models_list = models_future.result()
+            models_text = SECTION_SEP.join(_format_model(m) for m in models_list)
             limit = (
-                min(self.top_k, self.top_k_with_models) if models_text else self.top_k
+                min(self.top_k, self.top_k_with_models) if models_list else self.top_k
             )
             done, pending = wait(
                 futures.values(), timeout=max(0, deadline - time.monotonic())
@@ -571,7 +973,7 @@ class HindsightMemoryPlugin(BotPlugin):
             elif not hits and errors:
                 outcome = "error"
             else:
-                outcome = "ok" if hits or models_text else "empty"
+                outcome = "ok" if hits or models_list else "empty"
             details.update(
                 outcome=outcome,
                 ids=[h["id"] for h in hits],
@@ -580,8 +982,8 @@ class HindsightMemoryPlugin(BotPlugin):
                     for h in hits
                 ],
             )
-            if models_text:
-                details["mental_models"] = self.mental_models
+            if models_list:
+                details["mental_models"] = [m["id"] for m in models_list]
             self._emit(
                 "prefetch",
                 outcome,
@@ -590,13 +992,18 @@ class HindsightMemoryPlugin(BotPlugin):
             )
             facts = "\n".join(f"- {h['text']}" for h in hits)
             if models_text and facts:
-                facts = f"{models_text}\n\nRecalled facts:\n{facts}"
-            return {"text": facts or models_text, "details": details}
+                facts = f"{models_text}{SECTION_SEP}{FACTS_HEADER}{facts}"
+            return {
+                "text": facts or models_text,
+                "details": details,
+                "models": models_list,
+                "hits": hits,
+            }
         except Exception:  # prefetch is best effort
             logger.exception("Hindsight prefetch failed for bank %s", self.bank)
             details["outcome"] = "error"
             self._emit("prefetch", "error", duration=time.monotonic() - started)
-            return {"text": "", "details": details}
+            return {"text": "", "details": details, "models": [], "hits": []}
 
     # -- tools -----------------------------------------------------------------
 
