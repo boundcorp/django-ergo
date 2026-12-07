@@ -70,6 +70,14 @@ class _ActiveLaunch:
     worker_start_request_id: str
 
 
+@dataclass(frozen=True)
+class _RecoveryContext:
+    orig_spec: object
+    effective_spec: object
+    fallback: ProviderFallback | None = None
+    fallback_entry: dict | None = None
+
+
 _current: ContextVar[_ActiveLaunch | None] = ContextVar("agent_launch", default=None)
 
 
@@ -97,6 +105,19 @@ def _lock_owned(
         msg = "Launch already has a recorded dispatch; caller fenced"
         raise LaunchFencedError(msg)
     return intent
+
+
+def assert_owned(*, forbid_dispatch: bool = False) -> None:
+    """Verify the active attempt still owns its journal row under row lock."""
+    active = _current.get()
+    if active is None:
+        return
+    with transaction.atomic():
+        _lock_owned(
+            active.intent_id,
+            active.attempt_id,
+            forbid_dispatch=forbid_dispatch,
+        )
 
 
 def checkpoint(phase: str, *, handle: dict | None = None, **evidence) -> None:
@@ -127,15 +148,43 @@ def prepare(state: dict, title: str) -> None:
         intent.save(update_fields=["watch_state", "watch_title", "updated_at"])
 
 
+def sync_selected_state(agent: str, model: str, effort: str) -> None:
+    """Persist normalized selected agent/model/effort into watch_state before worker-start."""
+    active = _current.get()
+    if active is None:
+        return
+    with transaction.atomic():
+        intent = _lock_owned(active.intent_id, active.attempt_id)
+        state = dict(intent.watch_state or {})
+        state.update(agent=agent, model=model, effort=effort)
+        receipt = dict(state.get("dispatch_receipt") or {})
+        receipt["selected"] = {"agent": agent, "model": model, "effort": effort}
+        state["dispatch_receipt"] = receipt
+        intent.watch_state = state
+        intent.save(update_fields=["watch_state", "updated_at"])
+
+
 def register(ctx, handle: dict, state: dict, title: str):
     active = _current.get()
     if active is None:
         return None
     # Persist the receipt separately under row lock: a failed registration
     # transaction cannot roll it back. A crashed caller can replay without
-    # calling manager.start.
+    # calling manager.start. If a peer already attached the watcher for this
+    # exact dispatch after worker_response committed, return it idempotently.
     with transaction.atomic():
-        intent = _lock_owned(active.intent_id, active.attempt_id)
+        intent = AgentLaunch.objects.select_for_update().get(pk=active.intent_id)
+        if intent.worker_id is not None:
+            if (intent.handle or {}).get("dispatch") == handle.get("dispatch"):
+                return intent.worker
+            msg = "Launch already has a registered watcher for a different dispatch"
+            raise LaunchFencedError(msg)
+        if intent.status not in {"launching", "recovering"}:
+            msg = f"Launch status is {intent.status!r}; caller fenced"
+            raise LaunchFencedError(msg)
+        if (intent.evidence or {}).get("active_attempt_id") != active.attempt_id:
+            msg = "Launch attempt ownership changed; caller fenced"
+            raise LaunchFencedError(msg)
         intent.handle = {**(intent.handle or {}), **handle}
         intent.watch_state = dict(state)
         intent.watch_title = title
@@ -344,23 +393,52 @@ def _finalize_existing(ctx, disposition: str, target):
     raise ValueError(msg)
 
 
+def _build_fallback_candidate(orig_spec, fallback: ProviderFallback):
+    """Apply only explicit fallback overrides while preserving other choices."""
+    if fallback.tier and fallback.model:
+        msg = "Specify either tier or model for provider fallback, not both"
+        raise ValueError(msg)
+    if fallback.tier:
+        return replace(
+            orig_spec,
+            agent=fallback.agent,
+            model="",
+            effort=fallback.effort,
+            tier=fallback.tier,
+            confinement=None,
+        )
+    if fallback.agent or fallback.model:
+        switching_agent = bool(fallback.agent and fallback.agent != orig_spec.agent)
+        return replace(
+            orig_spec,
+            agent=fallback.agent or orig_spec.agent,
+            model=fallback.model
+            if fallback.model
+            else ("" if switching_agent else orig_spec.model),
+            effort=fallback.effort
+            if fallback.effort
+            else ("" if switching_agent or fallback.model else orig_spec.effort),
+            tier="",
+            confinement=None,
+        )
+    return replace(
+        orig_spec,
+        effort=fallback.effort,
+        confinement=None,
+    )
+
+
 def _prepare_fallback(ctx, orig_spec, manager, fallback: ProviderFallback):
-    """Validate an explicit subscription-only fallback before claiming the row."""
+    """Validate an explicit subscription-only fallback without DB side effects."""
     from django_ergo.bots.agents import resolve_launch_route
 
     if not fallback.reason.strip():
         msg = "Authorized provider fallback requires an explicit reason"
         raise ValueError(msg)
-    candidate = replace(
-        orig_spec,
-        agent=fallback.agent if not fallback.tier else "",
-        model=fallback.model if not fallback.tier else "",
-        effort=fallback.effort,
-        tier=fallback.tier,
-        confinement=None,
-    )
-    # Subscription-only: never allow metered/paid routing on recovery fallback.
-    authority, supersedes, state, title = resolve_launch_route(
+    candidate = _build_fallback_candidate(orig_spec, fallback)
+    # Subscription-only dry-run validation before claiming row lock: record_pick=False
+    # ensures blocked or losing concurrent calls write zero RouteDecision rows.
+    resolve_launch_route(
         ctx, candidate, manager, allow_metered=False, record_pick=False
     )
     entry = {
@@ -382,18 +460,7 @@ def _prepare_fallback(ctx, orig_spec, manager, fallback: ProviderFallback):
         "approval_reference": _approval_ref(ctx),
         "at": time.time(),
     }
-    return candidate, authority, supersedes, state, title, entry
-
-
-@dataclass(frozen=True)
-class _RecoveryContext:
-    orig_spec: object
-    effective_spec: object
-    authority: dict | None = None
-    supersedes: str | None = None
-    state: dict | None = None
-    title: str = ""
-    fallback_entry: dict | None = None
+    return candidate, entry
 
 
 def _run_recovery(
@@ -407,31 +474,48 @@ def _run_recovery(
 
     token = _current.set(active)
     try:
-        effective_spec = plan.effective_spec
-        authority = plan.authority
-        supersedes = plan.supersedes
-        state = dict(plan.state or {})
-        title = plan.title
-        if plan.fallback_entry is None:
-            effective_spec = replace(plan.orig_spec, confinement=None)
+        effective_spec = (
+            _build_fallback_candidate(plan.orig_spec, plan.fallback)
+            if plan.fallback is not None and plan.fallback.active
+            else replace(plan.orig_spec, confinement=None)
+        )
+        resolved: dict = {}
+
+        def on_verified() -> None:
+            # Record route telemetry and persist watch_state ONLY after
+            # verify_predispatch succeeds and ownership is re-checked.
             authority, supersedes, state, title = resolve_launch_route(
                 ctx, effective_spec, manager, allow_metered=False, record_pick=True
             )
-        else:
-            state = {
-                **state,
-                "dispatch_receipt": {
-                    **(state.get("dispatch_receipt") or {}),
-                    "provider_fallback": {
-                        **plan.fallback_entry,
-                        "attempt_id": active.attempt_id,
+            if plan.fallback_entry is not None:
+                state = {
+                    **state,
+                    "dispatch_receipt": {
+                        **(state.get("dispatch_receipt") or {}),
+                        "provider_fallback": {
+                            **plan.fallback_entry,
+                            "attempt_id": active.attempt_id,
+                        },
                     },
-                },
-            }
-        prepare(state, title)
+                }
+            prepare(state, title)
+            resolved.update(
+                authority=authority,
+                supersedes=supersedes,
+                state=state,
+                title=title,
+            )
+
         handle = manager.recover_predispatch(
-            ctx, plan.orig_spec, effective_spec, intent
+            ctx,
+            plan.orig_spec,
+            effective_spec,
+            intent,
+            on_verified=on_verified,
         )
+        state = resolved["state"]
+        authority = resolved["authority"]
+        supersedes = resolved["supersedes"]
         if effective_spec.confinement:
             handle["confinement"] = effective_spec.confinement
         state.update(
@@ -565,17 +649,15 @@ def recover(ctx, key: str, manager, *, fallback: ProviderFallback | None = None)
     plan = _RecoveryContext(orig_spec=orig_spec, effective_spec=orig_spec)
     if fallback is not None and fallback.active:
         # Validate subscription fallback BEFORE acquiring the recovery claim so
-        # an invalid or metered fallback never mutates journal state.
-        effective_spec, authority, supersedes, state, title, fallback_entry = (
-            _prepare_fallback(ctx, orig_spec, manager, fallback)
+        # an invalid or metered fallback never mutates journal state or writes
+        # RouteDecision rows.
+        effective_spec, fallback_entry = _prepare_fallback(
+            ctx, orig_spec, manager, fallback
         )
         plan = _RecoveryContext(
             orig_spec=orig_spec,
             effective_spec=effective_spec,
-            authority=authority,
-            supersedes=supersedes,
-            state=state,
-            title=title,
+            fallback=fallback,
             fallback_entry=fallback_entry,
         )
 

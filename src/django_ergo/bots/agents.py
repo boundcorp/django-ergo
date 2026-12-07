@@ -352,6 +352,7 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
         spend_bounded=found.metered_spend_bound if allow_metered else False,
         providers=providers,
         receipt=routing_receipt,
+        record=record_pick,
     )
     if (
         not allow_metered
@@ -383,6 +384,7 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
     from django_ergo.bots.routing import CODING_AGENTS
     from django_ergo.bots.routing import coding_login_error
     from django_ergo.bots.routing import coding_login_store
+    from django_ergo.bots.routing import coding_provider
     from django_ergo.bots.routing import google_agent_refusal
 
     if spec.agent not in CODING_AGENTS:
@@ -395,9 +397,28 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             raise ValueError(msg)
         if spec.model and "/" in spec.model:
             prefix = spec.model.partition("/")[0]
-            named = providers.providers.get(prefix)
-            if named is not None and getattr(named, "metered", False):
+            matching = [
+                p
+                for p in providers.providers.values()
+                if prefix in {p.name, p.type, coding_provider(p)}
+            ]
+            has_non_metered = any(not getattr(p, "metered", False) for p in matching)
+            has_metered = any(getattr(p, "metered", False) for p in matching)
+            if has_metered and not has_non_metered:
                 msg = f"Subscription-only recovery refuses metered provider {prefix!r}"
+                raise ValueError(msg)
+            if (
+                spec.agent == "omp"
+                and prefix == "openai"
+                and not any(
+                    p.name == "openai" and not getattr(p, "metered", False)
+                    for p in providers.providers.values()
+                )
+            ):
+                msg = (
+                    "Subscription-only recovery refuses metered openai/ prefix "
+                    "for omp (use openai-codex/)"
+                )
                 raise ValueError(msg)
     if refusal := google_agent_refusal(spec.agent, spec.model, bound):
         raise ValueError(refusal)
@@ -430,6 +451,20 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             f"{found.name} agent · {spec.title}",
             ctx.session,
         )
+    launch_model_fields = (
+        {
+            "launch_model": "agy default",
+            "launch_model_provenance": (
+                "not selectable: Orca worker-start takes no --model for antigravity and "
+                "agy has no workspace model setting; agy used its own default model"
+            ),
+        }
+        if spec.agent == "antigravity" and found.name == "orca"
+        else {
+            "launch_model": None,
+            "launch_model_provenance": "not reported by manager",
+        }
+    )
     state = {
         "agent": spec.agent,
         "model": spec.model,
@@ -446,8 +481,7 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             "selection": routing_receipt
             if choice is not None
             else {"reason": "explicit or manager default"},
-            "launch_model": None,
-            "launch_model_provenance": "not reported by manager",
+            **launch_model_fields,
             "billing_mode": decision.billing
             if decision is not None and not decision.legacy
             else ("subscription" if not allow_metered else "unknown"),
