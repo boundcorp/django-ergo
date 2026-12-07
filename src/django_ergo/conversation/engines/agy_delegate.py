@@ -28,6 +28,7 @@ import contextlib
 import json
 import logging
 import os
+import secrets
 import shlex
 import signal
 import sys
@@ -69,6 +70,139 @@ HOOK_NAME = "ergo-delegate-guard"
 KILL_GRACE_SECONDS = 5.0
 POLL_SECONDS = 0.5
 MAX_STEPS_KEPT = 200
+# Exit codes that indicate the remote SSH transport or remote agy binary failed
+# before agy ever initialized (126: not executable, 127: not found, 255: SSH).
+PRE_START_EXIT_CODES = frozenset({126, 127, 255})
+
+# Stdlib supervisor executed on the SSH target host when AGY_DELEGATE_SSH_COMMAND
+# is configured. Receives one JSON bootstrap line on stdin (keeping the turn
+# token and prompt out of argv), writes the private temp workspace, starts the
+# unmodified agy binary, and kills agy's process group immediately if Ergo
+# closes stdin (stop, timeout, or disconnect).
+_REMOTE_RUNNER = r"""
+import json, os, select, shlex, shutil, signal, subprocess, sys, tempfile, threading
+from pathlib import Path
+
+raw = sys.stdin.buffer.readline()
+if not raw:
+    sys.exit(255)
+bootstrap = json.loads(raw.decode("utf-8"))
+td = Path(tempfile.mkdtemp(prefix="ergo-agy-"))
+remote_sock = bootstrap["remote_sock"]
+proc = None
+done = threading.Event()
+
+def kill_proc():
+    if proc is None or proc.poll() is not None:
+        return
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+try:
+    bridge = td / "agy_mcp_bridge.py"
+    bridge.write_text(bootstrap["bridge_source"], encoding="utf-8")
+    rules = bootstrap.get("rules") or ""
+    if rules:
+        rp = td / ".agents" / "rules" / "ergo-bot.md"
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rp.write_text(rules, encoding="utf-8")
+    mcp_path = td / ".agents" / "mcp_config.json"
+    mcp_path.parent.mkdir(parents=True, exist_ok=True)
+    mcp_cfg = {
+        "mcpServers": {
+            bootstrap["server_name"]: {
+                "command": sys.executable,
+                "args": ["-I", str(bridge), remote_sock],
+                "env": {"ERGO_BRIDGE_TOKEN": bootstrap["token"]},
+            }
+        }
+    }
+    mcp_path.write_text(json.dumps(mcp_cfg, indent=2), encoding="utf-8")
+    mcp_path.chmod(0o600)
+    hook_cmd = shlex.join([sys.executable, "-I", str(bridge), "--hook"])
+    hooks_cfg = {
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": ".*",
+                    "hooks": [
+                        {
+                            "name": bootstrap["hook_name"],
+                            "type": "command",
+                            "command": hook_cmd,
+                            "timeout": 10,
+                        }
+                    ],
+                }
+            ]
+        }
+    }
+    (td / ".agents" / "hooks.json").write_text(json.dumps(hooks_cfg, indent=2), encoding="utf-8")
+
+    argv = list(bootstrap["argv"])
+    argv[0] = os.path.expanduser(argv[0])
+    env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    try:
+        proc = subprocess.Popen(
+            argv,
+            cwd=str(td),
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=sys.stdout.buffer,
+            stderr=sys.stderr.buffer,
+            start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        sys.stderr.write(f"ergo-remote-spawn: {exc}\n")
+        sys.exit(127)
+    except PermissionError as exc:
+        sys.stderr.write(f"ergo-remote-spawn: {exc}\n")
+        sys.exit(126)
+
+    proc.stdin.write(bootstrap["user_event"].encode("utf-8"))
+    proc.stdin.flush()
+    proc.stdin.close()
+
+    stdin_fd = sys.stdin.fileno()
+
+    def watch_cancel():
+        while not done.is_set():
+            try:
+                ready, _, _ = select.select([stdin_fd], [], [], 0.2)
+            except (OSError, ValueError):
+                kill_proc()
+                return
+            if ready:
+                try:
+                    os.read(stdin_fd, 1)
+                except OSError:
+                    pass
+                kill_proc()
+                return
+
+    watcher = threading.Thread(target=watch_cancel, daemon=True)
+    watcher.start()
+    rc = proc.wait()
+    done.set()
+    watcher.join(timeout=1.0)
+    sys.exit(rc)
+finally:
+    done.set()
+    kill_proc()
+    shutil.rmtree(td, ignore_errors=True)
+    try:
+        os.unlink(remote_sock)
+    except OSError:
+        pass
+""".strip()
 
 
 class DelegateOnlyError(RuntimeError):
@@ -88,6 +222,9 @@ class DelegateResult:
     duration: float = 0.0
     num_turns: int = 0
     agy_status: str = ""
+    reported_model: str = ""
+    init_seen: bool = False
+    pre_start: bool = False
 
 
 def agy_settings() -> dict:
@@ -193,6 +330,9 @@ class AgyDelegateEngine(ClaudeAPIEngine):
         self.instructions_via = str(config.get("instructions_via") or "prompt")
         self.history_messages = int(config.get("history_messages") or 40)
         self.command = str(config.get("command") or "")
+        self.ssh_command = str(config.get("ssh_command") or "")
+        self.fallback = str(config.get("fallback") or "none")
+        self.fallback_spec = dict(config.get("fallback_spec") or {})
         self.usage_targets = list(config.get("usage_targets") or [])
 
     # -- never a model proxy ------------------------------------------------
@@ -237,7 +377,31 @@ class AgyDelegateEngine(ClaudeAPIEngine):
             args += ["--model", self.agy_model]
         return args
 
-    async def run_turn(  # noqa: PLR0913
+    def resolved_ssh_command(self) -> str:
+        from django_ergo.settings import api_settings
+
+        return (
+            self.ssh_command
+            or str(getattr(api_settings, "AGY_DELEGATE_SSH_COMMAND", "") or "")
+        ).strip()
+
+    def ssh_argv(self, *, remote_sock: str, local_sock: str) -> list[str]:
+        parts = shlex.split(self.resolved_ssh_command())
+        if not parts:
+            msg = "AGY_DELEGATE_SSH_COMMAND is empty"
+            raise ValueError(msg)
+        remote_cmd = shlex.join(["python3", "-I", "-c", _REMOTE_RUNNER])
+        return [
+            parts[0],
+            "-o",
+            "ExitOnForwardFailure=yes",
+            "-R",
+            f"{remote_sock}:{local_sock}",
+            *parts[1:],
+            remote_cmd,
+        ]
+
+    async def run_turn(  # noqa: C901, PLR0912, PLR0913, PLR0915
         self,
         *,
         prompt: str,
@@ -249,42 +413,92 @@ class AgyDelegateEngine(ClaudeAPIEngine):
         on_step: Callable[[dict], Awaitable[None]] | None = None,
     ) -> DelegateResult:
         """Run agy once on ``prompt`` to the end of its own loop."""
-        root = Path(workdir)
-        write_workspace(
-            root,
-            rules=rules if self.instructions_via == "rules" else "",
-            socket_path=socket_path,
-            token=token,
-            python=sys.executable,
-        )
+        ssh_cmd = self.resolved_ssh_command()
+        use_ssh = bool(ssh_cmd)
         if self.instructions_via == "prompt" and rules:
             prompt = f"{rules}\n\n---\n\n{prompt}"
-        env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
         started = time.monotonic()
-        proc = await asyncio.create_subprocess_exec(
-            *self.argv(),
-            cwd=str(root),
-            env=env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-            limit=16 * 1024 * 1024,
-        )
+        if use_ssh:
+            remote_sock = f"/tmp/ergo-agy-{secrets.token_hex(12)}.sock"  # noqa: S108
+            exec_argv = self.ssh_argv(remote_sock=remote_sock, local_sock=socket_path)
+            spawn_cwd = workdir
+            env = dict(os.environ)
+            stdin_payload = (
+                json.dumps(
+                    {
+                        "argv": self.argv(),
+                        "remote_sock": remote_sock,
+                        "token": token,
+                        "rules": rules if self.instructions_via == "rules" else "",
+                        "user_event": user_event(prompt).decode("utf-8"),
+                        "bridge_source": BRIDGE_SCRIPT.read_text(encoding="utf-8"),
+                        "server_name": MCP_SERVER_NAME,
+                        "hook_name": HOOK_NAME,
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        else:
+            root = Path(workdir)
+            write_workspace(
+                root,
+                rules=rules if self.instructions_via == "rules" else "",
+                socket_path=socket_path,
+                token=token,
+                python=sys.executable,
+            )
+            exec_argv = self.argv()
+            spawn_cwd = str(root)
+            env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+            stdin_payload = user_event(prompt)
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *exec_argv,
+                cwd=spawn_cwd,
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                limit=16 * 1024 * 1024,
+            )
+        except OSError as exc:
+            return DelegateResult(
+                status="error",
+                error=f"could not start agy: {exc}",
+                duration=time.monotonic() - started,
+                pre_start=True,
+            )
+
         result = DelegateResult(status="error")
         # Drained alongside stdout, so a chatty agy never blocks on a full pipe.
         stderr_task = asyncio.ensure_future(proc.stderr.read())
         try:
-            proc.stdin.write(user_event(prompt))
-            await proc.stdin.drain()
-            proc.stdin.close()
+            try:
+                proc.stdin.write(stdin_payload)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            if not use_ssh:
+                proc.stdin.close()
             ended = await self._watch(proc, result, started, should_stop, on_step)
         except BaseException:
+            if use_ssh:
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
             await _kill(proc)
             stderr_task.cancel()
             raise
         result.duration = time.monotonic() - started
         if ended != "exited":
+            if use_ssh:
+                # Closing SSH stdin signals the remote supervisor to kill agy's
+                # process group and remove its temp dir and forwarded socket.
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), KILL_GRACE_SECONDS)
             await _kill(proc)
             stderr_task.cancel()
             result.status = ended
@@ -294,6 +508,9 @@ class AgyDelegateEngine(ClaudeAPIEngine):
                 else "Stopped by the user"
             )
             return result
+        if use_ssh:
+            with contextlib.suppress(Exception):
+                proc.stdin.close()
         try:
             left = max(self.timeout - (time.monotonic() - started), 1.0)
             code = await asyncio.wait_for(proc.wait(), left)
@@ -306,6 +523,12 @@ class AgyDelegateEngine(ClaudeAPIEngine):
             result.error = f"agy exited with status {code}"
         elif result.status != "ok" and not result.error:
             result.error = _short(stderr) or f"agy gave no result (status {code})"
+        if (
+            result.status != "ok"
+            and not result.init_seen
+            and code in PRE_START_EXIT_CODES
+        ):
+            result.pre_start = True
         return result
 
     async def _watch(  # noqa: C901
@@ -324,6 +547,8 @@ class AgyDelegateEngine(ClaudeAPIEngine):
                     continue
                 if not isinstance(event, dict):
                     continue
+                if event.get("event") == "init":
+                    _take_init(result, event)
                 if event.get("event") == "result":
                     _take_result(result, event.get("result") or {})
                     continue
@@ -355,6 +580,16 @@ class AgyDelegateEngine(ClaudeAPIEngine):
 
     def new_workdir(self) -> tempfile.TemporaryDirectory:
         return tempfile.TemporaryDirectory(prefix="ergo-agy-")
+
+
+def _take_init(result: DelegateResult, event: dict) -> None:
+    result.init_seen = True
+    conv_id = event.get("conversation_id") or event.get("conversationId")
+    if conv_id and not result.conversation_id:
+        result.conversation_id = str(conv_id)
+    init = event.get("init")
+    if isinstance(init, dict) and init.get("model"):
+        result.reported_model = str(init["model"])
 
 
 def _take_result(result: DelegateResult, data: dict) -> None:

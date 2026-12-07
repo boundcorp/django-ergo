@@ -30,6 +30,7 @@ bot.yaml::
       timeout_seconds: 600             # the whole turn; agy is stopped after it
       instructions_via: prompt         # rules are not loaded in headless agy; or rules
       history_messages: 40             # recent messages passed as context
+      fallback: none                   # or engine: fall back to bot's engine before agy starts
     root:                              # context budget for main and named chats
       recent: 15
       budget_tokens: 8000
@@ -411,6 +412,7 @@ DELEGATE_KEYS = (
     "timeout_seconds",
     "instructions_via",
     "history_messages",
+    "fallback",
 )
 DELEGATE_AGENTS = ("antigravity",)
 _DELEGATE_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]*")
@@ -439,6 +441,10 @@ def _delegate(data: dict) -> dict:
     if via not in ("rules", "prompt"):
         msg = "delegate: instructions_via is rules or prompt"
         raise BotDefinitionError(msg)
+    fallback = str(raw.get("fallback") or "none")
+    if fallback not in ("none", "engine"):
+        msg = "delegate: fallback is none or engine"
+        raise BotDefinitionError(msg)
     return {
         "agent": agent,
         "enabled": raw.get("enabled") is True,
@@ -447,6 +453,7 @@ def _delegate(data: dict) -> dict:
         "timeout_seconds": float(raw.get("timeout_seconds") or 600),
         "instructions_via": via,
         "history_messages": int(raw.get("history_messages") or 40),
+        "fallback": fallback,
     }
 
 

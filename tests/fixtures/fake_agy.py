@@ -104,7 +104,10 @@ def main():
     server.request("initialize", {"protocolVersion": "2024-11-05"})
     tools = [t["name"] for t in server.request("tools/list", {})["tools"]]
     log({"tools": tools})
-    emit({"event": "init", "conversation_id": "conv-1"})
+    init_event = {"event": "init", "conversation_id": "conv-1"}
+    if model_flag := os.environ.get("FAKE_AGY_INIT_MODEL"):
+        init_event["init"] = {"model": model_flag}
+    emit(init_event)
     plan = json.loads(Path(os.environ["FAKE_AGY_PLAN"]).read_text())
     reply = ""
     for step in plan:

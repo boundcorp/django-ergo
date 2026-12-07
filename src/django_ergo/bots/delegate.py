@@ -55,19 +55,46 @@ def delegate_enabled(bot: Bot) -> bool:
     )
 
 
-def delegate_engine_spec(bot: Bot) -> EngineSpec | None:
-    """The delegate engine for ``bot``'s chat turns, or None when it's off."""
+def select_delegate(
+    bot: Bot, *, fallback_spec: EngineSpec | None = None
+) -> tuple[EngineSpec | None, dict | None]:
+    """The delegate engine for ``bot``'s chat turns, or ``(None, skip_info)``.
+
+    Per-bot owner/channel policy errors always raise ``PolicyError`` (never fall
+    back silently). When ``delegate.fallback == "engine"`` and the antigravity
+    quota/login gate is closed before agy starts, returns ``(None, skip_info)``
+    so the caller runs the bot's own engine instead.
+    """
     if not delegate_enabled(bot):
-        return None
+        return None, None
     refusal = delegate_refusal(bot)
     if refusal:
         msg = f"Bot {bot.name!r} can't run on agy: {refusal}"
         raise PolicyError(msg)
     from django_ergo.bots.usage_sync import AGY_ACCOUNT
     from django_ergo.bots.usage_sync import targets_for
+    from django_ergo.conversation.delegate import quota_refusal
 
     config = dict(bot.definition.delegate)
-    config["usage_targets"] = targets_for(bot.providers, AGY_ACCOUNT)
-    return EngineSpec(
-        engine_type="antigravity", transport_type="delegate", config=config
+    targets = targets_for(bot.providers, AGY_ACCOUNT)
+    config["usage_targets"] = targets
+    if config.get("fallback") == "engine":
+        reason = quota_refusal(targets)
+        if reason:
+            return None, {"reason": reason, "stage": "quota"}
+        if fallback_spec is not None:
+            config["fallback_spec"] = {
+                "engine_type": fallback_spec.engine_type,
+                "transport_type": fallback_spec.transport_type,
+                "config": dict(fallback_spec.config),
+            }
+    return (
+        EngineSpec(engine_type="antigravity", transport_type="delegate", config=config),
+        None,
     )
+
+
+def delegate_engine_spec(bot: Bot) -> EngineSpec | None:
+    """The delegate engine for ``bot``'s chat turns, or None when it's off."""
+    spec, _ = select_delegate(bot)
+    return spec

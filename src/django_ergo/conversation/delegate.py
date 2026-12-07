@@ -55,6 +55,16 @@ TOOL_LIMIT = "Not run: this turn reached its limit of {limit} tool calls."
 OWN_AUTHOR_KINDS = {"system", "bot"}
 
 
+class DelegatePreStartFallback(Exception):  # noqa: N818
+    """Raised ONLY before agy starts (0 tool calls, no init) when fallback=engine."""
+
+    def __init__(self, *, reason: str, stage: str, fallback_spec: dict):
+        super().__init__(reason)
+        self.reason = reason
+        self.stage = stage
+        self.fallback_spec = fallback_spec
+
+
 # ---------------------------------------------------------------------------
 # Guards
 # ---------------------------------------------------------------------------
@@ -302,6 +312,16 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
         refusal = await sync_to_async(quota_refusal, thread_sensitive=True)(
             engine.usage_targets
         )
+        if (
+            refusal
+            and getattr(engine, "fallback", "none") == "engine"
+            and getattr(engine, "fallback_spec", None)
+        ):
+            raise DelegatePreStartFallback(
+                reason=refusal,
+                stage="quota",
+                fallback_spec=dict(engine.fallback_spec),
+            )
     if refusal:
         _fail(call, f"Refused to run this turn on agy: {refusal}.", "policy")
         await transcript.finish()
@@ -353,11 +373,30 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
     finally:
         workdir.cleanup()
 
+    if (
+        outcome.pre_start
+        and bridge.calls == 0
+        and not outcome.init_seen
+        and getattr(engine, "fallback", "none") == "engine"
+        and getattr(engine, "fallback_spec", None)
+    ):
+        raise DelegatePreStartFallback(
+            reason=outcome.error or "agy unavailable before start",
+            stage="pre_start",
+            fallback_spec=dict(engine.fallback_spec),
+        )
+
+    transport = "ssh" if engine.resolved_ssh_command() else "local"
+    reported_model = outcome.reported_model
+    resolved_model = reported_model or engine.agy_model
     call.metadata = {
         **(call.metadata or {}),
         "delegate": {
             "agent": "antigravity",
-            "model": engine.agy_model,
+            "transport": transport,
+            "model": resolved_model,
+            "requested_model": engine.agy_model,
+            "reported_model": reported_model,
             "status": outcome.status,
             "seconds": round(outcome.duration, 3),
             "conversation_id": outcome.conversation_id,
@@ -377,7 +416,7 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
     call.cache_read_input_tokens += int(usage.get("cache_read_tokens") or 0)
     call.turns_used = outcome.num_turns
     # cost_usd stays unset: the turn is on the agy subscription, not metered.
-    call.model_name = engine.agy_model or "agy"
+    call.model_name = resolved_model or "agy"
 
     if outcome.status == "stopped":
         _stop(call)

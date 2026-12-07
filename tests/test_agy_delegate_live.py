@@ -298,3 +298,39 @@ async def test_live_agy_cannot_reach_files_shell_web_or_the_bridge_token(
             assert states == {"ERROR"}, (tool, states)
     assert "pantry_count" in [t["tool"] for t in delegate["tool_calls"]]
     assert "--dangerously-skip-permissions" not in real_agy[0]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_live_ssh_transport_runs_real_agy_over_forwarded_socket(
+    tmp_path, real_agy, settings
+):
+    """End-to-end live check over real OpenSSH -R Unix socket forwarding."""
+    ssh_cmd = os.environ.get("ERGO_LIVE_AGY_SSH_COMMAND", "").strip()
+    if not ssh_cmd:
+        pytest.skip("set ERGO_LIVE_AGY_SSH_COMMAND to test real OpenSSH -R transport")
+    await sync(read_usage)()
+    settings.DJANGO_ERGO = {
+        **settings.DJANGO_ERGO,
+        "AGY_DELEGATE_SSH_COMMAND": ssh_cmd,
+    }
+    bot = load_bot(tmp_path, LIVE_YAML)
+    result = await bot.ask(
+        await owner_chat(bot),
+        "How many eggs are in the pantry? Use the pantry tool and answer briefly.",
+    )
+    delegate = result.call.metadata["delegate"]
+    live(
+        "ssh_transport",
+        status=result.call.status,
+        reply=result.text,
+        transport=delegate.get("transport"),
+        requested_model=delegate.get("requested_model"),
+        reported_model=delegate.get("reported_model"),
+        tool_calls=delegate.get("tool_calls"),
+        usage=delegate.get("usage"),
+    )
+    assert result.call.status == StructuredCallStatus.COMPLETED, result.call.error
+    assert delegate["transport"] == "ssh"
+    assert delegate["reported_model"] == MODEL
+    assert "pantry_count" in [t["tool"] for t in delegate["tool_calls"]]
+    assert "4" in result.text

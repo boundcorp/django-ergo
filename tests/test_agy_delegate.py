@@ -44,6 +44,7 @@ FAKE_AGY = Path(__file__).parent / "fixtures" / "fake_agy.py"
 def test_real_agy_stream_json_keeps_the_tool_name_and_the_result():
     """agy 1.5.23 on devbox, 2026-12-05. Conversation id redacted. No network."""
     from django_ergo.conversation.engines.agy_delegate import DelegateResult
+    from django_ergo.conversation.engines.agy_delegate import _take_init
     from django_ergo.conversation.engines.agy_delegate import _take_result
     from django_ergo.conversation.engines.agy_delegate import step_of
 
@@ -61,6 +62,9 @@ def test_real_agy_stream_json_keeps_the_tool_name_and_the_result():
         for step in steps
     )
     taken = DelegateResult(status="error")
+    _take_init(taken, events[0])
+    assert taken.init_seen is True
+    assert taken.reported_model == "gemini-4-hydrogen-low"
     _take_result(taken, events[-1]["result"])
     assert taken.status == "ok"
     assert taken.conversation_id == "00000000-0000-4000-8000-000000000001"
@@ -773,6 +777,373 @@ def test_a_bot_with_delegate_disabled_ignores_the_host_flag(tmp_path, agy):
     bot = load_bot(tmp_path, FICSIT_YAML.replace("enabled: true", "enabled: false"))
     assert delegate_engine_spec(bot) is None
     assert bot.engine_spec().engine_type == "claude"
+
+
+# ---------------------------------------------------------------------------
+# Verified underlying model, SSH remote execution, and pre-turn fallback
+# ---------------------------------------------------------------------------
+
+FICSIT_FALLBACK_YAML = FICSIT_YAML.replace(
+    "      timeout_seconds: 20\n",
+    "      timeout_seconds: 20\n      fallback: engine\n",
+)
+
+
+def _make_fake_ssh(tmp_path: Path, *, mode: str = "forward") -> tuple[Path, Path]:
+    """Executable stand-in for ssh supporting -R <remote>:<local> Unix forwarding."""
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    log_path = tmp_path / "ssh.log"
+    script = tmp_path / "fake-ssh"
+    script.write_text(
+        textwrap.dedent(
+            f"""\
+            #!{sys.executable}
+            import json, os, shlex, socket, subprocess, sys, threading
+            from pathlib import Path
+
+            args = sys.argv[1:]
+            Path({str(log_path)!r}).open("a", encoding="utf-8").write(
+                json.dumps({{"argv": args}}) + "\\n"
+            )
+            mode = {mode!r}
+            if mode == "fail_255":
+                sys.stderr.write("ssh: connect to host devbox port 2222: Connection refused\\n")
+                sys.exit(255)
+
+            # Parse -R remote_sock:local_sock
+            fwd = args[args.index("-R") + 1]
+            remote_sock, local_sock = fwd.split(":", 1)
+            remote_cmd = args[-1]
+
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(remote_sock)
+            os.chmod(remote_sock, 0o600)
+            srv.listen(16)
+            stop_evt = threading.Event()
+
+            def pipe(src, dst):
+                try:
+                    while True:
+                        chunk = src.recv(65536)
+                        if not chunk:
+                            break
+                        dst.sendall(chunk)
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+
+            def serve():
+                srv.settimeout(0.2)
+                while not stop_evt.is_set():
+                    try:
+                        c, _ = srv.accept()
+                    except TimeoutError:
+                        continue
+                    except OSError:
+                        break
+                    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                    u.connect(local_sock)
+                    t1 = threading.Thread(target=pipe, args=(c, u), daemon=True)
+                    t2 = threading.Thread(target=pipe, args=(u, c), daemon=True)
+                    t1.start()
+                    t2.start()
+
+            server_thread = threading.Thread(target=serve, daemon=True)
+            server_thread.start()
+            try:
+                proc = subprocess.Popen(
+                    ["/bin/sh", "-c", remote_cmd],
+                    stdin=sys.stdin.buffer,
+                    stdout=sys.stdout.buffer,
+                    stderr=sys.stderr.buffer,
+                )
+                rc = proc.wait()
+            finally:
+                stop_evt.set()
+                srv.close()
+                server_thread.join(timeout=1.0)
+                try:
+                    os.unlink(remote_sock)
+                except OSError:
+                    pass
+            sys.exit(rc)
+            """
+        ),
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script, log_path
+
+
+def test_delegate_fallback_config_validation(tmp_path):
+    bad = FICSIT_YAML.replace("timeout_seconds: 20", "fallback: auto")
+    with pytest.raises(BotDefinitionError, match="fallback is none or engine"):
+        load_bot(tmp_path, bad)
+    good = load_bot(tmp_path / "ok", FICSIT_FALLBACK_YAML)
+    assert good.definition.delegate["fallback"] == "engine"
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_verified_reported_model_is_recorded_from_init_event(
+    tmp_path, agy, monkeypatch
+):
+    await sync(quota)()
+    monkeypatch.setenv("FAKE_AGY_INIT_MODEL", "gemini-4-neon-high")
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan(
+        {"call": "send_reply", "arguments": {"type": "message", "text": "Hi"}},
+        {"reply": "Hi"},
+    )
+    result = await bot.ask(await owner_chat(bot), "Hello")
+    assert result.call.status == StructuredCallStatus.COMPLETED
+    meta = result.call.metadata["delegate"]
+    assert meta["reported_model"] == "gemini-4-neon-high"
+    assert meta["requested_model"] == "gemini-4-neon-high"
+    assert meta["transport"] == "local"
+    assert result.call.model_name == "gemini-4-neon-high"
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_ssh_transport_runs_turn_over_forwarded_socket_and_cleans_up(
+    tmp_path, agy, settings, monkeypatch
+):
+    await sync(quota)()
+    monkeypatch.setattr(
+        "django_ergo.conversation.delegate.secrets.token_urlsafe",
+        lambda _n=32: "super-secret-turn-token-xyz",
+    )
+    fake_ssh, ssh_log = _make_fake_ssh(tmp_path)
+    settings.DJANGO_ERGO = {
+        **settings.DJANGO_ERGO,
+        "AGY_DELEGATE_SSH_COMMAND": f"{fake_ssh} -T devbox",
+    }
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan(
+        {"call": "pantry_count", "arguments": {"item": "eggs"}},
+        {"agy_tool": "search_web"},
+        {
+            "call": "send_reply",
+            "arguments": {"type": "message", "text": "Four eggs over SSH."},
+        },
+        {"reply": "Four eggs over SSH."},
+    )
+    result = await bot.ask(await owner_chat(bot), "Count eggs")
+    assert result.call.status == StructuredCallStatus.COMPLETED, result.call.error
+    assert result.text == "Four eggs over SSH."
+    meta = result.call.metadata["delegate"]
+    assert meta["transport"] == "ssh"
+    assert [t["tool"] for t in meta["tool_calls"]] == ["pantry_count", "send_reply"]
+
+    # Token and prompt must never appear in ssh argv; remote socket cleaned up.
+    ssh_entries = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+    assert len(ssh_entries) == 1
+    ssh_argv = ssh_entries[0]["argv"]
+    assert "-R" in ssh_argv
+    assert "Count eggs" not in " ".join(ssh_argv)
+    assert "super-secret-turn-token-xyz" not in " ".join(ssh_argv)
+    remote_sock = ssh_argv[ssh_argv.index("-R") + 1].split(":", 1)[0]
+    assert not Path(remote_sock).exists()
+
+    # PreToolUse hook still denied agy's own tool on the remote host.
+    entries = agy.log()
+    assert any(e.get("agy_tool") == "search_web" and e["ran"] is False for e in entries)
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_ssh_transport_stop_kills_remote_agy_and_cleans_socket(
+    tmp_path, agy, settings, monkeypatch
+):
+    await sync(quota)()
+    monkeypatch.setattr(
+        "django_ergo.conversation.delegate.secrets.token_urlsafe",
+        lambda _n=32: "super-secret-turn-token-xyz",
+    )
+    fake_ssh, ssh_log = _make_fake_ssh(tmp_path)
+    settings.DJANGO_ERGO = {
+        **settings.DJANGO_ERGO,
+        "AGY_DELEGATE_SSH_COMMAND": f"{fake_ssh} -T devbox",
+    }
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan({"sleep": 30}, {"reply": "too late"})
+    checks = 0
+
+    class StopControl:
+        def pending(self):
+            return True
+
+        async def check(self):
+            nonlocal checks
+            checks += 1
+            return TurnSignal(stop=checks >= 2)
+
+    result = await bot.ask(await owner_chat(bot), "Wait", control=StopControl())
+    assert result.call.status == StructuredCallStatus.STOPPED
+    entries = agy.log()
+    assert entries
+    pid = entries[0]["pid"]
+    # Remote agy process must be dead after stop.
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    ssh_entries = [json.loads(line) for line in ssh_log.read_text().splitlines()]
+    remote_sock = ssh_entries[0]["argv"][ssh_entries[0]["argv"].index("-R") + 1].split(
+        ":", 1
+    )[0]
+    assert not Path(remote_sock).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ("setup_quota", "expected_reason"),
+    [
+        ("unread", "hasn't been read"),
+        ("stale", "stale"),
+        ("halted", "halted"),
+        ("error", "isn't signed in"),
+        ("high_usage", "95% used"),
+    ],
+)
+async def test_pre_turn_fallback_on_quota_or_login_gate_runs_bot_engine(
+    tmp_path, agy, monkeypatch, setup_quota, expected_reason
+):
+    from tests.test_bots import say
+    from tests.test_conversation_structured import claude_engine
+
+    if setup_quota == "unread":
+        await sync(lambda: UsageSync.objects.all().delete())()
+    elif setup_quota == "stale":
+        await sync(quota)(age=3600)
+    elif setup_quota == "halted":
+        await sync(quota)(halted=True)
+    elif setup_quota == "error":
+        await sync(quota)(error="agy isn't signed in")
+    elif setup_quota == "high_usage":
+        await sync(quota)(used=95.0)
+
+    bot = load_bot(tmp_path, FICSIT_FALLBACK_YAML)
+    spec = await sync(bot.engine_spec)()
+    assert spec.engine_type == "claude"
+
+    fake_claude = claude_engine(say("Handled by Claude fallback."))
+    monkeypatch.setattr(
+        "django_ergo.bots.runtime.build_engine", lambda _spec: fake_claude
+    )
+    agy.plan({"reply": "should never run"})
+    result = await bot.ask(await owner_chat(bot), "Hi")
+    assert result.call.status == StructuredCallStatus.COMPLETED, result.call.error
+    assert result.text == "Handled by Claude fallback."
+    assert result.call.engine_type == "claude"
+    skipped = result.call.metadata["delegate_skipped"]
+    assert expected_reason in skipped["reason"]
+    assert skipped["stage"] == "quota"
+    assert agy.log() == []
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_pre_start_spawn_and_ssh_outage_fall_back_with_zero_replay(
+    tmp_path, agy, settings, monkeypatch
+):
+    from tests.test_bots import say
+    from tests.test_conversation_structured import claude_engine
+
+    await sync(quota)()
+    # Case 1: missing agy binary (local FileNotFoundError before start)
+    settings.DJANGO_ERGO = {
+        **settings.DJANGO_ERGO,
+        "AGY_DELEGATE_COMMAND": str(tmp_path / "does-not-exist-agy"),
+    }
+    bot = load_bot(tmp_path, FICSIT_FALLBACK_YAML)
+    fake_claude = claude_engine(say("Fallback after missing binary."))
+    monkeypatch.setattr(
+        "django_ergo.conversation.structured._engine", lambda _s, _e: fake_claude
+    )
+    chat = await owner_chat(bot)
+    result = await bot.ask(chat, "Hello")
+    assert result.call.status == StructuredCallStatus.COMPLETED, result.call.error
+    assert result.text == "Fallback after missing binary."
+    assert result.call.metadata["delegate_skipped"]["stage"] == "pre_start"
+
+    # Case 2: SSH transport fails with exit 255 before agy ever starts
+    fail_ssh, _ = _make_fake_ssh(tmp_path / "ssh_fail", mode="fail_255")
+    settings.DJANGO_ERGO = {
+        **settings.DJANGO_ERGO,
+        "AGY_DELEGATE_SSH_COMMAND": f"{fail_ssh} -T devbox",
+    }
+    fake_claude_2 = claude_engine(say("Fallback after SSH outage."))
+    monkeypatch.setattr(
+        "django_ergo.conversation.structured._engine", lambda _s, _e: fake_claude_2
+    )
+    result2 = await bot.ask(chat, "Hello again")
+    assert result2.call.status == StructuredCallStatus.COMPLETED, result2.call.error
+    assert result2.text == "Fallback after SSH outage."
+    assert result2.call.metadata["delegate_skipped"]["stage"] == "pre_start"
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_post_start_failure_never_replays_on_fallback_engine(
+    tmp_path, agy, monkeypatch
+):
+    """Once agy emits init or runs any tool call, failure MUST NOT fall back or replay."""
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_FALLBACK_YAML)
+    fallback_called = []
+    monkeypatch.setattr(
+        "django_ergo.conversation.structured._engine",
+        lambda *_a, **_k: fallback_called.append(True),
+    )
+    agy.plan(
+        {"call": "pantry_count", "arguments": {"item": "eggs"}},
+        {"fail": "upstream boom after tool call"},
+    )
+    result = await bot.ask(await owner_chat(bot), "Check eggs")
+    assert result.call.status == StructuredCallStatus.FAILED
+    assert result.call.error_category == "model"
+    assert fallback_called == []
+    assert "delegate_skipped" not in (result.call.metadata or {})
+    assert [t["tool"] for t in result.call.metadata["delegate"]["tool_calls"]] == [
+        "pantry_count"
+    ]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_fallback_engine_retains_owner_and_channel_refusals(tmp_path, agy):
+    """fallback: engine NEVER bypasses kitchen/boundcorp/multi-user owner guards."""
+    await sync(quota)()
+    kitchen = load_bot(
+        tmp_path / "kitchen",
+        KITCHEN_YAML.replace(
+            f"owner: {OWNER}}}", f"owner: {OWNER}, fallback: engine}}"
+        ),
+        name="kitchen",
+    )
+    with pytest.raises(PolicyError, match="telegram"):
+        await sync(kitchen.engine_spec)()
+
+    root_bot = load_bot(
+        tmp_path / "root",
+        ROOT_YAML.replace(f"owner: {OWNER}}}", f"owner: {OWNER}, fallback: engine}}"),
+        name="boundcorp",
+    )
+    with pytest.raises(PolicyError, match="permissions.users"):
+        await sync(root_bot.engine_spec)()
+
+    ficsit = load_bot(tmp_path / "ficsit", FICSIT_FALLBACK_YAML)
+    chat = await owner_chat(ficsit)
+    await add_message(
+        chat,
+        "user",
+        [{"block_type": "text", "text": "other human"}],
+        author={"kind": "django_user", "ref": "999999"},
+    )
+    agy.plan({"reply": "should not run"})
+    result = await ficsit.ask(chat, "Hi")
+    assert result.call.status == StructuredCallStatus.FAILED
+    assert result.call.error_category == "policy"
+    assert "another participant" in result.call.error
+    assert agy.log() == []
 
 
 def sync(fn):

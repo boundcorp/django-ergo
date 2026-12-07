@@ -1566,12 +1566,56 @@ async def run_structured_call(  # noqa: PLR0913
     if seed and pre_seeds:
         await transcript.append_tool_exchange(await _run_pre_seeds(pre_seeds))
     if getattr(active, "delegates_turn", False):
-        return await _delegated(run)
+        return await _delegated_or_fallback(
+            run, session=session, compaction_engine_factory=compaction_engine_factory
+        )
     return await _loop(run)
+
+
+async def _delegated_or_fallback(
+    run: _Run, *, session, compaction_engine_factory
+) -> StructuredCallResult:
+    from django_ergo.conversation.delegate import DelegatePreStartFallback
+
+    try:
+        return await _delegated(run)
+    except DelegatePreStartFallback as fb:
+        fb_spec = EngineSpec(**fb.fallback_spec)
+        fb_engine = _engine(run.spec, fb_spec)
+        if session is not None:
+            fb_engine = await _session_engine(run.spec, session, fb_engine)
+            if run.spec.budget is None:
+                await maybe_compact(
+                    session, fb_engine, engine_factory=compaction_engine_factory
+                )
+        call = run.call
+        call.engine_type = getattr(fb_engine, "engine_type", "") or call.engine_type
+        call.metadata = {
+            **(call.metadata or {}),
+            "delegate_skipped": {
+                "reason": fb.reason,
+                "stage": fb.stage,
+                "fallback_engine": f"{fb_spec.engine_type}/{fb_spec.transport_type}",
+            },
+        }
+        await call.asave(update_fields=["engine_type", "metadata"])
+        run.transcript.engine = fb_engine
+        fb_run = _Run(
+            fb_engine,
+            run.transcript,
+            call,
+            run.spec,
+            run.user,
+            run.workflow,
+            run.allow_approvals,
+            run.control,
+        )
+        return await _loop(fb_run)
 
 
 async def _delegated(run: _Run) -> StructuredCallResult:
     """An external agent runs the whole turn (conversation.delegate)."""
+    from django_ergo.conversation.delegate import DelegatePreStartFallback
     from django_ergo.conversation.delegate import run_delegated
 
     call = run.call
@@ -1579,6 +1623,8 @@ async def _delegated(run: _Run) -> StructuredCallResult:
     try:
         with _observed(call):
             return await run_delegated(run)
+    except DelegatePreStartFallback:
+        raise
     except BaseException as e:
         if call.status == StructuredCallStatus.IN_PROGRESS:
             _fail(call, f"Crashed: {e!r}"[:MAX_ERROR_CHARS], "crash")

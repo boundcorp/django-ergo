@@ -84,8 +84,9 @@ request.
    over MCP. Otherwise agy's final `result.response` text is taken as a plain
    reply. The call stores `metadata.delegate` with the tool calls and their
    outcomes, agy's step events, the duration, the conversation id, agy's
-   `status`, `num_turns` and `usage`. agy's text is never fed into another
-   model loop.
+   `status`, `num_turns`, `usage`, `transport` (`local` or `ssh`), and
+   `reported_model` (from agy's structured `init.model` event). agy's text is
+   never fed into another model loop.
 
 ## Tool gates, approvals, budget, timeouts and attachments
 
@@ -196,26 +197,55 @@ next reading a few minutes later did.
 
 ## Where agy runs
 
-`AgyDelegateEngine` starts `DJANGO_ERGO["AGY_DELEGATE_COMMAND"]` (default
-`agy`) as a child of the Ergo process that runs the turn, and the MCP relay
-reaches Ergo over a Unix socket in the turn's temp dir. agy therefore has to
-be on that host. On Ergonaut that is a pod in the `ergonaut` namespace, not
-devbox. Every Ergonaut pod mounts devbox's home (`devbox-home` at
-`/home/dev`, `HOME=/home/dev`), so `/home/dev/.local/bin/agy` exists there
-but is not on `PATH`, and the agy usage sync instead reaches agy over ssh to
-devbox (`ERGONAUT_AGY_USAGE_COMMAND`).
+`AgyDelegateEngine` supports two execution modes:
 
-So before the flag goes on in Ergonaut, Lee picks one:
+- **Local (`AGY_DELEGATE_SSH_COMMAND` empty, default):** starts
+  `DJANGO_ERGO["AGY_DELEGATE_COMMAND"]` (default `agy`) directly as a child of
+  the Ergo process, using a local temp dir and Unix socket.
+- **Remote over SSH (`AGY_DELEGATE_SSH_COMMAND` set — recommended for Ergonaut):**
+  runs the unmodified `agy` binary on the single host where `agy` is installed
+  and signed in (`devbox`), over Ergonaut's existing `BatchMode=yes` SSH route
+  (`devbox-ssh-nodeport.devbox.svc.cluster.local:2222`, pinned NodePort host
+  key, matching `ERGONAUT_AGY_USAGE_COMMAND`).
 
-- **agy in the Ergonaut pod** (`ERGONAUT_AGY_DELEGATE_COMMAND=/home/dev/.local/bin/agy`).
-  No code change. agy reads its own login from the shared home, the same
-  files devbox's agy uses; Ergo still reads none of them. Not yet run in a
-  pod: whether agy's login works there (it may keep tokens in a keyring that
-  isn't in the pod), and whether two hosts refreshing one login conflict.
-- **agy on devbox over ssh.** Keeps agy on the one host where it is signed
-  in, like the usage sync. Needs a change: the command becomes an ssh
-  wrapper, the turn's workspace must be on devbox, and the relay's socket
-  must be forwarded (`ssh -R`) or replaced. Not built.
+How the SSH route works:
+
+1. Ergo listens on a private local Unix socket (`DelegateToolBridge`) and starts
+   `ssh -o ExitOnForwardFailure=yes -R /tmp/ergo-agy-<id>.sock:<local_sock> ...`
+   (devbox `sshd` has `AllowStreamLocalForwarding yes` and `StreamLocalBindMask 0177`,
+   so the forwarded remote socket is mode `0600`).
+2. Ergo sends one JSON bootstrap line over SSH stdin (keeping `ERGO_BRIDGE_TOKEN`
+   and the conversation prompt out of `argv` and `ps`), which a small stdlib
+   Python supervisor on devbox reads to create a private `0700` temp dir with
+   `.agents/mcp_config.json` (mode `0600`), `.agents/hooks.json`, and
+   `agy_mcp_bridge.py`, then spawns the unmodified `agy` binary in its own
+   process group.
+3. Ergo keeps SSH stdin open for the turn. On user stop, timeout, or pod crash,
+   closing stdin triggers immediate `SIGTERM`/`SIGKILL` of `agy`'s process group
+   and removal of the remote temp dir and forwarded socket.
+
+Why SSH to devbox over running `/home/dev/.local/bin/agy` in an Ergonaut pod:
+zero credential copies, zero credential migration, no cross-pod PID/SQLite WAL/daemon
+contention on `~/.gemini/antigravity-cli/`, and no coupling of Ergonaut bot execution
+to a broad `devbox-home` credential mount.
+
+## Pre-turn fallback
+
+Setting `delegate.fallback: engine` (default `none`) lets a bot fall back to its
+own configured engine (Claude/Codex) **only before agy starts**:
+
+- Quota or login gate closed (`quota_refusal`: unread, stale, halted, login
+  error, or window >= 90%): `Bot.engine_spec` selects the bot's own engine
+  directly; `agy` never starts, and `call.metadata["delegate_skipped"]` records
+  the reason and stage (`quota`).
+- Pre-start outage (`FileNotFoundError`/`PermissionError` spawning `agy`, or SSH
+  transport/spawn failure exit `126`/`127`/`255` before `agy` emits `init`, with
+  `0` tool calls executed): `run_structured_call` falls back once to the bot's
+  engine and records `stage: pre_start`.
+- **Never falls back** on per-bot owner/channel policy errors (`kitchen`,
+  `boundcorp`, wrong `permissions.users` still raise `PolicyError`), per-turn
+  non-owner participant refusals (`policy`), or any failure after `agy` emits
+  `init` or executes any tool call (no partial tool-call replay).
 
 ## Turning it on (prototype)
 
@@ -224,9 +254,10 @@ All three must be true:
 1. Host: `DJANGO_ERGO["AGY_DELEGATE_ENABLED"] = True`. The default is off.
    In Ergonaut that is `ERGONAUT_AGY_DELEGATE=true` (unset, empty or
    anything but 1/true/yes/on stays off), with `ERGONAUT_AGY_DELEGATE_COMMAND`
-   for the agy path (see [Where agy runs](#where-agy-runs)).
-2. Bot: `delegate: {agent: antigravity, enabled: true, owner: <email>}` and
-   `permissions: {users: [<email>]}`.
+   (`~/.local/bin/agy`) and `ERGONAUT_AGY_DELEGATE_SSH_COMMAND` (the existing
+   devbox SSH route).
+2. Bot: `delegate: {agent: antigravity, enabled: true, owner: <email>, fallback: engine}`
+   and `permissions: {users: [<email>]}`.
 3. An enabled `type: antigravity` provider whose usage report is fresh.
 
 The prototype bot is **ficsit**. It is Lee-only, and its tools are

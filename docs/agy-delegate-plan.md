@@ -104,42 +104,26 @@ message, not a second model call inside the failed turn:
   is stale or halted (`docs/antigravity.md`). Leave that path. Do not add
   a worker fallback that calls agy as a model.
 
-### Design: pre-start fallback (next PR after #437)
+### Implementation: pre-start fallback (included in #437)
 
-Not built in #437. Proposed title: "feat: agy delegate falls back to the
-bot's engine before agy starts".
+Built in #437: `delegate.fallback: engine` (default `none`):
 
-- **Where it plugs in:** `Bot.engine_spec` calls
-  `bots.delegate.delegate_engine_spec(bot)`. Give it the session and a
-  `delegate.fallback: engine` key (default `none`, today's behavior). With
-  `engine`, it runs the same gate `run_delegated` runs first
-  (`quota_refusal` on the `antigravity` account: unread, stale, halted,
-  login error, or a window at 90%) and returns `None` when the gate is
-  closed, so `engine_spec` continues to the bot's own `engine:` (Claude)
-  exactly as on main. agy never starts.
-- **What does not fall back:** the per-bot owner guard (a config error
-  stays a `PolicyError`), and anything after agy's process started:
-  timeout, non-SUCCESS, crash, stop. Those keep failing the turn. The one
-  start-time case that may fall back is the spawn itself failing
-  (`FileNotFoundError`/`PermissionError` from `create_subprocess_exec`),
-  because nothing ran. It would surface as a new `DelegateUnavailable` that
-  `run_structured_call` turns into one `_loop` run on the bot's engine.
-- **Record:** the turn's call gets `metadata.delegate_skipped =
-  {"reason": ..., "engine": ...}`, so the 90% gate firing is countable
-  (the plan's "how often the 90% gate fired").
-- **Sessions:** messages are engine-neutral and `_session_engine` already
-  switches a session's engine per turn, so a chat can alternate between agy
-  and Claude turns. The Claude turn compacts as usual; a delegated turn
-  skips compaction.
-- **Race:** `run_delegated` keeps its own guards. If the gate closes
-  between selection and start, the turn is refused (`policy`) as today,
-  not re-routed.
-- **Open question for Lee:** should a chat that fails the per-turn owner
-  check (another human in the thread) also fall back to Claude rather than
-  be refused? That is main's behavior for that chat, and agy never starts.
-- **Tests:** gate closed (each of the four quota reasons) gives the
-  `claude` spec and no agy process; spawn failure falls back once;
-  timeout and non-SUCCESS don't; fallback `none` keeps today's refusal.
+- **Where it plugs in:** `Bot._select_engine_spec` calls
+  `bots.delegate.select_delegate(bot, fallback_spec=...)`. With `fallback: engine`,
+  it checks `quota_refusal` on the `antigravity` account (unread, stale, halted,
+  login error, or a window at 90%) and returns the bot's own engine (Claude/Codex)
+  directly when the gate is closed, recording `metadata.delegate_skipped` (`stage: quota`).
+  `agy` never starts.
+- **Pre-start outage:** if spawning `agy` raises `OSError` or the SSH transport /
+  remote binary fails (`126`/`127`/`255`) before `agy` emits `init` with `0` tool
+  calls executed, `run_delegated` raises `DelegatePreStartFallback` and
+  `run_structured_call` runs one normal `_loop` turn on `fallback_spec`, recording
+  `metadata.delegate_skipped` (`stage: pre_start`).
+- **What does not fall back:** per-bot owner/channel policy errors (`kitchen`,
+  `boundcorp`, wrong `permissions.users` still raise `PolicyError`), per-turn
+  non-owner participant refusals (`policy`), and anything after `agy` emits
+  `init` or executes a tool call (timeout, non-SUCCESS, crash, stop — no partial
+  tool-call replay).
 
 ## Latency
 

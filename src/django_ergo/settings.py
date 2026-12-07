@@ -105,6 +105,10 @@ DEFAULTS = {
     # owner-only. The command is the unmodified agy binary.
     "AGY_DELEGATE_ENABLED": False,
     "AGY_DELEGATE_COMMAND": "agy",
+    # Optional SSH command prefix (e.g. ``ssh ... devbox``) so Ergonaut pods can
+    # run the unmodified agy binary on the host where it is signed in without
+    # copying credentials or depending on a shared home mount. Empty = local.
+    "AGY_DELEGATE_SSH_COMMAND": "",
     # A delegated turn is refused when the antigravity usage account is older
     # than this, in error or halted, or any window is at least this full.
     "AGY_DELEGATE_USAGE_MAX_AGE_SECONDS": 15 * 60,
