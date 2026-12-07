@@ -45,7 +45,8 @@ SECTION_SEP = "\n\n"
 FACT_BUDGET_SHARE = 0.5
 MIN_COMBINED_MODEL_CHARS = 80
 MIN_MODEL_SNIPPET_CHARS = 24
-MIN_TRUNCATED_FACT_CHARS = 64
+MIN_TRUNCATED_FACT_CHARS = 120
+MIN_USABLE_FACT_SNIPPET_CHARS = 8
 # Reranker floors, tuned on the audit's probe set (docs/hindsight-memory.md).
 DEFAULT_MIN_SCORE = 0.5
 DEFAULT_MIN_SCORE_SHARED = 0.8
@@ -92,7 +93,7 @@ _DECISION = re.compile(
     re.IGNORECASE,
 )
 _WORDS = re.compile(r"[a-z0-9]+")
-_models_cache: dict[tuple[str, str], tuple[float, dict | None]] = {}
+_models_cache: dict[tuple[str, str], tuple[float, dict | str | None]] = {}
 _models_lock = threading.Lock()
 
 
@@ -221,6 +222,34 @@ def _merge(first: list[dict], shared: list[dict], limit: int) -> list[dict]:
     return chosen
 
 
+def _normalize_cached_model(model_id: str, value: object) -> dict | None:
+    """Normalize a cached mental-model entry (dict or legacy formatted string)."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        content = str(value.get("content") or "").strip()
+        if not content:
+            return None
+        return {
+            "id": str(value.get("id") or model_id),
+            "name": str(value.get("name") or model_id),
+            "content": content,
+        }
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.startswith("### ") and "\n" in text:
+            header, rest = text.split("\n", 1)
+            name = header[4:].strip() or model_id
+            content = rest.strip()
+        else:
+            name = model_id
+            content = text
+        return {"id": model_id, "name": name, "content": content} if content else None
+    return None
+
+
 def _format_model(model: dict) -> str:
     return f"### {model['name']}\n{model['content']}"
 
@@ -235,13 +264,15 @@ def _last_whitespace(text: str) -> int:
 def _trim_text(
     text: str, max_chars: int, *, prefer_lines: bool = False
 ) -> tuple[str, bool]:
-    """Deterministically trim text to <= max_chars at a clean boundary."""
+    """Deterministically trim text to <= max_chars at a clean boundary.
+
+    Returns ``("", True)`` when ``max_chars`` cannot even fit the truncation
+    marker so callers never emit unmarked fragments.
+    """
     if len(text) <= max_chars:
         return text, False
-    if max_chars <= 0:
-        return "", True
     if max_chars <= len(TRUNCATED_SUFFIX):
-        return text[:max_chars].rstrip(), True
+        return "", True
     body_limit = max_chars - len(TRUNCATED_SUFFIX)
     prefix = text[:body_limit]
     cut = prefix
@@ -290,53 +321,93 @@ def _allocate_waterfill(sizes: list[int], budget: int) -> list[int]:
     return alloc
 
 
+def _select_fact_floors(
+    full_lines: list[str], avail_total: int
+) -> tuple[list[int], list[int]]:
+    """Select leading facts in relevance order with minimum line floors."""
+    min_truncated_line = 2 + MIN_TRUNCATED_FACT_CHARS + len(TRUNCATED_SUFFIX)
+    min_first_line = 2 + MIN_USABLE_FACT_SNIPPET_CHARS + len(TRUNCATED_SUFFIX)
+    kept_indices: list[int] = []
+    min_allocs: list[int] = []
+    min_used = 0
+    for index, full_line in enumerate(full_lines):
+        sep_cost = 1 if kept_indices else 0
+        needed = min(len(full_line), min_truncated_line)
+        if not kept_indices and needed > avail_total:
+            needed = min(len(full_line), min_first_line)
+        if min_used + sep_cost + needed > avail_total:
+            break
+        kept_indices.append(index)
+        min_allocs.append(needed)
+        min_used += sep_cost + needed
+    return kept_indices, min_allocs
+
+
 def _fit_facts(
     hits: list[dict], max_chars: int, *, prefix: str = ""
 ) -> tuple[str, list[dict], list[str], bool]:
-    """Fit recalled facts in relevance order within max_chars."""
+    """Fit recalled facts in relevance order within max_chars via water-filling.
+
+    Shorter facts survive verbatim instead of being starved by an oversized
+    first fact; trailing lower-relevance facts that cannot fit a usable snippet
+    are dropped cleanly without emitting unmarked fragments.
+    """
     if not hits or max_chars <= len(prefix):
         return "", [], [h["id"] for h in hits], bool(hits)
+
+    full_lines = [f"- {h['text']}" for h in hits]
+    full_block = prefix + "\n".join(full_lines)
+    if len(full_block) <= max_chars:
+        included = [
+            {"id": h["id"], "scope": h["scope"], "text": h["text"][:500]} for h in hits
+        ]
+        return full_block, included, [], False
+
+    avail_total = max_chars - len(prefix)
+    kept_indices, min_allocs = _select_fact_floors(full_lines, avail_total)
+    if not kept_indices:
+        return "", [], [h["id"] for h in hits], True
+
+    surplus = avail_total - sum(min_allocs) - (len(kept_indices) - 1)
+    extras = _allocate_waterfill(
+        [
+            len(full_lines[i]) - floor
+            for i, floor in zip(kept_indices, min_allocs, strict=True)
+        ],
+        surplus,
+    )
+    allocs = [floor + extra for floor, extra in zip(min_allocs, extras, strict=True)]
+
     lines: list[str] = []
     included: list[dict] = []
     dropped_ids: list[str] = []
-    used = len(prefix)
-    any_truncated = False
-    for index, hit in enumerate(hits):
-        sep = "\n" if lines else ""
-        full_line = f"- {hit['text']}"
-        avail = max_chars - used - len(sep)
-        if len(full_line) <= avail:
+    for index, share in zip(kept_indices, allocs, strict=True):
+        hit = hits[index]
+        full_line = full_lines[index]
+        if len(full_line) <= share:
             lines.append(full_line)
-            used += len(sep) + len(full_line)
             included.append(
                 {"id": hit["id"], "scope": hit["scope"], "text": hit["text"][:500]}
             )
             continue
-        any_truncated = True
-        min_needed = (
-            4 if not lines else MIN_TRUNCATED_FACT_CHARS + len(TRUNCATED_SUFFIX) + 2
-        )
-        if avail >= min_needed:
-            trimmed, _ = _trim_text(hit["text"], avail - 2, prefer_lines=False)
-            if trimmed:
-                line = f"- {trimmed}"
-                lines.append(line)
-                used += len(sep) + len(line)
-                included.append(
-                    {
-                        "id": hit["id"],
-                        "scope": hit["scope"],
-                        "text": hit["text"][:500],
-                        "truncated": True,
-                    }
-                )
-                dropped_ids.extend(h["id"] for h in hits[index + 1 :])
-                break
-        dropped_ids.extend(h["id"] for h in hits[index:])
-        break
+        trimmed, _ = _trim_text(hit["text"], share - 2, prefer_lines=False)
+        if trimmed:
+            lines.append(f"- {trimmed}")
+            included.append(
+                {
+                    "id": hit["id"],
+                    "scope": hit["scope"],
+                    "text": trimmed[:500],
+                    "truncated": True,
+                }
+            )
+        else:
+            dropped_ids.append(hit["id"])
+
+    dropped_ids.extend(h["id"] for h in hits[len(kept_indices) :])
     if not lines:
         return "", [], [h["id"] for h in hits], True
-    return prefix + "\n".join(lines), included, dropped_ids, any_truncated
+    return prefix + "\n".join(lines), included, dropped_ids, True
 
 
 def _fit_models(
@@ -350,59 +421,171 @@ def _fit_models(
     if len(joined) <= max_chars:
         return joined, [m["id"] for m in models], [], [], False
 
-    # Keep as many models (in configured order) as can fit a usable snippet.
+    # Keep models in configured order that can fit both their full header and
+    # a usable content snippet (never emitting header-only stubs).
     kept: list[dict] = []
+    kept_headers: list[str] = []
+    kept_min_contents: list[int] = []
+    omitted_ids: list[str] = []
     min_used = 0
     for model in models:
         header = f"### {model['name']}\n"
-        needed = min(len(_format_model(model)), len(header) + MIN_MODEL_SNIPPET_CHARS)
+        min_content = min(len(model["content"]), MIN_MODEL_SNIPPET_CHARS)
+        min_total = len(header) + min_content
         sep_cost = len(SECTION_SEP) if kept else 0
-        if not kept or min_used + sep_cost + needed <= max_chars:
+        if min_used + sep_cost + min_total <= max_chars:
             kept.append(model)
-            min_used += sep_cost + needed
+            kept_headers.append(header)
+            kept_min_contents.append(min_content)
+            min_used += sep_cost + min_total
         else:
-            break
-    omitted_ids = [m["id"] for m in models[len(kept) :]]
-    sep_total = (len(kept) - 1) * len(SECTION_SEP)
-    avail = max(0, max_chars - sep_total)
-    kept_fulls = [_format_model(m) for m in kept]
-    allocs = _allocate_waterfill([len(t) for t in kept_fulls], avail)
+            omitted_ids.append(model["id"])
+
+    if not kept:
+        return "", [], [], omitted_ids, True
+
+    surplus = max_chars - min_used
+    content_extras = _allocate_waterfill(
+        [
+            len(m["content"]) - min_c
+            for m, min_c in zip(kept, kept_min_contents, strict=True)
+        ],
+        surplus,
+    )
+    content_allocs = [
+        min_c + extra
+        for min_c, extra in zip(kept_min_contents, content_extras, strict=True)
+    ]
 
     rendered_parts: list[str] = []
     included_ids: list[str] = []
     truncated_ids: list[str] = []
-    for model, full, share in zip(kept, kept_fulls, allocs, strict=True):
-        if share <= 0:
-            omitted_ids.append(model["id"])
-            continue
-        if len(full) <= share:
-            rendered_parts.append(full)
+    for model, header, content_share in zip(
+        kept, kept_headers, content_allocs, strict=True
+    ):
+        content = model["content"]
+        if len(content) <= content_share:
+            rendered_parts.append(f"{header}{content}")
             included_ids.append(model["id"])
             continue
-        header = f"### {model['name']}\n"
-        if share > len(header):
-            trimmed_content, _ = _trim_text(
-                model["content"], share - len(header), prefer_lines=True
-            )
-            part = (
-                f"{header}{trimmed_content}"
-                if trimmed_content
-                else _trim_text(full, share, prefer_lines=False)[0]
-            )
-        else:
-            part, _ = _trim_text(full, share, prefer_lines=False)
-        if part:
-            rendered_parts.append(part)
+        trimmed_content, _ = _trim_text(content, content_share, prefer_lines=True)
+        if trimmed_content:
+            rendered_parts.append(f"{header}{trimmed_content}")
             included_ids.append(model["id"])
             truncated_ids.append(model["id"])
         else:
             omitted_ids.append(model["id"])
+    if not rendered_parts:
+        return "", [], [], omitted_ids, True
     return (
         SECTION_SEP.join(rendered_parts),
         included_ids,
         truncated_ids,
         omitted_ids,
         True,
+    )
+
+
+def _memory_meta(
+    facts_state: tuple[list[dict], list[str]],
+    models_state: tuple[list[str], list[str], list[str]],
+    *,
+    recalled_count: int,
+    truncated: bool,
+) -> dict:
+    facts, dropped_fact_ids = facts_state
+    mental_models, truncated_models, omitted_models = models_state
+    return {
+        "ids": [f["id"] for f in facts],
+        "facts": facts,
+        "recalled_count": recalled_count,
+        "dropped_fact_ids": dropped_fact_ids,
+        "mental_models": mental_models,
+        "truncated_models": truncated_models,
+        "omitted_models": omitted_models,
+        "truncated": truncated,
+    }
+
+
+def _render_combined_memory(
+    models: list[dict], hits: list[dict], max_chars: int
+) -> tuple[str, dict, bool]:
+    """Assemble both models and recalled facts within max_chars."""
+    models_full = SECTION_SEP.join(_format_model(m) for m in models)
+    facts_full = FACTS_HEADER + "\n".join(f"- {h['text']}" for h in hits)
+    if len(models_full) + len(SECTION_SEP) + len(facts_full) <= max_chars:
+        inc_facts = [
+            {"id": h["id"], "scope": h["scope"], "text": h["text"][:500]} for h in hits
+        ]
+        return (
+            f"{models_full}{SECTION_SEP}{facts_full}",
+            _memory_meta(
+                (inc_facts, []),
+                ([m["id"] for m in models], [], []),
+                recalled_count=len(hits),
+                truncated=False,
+            ),
+            True,
+        )
+
+    # Under very tiny budgets that cannot hold both a model snippet and a usable
+    # recalled fact, prioritize turn-relevant recalled facts.
+    min_combined = max(
+        2 * MIN_COMBINED_MODEL_CHARS + len(SECTION_SEP),
+        MIN_COMBINED_MODEL_CHARS + len(SECTION_SEP) + len(FACTS_HEADER) + 40,
+    )
+    if max_chars < min_combined:
+        body, inc_facts, drop_ids, _ = _fit_facts(hits, max_chars, prefix="")
+        return (
+            body,
+            _memory_meta(
+                (inc_facts, drop_ids),
+                ([], [], [m["id"] for m in models]),
+                recalled_count=len(hits),
+                truncated=True,
+            ),
+            False,
+        )
+
+    usable = max_chars - len(SECTION_SEP)
+    facts_floor = int(usable * FACT_BUDGET_SHARE)
+    models_floor = usable - facts_floor
+    if len(facts_full) <= facts_floor:
+        facts_budget = len(facts_full)
+    elif len(models_full) <= models_floor:
+        facts_budget = usable - len(models_full)
+    else:
+        facts_budget = facts_floor
+
+    facts_body, inc_facts, drop_ids, facts_trunc = _fit_facts(
+        hits, facts_budget, prefix=FACTS_HEADER
+    )
+    models_budget = (
+        max_chars - len(SECTION_SEP) - len(facts_body) if facts_body else max_chars
+    )
+    models_body, inc_models, trunc_models, omit_models, models_trunc = _fit_models(
+        models, models_budget
+    )
+    if not models_body:
+        # No model could fit a usable snippet; give the full budget to facts.
+        facts_body, inc_facts, drop_ids, facts_trunc = _fit_facts(
+            hits, max_chars, prefix=""
+        )
+    body = (
+        f"{models_body}{SECTION_SEP}{facts_body}"
+        if models_body and facts_body
+        else (models_body or facts_body)
+    )
+    any_trunc = facts_trunc or models_trunc or bool(omit_models) or bool(drop_ids)
+    return (
+        body,
+        _memory_meta(
+            (inc_facts, drop_ids),
+            (inc_models, trunc_models, omit_models),
+            recalled_count=len(hits),
+            truncated=any_trunc,
+        ),
+        not any_trunc,
     )
 
 
@@ -420,141 +603,41 @@ def render_memory_block(
     if max_chars <= 0 or (not models and not hits):
         return (
             "",
-            {
-                "ids": [],
-                "facts": [],
-                "recalled_count": len(hits),
-                "dropped_fact_ids": [h["id"] for h in hits],
-                "mental_models": [],
-                "truncated_models": [],
-                "omitted_models": [m["id"] for m in models],
-                "truncated": bool(models or hits),
-            },
+            _memory_meta(
+                ([], [h["id"] for h in hits]),
+                ([], [], [m["id"] for m in models]),
+                recalled_count=len(hits),
+                truncated=bool(models or hits),
+            ),
             not (models or hits),
         )
-
     if not models:
         body, inc_facts, drop_ids, trunc = _fit_facts(hits, max_chars, prefix="")
         return (
             body,
-            {
-                "ids": [f["id"] for f in inc_facts],
-                "facts": inc_facts,
-                "recalled_count": len(hits),
-                "dropped_fact_ids": drop_ids,
-                "mental_models": [],
-                "truncated_models": [],
-                "omitted_models": [],
-                "truncated": trunc,
-            },
+            _memory_meta(
+                (inc_facts, drop_ids),
+                ([], [], []),
+                recalled_count=len(hits),
+                truncated=trunc,
+            ),
             not trunc,
         )
-
     if not hits:
         body, inc_models, trunc_models, omit_models, trunc = _fit_models(
             models, max_chars
         )
         return (
             body,
-            {
-                "ids": [],
-                "facts": [],
-                "recalled_count": 0,
-                "dropped_fact_ids": [],
-                "mental_models": inc_models,
-                "truncated_models": trunc_models,
-                "omitted_models": omit_models,
-                "truncated": trunc,
-            },
+            _memory_meta(
+                ([], []),
+                (inc_models, trunc_models, omit_models),
+                recalled_count=0,
+                truncated=trunc,
+            ),
             not trunc,
         )
-
-    # Both models and recalled facts are present.
-    models_full = SECTION_SEP.join(_format_model(m) for m in models)
-    facts_full = FACTS_HEADER + "\n".join(f"- {h['text']}" for h in hits)
-    if len(models_full) + len(SECTION_SEP) + len(facts_full) <= max_chars:
-        body = f"{models_full}{SECTION_SEP}{facts_full}"
-        inc_facts = [
-            {"id": h["id"], "scope": h["scope"], "text": h["text"][:500]} for h in hits
-        ]
-        return (
-            body,
-            {
-                "ids": [h["id"] for h in hits],
-                "facts": inc_facts,
-                "recalled_count": len(hits),
-                "dropped_fact_ids": [],
-                "mental_models": [m["id"] for m in models],
-                "truncated_models": [],
-                "omitted_models": [],
-                "truncated": False,
-            },
-            True,
-        )
-
-    # Under very tiny budgets that cannot hold both a model snippet and a usable
-    # recalled fact, prioritize turn-relevant recalled facts.
-    min_combined = MIN_COMBINED_MODEL_CHARS + len(SECTION_SEP) + len(FACTS_HEADER) + 40
-    if max_chars < min_combined:
-        body, inc_facts, drop_ids, _ = _fit_facts(hits, max_chars, prefix="")
-        return (
-            body,
-            {
-                "ids": [f["id"] for f in inc_facts],
-                "facts": inc_facts,
-                "recalled_count": len(hits),
-                "dropped_fact_ids": drop_ids,
-                "mental_models": [],
-                "truncated_models": [],
-                "omitted_models": [m["id"] for m in models],
-                "truncated": True,
-            },
-            False,
-        )
-
-    usable = max_chars - len(SECTION_SEP)
-    facts_floor = int(usable * FACT_BUDGET_SHARE)
-    models_floor = usable - facts_floor
-    if len(facts_full) <= facts_floor:
-        facts_budget = len(facts_full)
-        models_budget = usable - facts_budget
-    elif len(models_full) <= models_floor:
-        models_budget = len(models_full)
-        facts_budget = usable - models_budget
-    else:
-        facts_budget = facts_floor
-        models_budget = models_floor
-
-    facts_body, inc_facts, drop_ids, facts_trunc = _fit_facts(
-        hits, facts_budget, prefix=FACTS_HEADER
-    )
-    if facts_body:
-        models_budget = max_chars - len(SECTION_SEP) - len(facts_body)
-    else:
-        models_budget = max_chars
-
-    models_body, inc_models, trunc_models, omit_models, models_trunc = _fit_models(
-        models, models_budget
-    )
-    if models_body and facts_body:
-        body = f"{models_body}{SECTION_SEP}{facts_body}"
-    else:
-        body = models_body or facts_body
-    any_trunc = facts_trunc or models_trunc or bool(omit_models) or bool(drop_ids)
-    return (
-        body,
-        {
-            "ids": [f["id"] for f in inc_facts],
-            "facts": inc_facts,
-            "recalled_count": len(hits),
-            "dropped_fact_ids": drop_ids,
-            "mental_models": inc_models,
-            "truncated_models": trunc_models,
-            "omitted_models": omit_models,
-            "truncated": any_trunc,
-        },
-        not any_trunc,
-    )
+    return _render_combined_memory(models, hits, max_chars)
 
 
 class MemorySource(ContextSource):
@@ -593,10 +676,10 @@ class MemorySource(ContextSource):
                 TITLE,
                 text,
                 estimate_tokens(text),
-                complete=not truncated,
+                complete=True,
                 details={"hindsight": details},
             )
-        body, meta, complete = render_memory_block(models, hits, budget_tokens)
+        body, meta, _complete = render_memory_block(models, hits, budget_tokens)
         if not body:
             return None
         details = dict(found.get("details") or {})
@@ -613,11 +696,14 @@ class MemorySource(ContextSource):
             details["mental_models"] = meta["mental_models"]
         else:
             details.pop("mental_models", None)
+        # Keep MemorySource strictly bounded to its allocated weight share
+        # (complete=True) so truncated mental models never steal spare budget
+        # from Recent messages or re-inflate on short conversations.
         return ContextSection(
             TITLE,
             body,
             estimate_tokens(body),
-            complete=complete,
+            complete=True,
             details={"hindsight": details},
         )
 
@@ -861,7 +947,7 @@ class HindsightMemoryPlugin(BotPlugin):
             with _models_lock:
                 cached = _models_cache.get((self.bank, model_id))
             if cached and now - cached[0] < MODELS_TTL:
-                by_id[model_id] = cached[1]
+                by_id[model_id] = _normalize_cached_model(model_id, cached[1])
             else:
                 missing.append(model_id)
                 futures.append(
@@ -871,12 +957,12 @@ class HindsightMemoryPlugin(BotPlugin):
             done, _ = wait(futures, timeout=max(0.0, deadline - time.monotonic()))
             for model_id, future in zip(missing, futures, strict=True):
                 if future in done and not future.exception():
-                    by_id[model_id] = future.result()
+                    by_id[model_id] = _normalize_cached_model(model_id, future.result())
                     continue
                 with _models_lock:
                     stale = _models_cache.get((self.bank, model_id))
                 if stale:
-                    by_id[model_id] = stale[1]
+                    by_id[model_id] = _normalize_cached_model(model_id, stale[1])
         return [
             entry
             for model_id in self.mental_models

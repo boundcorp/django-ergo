@@ -164,6 +164,45 @@ def test_builder_splits_by_weight_and_reuses_spare_budget():
     assert ContextBuilder().build().text == ""
 
 
+def test_builder_spare_redistribution_never_overflows_when_hungry_source_leaves_slack():
+    """Hungry sources returning slightly under share must not double-count slack."""
+    from django_ergo.conversation.context import ContextSection
+    from django_ergo.conversation.context import ContextSource
+
+    class SlackHungrySource(ContextSource):
+        def __init__(self, title: str, slack: int, weight: float = 1.0):
+            self.title = title
+            self.slack = slack
+            self.weight = weight
+            self.calls: list[int] = []
+
+        def render(self, budget_tokens: int) -> ContextSection | None:
+            self.calls.append(budget_tokens)
+            # First pass leaves `slack` unused tokens (like line-boundary trimming);
+            # second pass fills its entire budget.
+            used = (
+                max(1, budget_tokens - self.slack)
+                if len(self.calls) == 1
+                else budget_tokens
+            )
+            return ContextSection(self.title, "x" * (used * 4), used, complete=False)
+
+    a = SlackHungrySource("Hungry A", slack=12, weight=1)
+    b = SlackHungrySource("Hungry B", slack=0, weight=3)
+    small = TextContextSource("Small", "hi", weight=3)
+    built = ContextBuilder(budget_tokens=4000).add(small).add(b).add(a).build()
+    assert built.tokens <= 4000
+    # Hungry A left 12 tokens unused in pass 1; pass 2 adds bonus to pass-1 tokens
+    # (not shares[i]) so total never overflows 4000.
+    pass1_small = estimate_tokens("hi")
+    pass1_a = a.calls[0] - 12
+    pass1_b = b.calls[0]
+    spare = 4000 - (pass1_small + pass1_b + pass1_a)
+    assert a.calls[1] == pass1_a + int(spare * 1 / 4)
+    assert b.calls[1] == pass1_b + int(spare * 3 / 4)
+    assert built.tokens == pass1_small + b.calls[1] + a.calls[1] <= 4000
+
+
 def test_estimate_tokens():
     assert estimate_tokens("") == 0
     assert estimate_tokens("abcd") == 1
