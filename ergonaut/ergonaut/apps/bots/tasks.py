@@ -550,15 +550,20 @@ def revalidate_pending(self, session_id: str, call_id: str, digest: str) -> None
 )
 def generate_illustration(self, job_id: str, run_token: str) -> None:
     """Generate a durable illustration outside the web request."""
+    from django_ergo.bots.admission_drain import execution
+
     from ergonaut.api.illustrate import mark_illustration_retry, run_illustration_job
 
-    try:
-        run_illustration_job(job_id, run_token)
-    except Exception as exc:
-        error = f"{type(exc).__name__}: {exc}"
-        retry = mark_illustration_retry(job_id, run_token, error, final=self.request.retries >= self.max_retries)
-        if retry:
-            raise self.retry(exc=exc, countdown=5 * (self.request.retries + 1)) from exc
+    with execution() as admitted:
+        if not admitted:
+            raise self.retry(countdown=5, max_retries=None)
+        try:
+            run_illustration_job(job_id, run_token)
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            retry = mark_illustration_retry(job_id, run_token, error, final=self.request.retries >= self.max_retries)
+            if retry:
+                raise self.retry(exc=exc, countdown=5 * (self.request.retries + 1)) from exc
 
 
 def loaded_bot(session):
@@ -1106,37 +1111,45 @@ def queue_schedule_run(run_id: int) -> None:
     run_schedule.delay(run_id)
 
 
-@shared_task(name="ergonaut.name_thread", ignore_result=True)
-def name_thread(session_id: str, message: str) -> None:
+@shared_task(name="ergonaut.name_thread", ignore_result=True, bind=True, max_retries=None)
+def name_thread(self, session_id: str, message: str) -> None:
     """Title a new thread from its first message (structured call new_thread_metadata)."""
     from django_ergo.bots import webhooks
+    from django_ergo.bots.admission_drain import execution
     from django_ergo.conversation.models import ConversationSession
 
-    session = ConversationSession.objects.select_related("user").filter(id=session_id).first()
-    registry = webhooks.get_registry()
-    if session is None or registry is None or session.bot_name not in registry:
-        return
-    try:
-        found = async_to_sync(registry.get(session.bot_name).thread_metadata)(
-            message, user=session.user, session=session
-        )
-    except Exception:
-        logger.exception("Naming thread %s failed", session_id)
-        return
-    if found.get("title"):
-        import json
+    with execution() as admitted:
+        if not admitted:
+            if not getattr(self.request, "is_eager", False):
+                raise self.retry(countdown=5)
+            return
+        session = ConversationSession.objects.select_related("user").filter(id=session_id).first()
+        registry = webhooks.get_registry()
+        if session is None or registry is None or session.bot_name not in registry:
+            return
+        try:
+            found = async_to_sync(registry.get(session.bot_name).thread_metadata)(
+                message, user=session.user, session=session
+            )
+        except Exception:
+            logger.exception("Naming thread %s failed", session_id)
+            return
+        if found.get("title"):
+            import json
 
-        from django.db.models.expressions import RawSQL
-        from django.utils import timezone
+            from django.db.models.expressions import RawSQL
+            from django.utils import timezone
 
-        # Merge just the title in one UPDATE, so a turn writing the metadata at the
-        # same moment keeps its own keys.
-        changed = ConversationSession.objects.filter(id=session_id, user_title__isnull=True).update(
-            metadata=RawSQL("COALESCE(metadata, '{}'::jsonb) || %s::jsonb", [json.dumps({"title": found["title"]})]),
-            updated_at=timezone.now(),
-        )
-        if changed:
-            notify(session_id)
+            # Merge just the title in one UPDATE, so a turn writing the metadata at the
+            # same moment keeps its own keys.
+            changed = ConversationSession.objects.filter(id=session_id, user_title__isnull=True).update(
+                metadata=RawSQL(
+                    "COALESCE(metadata, '{}'::jsonb) || %s::jsonb", [json.dumps({"title": found["title"]})]
+                ),
+                updated_at=timezone.now(),
+            )
+            if changed:
+                notify(session_id)
 
 
 def queue_thread_naming(session_id: str, message: str) -> None:
@@ -1205,9 +1218,13 @@ def resume_workers() -> int:
 @shared_task(name="ergonaut.reconcile_runpod", ignore_result=True, queue="runpod_maintenance")
 def reconcile_runpod() -> dict:
     """Maintain durable rentals even when the bot/Worker/chat has disappeared."""
+    from django_ergo.bots.admission_drain import execution
     from django_ergo.plugins.runpod.native import reconcile_once
 
-    return reconcile_once()
+    with execution() as admitted:
+        if not admitted:
+            return {"deferred": "draining"}
+        return reconcile_once()
 
 
 # A call still in progress, untouched this long, whose session holds no turn lock,

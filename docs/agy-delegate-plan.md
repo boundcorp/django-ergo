@@ -19,6 +19,15 @@ Run these on devbox with agy 1.5.23 (or newer), one Hydrogen-low turn each,
 on ficsit only, flag on in a local settings override that is not committed.
 Stop if any check fails. Do not pass `--dangerously-skip-permissions`.
 
+**Done 2026-12-05 on agy 1.5.25, all three passed** (details in
+[agy-delegate-engine.md](agy-delegate-engine.md#what-was-verified-agy-1525-devbox-2026-12-05);
+rerun with `ERGO_LIVE_AGY=1 pytest tests/test_agy_delegate_live.py -s`).
+They ran through `Bot.ask` on a local test database with a ficsit-shaped
+bot, not in Ergonaut. Check 2 found that `--settings` does not deny
+`search_web`; #437 now adds a default-deny PreToolUse hook. What only
+production can show: whether agy runs in an Ergonaut pod at all (see
+"Where agy runs" in the engine doc).
+
 1. **System prompt via rules.** Already failed on 2026-12-05: headless agy
    did not follow `.agents/rules/ergo-bot.md`. The prototype default is
    `instructions_via: prompt`, which did follow a planted sentence. Before
@@ -43,10 +52,13 @@ Stop if any check fails. Do not pass `--dangerously-skip-permissions`.
 ## Rollout order
 
 1. Land #437 still default-off. CI only. No Ergonaut setting change.
-2. **ficsit only.** Lee-only, blueprint files, low stakes. Set
+2. **ficsit only.** Lee-only, blueprint files, low stakes. First decide where
+   agy runs for Ergonaut turns (engine doc, "Where agy runs"). Then set
    `permissions.users` to Lee's email, `delegate.owner` to that same email,
-   `delegate.enabled: true` in ergo-bots, and
-   `AGY_DELEGATE_ENABLED=true` on Ergonaut. One chat, Lee watching.
+   `delegate.enabled: true` in ergo-bots, and on Ergonaut
+   `ERGONAUT_AGY_DELEGATE=true` plus `ERGONAUT_AGY_DELEGATE_COMMAND` (the
+   `ergonaut-config` configmap in boundcorp/infra-octo). One chat, Lee
+   watching.
 3. Next bots, only after ficsit has a week of turns with no guard refusal
    surprise and no tool that needed a human approval: owner-only bots with
    no Telegram plugin and no household audience. Not kitchen. Not the root
@@ -91,6 +103,27 @@ message, not a second model call inside the failed turn:
 - Workers already fall through the router when the antigravity candidate
   is stale or halted (`docs/antigravity.md`). Leave that path. Do not add
   a worker fallback that calls agy as a model.
+
+### Implementation: pre-start fallback (included in #437)
+
+Built in #437: `delegate.fallback: engine` (default `none`):
+
+- **Where it plugs in:** `Bot._select_engine_spec` calls
+  `bots.delegate.select_delegate(bot, fallback_spec=...)`. With `fallback: engine`,
+  it checks `quota_refusal` on the `antigravity` account (unread, stale, halted,
+  login error, or a window at 90%) and returns the bot's own engine (Claude/Codex)
+  directly when the gate is closed, recording `metadata.delegate_skipped` (`stage: quota`).
+  `agy` never starts.
+- **Pre-start outage:** if spawning `agy` raises `OSError` or the SSH transport /
+  remote binary fails (`126`/`127`/`255`) before `agy` emits `init` with `0` tool
+  calls executed, `run_delegated` raises `DelegatePreStartFallback` and
+  `run_structured_call` runs one normal `_loop` turn on `fallback_spec`, recording
+  `metadata.delegate_skipped` (`stage: pre_start`).
+- **What does not fall back:** per-bot owner/channel policy errors (`kitchen`,
+  `boundcorp`, wrong `permissions.users` still raise `PolicyError`), per-turn
+  non-owner participant refusals (`policy`), and anything after `agy` emits
+  `init` or executes a tool call (timeout, non-SUCCESS, crash, stop — no partial
+  tool-call replay).
 
 ## Latency
 

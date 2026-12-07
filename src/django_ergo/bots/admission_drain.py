@@ -85,6 +85,17 @@ def release(token) -> bool:
         return True
 
 
+def is_draining() -> bool:
+    """Whether admission drain is enabled and has an unexpired lease."""
+    if not enabled():
+        return False
+    with transaction.atomic():
+        row = AdmissionDrain.objects.filter(pk=1).first()
+        if row is None or not row.expires_at:
+            return False
+        return bool(row.expires_at > _now())
+
+
 def admit(register):
     """Atomically check the lease and register work in the same DB transaction.
 

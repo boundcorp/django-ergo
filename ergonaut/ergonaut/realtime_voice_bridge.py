@@ -1183,4 +1183,7 @@ async def voice_session(ctx: agents.JobContext):
 
 
 if __name__ == "__main__":
+    from ergonaut import runtime_report
+
+    runtime_report.start(["voice-bridge"], ready=True)
     agents.cli.run_app(server)

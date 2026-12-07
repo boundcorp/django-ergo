@@ -22,6 +22,15 @@ bot.yaml::
       # config: {model: anthropic/claude-sonnet-5-5}
       # or a private pool member, only for a bot its allowed_bots lists:
       # config: {model: personal/heavy}
+    delegate:                          # agy runs whole turns (docs/agy-delegate-engine.md)
+      agent: antigravity
+      enabled: false                   # also needs DJANGO_ERGO["AGY_DELEGATE_ENABLED"]
+      owner: lee@example.com           # the subscription holder; must be permissions.users exactly
+      model: gemini-4-neon-high        # optional agy slug (default: agy's own)
+      timeout_seconds: 600             # the whole turn; agy is stopped after it
+      instructions_via: prompt         # rules are not loaded in headless agy; or rules
+      history_messages: 40             # recent messages passed as context
+      fallback: none                   # or engine: fall back to bot's engine before agy starts
     root:                              # context budget for main and named chats
       recent: 15
       budget_tokens: 8000
@@ -264,6 +273,9 @@ class BotDefinition:
     skill_includes: list[str] = field(default_factory=list)
     skill_excludes: list[str] = field(default_factory=list)
     use_default_skills: bool = True
+    # A delegate agent that runs whole turns (docs/agy-delegate-engine.md),
+    # parsed by ``_delegate``; {} = none.
+    delegate: dict = field(default_factory=dict)
 
     def __post_init__(self):
         from django_ergo.openai_env import default_engine_is_openai
@@ -370,6 +382,7 @@ class BotDefinition:
             max_turns=max(1, int(data.get("max_turns", 50) or 50)),
             tool_results_in_context=_optional_int(data, "tool_results_in_context"),
             tool_results_tokens=_optional_int(data, "tool_results_tokens"),
+            delegate=_delegate(data),
             raw=data,
         )
 
@@ -389,6 +402,59 @@ class BotDefinition:
             raise BotDefinitionError(msg)
         data = yaml.safe_load(config_path.read_text()) or {}
         return cls.from_dict(data, root_dir=config_path.parent.resolve())
+
+
+DELEGATE_KEYS = (
+    "agent",
+    "enabled",
+    "owner",
+    "model",
+    "timeout_seconds",
+    "instructions_via",
+    "history_messages",
+    "fallback",
+)
+DELEGATE_AGENTS = ("antigravity",)
+_DELEGATE_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]*")
+
+
+def _delegate(data: dict) -> dict:
+    """``delegate:``: agy runs whole turns of this bot (docs/agy-delegate-engine.md).
+
+    Off unless ``enabled: true`` and the host's ``AGY_DELEGATE_ENABLED``;
+    ``owner`` is the one subscription holder allowed to chat with it."""
+    raw = data.get("delegate")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or set(raw) - set(DELEGATE_KEYS):
+        msg = f"delegate takes {', '.join(DELEGATE_KEYS)}"
+        raise BotDefinitionError(msg)
+    agent = str(raw.get("agent") or "")
+    if agent not in DELEGATE_AGENTS:
+        msg = f"delegate: agent must be one of {', '.join(DELEGATE_AGENTS)}"
+        raise BotDefinitionError(msg)
+    model = str(raw.get("model") or "").removeprefix("antigravity/")
+    if model and not _DELEGATE_MODEL.fullmatch(model):
+        msg = f"delegate: model must be one agy model slug, not {model!r}"
+        raise BotDefinitionError(msg)
+    via = str(raw.get("instructions_via") or "prompt")
+    if via not in ("rules", "prompt"):
+        msg = "delegate: instructions_via is rules or prompt"
+        raise BotDefinitionError(msg)
+    fallback = str(raw.get("fallback") or "none")
+    if fallback not in ("none", "engine"):
+        msg = "delegate: fallback is none or engine"
+        raise BotDefinitionError(msg)
+    return {
+        "agent": agent,
+        "enabled": raw.get("enabled") is True,
+        "owner": str(raw.get("owner") or ""),
+        "model": model,
+        "timeout_seconds": float(raw.get("timeout_seconds") or 600),
+        "instructions_via": via,
+        "history_messages": int(raw.get("history_messages") or 40),
+        "fallback": fallback,
+    }
 
 
 def _optional_int(data: dict, key: str) -> int | None:

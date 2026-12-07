@@ -29,6 +29,11 @@ engine:
   # with a providers.yaml: config: {model: openai/gpt-6.1-sol}
   # transport: cli                   # the logged-in Claude Code or Codex CLI, no key
   # a bot in a private pool's allowed_bots: config: {model: personal/heavy} (see Private inference)
+delegate: # optional: agy runs whole turns (see agy-delegate-engine.md); owner-only bots
+  agent: antigravity
+  enabled: false # also needs DJANGO_ERGO["AGY_DELEGATE_ENABLED"]
+  owner: lee@example.com # must equal permissions.users exactly; no telegram plugin
+  # model: gemini-4-neon-high   timeout_seconds: 600   instructions_via: prompt   history_messages: 40
 root: # context budget for main and named chats
   recent: 15 # legacy; ignored by bots
   budget_tokens: 8000

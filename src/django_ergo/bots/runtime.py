@@ -872,10 +872,43 @@ class Bot:
                 picked = tier[0] if tier else ""
         return self.providers.check_public(picked, where=ref) if picked else ""
 
-    def engine_spec(  # noqa: C901
+    def _select_engine_spec(
+        self, session: ConversationSession | None = None, model: str = ""
+    ) -> tuple[EngineSpec, dict | None]:
+        """The engine for a chat plus optional ``delegate_skipped`` metadata."""
+        if not model:
+            from django_ergo.bots.delegate import delegate_enabled
+            from django_ergo.bots.delegate import select_delegate
+
+            if delegate_enabled(self):
+                fallback_mode = self.definition.delegate.get("fallback") or "none"
+                fallback_spec = (
+                    self._normal_engine_spec(session=session, model=model)
+                    if fallback_mode == "engine"
+                    else None
+                )
+                delegated, skipped = select_delegate(self, fallback_spec=fallback_spec)
+                if delegated is not None:
+                    return delegated, None
+                if skipped is not None and fallback_spec is not None:
+                    return fallback_spec, {
+                        **skipped,
+                        "fallback_engine": (
+                            f"{fallback_spec.engine_type}/{fallback_spec.transport_type}"
+                        ),
+                    }
+        return self._normal_engine_spec(session=session, model=model), None
+
+    def engine_spec(
         self, session: ConversationSession | None = None, model: str = ""
     ) -> EngineSpec:
         """The engine for a chat: the model picked for it (or ``model``), else the bot's."""
+        spec, _ = self._select_engine_spec(session=session, model=model)
+        return spec
+
+    def _normal_engine_spec(  # noqa: C901
+        self, session: ConversationSession | None = None, model: str = ""
+    ) -> EngineSpec:
         default = get_default_engine_spec()
         ref = model or self.session_model(session) or self.model_ref()
         privacy = pools.privacy_for(self, session)
@@ -1061,7 +1094,7 @@ class Bot:
             privacy_session=session,
         )
 
-    def make_engine(
+    def make_engine(  # noqa: C901
         self,
         session: ConversationSession | None = None,
         model: str = "",
@@ -1079,7 +1112,7 @@ class Bot:
                 msg = f"Privacy policy {privacy.label()} covers this chat"
                 raise PolicyError(msg)
         decision, model = self._pool_dispatch(session, model, decision, purpose)
-        spec = self.engine_spec(session, model)
+        spec, skipped = self._select_engine_spec(session, model)
         if decision is not None:
             self._check_dispatch(spec, decision)
         if self._engine_factory is not None:
@@ -1089,6 +1122,8 @@ class Bot:
             engine = self._engine_factory()
         else:
             engine = build_engine(spec)
+        if skipped is not None:
+            engine._delegate_skipped = skipped  # noqa: SLF001
         if spec.engine_type == FIREWORKS and hasattr(engine, "authorize"):
             # The only place a grant is minted: from this bot's own reviewed
             # config or its chat's selection, for this engine (this turn) only.
@@ -1423,14 +1458,23 @@ class Bot:
         if origin:
             metadata[pools.ORIGIN_KEY] = origin
         model = self.session_model_ref(metadata.pop("model", ""))
-        engine = self.make_engine(model=model)
+        engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
+            model=model
+        )
+        engine_type = (
+            getattr(engine, "engine_type", None)
+            or (
+                await sync_to_async(self.engine_spec, thread_sensitive=True)(
+                    model=model
+                )
+            ).engine_type
+        )
         session = await ConversationSession.objects.acreate(
             user=user,
             parent=parent,
             bot_name=self.name,
             model=model,
-            engine_type=getattr(engine, "engine_type", None)
-            or self.engine_spec(model=model).engine_type,
+            engine_type=engine_type,
             transport_type=getattr(engine, "transport_type", "api"),
             status="active",
             is_permanent=role in roles.TOP or bool(metadata.get("telegram_thread")),
@@ -1798,7 +1842,7 @@ class Bot:
                 budget=budget,
             )
 
-    async def _ask(  # noqa: PLR0913
+    async def _ask(  # noqa: C901, PLR0913
         self,
         session: ConversationSession,
         message: str,
@@ -1875,11 +1919,16 @@ class Bot:
         spec = apply_notification_policy(
             self.reply_spec(toolkits, session, budget), metadata
         )
+        turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
+            session
+        )
+        if skipped := getattr(turn_engine, "_delegate_skipped", None):
+            metadata["delegate_skipped"] = skipped
         outcome = await run_structured_call(
             spec,
             message,
             session=session,
-            engine=self.make_engine(session),
+            engine=turn_engine,
             compaction_engine_factory=(
                 lambda: self.make_ancillary_engine(session, purpose="compaction")
             )

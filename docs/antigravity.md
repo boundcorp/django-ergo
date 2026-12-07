@@ -114,9 +114,12 @@ refuses or avoids each:
   has no chat models, no engine, no key and no config; `providers.yaml`
   rejects `models`, `api_key_env` and `config` on it. It can't be a default, a
   chat tier member or a model-picker option, so a bot's chat turns never reach
-  it. Ergo has no `agy -p` engine and must not get one. Wrapping `agy -p` as a
-  per-turn chat backend, or feeding it another agent's loop, is exactly what
-  Google prohibits. Draft PR #329 (closed) built an `agy` stream-json decoder
+  it. Ergo has no `agy -p` model engine and must not get one. Wrapping
+  `agy -p` as a model backend under Ergo's tool loop, or feeding it another
+  agent's loop, is exactly what Google prohibits. The one exception being
+  prototyped is the opposite shape, where agy owns a whole bot turn and calls
+  the bot's tools over MCP: see [agy delegate engine](agy-delegate-engine.md).
+  It is off by default and only for owner-only bots. Draft PR #329 (closed) built an `agy` stream-json decoder
   that would let omp use agy as an inference backend. That is now explicitly
   prohibited, and nothing from it is reused.
 - **No other agent, and never omp.** A coding start is refused when the agent
