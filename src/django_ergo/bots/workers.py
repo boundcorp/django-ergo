@@ -183,10 +183,24 @@ class Again:
     progress: str = ""
 
 
+def _worker_envelope_metadata(worker: Worker) -> dict:
+    from django_ergo.bots.policy_review import envelope_from_metadata
+
+    raw = (worker.args or {}).get(TELEGRAM_ENVELOPE_ARG)
+    if isinstance(raw, dict):
+        env = envelope_from_metadata(raw)
+        if env:
+            return env
+    origin = worker.originating_message
+    if origin is not None and origin.recipient_session_id == worker.session_id:
+        return envelope_from_metadata(origin.metadata)
+    return {}
+
+
 class WorkerContext:
     """What a worker function gets as ``ctx``."""
 
-    def __init__(self, bot: Bot, worker: Worker):
+    def __init__(self, bot: Bot, worker: Worker, *, turn_envelope: dict | None = None):
         from django_ergo.bots.tools import ToolContext
 
         self.bot = bot
@@ -194,7 +208,12 @@ class WorkerContext:
         self.session = worker.session
         self.user = worker.session.user
         self.state: dict = dict(worker.state or {})
-        self._tools = ToolContext(bot=bot, session=worker.session, user=self.user)
+        self._tools = ToolContext(
+            bot=bot,
+            session=worker.session,
+            user=self.user,
+            turn=dict(turn_envelope or _worker_envelope_metadata(worker)),
+        )
         self._progress_events = 0
 
     def progress(self, text: str) -> None:
@@ -237,6 +256,7 @@ class WorkerContext:
             source_label=f"Worker: {self.worker.title}",
             registry=self.bot.registry,
             metadata={
+                **_worker_envelope_metadata(self.worker),
                 **_voice_origin_metadata(self.worker),
                 **(
                     {"recurring_origin": str(self.worker.recurring_origin)}
@@ -367,6 +387,7 @@ def resolve(bot: Bot, function: str):
 
 PRIVACY_ARG = "_privacy_origin"
 POLICY_ARG = "_pool_policy"
+TELEGRAM_ENVELOPE_ARG = "_telegram_envelope"
 
 
 def start(  # noqa: PLR0913
@@ -409,6 +430,8 @@ def start(  # noqa: PLR0913
             pk=call_metadata.get("thread_message"), recipient_session=session
         ).first()
     from django_ergo.bots import pools
+    from django_ergo.bots.policy_review import active_turn_envelope
+    from django_ergo.bots.policy_review import envelope_from_metadata
 
     # The privacy origin of the turn that started it travels with the worker,
     # so its steps (in any process) stay restricted (bots.pools).
@@ -416,6 +439,7 @@ def start(  # noqa: PLR0913
     # So does the pool and grant it was started under (bots.pools): its steps
     # never pick up a later, wider pool choice.
     policy = pools.capture_policy(bot, session)
+    envelope = active_turn_envelope(session) or envelope_from_metadata(metadata)
     with transaction.atomic():
         from django_ergo.conversation.models import ConversationSession
 
@@ -436,6 +460,7 @@ def start(  # noqa: PLR0913
                 **dict(args),
                 **({PRIVACY_ARG: privacy_origin} if privacy_origin else {}),
                 **({POLICY_ARG: policy} if policy else {}),
+                **({TELEGRAM_ENVELOPE_ARG: envelope} if envelope else {}),
             },
             notify=notify,
             recurring_origin=recurring_origin or None,
@@ -584,28 +609,36 @@ def _run(worker_id: str, registry=None) -> str:
         args.pop("_agent_mail_closed", None)
         carried = args.pop(PRIVACY_ARG, None) or []
         policy = args.pop(POLICY_ARG, None)
+        envelope = args.pop(TELEGRAM_ENVELOPE_ARG, None)
         from django_ergo.bots import pools
+        from django_ergo.bots.policy_review import current_envelope
+        from django_ergo.bots.policy_review import envelope_from_metadata
 
-        with (
-            pools.origin_scope(
-                [str(n) for n in carried if isinstance(n, str)], replace=True
-            ),
-            pools.policy_scope(policy if isinstance(policy, dict) else None),
-        ):
-            outcome = (
-                function(ctx, **args)
-                if params and params[0] == "ctx"
-                else function(**args)
-            )
-            if inspect.isawaitable(outcome):
-                from asgiref.sync import async_to_sync
+        env_dict = envelope_from_metadata(envelope)
+        env_token = current_envelope.set(env_dict or None)
+        try:
+            with (
+                pools.origin_scope(
+                    [str(n) for n in carried if isinstance(n, str)], replace=True
+                ),
+                pools.policy_scope(policy if isinstance(policy, dict) else None),
+            ):
+                outcome = (
+                    function(ctx, **args)
+                    if params and params[0] == "ctx"
+                    else function(**args)
+                )
+                if inspect.isawaitable(outcome):
+                    from asgiref.sync import async_to_sync
 
-                # Awaited inside the scope: an async step's body runs here,
-                # and asgiref carries the context (origin, policy) into it.
-                async def wait(awaitable=outcome):
-                    return await awaitable
+                    # Awaited inside the scope: an async step's body runs here,
+                    # and asgiref carries the context (origin, policy) into it.
+                    async def wait(awaitable=outcome):
+                        return await awaitable
 
-                outcome = async_to_sync(wait)()
+                    outcome = async_to_sync(wait)()
+        finally:
+            current_envelope.reset(env_token)
         worker.state = ctx.state
     except Exception as exc:  # noqa: BLE001 — recorded on the worker
         error = f"{type(exc).__name__}: {exc}"
@@ -795,6 +828,7 @@ def _finish(worker: Worker, status: str, result: Any, error: str) -> None:
         source_label=f"Worker: {worker.title}",
         registry=registry,
         metadata={
+            **_worker_envelope_metadata(worker),
             **_voice_origin_metadata(worker),
             **(
                 {"recurring_origin": str(worker.recurring_origin)}

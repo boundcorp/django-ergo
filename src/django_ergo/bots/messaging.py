@@ -318,7 +318,7 @@ def _record_dispatched(message_id: str) -> None:
 # -- sending -----------------------------------------------------------------
 
 
-def send(  # noqa: C901, PLR0913 - provenance and inherited execution restrictions
+def send(  # noqa: C901, PLR0912, PLR0913 - provenance and inherited execution restrictions
     sender: ConversationSession | None,
     recipient: ConversationSession,
     text: str,
@@ -364,6 +364,15 @@ def send(  # noqa: C901, PLR0913 - provenance and inherited execution restrictio
             # Restrictions follow requests and replies; this is not a recurring
             # occurrence and must not acquire quiet output or scheduler hooks.
             metadata["recurring_origin"] = origin
+    from django_ergo.bots.policy_review import active_turn_envelope
+    from django_ergo.bots.policy_review import envelope_from_metadata
+
+    # Preserve immutable actor/reply provenance across delegations and replies;
+    # caller metadata cannot escalate or overwrite the active turn's actor.
+    cause_env = envelope_from_metadata(cause.metadata if cause else None)
+    active_env = active_turn_envelope(sender) if sender is not None else {}
+    for env_key, env_val in {**cause_env, **active_env}.items():
+        metadata[env_key] = env_val
     if (
         cause
         and (cause.metadata or {}).get("voice_execution_mode") == "normal_thread"
@@ -1043,6 +1052,8 @@ def _report_worker_result(
         created_at__gte=message.created_at,
     ).exists():
         return  # the turn already told it
+    from django_ergo.bots.policy_review import envelope_from_metadata
+
     title = (message.metadata or {}).get("worker_title") or "a worker"
     try:
         send(
@@ -1051,6 +1062,7 @@ def _report_worker_result(
             f"[Result of {title}]\n\n{text}",
             registry=registry,
             metadata={
+                **envelope_from_metadata(message.metadata),
                 **return_policy(
                     starter,
                     question=question,

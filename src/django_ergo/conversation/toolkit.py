@@ -31,6 +31,24 @@ class ApprovalPreview:
     is_error: bool = False
 
 
+@dataclass(frozen=True)
+class AutoApproveDecision:
+    """Structured outcome from ``Toolkit.auto_approve``.
+
+    Plain ``bool`` remains valid (``True`` = allow, ``False`` = escalate).
+    ``decision == "deny"`` refuses the tool call cleanly as a tool error
+    without pausing for human approval.
+    """
+
+    decision: str  # "allow" | "deny" | "escalate"
+    reason: str = ""
+
+    def __post_init__(self) -> None:
+        if self.decision not in ("allow", "deny", "escalate"):
+            msg = f"Invalid auto-approve decision: {self.decision!r}"
+            raise ValueError(msg)
+
+
 if TYPE_CHECKING:
     from django_ergo.conversation.adapters import ToolAdapter
     from django_ergo.conversation.structured import PreSeedCall
@@ -72,13 +90,17 @@ class Toolkit(ABC):
         """Opt in only when execution revalidates mutable authority under its own locks."""
         return False
 
-    async def auto_approve(self, tool_name: str, arguments: dict, tool_id: str) -> bool:
+    async def auto_approve(
+        self, tool_name: str, arguments: dict, tool_id: str
+    ) -> bool | AutoApproveDecision:
         """Whether a call that requires approval may run without asking.
 
         Called once per call, with a copy of its exact arguments, before the
-        call would pause for a person. True only after reviewing that exact
-        call; any doubt or error must give False, and the call then waits
-        for a person as usual. Never cache a decision across calls.
+        call would pause for a person. True (or ``AutoApproveDecision("allow")``)
+        only after reviewing that exact call; ``AutoApproveDecision("deny", ...)``
+        refuses cleanly as a tool error; any doubt or error must give False or
+        ``escalate``, and the call then waits for a person as usual. Never cache
+        a decision across calls.
         """
         return False
 

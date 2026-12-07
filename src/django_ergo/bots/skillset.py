@@ -34,6 +34,7 @@ from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import Any
 
+from django_ergo.conversation.toolkit import AutoApproveDecision
 from django_ergo.conversation.toolkit import Toolkit
 
 if TYPE_CHECKING:
@@ -320,7 +321,31 @@ class SkillSet(Toolkit):
             self.persist()
         return toolkit.execute_tool(tool_name, arguments)
 
+    def _policy_review_required(self, tool_name: str) -> bool:
+        """Whether this tool must pass canonical plain-text policy review.
+
+        Applies to ALL actual tools (including ``requires_approval=False``
+        effects and reads, and tools declaring ``auto_approve``) on restricted
+        actor turns when ``telegram.policy`` is configured. Skill-loader
+        meta-tools and ``policy.review_exempt_tools`` (default:
+        ``ergo_telegram_message``) are excluded. ``super_admin`` turns keep
+        their exact existing behavior.
+        """
+        if tool_name in (LIST_TOOL, LOAD_TOOL, UNLOAD_TOOL):
+            return False
+        from django_ergo.bots.policy_review import is_restricted_actor
+        from django_ergo.bots.policy_review import policy_for_bot
+
+        policy = policy_for_bot(getattr(self.ctx, "bot", None))
+        if policy is None or not is_restricted_actor(self.ctx):
+            return False
+        if tool_name in policy.review_exempt_tools:
+            return False
+        return self.owner_of(tool_name) is not None
+
     def requires_approval(self, tool_name: str) -> bool:
+        if self._policy_review_required(tool_name):
+            return True
         found = self.owner_of(tool_name)
         return bool(found and found[1].requires_approval(tool_name))
 
@@ -328,11 +353,36 @@ class SkillSet(Toolkit):
         found = self.owner_of(tool_name)
         return bool(found and found[1].supports_pending_revalidation(tool_name))
 
-    async def auto_approve(self, tool_name: str, arguments: dict, tool_id: str) -> bool:
+    async def auto_approve(
+        self, tool_name: str, arguments: dict, tool_id: str
+    ) -> bool | AutoApproveDecision:
         found = self.owner_of(tool_name)
-        return bool(
-            found and await found[1].auto_approve(tool_name, arguments, tool_id)
+        if found is None:
+            return False
+        _skill_name, toolkit = found
+        if not self._policy_review_required(tool_name):
+            return await toolkit.auto_approve(tool_name, arguments, tool_id)
+        from django_ergo.bots.policy_review import policy_auto_approve
+        from django_ergo.bots.policy_review import review_tool_call
+
+        # Deterministic native security gates (e.g. attachments.import) cannot
+        # be weakened by the policy reviewer, and bespoke auto_approve=True
+        # hooks cannot bypass canonical policy review.
+        tool = (
+            toolkit.tools.get(tool_name)
+            if hasattr(toolkit, "tools") and isinstance(toolkit.tools, dict)
+            else None
         )
+        if toolkit.requires_approval(tool_name) and (
+            tool is None or tool.auto_approve not in (None, policy_auto_approve)
+        ):
+            native = await toolkit.auto_approve(tool_name, arguments, tool_id)
+            if isinstance(native, AutoApproveDecision):
+                if native.decision != "allow":
+                    return native
+            elif native is not True:
+                return False
+        return await review_tool_call(self.ctx, tool_name, arguments, tool_id)
 
     def approval_preview(self, tool_name: str, arguments: dict):
         found = self.owner_of(tool_name)

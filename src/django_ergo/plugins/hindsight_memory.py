@@ -1099,11 +1099,19 @@ class HindsightMemoryPlugin(BotPlugin):
         @bot_tool(name="memory_recall")
         def recall(query: str) -> str:
             """Search long-term memory for relevant facts."""
+            from django_ergo.bots.policy_review import is_restricted_actor
+
+            if is_restricted_actor(ctx):
+                return "Memory recall is not available for restricted actor turns."
             return plugin._recall(ctx.session, query, timeout=plugin.timeout)  # noqa: SLF001
 
         @bot_tool(name="memory_reflect")
         def reflect(question: str) -> str:
             """Ask Hindsight to synthesize an answer from memory. This can be slow."""
+            from django_ergo.bots.policy_review import is_restricted_actor
+
+            if is_restricted_actor(ctx):
+                return "Memory reflect is not available for restricted actor turns."
             refusal = plugin._privacy(ctx.session, reflect=True)[0]  # noqa: SLF001
             if refusal:
                 return f"Memory reflect refused: {refusal}."
@@ -1122,6 +1130,10 @@ class HindsightMemoryPlugin(BotPlugin):
         @bot_tool(name="memory_retain")
         def retain(text: str) -> str:
             """Save an explicitly requested fact to long-term memory."""
+            from django_ergo.bots.policy_review import is_restricted_actor
+
+            if is_restricted_actor(ctx):
+                return "Not saved: memory retain is not available for restricted actor turns."
             if refusal := plugin._privacy(ctx.session)[0]:  # noqa: SLF001
                 return f"Not saved: {refusal}."
             plugin._retain(ctx.session, text, source="explicit")  # noqa: SLF001
@@ -1133,7 +1145,12 @@ class HindsightMemoryPlugin(BotPlugin):
         return [self.make_toolkit(ctx)] if self.enabled else []
 
     def always_context_sources(self, ctx, message):
+        from django_ergo.bots.policy_review import is_restricted_actor
+
         if not self.enabled or not message.strip() or self.prefetch == "off":
+            return []
+        if is_restricted_actor(ctx):
+            self._emit("prefetch", "skipped", reason="restricted_actor")
             return []
         if self._privacy(ctx.session)[0]:
             self._emit("prefetch", "skipped", reason="privacy")
@@ -1178,6 +1195,19 @@ class HindsightMemoryPlugin(BotPlugin):
             self._skip_retain("failed")
             return
         meta = result.call.metadata or {}
+        from django_ergo.bots.policy_review import is_restricted_actor
+        from django_ergo.bots.tools import ToolContext
+
+        if is_restricted_actor(
+            ToolContext(
+                bot=self.bot,
+                session=session,
+                user=getattr(session, "user", None),
+                turn=meta,
+            )
+        ):
+            self._skip_retain("restricted_actor")
+            return
         if reason := self.machine_turn(meta):
             self._skip_retain(reason)
             return

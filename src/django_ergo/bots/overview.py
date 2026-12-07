@@ -307,7 +307,9 @@ class OverviewSource(ContextSource):
         self.ctx = ctx
 
     def render(self, budget_tokens: int) -> ContextSection | None:
-        if self.ctx.session is None:
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if self.ctx.session is None or is_restricted_actor(self.ctx):
             return None
         from django_ergo.bots.orchestrator import ORCHESTRATION_INSTRUCTIONS
 

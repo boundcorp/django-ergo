@@ -315,9 +315,11 @@ class Bot:
                 toolkits=lambda ctx: [
                     MessageHistoryToolkit(
                         [SessionSource(ctx.session)],
-                        source_loader=lambda: self.history_sources(ctx.session),
-                        link_loader=lambda session_id: self.linked_source(
-                            ctx.session, session_id
+                        source_loader=lambda ctx=ctx: self.history_sources(
+                            ctx.session, ctx=ctx
+                        ),
+                        link_loader=lambda session_id, ctx=ctx: self.linked_source(
+                            ctx.session, session_id, ctx=ctx
                         ),
                     )
                 ],
@@ -1433,7 +1435,9 @@ class Bot:
             or self.engine_spec(model=model).engine_type,
             transport_type=getattr(engine, "transport_type", "api"),
             status="active",
-            is_permanent=role in roles.TOP or bool(metadata.get("telegram_thread")),
+            is_permanent=role in roles.TOP
+            or bool(metadata.get("telegram_thread"))
+            or bool(metadata.get("telegram_room")),
             metadata={**(metadata or {}), "bot_role": role},
             compaction_mode=compaction_mode,
             compaction_config=compaction_config or {},
@@ -1509,11 +1513,17 @@ class Bot:
         """A window chat: only the current turn goes to the model natively."""
         return (session.compaction_config or {}).get("native_history") == "turn"
 
-    def history_sources(self, session: ConversationSession) -> list[SessionSource]:
+    def history_sources(
+        self, session: ConversationSession, *, ctx: ToolContext | None = None
+    ) -> list[SessionSource]:
         """Sessions the history tools can read: all of this user's sessions
-        with the bot, from any chat or thread."""
+        with the bot, from any chat or thread (or current session only for
+        restricted actors)."""
+        from django_ergo.bots.policy_review import is_restricted_actor
         from django_ergo.bots.registry import privacy_readable
 
+        if is_restricted_actor(ctx):
+            return [SessionSource(session)]
         return [
             SessionSource(s)
             for s in self.sessions()
@@ -1523,13 +1533,23 @@ class Bot:
         ]
 
     def linked_source(
-        self, session: ConversationSession, session_id: str
+        self,
+        session: ConversationSession,
+        session_id: str,
+        *,
+        ctx: ToolContext | None = None,
     ) -> SessionSource | None:
         """A chat someone linked to (ergo_chat_history_open_link): any bot's chat
         of the same person, which is what they can open in the web app. A chat
-        of a private bot opens only for that bot."""
+        of a private bot opens only for that bot. Restricted actors may only
+        open their current session."""
+        from django_ergo.bots.policy_review import is_restricted_actor
         from django_ergo.bots.registry import closed_to
 
+        if is_restricted_actor(ctx):
+            return (
+                SessionSource(session) if str(session_id) == str(session.pk) else None
+            )
         if session.user_id is None:
             return None
         linked = (
@@ -1547,8 +1567,11 @@ class Bot:
         """The chat's skills for this turn (see bots.skillset).
 
         ``turn`` is the turn's metadata, given to its tools as ``ctx.turn`` (and
-        so ``ctx.owner_turn``); a resumed turn has none.
+        so ``ctx.owner_turn``); a resumed turn carries only immutable provenance.
         """
+        from django_ergo.bots.policy_review import allowed_skills_for_actor
+        from django_ergo.bots.skillset import ALWAYS
+
         ctx = self.tool_context(session)
         ctx.turn = dict(turn or {})
         chat = self.chat_name(session)
@@ -1557,7 +1580,7 @@ class Bot:
         )
         # A session can name its own (a channel's thread, see plugins.telegram).
         always |= set((session.metadata or {}).get("always_skills") or [])
-        turn = (
+        turn_count = (
             session.structured_calls.filter(kind="chat_reply").count()
             if session.pk is not None
             else 0
@@ -1573,14 +1596,30 @@ class Bot:
             ConversationSession.objects.filter(pk=session.pk).update(metadata=metadata)
             session.metadata = metadata
 
+        skill_defs = self.skill_defs
+        state = (session.metadata or {}).get(STATE_KEY)
+        persist_fn = save if session.pk is not None else None
+        allowed = allowed_skills_for_actor(ctx)
+        if allowed is not None:
+            permitted = allowed | {ALWAYS}
+            skill_defs = [s for s in skill_defs if s.name in permitted]
+            always &= permitted
+            state = (
+                {k: v for k, v in state.items() if k in permitted}
+                if isinstance(state, dict)
+                else {}
+            )
+            # Restricted turns must neither see nor overwrite super_admin skill state.
+            persist_fn = None
+
         return SkillSet(
             ctx,
-            self.skill_defs,
+            skill_defs,
             always=always,
             unload_after_turns=self.definition.unload_after_turns,
-            turn=turn,
-            save=save if session.pk is not None else None,
-            state=(session.metadata or {}).get(STATE_KEY),
+            turn=turn_count,
+            save=persist_fn,
+            state=state,
         )
 
     def _function_context_sources(
@@ -1767,6 +1806,7 @@ class Bot:
         author: dict | None = None,
         control: TurnControl | None = None,
         budget: TurnBudget | None = None,
+        turn_metadata: dict | None = None,
     ) -> TurnResult:
         """Answer one message with a ChatReply. Plugins see before/after hooks.
 
@@ -1796,6 +1836,7 @@ class Bot:
                 author=author,
                 control=control,
                 budget=budget,
+                turn_metadata=turn_metadata,
             )
 
     async def _ask(  # noqa: PLR0913
@@ -1808,6 +1849,7 @@ class Bot:
         author: dict | None = None,
         control: TurnControl | None = None,
         budget: TurnBudget | None = None,
+        turn_metadata: dict | None = None,
     ) -> TurnResult:
         """Answer one message with a ChatReply. Plugins see before/after hooks.
 
@@ -1821,7 +1863,7 @@ class Bot:
         human text belongs to the session's Django user. Delegated messages
         carry their original author and origin separately from their raw body.
         """
-        metadata = {}
+        metadata = dict(turn_metadata or {})
         if thread_message is not None:
             metadata["thread_message"] = str(thread_message.id)
             for key in (
@@ -1833,6 +1875,9 @@ class Bot:
                 "recurring_wake",
                 "recurring_occurrence",
                 "periodic_checkins",
+                "telegram_actor",
+                "telegram_reply_target",
+                "service_actor",
             ):
                 if key in (thread_message.metadata or {}):
                     metadata[key] = thread_message.metadata[key]
@@ -1930,7 +1975,14 @@ class Bot:
         if isinstance(decisions, bool):
             pending = (call.metadata or {}).get("pending_approvals", [])
             decisions = {item["id"]: decisions for item in pending}
-        toolkits, builder = await self._prepare(session, "", incoming=False)
+        from django_ergo.bots.policy_review import envelope_from_metadata
+
+        resume_turn = envelope_from_metadata(call.metadata)
+        if resume_turn:
+            resume_turn["resumed"] = True
+        toolkits, builder = await self._prepare(
+            session, "", incoming=False, turn=resume_turn or None
+        )
         await sync_to_async(self.route, thread_sensitive=True)(session)
         from django_ergo.bots.recurring_reply import apply_notification_policy
 

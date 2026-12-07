@@ -130,6 +130,7 @@ from django_ergo.conversation.tool_dispatch import requires_approval
 from django_ergo.conversation.tool_results import budget_chars
 from django_ergo.conversation.tool_results import trim_tool_results
 from django_ergo.conversation.toolkit import ApprovalPreview
+from django_ergo.conversation.toolkit import AutoApproveDecision
 from django_ergo.conversation.toolkit import Toolkit
 from django_ergo.conversation.toolkit import approval_decision
 from django_ergo.conversation.toolkit import approval_pending_digest
@@ -861,18 +862,24 @@ class _Run:
     def fence(self) -> Callable[[], bool] | None:
         return getattr(self.control, "pending", None)
 
-    async def autoapprove(self, name: str, args: dict, tool_id: str) -> bool:
-        """The toolkit's automatic review of this exact call; False means a person decides."""
+    async def autoapprove(  # noqa: C901, PLR0911
+        self, name: str, args: dict, tool_id: str
+    ) -> AutoApproveDecision:
+        """The toolkit's automatic review of this exact call.
+
+        Returns ``AutoApproveDecision("allow" | "deny" | "escalate", reason)``.
+        Any failure or unexpected result fails closed to ``escalate``.
+        """
         toolkit = find_toolkit(self.toolkits, name)
         if toolkit is None:
-            return False
+            return AutoApproveDecision("escalate")
         if self.control is not None and not callable(self.fence):
             # A control that can't say what's waiting can't stop the tool right
             # before it starts: a person decides.
-            return False
+            return AutoApproveDecision("escalate")
         original = copy.deepcopy(args)
         try:
-            allowed = await toolkit.auto_approve(name, copy.deepcopy(args), tool_id)
+            verdict = await toolkit.auto_approve(name, copy.deepcopy(args), tool_id)
         except Exception as exc:  # noqa: BLE001 — any reviewer failure needs a person
             # The type only: an exception's text can carry the command or the task.
             log.warning(
@@ -880,9 +887,24 @@ class _Run:
                 type(exc).__name__,
                 self.call.pk,
             )
-            return False
-        if allowed is not True or args != original:
-            return False
+            return AutoApproveDecision("escalate")
+        if args != original:
+            return AutoApproveDecision("escalate")
+        if isinstance(verdict, AutoApproveDecision):
+            decision, reason = verdict.decision, verdict.reason
+        elif verdict is True:
+            decision, reason = "allow", ""
+        else:
+            decision, reason = "escalate", ""
+        if decision == "deny":
+            log.info(
+                "Automatic policy denial: call=%s tool_use=%s",
+                self.call.pk,
+                tool_id,
+            )
+            return AutoApproveDecision("deny", reason)
+        if decision != "allow":
+            return AutoApproveDecision("escalate", reason)
         if self.control is not None:
             signal = await self.control.check()
             if signal.stop or signal.messages:
@@ -893,9 +915,9 @@ class _Run:
                     "Automatic approval superseded by a message or stop: call=%s",
                     self.call.pk,
                 )
-                return False
+                return AutoApproveDecision("escalate")
         log.info("Automatic approval: call=%s tool_use=%s", self.call.pk, tool_id)
-        return True
+        return AutoApproveDecision("allow", reason)
 
     async def run_tool(  # noqa: PLR0913
         self,
@@ -1226,23 +1248,27 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
                     results.append((tool_id, _INVALID_TOOL_ARGUMENTS, True))
                     continue
                 needs_approval = run.needs_approval(name)
-                if (
-                    needs_approval
-                    and run.allow_approvals
-                    and await run.autoapprove(name, args, tool_id)
-                ):
-                    result, is_error = await run.run_tool(
-                        name,
-                        args,
-                        tool_id,
-                        fence=run.fence,
-                        automatically_approved=True,
-                    )
-                    if result is not _REVOKED:
-                        results.append((tool_id, result, is_error))
+                if needs_approval and run.allow_approvals:
+                    verdict = await run.autoapprove(name, args, tool_id)
+                    if verdict.decision == "allow":
+                        result, is_error = await run.run_tool(
+                            name,
+                            args,
+                            tool_id,
+                            fence=run.fence,
+                            automatically_approved=True,
+                        )
+                        if result is not _REVOKED:
+                            results.append((tool_id, result, is_error))
+                            continue
+                        # A message or stop arrived between the review and the start.
+                        run.review_signal = await run.control.check()
+                    elif verdict.decision == "deny":
+                        detail = f": {verdict.reason}" if verdict.reason else ""
+                        results.append(
+                            (tool_id, f"{name} denied by policy{detail}", True)
+                        )
                         continue
-                    # A message or stop arrived between the review and the start.
-                    run.review_signal = await run.control.check()
                 if run.review_signal is not None:
                     signal, run.review_signal = run.review_signal, None
                     # Every tool call gets its result before the messages that

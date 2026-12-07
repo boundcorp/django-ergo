@@ -2534,7 +2534,18 @@ become `[image omitted: name (id=...)]`, and the bot can look again by id.
   mode: auto # webhook, polling, or auto
   secret_env: KITCHEN_TELEGRAM_SECRET # optional webhook secret
   notify_delegations: true # pass delegated replies in the main chat on to Telegram
+  # Multi-room permanent sessions & plain-text role policy (optional; see
+  # docs/telegram-room-policy-contract.md for full schema and envelopes):
+  # rooms:
+  #   admin: {chat_id: -1001, legacy_chat_ids: [-1], session_id: "<uuid>", passive_capture: true, respond_to: {roles: [super_admin, owner, writer], messages: tags}}
+  #   qa:    {chat_id: -1002, legacy_chat_ids: [-2], title: "Telegram: QA", passive_capture: true, respond_to: {roles: [super_admin, owner, writer], messages: tags}}
+  # policy:
+  #   version: "2026-12-07.1"
+  #   reviewer: {model: auto/small, timeout: 30}
+  #   roles: {super_admin: "...", owner: "...", writer: "..."}
 ```
+
+For multi-room permanent session routing, immutable `telegram_actor` / `telegram_reply_target` envelopes, deterministic non-`super_admin` isolation, and versioned plain-text policy review (`django_ergo.bots.policy_review`), see [Telegram room & policy contract](telegram-room-policy-contract.md).
 
 In `auto` mode Telegram uses a webhook when `BOT_WEBHOOK_BASE_URL` is set:
 `bot.serve()` registers it and returns, and updates arrive at

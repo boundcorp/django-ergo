@@ -70,6 +70,7 @@ from django_ergo.conversation.images import as_tool_result
 from django_ergo.conversation.inference_policy import PolicyError
 from django_ergo.conversation.tool_dispatch import ToolError
 from django_ergo.conversation.toolkit import ApprovalPreview
+from django_ergo.conversation.toolkit import AutoApproveDecision
 from django_ergo.conversation.toolkit import Toolkit
 from django_ergo.conversation.toolkit import approval_decision
 from django_ergo.conversation.toolkit import auto_approved
@@ -114,9 +115,9 @@ class ToolContext:
 
         True only when the turn's author is the session's Django user, as
         authenticated by the channel (Ergonaut's web app sets it), and the
-        message didn't come from another chat, bot, worker, schedule or wake.
-        Anything else, including an unknown or resumed turn, is False, so an
-        ``auto_approve`` predicate can rely on it::
+        message didn't come from another chat, bot, worker, schedule, Telegram,
+        service handoff, or wake. Anything else, including an unknown or resumed
+        turn, is False, so an ``auto_approve`` predicate can rely on it::
 
             auto_approve=lambda ctx, *_: ctx.owner_turn
         """
@@ -127,9 +128,46 @@ class ToolContext:
             user_id is not None
             and not turn.get("thread_message")
             and not turn.get("message_provenance")
+            and not turn.get("telegram_actor")
+            and not turn.get("service_actor")
             and author.get("kind") == "django_user"
             and author.get("ref") == str(user_id)
         )
+
+    @property
+    def telegram_actor(self) -> dict | None:
+        """Defensive copy of the verified ``telegram_actor`` envelope, if present."""
+        from django_ergo.bots.policy_review import verified_actor
+
+        turn = self.turn or {}
+        raw = turn.get("telegram_actor")
+        if not isinstance(raw, dict):
+            return None
+        actor = verified_actor(self)
+        if actor is None or actor.kind != "telegram_user":
+            return None
+        return copy.deepcopy(raw)
+
+    @property
+    def telegram_reply_target(self) -> dict | None:
+        """Defensive copy of the immutable ``telegram_reply_target``, if present."""
+        raw = (self.turn or {}).get("telegram_reply_target")
+        return copy.deepcopy(raw) if isinstance(raw, dict) else None
+
+    @property
+    def actor_role(self) -> str | None:
+        """Verified role for this turn (never derived from shared session.user)."""
+        from django_ergo.bots.policy_review import verified_actor
+
+        actor = verified_actor(self)
+        return actor.role if actor is not None else None
+
+    @property
+    def is_restricted_actor(self) -> bool:
+        """Whether deterministic non-super_admin scope isolation applies to this turn."""
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        return is_restricted_actor(self)
 
     @property
     def auto_approved(self) -> bool:
@@ -588,16 +626,29 @@ class FunctionToolkit(Toolkit):
             and tool.revalidate_pending
         )
 
-    async def auto_approve(self, tool_name: str, arguments: dict, tool_id: str) -> bool:
+    async def auto_approve(
+        self, tool_name: str, arguments: dict, tool_id: str
+    ) -> bool | AutoApproveDecision:
         tool = self.tools.get(tool_name)
         if tool is None or not tool.requires_approval or tool.auto_approve is None:
             return False
         try:
             reviewed = copy.deepcopy(arguments)
-            allowed = await sync_to_async(tool.auto_approve, thread_sensitive=True)(
-                self.context, tool_name, reviewed, tool_id
-            )
-            return allowed is True and reviewed == arguments
+            if inspect.iscoroutinefunction(tool.auto_approve):
+                verdict = await tool.auto_approve(
+                    self.context, tool_name, reviewed, tool_id
+                )
+            else:
+                verdict = await sync_to_async(tool.auto_approve, thread_sensitive=True)(
+                    self.context, tool_name, reviewed, tool_id
+                )
+                if inspect.isawaitable(verdict):
+                    verdict = await verdict
+            if reviewed != arguments:
+                return False
+            if isinstance(verdict, AutoApproveDecision):
+                return verdict
+            return verdict is True
         except Exception:  # noqa: BLE001 — review failures require human approval
             logger.warning("Automatic bot tool review failed")
             return False

@@ -247,10 +247,14 @@ class AttachmentsPlugin(BotPlugin):
     def session_for(
         self, ctx: ToolContext, session_id: str = ""
     ) -> ConversationSession:
+        from django_ergo.bots.policy_review import is_restricted_actor
         from django_ergo.conversation.models import ConversationSession
 
         if not session_id or session_id == str(ctx.session.id):
             return ctx.session
+        if is_restricted_actor(ctx):
+            msg = "This turn can only read files in its current room session."
+            raise ValueError(msg)
         if not self.other_sessions:
             msg = "This bot can only read files in its own session."
             raise ValueError(msg)
@@ -266,6 +270,7 @@ class AttachmentsPlugin(BotPlugin):
         self, ctx: ToolContext, attachment_id: str, session_id: str = ""
     ) -> ConversationAttachment:
         """A file by id, or by filename in this chat (or ``session_id``'s)."""
+        from django_ergo.bots.policy_review import is_restricted_actor
         from django_ergo.conversation.attachments import find_session_file
         from django_ergo.conversation.models import ConversationAttachment
 
@@ -284,6 +289,7 @@ class AttachmentsPlugin(BotPlugin):
             row is None
             or closed_to(ctx.bot, row.session)
             or (row.private_export_id and row.session_id != ctx.session.id)
+            or (row.session_id != ctx.session.id and is_restricted_actor(ctx))
         ):
             msg = f"No file {attachment_id}"
             raise ValueError(msg)
@@ -413,14 +419,23 @@ class AttachmentsPlugin(BotPlugin):
             for folder in self.import_auto_approve.get(host, ())
         )
 
-    def auto_approve_import(self, _ctx, _tool_name: str, arguments: dict, _id) -> bool:
+    def auto_approve_import(self, ctx, _tool_name: str, arguments: dict, _id) -> bool:
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx):
+            return False
         arguments = arguments or {}
         return self.import_trusted(arguments.get("host"), arguments.get("path"))
 
     def import_file(self, ctx: ToolContext, host: str, path: str) -> dict:
         """Copy one approved artifact without returning its bytes to the model."""
+        from django_ergo.bots.policy_review import is_restricted_actor
+
         if ctx.session is None:
             msg = "Attachments need a chat"
+            raise ValueError(msg)
+        if is_restricted_actor(ctx) and not ctx.approval_decision:
+            msg = "Host file import is restricted and requires super_admin approval."
             raise ValueError(msg)
         if ctx.auto_approved and not self.import_trusted(host, path):
             msg = "Only files in the auto-approved directories import without approval"
