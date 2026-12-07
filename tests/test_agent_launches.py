@@ -1009,3 +1009,129 @@ def test_registration_failure_during_recovery_attaches_watcher_without_replay(
     intent.refresh_from_db()
     assert intent.status == "watching"
     assert intent.worker_id is not None
+
+
+def test_ledger_before_effect_checkpoint_failure_prevents_worker_start(
+    predispatch_env, monkeypatch
+):
+    """If the worker_start ledger checkpoint fails, worker-start must never run."""
+    from django_ergo.bots import agent_launches
+
+    ctx, plugin, calls, state = predispatch_env
+    _fail_agy_predispatch(predispatch_env, key="ledger-before-effect")
+    state["agy_fail"] = False
+    orig_checkpoint = agent_launches.checkpoint
+
+    def fail_worker_start_checkpoint(phase, *, handle=None, **evidence):
+        if phase == "worker_start":
+            msg = "db write failed before worker-start"
+            raise RuntimeError(msg)
+        return orig_checkpoint(phase, handle=handle, **evidence)
+
+    monkeypatch.setattr(agent_launches, "checkpoint", fail_worker_start_checkpoint)
+    with pytest.raises(ValueError, match="db write failed before worker-start"):
+        plugin.recover_launch(
+            ctx,
+            "ledger-before-effect",
+            agent="codex",
+            reason="subscription fallback",
+        )
+    assert state["start_count"] == 0
+    assert not any(c[:2] == ["orchestration", "worker-start"] for c in calls)
+    # Original immutable intent is still intact and recoverable once DB recovers.
+    intent = AgentLaunch.objects.get(key="ledger-before-effect")
+    assert intent.status == "recovery_needed"
+    assert intent.evidence["phase"] in agent_launches.RECOVERABLE_PREDISPATCH_PHASES
+    monkeypatch.setattr(agent_launches, "checkpoint", orig_checkpoint)
+    recovered = plugin.recover_launch(
+        ctx,
+        "ledger-before-effect",
+        agent="codex",
+        reason="subscription fallback after db recovery",
+    )
+    assert recovered["orca"]["task"] == "task_1"
+    assert recovered["orca"]["dispatch"] == "ctx_1"
+    assert state["start_count"] == 1
+
+
+def test_crash_after_orca_worker_start_before_receipt_ledger_never_replays(
+    predispatch_env, monkeypatch
+):
+    """If Orca commits dispatch but Ergo crashes before recording receipt, fail closed."""
+    from django_ergo.bots import agent_launches
+
+    ctx, plugin, calls, state = predispatch_env
+    _fail_agy_predispatch(predispatch_env, key="crash-post-ws")
+    state["agy_fail"] = False
+    orig_checkpoint = agent_launches.checkpoint
+
+    class _SimulatedCrash(BaseException):
+        pass
+
+    def crash_on_worker_response(phase, *, handle=None, **evidence):
+        if phase == "worker_response":
+            msg = "simulated process crash before worker_response ledger commit"
+            raise _SimulatedCrash(msg)
+        return orig_checkpoint(phase, handle=handle, **evidence)
+
+    monkeypatch.setattr(agent_launches, "checkpoint", crash_on_worker_response)
+    with pytest.raises(_SimulatedCrash, match="simulated process crash"):
+        plugin.recover_launch(
+            ctx, "crash-post-ws", agent="codex", reason="subscription fallback"
+        )
+    assert state["start_count"] == 1
+    assert state["tasks"]["task_1"]["status"] == "dispatched"
+    intent = AgentLaunch.objects.get(key="crash-post-ws")
+    # Process died mid-recovery: status stayed recovering and phase=worker_start.
+    assert intent.status == "recovering"
+    assert intent.evidence["phase"] == "worker_start"
+    assert "dispatch" not in intent.handle
+
+    monkeypatch.setattr(agent_launches, "checkpoint", orig_checkpoint)
+    before = list(calls)
+    with pytest.raises(ValueError, match="Do not issue a replacement start"):
+        plugin.recover_launch(ctx, "crash-post-ws")
+    # Even if status were manually set to recovery_needed, phase=worker_start
+    # still blocks pre-dispatch recovery with zero Orca replay.
+    intent.status = "recovery_needed"
+    intent.save(update_fields=["status", "updated_at"])
+    with pytest.raises(ValueError, match="Do not issue a replacement start"):
+        plugin.recover_launch(ctx, "crash-post-ws")
+    assert calls == before
+    assert state["start_count"] == 1
+
+
+def test_concurrent_external_dispatch_between_verify_and_worker_start_fails_closed(
+    predispatch_env,
+):
+    """If an external/stale actor dispatches the task right after verify_predispatch,
+    Orca's atomic ready->dispatched fence rejects worker-start and recovery stays blocked."""
+    ctx, plugin, calls, state = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env, key="orca-race")
+    state["agy_fail"] = False
+    orig_verify = plugin.verify_predispatch
+
+    def verify_then_external_race(*args, **kwargs):
+        verified = orig_verify(*args, **kwargs)
+        # External caller wins Orca's SQLite ready->dispatched transition right
+        # before our worker-start reaches Orca.
+        state["tasks"]["task_1"]["status"] = "dispatched"
+        state["dispatch"] = {"id": "ctx_external_winner", "task_id": "task_1"}
+        return verified
+
+    plugin.verify_predispatch = verify_then_external_race
+    with pytest.raises(ValueError, match="only a ready Task can start"):
+        plugin.recover_launch(
+            ctx, "orca-race", agent="codex", reason="subscription fallback"
+        )
+    assert state["start_count"] == 1
+    assert Worker.objects.count() == 0
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+    assert intent.evidence["phase"] == "worker_start"
+    # No replay after losing the atomic Orca boundary.
+    before = list(calls)
+    with pytest.raises(ValueError, match="Do not issue a replacement start"):
+        plugin.recover_launch(ctx, "orca-race")
+    assert calls == before
+    assert state["start_count"] == 1
