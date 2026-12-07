@@ -509,6 +509,38 @@ async def test_delegate_denied_approval_does_not_run_tool(tmp_path, agy):
 
 
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("preview_raises", [False, True])
+async def test_failed_approval_preview_does_not_create_card_or_run_tool(
+    tmp_path, agy, monkeypatch, preview_raises
+):
+    from django_ergo.conversation.toolkit import ApprovalPreview
+
+    def failed_preview(_self, _name, _arguments):
+        if preview_raises:
+            msg = "preview failure"
+            raise RuntimeError(msg)
+        return ApprovalPreview("preview failed", is_error=True)
+
+    monkeypatch.setattr(
+        "django_ergo.bots.tools.FunctionToolkit.approval_preview", failed_preview
+    )
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    agy.plan(
+        {"call": "add_to_list", "arguments": {"item": "milk"}},
+        reply("I could not preview that action."),
+    )
+    result = await bot.ask(await owner_chat(bot), "Add milk")
+    assert result.call.status == StructuredCallStatus.COMPLETED
+    assert not result.needs_approval
+    assert not result.call.metadata.get("pending_approvals")
+    assert not result.call.metadata.get("tool_invocations")
+    attempted = next(e for e in agy.log() if e.get("call") == "add_to_list")
+    assert attempted["result"]["isError"] is True
+    assert "preview failed" in attempted["result"]["content"][0]["text"]
+
+
+@pytest.mark.django_db(transaction=True)
 async def test_stop_at_approval_boundary_does_not_create_card(
     tmp_path, agy, monkeypatch
 ):

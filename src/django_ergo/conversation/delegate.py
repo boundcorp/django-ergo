@@ -317,6 +317,12 @@ class DelegateToolBridge:
                 from django_ergo.conversation.runner import PendingApproval
 
                 preview = await run.approval_preview(name, args)
+                if preview and preview.is_error:
+                    return (
+                        "The approval preview failed; the tool was not executed.",
+                        True,
+                        "preview_error",
+                    )
                 self.pending = PendingApproval(
                     tool_id,
                     name,
