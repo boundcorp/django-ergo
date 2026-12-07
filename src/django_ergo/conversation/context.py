@@ -287,9 +287,12 @@ class ContextBuilder:
         if spare > 0 and hungry:
             extra = self._shares([self.sources[i] for i in hungry], spare)
             for index, bonus in zip(hungry, extra, strict=True):
-                sections[index] = (
-                    self.sources[index].render(shares[index] + bonus) or sections[index]
-                )
+                if bonus <= 0:
+                    continue
+                current = sections[index]
+                assert current is not None
+                base = min(shares[index], current.tokens)
+                sections[index] = self.sources[index].render(base + bonus) or current
         return BuiltContext(
             sections=[s for s in sections if s], budget_tokens=self.budget_tokens
         )

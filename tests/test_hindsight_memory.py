@@ -506,3 +506,597 @@ async def test_turn_metadata_reaches_plugin_and_injection_is_persisted(
     )
     assert post.call_count == seen  # no recall for a machine turn
     assert memory.TITLE not in str(machine.call.metadata["context"]["sections"])
+
+
+# -- relevance-preserving budget truncation ------------------------------------
+
+
+def _mock_models_get(models_by_id: dict[str, dict]):
+    def get(url, headers, timeout):
+        model_id = url.rsplit("/", 1)[-1]
+        response = Mock()
+        response.json.return_value = models_by_id[model_id]
+        return response
+
+    return get
+
+
+def _storytime_fixture():
+    """Sanitized Storytime fixture matching observed production char sizes."""
+    bot_model_lines = [
+        f"- Decision {i}: keep episode packet workflow deterministic and under budget."
+        for i in range(24)
+    ]
+    app_model_lines = [
+        f"- Series note {i}: creative direction, pacing constraint, and render rule for pilot arc {i}."
+        for i in range(72)
+    ]
+    models_by_id = {
+        "bot-storytime": {
+            "name": "storytime bot: intent and decisions",
+            "content": "\n".join(bot_model_lines),  # ~1,800 chars
+        },
+        "app-storytime": {
+            "name": "storytime: creative and production decisions",
+            "content": "\n".join(app_model_lines),  # ~6,500 chars
+        },
+    }
+    facts = [
+        "Relaxed in-scene text rule (2026-12-05): signs and documents allowed when story needs them.",
+        "Never submit a shot correction with a swapped first frame on renderer (2026-12-05, incident).",
+        "Series letters reassigned to E, F, G after dropping the shelved pilot (2026-12-05).",
+    ]
+    return models_by_id, facts
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_storytime_oversized_models_preserve_recalled_facts_within_fixed_budget(
+    monkeypatch,
+):
+    from django_ergo.conversation.context import estimate_tokens
+
+    memory._models_cache.clear()
+    models_by_id, facts = _storytime_fixture()
+    monkeypatch.setattr(httpx, "get", _mock_models_get(models_by_id))
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, json, headers, timeout: (
+            recall_response(facts[0])
+            if "tag_groups" in json
+            else recall_response(*facts[1:])
+        ),
+    )
+
+    budget = 493  # exact observed Storytime MemorySource share (1,972 chars)
+    p = plugin({"mental_models": ["bot-storytime", "app-storytime"], "top_k": 5})
+    ctx = ToolContext(bot=p.bot, session=session(), turn={})
+    [source] = p.always_context_sources(ctx, "Update shot rules for series E")
+
+    # Baseline proof: naive concatenation + char-slice drops 100% of recalled facts.
+    raw = p.prefetch_block(session(), "Update shot rules for series E", p.bot.name)
+    naive = raw["text"][: max(budget * 4 - 12, 0)].rstrip() + " [truncated]"
+    assert all(f not in naive for f in facts)
+
+    # Fixed behavior: all 3 recalled facts survive AND both models are represented
+    # strictly within the same 493-token budget.
+    section = source.render(budget)
+    assert section is not None
+    assert section.tokens <= budget
+    assert estimate_tokens(section.body) <= budget
+    assert section.complete is True
+    for fact in facts:
+        assert fact in section.body
+    assert "### storytime bot: intent and decisions\n" in section.body
+    assert "### storytime: creative and production decisions\n" in section.body
+
+    hs = section.details["hindsight"]
+    assert hs["ids"] == ["id-0", "id-0", "id-1"]
+    assert [f["text"] for f in hs["facts"]] == facts
+    assert hs["recalled_count"] == 3
+    assert hs["dropped_fact_ids"] == []
+    assert hs["mental_models"] == ["bot-storytime", "app-storytime"]
+    assert hs["truncated_models"] == ["bot-storytime", "app-storytime"]
+    assert hs["omitted_models"] == []
+    assert hs["truncated"] is True
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_multi_model_waterfill_and_deterministic_order_across_cache_state(monkeypatch):
+    from django_ergo.conversation.context import estimate_tokens
+
+    memory._models_cache.clear()
+    models_by_id = {
+        "m-short": {"name": "Short Model", "content": "- Compact standing rule."},
+        "m-huge": {
+            "name": "Huge Model",
+            "content": "\n".join(
+                f"- Entry {i}: detailed archived project summary line number {i}."
+                for i in range(60)
+            ),
+        },
+    }
+    monkeypatch.setattr(httpx, "get", _mock_models_get(models_by_id))
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, json, headers, timeout: (
+            recall_response("Primary decision fact with citation (PR #432).")
+            if "tag_groups" in json
+            else recall_response()
+        ),
+    )
+
+    # Pre-warm ONLY the second model in cache to verify configured order is preserved.
+    p = plugin({"mental_models": ["m-short", "m-huge"], "top_k": 5})
+    p._fetch_model("m-huge", timeout=1.0)
+
+    ctx = ToolContext(bot=p.bot, session=session(), turn={})
+    [source] = p.always_context_sources(ctx, "what is the rule?")
+    section = source.render(300)
+    assert section is not None
+    assert section.tokens <= 300
+    assert estimate_tokens(section.body) <= 300
+    # Short model appears BEFORE huge model and stays completely uncut.
+    assert section.body.index("### Short Model") < section.body.index("### Huge Model")
+    assert "- Compact standing rule." in section.body
+    assert "Primary decision fact with citation (PR #432)." in section.body
+    hs = section.details["hindsight"]
+    assert hs["mental_models"] == ["m-short", "m-huge"]
+    assert hs["truncated_models"] == ["m-huge"]
+    assert hs["dropped_fact_ids"] == []
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_relevance_order_drops_lowest_ranked_facts_and_updates_metadata(monkeypatch):
+    from django_ergo.conversation.context import estimate_tokens
+
+    facts = [
+        f"Rank {i} distinct topic{i}: " + ("important context " * 10) for i in range(5)
+    ]
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, json, headers, timeout: (
+            recall_response(*facts[:3])
+            if "tag_groups" in json
+            else recall_response(*facts[3:])
+        ),
+    )
+    p = plugin({"top_k": 5})
+    ctx = ToolContext(bot=p.bot, session=session(), turn={})
+    [source] = p.always_context_sources(ctx, "topic query")
+
+    # Tight budget fits the highest-ranked facts and drops the lowest-ranked tail.
+    section = source.render(120)
+    assert section is not None
+    assert section.tokens <= 120
+    assert estimate_tokens(section.body) <= 120
+    assert section.complete is True
+    assert "Rank 0 distinct topic0" in section.body
+    assert "Rank 1 distinct topic1" in section.body
+    assert "Rank 4 distinct topic4" not in section.body
+    hs = section.details["hindsight"]
+    assert hs["truncated"] is True
+    assert hs["recalled_count"] == 5
+    assert len(hs["ids"]) == len(hs["facts"])
+    assert len(hs["ids"]) + len(hs["dropped_fact_ids"]) == 5
+    assert hs["dropped_fact_ids"]  # lower-ranked facts explicitly recorded as dropped
+    assert hs["ids"][0] == "id-0"
+
+
+def test_oversize_first_fact_preserves_subsequent_facts_and_model():
+    from django_ergo.conversation.context import estimate_tokens
+
+    oversize = "Primary high-relevance finding: " + ("alpha beta gamma " * 120)
+    assert len(oversize) > 2000
+    models = [
+        {"id": "m1", "name": "Working Model", "content": "- Key model bullet.\n" * 30}
+    ]
+    hits = [
+        {"id": "f-huge", "scope": "bot", "text": oversize},
+        {"id": "f-small-1", "scope": "shared", "text": "Secondary smaller fact."},
+        {"id": "f-small-2", "scope": "shared", "text": "Third concise decision."},
+    ]
+    for budget in (200, 300, 493):
+        body, meta, complete = memory.render_memory_block(
+            models, hits, budget_tokens=budget
+        )
+        assert body
+        assert estimate_tokens(body) <= budget
+        assert complete is False
+        assert "### Working Model\n" in body
+        assert "Primary high-relevance finding:" in body
+        assert "Secondary smaller fact." in body
+        assert "Third concise decision." in body
+        assert meta["ids"] == ["f-huge", "f-small-1", "f-small-2"]
+        assert meta["dropped_fact_ids"] == []
+        assert meta["mental_models"] == ["m1"]
+        # Provenance records the actually injected truncated snippet (capped at 500 chars).
+        assert meta["facts"][0]["truncated"] is True
+        assert f"- {meta['facts'][0]['text']}" in body
+        huge_line = next(
+            line
+            for line in body.splitlines()
+            if line.startswith("- Primary high-relevance finding:")
+        )
+        assert huge_line.endswith(memory.TRUNCATED_SUFFIX)
+        if len(huge_line) - 2 <= 500:
+            assert meta["facts"][0]["text"] == huge_line[2:]
+        assert meta["facts"][1]["text"] == "Secondary smaller fact."
+        assert meta["facts"][2]["text"] == "Third concise decision."
+
+
+def test_production_sized_long_facts_survive_via_waterfill():
+    """Realistic 250-500 char production facts share budget without dropping the tail."""
+    from django_ergo.conversation.context import estimate_tokens
+
+    models = [
+        {
+            "id": "bot-devbox",
+            "name": "devbox: development intent, priorities and open choices",
+            "content": "- Standing rule line about workers and routing.\n" * 35,
+        }
+    ]
+    hits = [
+        {
+            "id": "f1",
+            "scope": "bot",
+            "text": "FACT1: " + ("detail " * 43),
+        },  # ~308 chars
+        {
+            "id": "f2",
+            "scope": "bot",
+            "text": "FACT2: " + ("policy " * 70),
+        },  # ~497 chars
+        {
+            "id": "f3",
+            "scope": "shared",
+            "text": "FACT3: " + ("rule " * 48),
+        },  # ~247 chars
+    ]
+    body, meta, complete = memory.render_memory_block(models, hits, budget_tokens=416)
+    assert estimate_tokens(body) <= 416
+    assert complete is False
+    assert meta["ids"] == ["f1", "f2", "f3"]
+    assert meta["dropped_fact_ids"] == []
+    assert "FACT1:" in body
+    assert "FACT2:" in body
+    assert "FACT3:" in body
+    assert "### devbox: development intent, priorities and open choices\n" in body
+
+
+def test_long_model_heading_never_emits_header_only_stub_or_starves_later_model():
+    from django_ergo.conversation.context import estimate_tokens
+
+    long_heading = "X" * 120
+    models = [
+        {
+            "id": "m-long",
+            "name": long_heading,
+            "content": "- Long heading content.\n" * 20,
+        },
+        {
+            "id": "m-normal",
+            "name": "Normal Model",
+            "content": "- Useful bullet one.\n- Useful bullet two.\n" * 10,
+        },
+    ]
+    hits = [{"id": "f1", "scope": "bot", "text": "Important recalled turn fact."}]
+
+    # At budget=35 (140 chars < min_combined=162): prioritizes facts, emits no model stub.
+    body35, meta35, _ = memory.render_memory_block(models, hits, budget_tokens=35)
+    assert estimate_tokens(body35) <= 35
+    assert "Important recalled turn fact." in body35
+    assert "### " not in body35
+    assert meta35["mental_models"] == []
+    assert meta35["omitted_models"] == ["m-long", "m-normal"]
+
+    # At budget=50 (200 chars): if m-long fits, it MUST include real content (never a
+    # header-only stub).
+    body50, meta50, _ = memory.render_memory_block(models, hits, budget_tokens=50)
+    assert estimate_tokens(body50) <= 50
+    assert "Important recalled turn fact." in body50
+    assert f"### {long_heading}\n- Long heading" in body50
+    assert meta50["mental_models"] == ["m-long"]
+
+    # When m-long's heading + minimum snippet cannot fit models_budget (budget=45 -> 180 chars,
+    # 131 chars left for models < 125 + 24), m-long is omitted cleanly and m-normal survives
+    # with intact heading AND real content.
+    body45, meta45, _ = memory.render_memory_block(models, hits, budget_tokens=45)
+    assert estimate_tokens(body45) <= 45
+    assert "Important recalled turn fact." in body45
+    assert long_heading[:40] not in body45
+    assert "### Normal Model\n- Useful bullet one." in body45
+    assert meta45["mental_models"] == ["m-normal"]
+    assert meta45["omitted_models"] == ["m-long"]
+
+
+def test_tiny_budgets_never_emit_markerless_fragments():
+    from django_ergo.conversation.context import estimate_tokens
+
+    long_hits = [
+        {
+            "id": "f1",
+            "scope": "bot",
+            "text": "Relaxed in-scene text rule for storytime.",
+        }
+    ]
+    for budget in (1, 2, 3):
+        body, meta, complete = memory.render_memory_block(
+            [], long_hits, budget_tokens=budget
+        )
+        assert estimate_tokens(body) <= budget
+        assert body == ""
+        assert meta["ids"] == []
+        assert meta["dropped_fact_ids"] == ["f1"]
+        assert complete is False
+
+    # A short fact that genuinely fits verbatim in 3 tokens (12 chars) still renders.
+    short_hits = [{"id": "f-ok", "scope": "bot", "text": "use agy"}]
+    body_ok, meta_ok, complete_ok = memory.render_memory_block(
+        [], short_hits, budget_tokens=3
+    )
+    assert body_ok == "- use agy"
+    assert estimate_tokens(body_ok) <= 3
+    assert meta_ok["ids"] == ["f-ok"]
+    assert complete_ok is True
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_legacy_string_entry_in_models_cache_is_handled_safely(monkeypatch):
+    import time
+
+    memory._models_cache.clear()
+    p = plugin({"mental_models": ["m-legacy"]})
+    memory._models_cache[(p.bank, "m-legacy")] = (
+        time.monotonic(),
+        "### Legacy Model\n- Cached in old string format.",
+    )
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: recall_response())
+    ctx = ToolContext(bot=p.bot, session=session(), turn={})
+    [source] = p.always_context_sources(ctx, "check legacy cache")
+    section = source.render(200)
+    assert section is not None
+    assert "### Legacy Model\n- Cached in old string format." in section.body
+    assert section.details["hindsight"]["mental_models"] == ["m-legacy"]
+
+
+def test_tiny_budget_zero_budget_and_no_facts_edge_cases():
+    from django_ergo.conversation.context import estimate_tokens
+
+    models = [
+        {"id": "m1", "name": "Model One", "content": "- Bullet one.\n" * 40},
+        {"id": "m2", "name": "Model Two", "content": "- Bullet two.\n" * 40},
+    ]
+    hits = [
+        {"id": "f1", "scope": "bot", "text": "Critical turn decision from yesterday."},
+        {
+            "id": "f2",
+            "scope": "shared",
+            "text": "Lower priority background detail that exceeds the tiny remaining budget.",
+        },
+    ]
+
+    # Zero / negative budget renders nothing.
+    body0, _, _ = memory.render_memory_block(models, hits, budget_tokens=0)
+    assert body0 == ""
+
+    # Tiny budget (25 tokens = 100 chars): prioritizes recalled fact over oversized models.
+    body_tiny, meta_tiny, complete_tiny = memory.render_memory_block(
+        models, hits, budget_tokens=25
+    )
+    assert body_tiny
+    assert estimate_tokens(body_tiny) <= 25
+    assert complete_tiny is False
+    assert "Critical turn decision from yesterday." in body_tiny
+    assert meta_tiny["ids"] == ["f1"]
+    assert meta_tiny["omitted_models"] == ["m1", "m2"]
+    assert meta_tiny["mental_models"] == []
+
+    # Extreme tiny budget (3 tokens = 12 chars): never overflows or crashes.
+    body_ext, _, _ = memory.render_memory_block(models, hits, budget_tokens=3)
+    assert estimate_tokens(body_ext) <= 3
+
+    # No facts: models get 100% of budget, no empty "Recalled facts:" header.
+    body_nf, meta_nf, complete_nf = memory.render_memory_block(
+        models, [], budget_tokens=200
+    )
+    assert body_nf
+    assert estimate_tokens(body_nf) <= 200
+    assert complete_nf is False
+    assert "Recalled facts:" not in body_nf
+    assert "### Model One\n" in body_nf
+    assert "### Model Two\n" in body_nf
+    assert meta_nf["mental_models"] == ["m1", "m2"]
+    assert meta_nf["recalled_count"] == 0
+
+    # Multiple models when budget only fits a subset: trailing models recorded as omitted.
+    three_models = [
+        {
+            "id": f"m{i}",
+            "name": f"Long Model Heading Number {i}",
+            "content": "- item.\n" * 20,
+        }
+        for i in range(1, 4)
+    ]
+    body_sub, meta_sub, complete_sub = memory.render_memory_block(
+        three_models,
+        [],
+        budget_tokens=30,  # 120 chars: fits 2 models' headers+snippets, omits 3rd
+    )
+    assert estimate_tokens(body_sub) <= 30
+    assert complete_sub is False
+    assert meta_sub["mental_models"] == ["m1", "m2"]
+    assert meta_sub["omitted_models"] == ["m3"]
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_memory_source_is_deterministic_and_memoizes_for_context_builder(
+    monkeypatch, events
+):
+    from django_ergo.conversation.context import ContextBuilder
+    from django_ergo.conversation.context import TextContextSource
+
+    memory._models_cache.clear()
+    models_by_id, facts = _storytime_fixture()
+    monkeypatch.setattr(httpx, "get", _mock_models_get(models_by_id))
+    post = Mock(
+        side_effect=lambda url, json, headers, timeout: (
+            recall_response(facts[0])
+            if "tag_groups" in json
+            else recall_response(*facts[1:])
+        )
+    )
+    monkeypatch.setattr(httpx, "post", post)
+
+    p = plugin({"mental_models": ["bot-storytime", "app-storytime"], "top_k": 5})
+    ctx = ToolContext(bot=p.bot, session=session(), turn={})
+    [source] = p.always_context_sources(ctx, "Update shot rules")
+
+    # Repeated render calls at the same budget are byte-identical and only fetch once.
+    first = source.render(493)
+    second = source.render(493)
+    assert first == second
+    assert post.call_count == 2  # 1 bot pass + 1 shared pass total (not 4)
+    assert sum(1 for e in events if e["event"] == "prefetch") == 1
+
+    # ContextBuilder whole-budget regression: MemorySource stays bounded to its
+    # allocated share (never steals spare budget from Recent messages or overflows
+    # ContextBuilder.budget_tokens) on both long chats and short chats.
+    from django_ergo.conversation.context import MessageContextSource
+    from tests.test_conversation_context import chat_source
+
+    post.reset_mock()
+    events.clear()
+    [builder_source] = p.always_context_sources(ctx, "Update shot rules")
+    long_history = MessageContextSource(
+        chat_source(200), granularity="conversation", weight=3
+    )
+    builder = (
+        ContextBuilder(budget_tokens=4000)
+        .add(TextContextSource("This chat", "Storytime thread.", weight=3))
+        .add(TextContextSource("Skills", "Skill summary.", weight=1))
+        .add(TextContextSource("Current time", "2026-12-07 18:00 UTC", weight=0.2))
+        .add(long_history)
+        .add(builder_source)
+    )
+    built = builder.build()
+    assert built.tokens <= 4000
+    [mem_sec] = [s for s in built.sections if s.title == memory.TITLE]
+    [recent_sec] = [s for s in built.sections if s.title.startswith("Messages from")]
+    # Initial weight share for w=1 out of 8.2 is int(4000 * 1 / 8.2) == 487.
+    assert mem_sec.tokens <= 487
+    assert mem_sec.complete is True
+    # Compare against an equivalent complete=True fixed-budget memory section:
+    # Recent messages must receive the exact same spare budget (0 tokens stolen).
+    baseline = (
+        ContextBuilder(budget_tokens=4000)
+        .add(TextContextSource("This chat", "Storytime thread.", weight=3))
+        .add(TextContextSource("Skills", "Skill summary.", weight=1))
+        .add(TextContextSource("Current time", "2026-12-07 18:00 UTC", weight=0.2))
+        .add(
+            MessageContextSource(chat_source(200), granularity="conversation", weight=3)
+        )
+        .add(TextContextSource("Fixed memory", mem_sec.body, weight=1))
+        .build()
+    )
+    [baseline_recent] = [
+        s for s in baseline.sections if s.title.startswith("Messages from")
+    ]
+    assert recent_sec.tokens == baseline_recent.tokens
+    assert recent_sec.tokens >= 3200
+    assert post.call_count == 2
+    assert sum(1 for e in events if e["event"] == "prefetch") == 1
+    for fact in facts:
+        assert fact in mem_sec.body
+
+    # Short conversation (Recent messages is complete): MemorySource STILL stays
+    # strictly bounded to its allocated share rather than re-inflating bloated models.
+    [short_builder_source] = p.always_context_sources(ctx, "Update shot rules")
+    short_builder = (
+        ContextBuilder(budget_tokens=4000)
+        .add(TextContextSource("This chat", "Storytime thread.", weight=3))
+        .add(TextContextSource("Skills", "Skill summary.", weight=1))
+        .add(TextContextSource("Current time", "2026-12-07 18:00 UTC", weight=0.2))
+        .add(MessageContextSource(chat_source(1), granularity="conversation", weight=3))
+        .add(short_builder_source)
+    )
+    built_short = short_builder.build()
+    assert built_short.tokens <= 4000
+    [short_mem_sec] = [s for s in built_short.sections if s.title == memory.TITLE]
+    assert short_mem_sec.tokens <= 487
+    for fact in facts:
+        assert fact in short_mem_sec.body
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_zero_budget_render_returns_none_without_fetching(monkeypatch):
+    post = Mock(return_value=recall_response("fact"))
+    monkeypatch.setattr(httpx, "post", post)
+    p = plugin()
+    ctx = ToolContext(bot=p.bot, session=session(), turn={})
+    [source] = p.always_context_sources(ctx, "tea")
+    assert source.render(0) is None
+    post.assert_not_called()
+
+
+def test_sanitized_fleet_before_after_survival_within_observed_budgets():
+    """Reproduce audit-shaped budgets across Storytime, Ads, Boundcorp, and Devbox."""
+    from django_ergo.conversation.context import estimate_tokens
+
+    cases = [
+        # (bot, budget_tokens, model_char_sizes, fact_char_sizes)
+        ("storytime", 493, [1750, 6408], [150, 165, 155]),
+        ("ads", 450, [2084], [190, 185]),
+        ("boundcorp", 500, [2767], [195, 200, 180]),
+        ("devbox", 400, [1646], [175, 180]),
+    ]
+    naive_survived = 0
+    fixed_survived = 0
+    total_facts = 0
+
+    for bot, budget, model_sizes, fact_sizes in cases:
+        models = [
+            {
+                "id": f"{bot}-m{i}",
+                "name": f"{bot} model {i}",
+                "content": "\n".join(
+                    f"- {bot} m{i} item {j:03d}: durable decision summary line."
+                    for j in range(max(1, sz // 52))
+                )[:sz],
+            }
+            for i, sz in enumerate(model_sizes)
+        ]
+        hits = [
+            {
+                "id": f"{bot}-f{i}",
+                "scope": "bot",
+                "text": (f"{bot.upper()}_FACT_{i}: " + ("decision detail " * 20))[:sz],
+            }
+            for i, sz in enumerate(fact_sizes)
+        ]
+        total_facts += len(hits)
+
+        # Before: naive concatenation + char slice
+        raw_models = "\n\n".join(f"### {m['name']}\n{m['content']}" for m in models)
+        raw_facts = "\n".join(f"- {h['text']}" for h in hits)
+        naive_full = f"{raw_models}\n\nRecalled facts:\n{raw_facts}"
+        naive = (
+            naive_full[: max(budget * 4 - 12, 0)].rstrip() + " [truncated]"
+            if estimate_tokens(naive_full) > budget
+            else naive_full
+        )
+        naive_survived += sum(1 for h in hits if h["text"][:40] in naive)
+
+        # After: relevance-preserving render_memory_block within identical budget
+        body, meta, _ = memory.render_memory_block(models, hits, budget_tokens=budget)
+        assert estimate_tokens(body) <= budget
+        survived_here = sum(1 for h in hits if h["text"] in body)
+        fixed_survived += survived_here
+        assert survived_here == len(hits), f"{bot} dropped facts under budget={budget}"
+        assert meta["dropped_fact_ids"] == []
+
+    # Baseline dropped the vast majority (including 100% of Storytime); fix keeps 100%.
+    assert naive_survived <= 1
+    assert fixed_survived == total_facts

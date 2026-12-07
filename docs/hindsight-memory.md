@@ -58,6 +58,8 @@ The skill offers `memory_recall(query)`, `memory_reflect(question)` (slower), an
 
 `mental_models: [id, ...]` fetches those Hindsight mental models (content cached for 10 minutes) and injects them as a stable "Working memory" block before the recalled facts, which then drop to `top_k_with_models` (default 3). A cold fetch never waits past `timeout_seconds`: it finishes in the background and the next turn uses the cache (a stale copy is used if a refresh fails). Models are bank-wide; keep config and rules out of them.
 
+When the combined block exceeds the memory section's token budget, `MemorySource` stays bounded to its allocated share (`complete=True`, never taking spare budget from recent messages) and allocates room structurally rather than slicing off the tail: recalled facts receive a protected share in relevance order via water-filling (so an oversized fact cannot starve shorter relevant facts, and unused space flows between facts and models), multiple models share their budget fairly with intact headers, and very small budgets prioritize recalled facts. `details.hindsight` records only the facts (with rendered snippets when truncated) and models actually injected, along with `dropped_fact_ids`, `truncated_models`, `omitted_models`, and `truncated`.
+
 ## Pull request outcomes
 
 Memory only keeps turns a person wrote, so a merged pull request would otherwise stay "open" in recalled summaries. An opt-in job writes pull request outcomes straight to memory, not as chat messages. Add a `pr_events` block to the plugin:
