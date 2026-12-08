@@ -682,6 +682,15 @@ def announce_refusal(
     work (a thread message, a call, a worker); without one it is derived from
     the origin and the text. Returns whether this call posted it.
     """
+    if isinstance((env or {}).get("service_actor"), dict):
+        # A service request's origin is its durable outbox and bound room.
+        from django_ergo.bots.service_intake import announce_service_refusal
+
+        try:
+            return announce_service_refusal(bot, env, text, key=key)
+        except Exception:  # noqa: BLE001 — the refusal itself stands; log only
+            log.warning("Could not record a refused service job's notice")
+            return False
     target = (env or {}).get("telegram_reply_target")
     if bot is None or not isinstance(target, dict) or target.get("chat_id") is None:
         return False

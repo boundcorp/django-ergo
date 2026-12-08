@@ -2873,21 +2873,29 @@ class TelegramPlugin(BotPlugin):
         """
         from asgiref.sync import sync_to_async
 
+        await sync_to_async(self.record_notice, thread_sensitive=True)(
+            key, target, text, kind=kind
+        )
+        return await self.post_runtime_notice(key, _notice_target(target), text)
+
+    def record_notice(
+        self, key: str, target: dict, text: str, *, kind: str = "refusal"
+    ) -> bool:
+        """Record a durable runtime notice without posting it (sync; joins the
+        caller's transaction). The sweep posts it if nobody does. Returns
+        whether it was new."""
         from django_ergo.conversation.models import TelegramNotice
 
-        def record() -> None:
-            TelegramNotice.objects.get_or_create(
-                notice_key=key,
-                defaults={
-                    "bot_name": getattr(self.bot, "name", "") or "",
-                    "kind": kind[:32],
-                    "text": text,
-                    "notice_target": _notice_target(target),
-                },
-            )
-
-        await sync_to_async(record, thread_sensitive=True)()
-        return await self.post_runtime_notice(key, _notice_target(target), text)
+        _notice, created = TelegramNotice.objects.get_or_create(
+            notice_key=key,
+            defaults={
+                "bot_name": getattr(self.bot, "name", "") or "",
+                "kind": kind[:32],
+                "text": text,
+                "notice_target": _notice_target(target),
+            },
+        )
+        return created
 
     async def post_runtime_notice(self, key: str, target: dict, text: str) -> bool:
         from django_ergo.conversation.models import TelegramNotice

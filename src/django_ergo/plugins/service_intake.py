@@ -107,6 +107,22 @@ class ServiceIntakePlugin(BotPlugin):
                 error=result.error,
             )
             return
+        # Re-check live before recording or delivering anything: a revocation
+        # while the turn ran (issuer, credential, project, human, role, policy)
+        # makes it a durable refusal, not a completed result.
+        refusal = await sync_to_async(self._live_refusal, thread_sensitive=True)(
+            request_pk
+        )
+        if refusal:
+            await sync_to_async(service_intake.settle, thread_sensitive=True)(
+                request_pk,
+                "refused",
+                {"status": "refused", "call_id": str(call.pk), "reason": refusal},
+                bot=self.bot,
+                call=call,
+                error=refusal,
+            )
+            return
         await sync_to_async(service_intake.settle, thread_sensitive=True)(
             request_pk,
             "completed",
@@ -114,6 +130,19 @@ class ServiceIntakePlugin(BotPlugin):
             bot=self.bot,
             call=call,
         )
+
+    def _live_refusal(self, request_pk: str) -> str:
+        from django_ergo.bots import service_intake
+        from django_ergo.conversation.models import ExternalServiceRequest
+
+        row = (
+            ExternalServiceRequest.objects.select_related("session")
+            .filter(pk=request_pk)
+            .first()
+        )
+        if row is None:
+            return "service request not found"
+        return service_intake.live_refusal(row, self.bot)
 
     async def _escalate(self, request_pk: str, result: TurnResult) -> None:
         """Send the approval to a verified super_admin-only Telegram destination
