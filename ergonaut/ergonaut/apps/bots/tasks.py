@@ -1774,3 +1774,84 @@ def cleanup_analysis():
     from django.core.management import call_command
 
     call_command("cleanup_analysis")
+
+
+# -- External service intake (PR #457) and the Studio render bridge --------------
+
+
+def _run_service_request_now(request_pk: str) -> str:
+    """Run one admitted service request's restricted turn, then refresh its bridge job."""
+    from django_ergo.bots import service_intake, webhooks
+
+    from ergonaut.studio_bridge import recovery
+
+    registry = webhooks.get_registry()
+    status = service_intake.run_service_request(request_pk, registry=registry)
+    try:
+        recovery.sync_for_service_request(request_pk, registry=registry)
+    except Exception:
+        logger.exception("Refreshing the bridge job for service request %s failed", request_pk)
+    return status
+
+
+@shared_task(name="ergonaut.run_service_request", ignore_result=True, bind=True, max_retries=None)
+def run_service_request(self, request_pk: str) -> str:
+    """SERVICE_REQUEST_RUNNER's task: one admitted request, one real restricted turn.
+
+    The intake claims the row (admitted -> running) under a lock, so a duplicate
+    delivery, a sweep re-dispatch or a retry never runs a request twice; a
+    request that started a turn is never re-run (the sweep settles it).
+    """
+    from django_ergo.bots.admission_drain import execution
+
+    with execution() as admitted:
+        if not admitted:
+            if getattr(self.request, "is_eager", False):
+                return ""
+            raise self.retry(countdown=5)
+        return _run_service_request_now(request_pk)
+
+
+def queue_service_request(request_pk: str) -> None:
+    """SERVICE_REQUEST_RUNNER: a worker runs the turn. Without a broker, a background
+    thread does, since admission dispatches from the receiver's request."""
+    from django.conf import settings
+
+    if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
+        start_daemon(_run_service_request_now, str(request_pk))
+        return
+    run_service_request.delay(str(request_pk))
+
+
+@shared_task(name="ergonaut.sweep_service_requests", ignore_result=True)
+def sweep_service_requests() -> int:
+    """Recover service requests and Studio bridge jobs (beat runs this).
+
+    Re-dispatches admitted requests whose task was lost, settles open ones whose
+    turn ended without the hook (a dead worker, a refused resume), never re-runs
+    one that started a turn, then refreshes open bridge jobs from the outbox and
+    the queue. Bounded per run; respects admission drain.
+    """
+    from django_ergo.bots import service_intake, webhooks
+    from django_ergo.bots.admission_drain import execution
+
+    from ergonaut.studio_bridge import recovery
+
+    with execution() as admitted:
+        if not admitted:
+            return 0
+        registry = webhooks.get_registry()
+        handled = 0
+        for entry in list(registry) if registry is not None else []:
+            bot = registry.get(entry) if isinstance(entry, str) else entry
+            if bot is None or bot.plugin(service_intake.PLUGIN_NAME) is None:
+                continue
+            try:
+                handled += service_intake.sweep_service_requests(bot.name)
+            except Exception:
+                logger.exception("Sweeping service requests for %s failed", bot.name)
+        try:
+            handled += recovery.sweep_bridge_jobs(registry=registry)
+        except Exception:
+            logger.exception("Sweeping Studio bridge jobs failed")
+        return handled

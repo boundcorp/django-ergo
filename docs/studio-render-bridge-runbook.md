@@ -1,10 +1,57 @@
 # Studio Render Bridge — Operator Provisioning, Rotation & Rollback Runbook (Dry-Run Tested)
 
-> **BLOCKED:** This is a draft proposal, not an executable or approved deployment procedure. Production queue operations are disabled pending delegated authorization and the other blockers in [the security review](studio-render-bridge-security-review.md). Do not provision or roll out from this runbook.
+> **NOT APPROVED FOR EXECUTION.** The admission/runner code is rebuilt on cleared PR #457 (`d2c29043`) in the integration PR (§0), but nothing below is provisioned, approved or deployed, production dispatch stays closed by default, and nothing reports the renderer connected. Do not provision or roll out from this runbook until every §0 item before "provisioning" is done and Lee approves the exact source-to-target operations.
 
-> **IMPORTANT:** This runbook documents the future privileged operator workflow. **Do NOT execute privileged SOPS, secret, certificate, `infra-octo`, or rollout commands without explicit Lee approval**, an Ergonaut quiet-window heads-up, and verified completion of all prerequisite code PRs (PR #453 + receiver PR + Storytime consumer PR).
+> **IMPORTANT:** This runbook documents the future privileged operator workflow. **Do NOT execute privileged SOPS, secret, certificate, `infra-octo`, or rollout commands without explicit Lee approval**, an Ergonaut quiet-window heads-up, and verified completion of all prerequisite code PRs (PR #453 + cleared PR #457 + reviewed receiver integration PR + Storytime consumer PR).
 
 ---
+
+## 0. Remaining actions after the integration PR (2026-12-08)
+
+In order. None of these has been performed; each item after the reviews is a
+protected operation that needs Lee's exact approval.
+
+1. **PR #457 (intake) independently cleared at `d2c29043`:** owner re-review
+   of the exact rebuilt integration head (PR #457 `d2c29043` + PR #456
+   `c8e68275` + this integration) and exact-head CI are required before any
+   merge. It adds migration `ergonaut_bots.0013_studio_bridge_service_intake`
+   (additive fields and status choices only) after
+   `django_ergo.0071_external_service_request` and
+   `ergonaut_bots.0012_studiobridgequeuebinding`; all are reversible.
+2. **Storytime consumer and bot checks (not edited here):** confirm the real
+   `ryan_image_queue_enqueue` / `_authorize_free` / `_auto` accept a service
+   turn's context (`verified_actor(ctx).kind == "service"`, dedicated service
+   session, no owner turn) and record its provenance; today
+   `storytime/lib/image_ryan.py` `actor()` binds the owner and owning session,
+   so a real service turn may be refused there until the bot is updated. Add
+   the `image_queue` tool module to the Storytime policy's
+   `non_super_admin_skills` and make sure paid entrypoints
+   (`ryan_image_queue_approve`, `image_queue_grant`) refuse service actors.
+   Studio must batch at most ~16 to 32 intents per request (contract §0.6).
+3. **Storytime `bot.yaml`** (`boundcorp/ergo-bots`, protected): add
+   `service_intake` with issuer `storytime-studio`, `transport: direct_tls`,
+   `auth.key_id: ["storytime-studio:<primary fingerprint>"]` (add the next
+   slot's id during a rotation), projects keyed by the approved
+   `studio_project_id`s, optional `humans` and `outbox_room`; confirm the
+   telegram `policy` exists and the bound human's role text allows free
+   preview renders. The fingerprint is the first 12 hex of the verifier
+   digest, not the token.
+4. **Ergonaut runtime:** the Celery worker must serve the default queue
+   (`ergonaut.run_service_request`) and beat must run
+   (`sweep-service-requests`). The worker needs the Storytime bot loaded,
+   since the turn runs there.
+5. **Provisioning** (§1 to §3 below): verifier digest, TLS certificate/key,
+   CA distribution, bridge policy JSON. Protected; exact approval required.
+6. **Listener rollout** through `infra-octo` GitOps (§4), announced quiet
+   window for Ergonaut, rollback owner named.
+7. **First live check (approved, free only):** one small Title E request;
+   verify `ExternalServiceRequest` row, reviewer audit entry on the call, the
+   queue rows under the job label, Studio status and verified artifact
+   bytes. No paid route.
+
+Rollback for the code: disable `STORYTIME_RENDER_BRIDGE_ENABLED`, remove the
+issuer from `bot.yaml` (queued and parked requests are refused at their next
+check), leave migrations in place (additive and reversible).
 
 ## 1. Proposed Future `infra-octo` Targets (Metadata Only — Not Edited Here)
 

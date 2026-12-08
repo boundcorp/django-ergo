@@ -248,6 +248,8 @@ DJANGO_ERGO = {
     # Each due schedule run is a task of its own.
     "SCHEDULE_RUNNER": "ergonaut.apps.bots.tasks.queue_schedule_run",
     "WORKER_RUNNER": "ergonaut.apps.bots.tasks.queue_worker",
+    # External service intake (PR #457): each admitted request's restricted turn is a task.
+    "SERVICE_REQUEST_RUNNER": "ergonaut.apps.bots.tasks.queue_service_request",
     # Turns another bot or a finished worker starts can be steered and stopped like the user's own.
     "TURN_CONTROL": "ergonaut.apps.bots.tasks.InboxControl",
     "TURN_STOPPER": "ergonaut.apps.bots.tasks.request_stop",
@@ -580,6 +582,9 @@ CELERY_BEAT_SCHEDULE = {
     # Telegram runtime notices (upload uncertainty, refusals) not yet posted, or whose
     # post died: retried with backoff and recovered even when no update arrives.
     "sweep-telegram-notices": {"task": "ergonaut.sweep_telegram_notices", "schedule": 60},
+    # Service requests whose task was lost or whose turn ended without settling, and
+    # the Studio render bridge jobs that follow them (never re-runs a started turn).
+    "sweep-service-requests": {"task": "ergonaut.sweep_service_requests", "schedule": 60},
     # Resource maintenance is independent of bot loading and worker cancellation.
     "reconcile-runpod": {"task": "ergonaut.reconcile_runpod", "schedule": 60},
     # Due one-shot and recurring thread wakes; occurrence failures are never retried automatically.
