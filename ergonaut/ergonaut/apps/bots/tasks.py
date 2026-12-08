@@ -1229,13 +1229,13 @@ def sweep_telegram_notices() -> int:
 
     registry = webhooks.get_registry()
     posted = 0
-    for name in list(registry) if registry is not None else []:
-        bot = registry.get(name)
-        plugin = bot.plugin("telegram") if bot is not None else None
-        sweep = getattr(plugin, "sweep_notices", None)
-        if not callable(sweep):
-            continue
+    # Iterating a registry yields Bot objects, not names.
+    for bot in list(registry) if registry is not None else []:
+        name = getattr(bot, "name", bot)
         try:
+            sweep = getattr(bot.plugin("telegram"), "sweep_notices", None)
+            if not callable(sweep):
+                continue
             posted += async_to_sync(sweep)()
         except Exception:
             logger.exception("Sweeping Telegram notices for %s failed", name)
