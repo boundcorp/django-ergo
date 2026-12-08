@@ -1233,7 +1233,17 @@ def test_artifact_tampering_symlink_escape_and_fixture_separation(bridge_env):
 # -- 8. REAL local TLS end-to-end test with ephemeral test certificates ------
 
 
+@pytest.fixture
+def _stop_asgi_runtime_report():
+    """Loading ergonaut.asgi starts the process-wide web runtime reporter; stop it after."""
+    from ergonaut import runtime_report
+
+    yield
+    runtime_report.stop()
+
+
 @pytest.mark.django_db(transaction=True)
+@pytest.mark.usefixtures("_stop_asgi_runtime_report")
 def test_real_tls_end_to_end_with_ephemeral_test_certs(bridge_env):
     """Run a real Uvicorn direct-TLS server with ephemeral test CA/certs and exercise StudioRenderBridgeClient."""
     ca_path, cert_path, key_path = _generate_ephemeral_test_pki(bridge_env.tmp_path, ca_name="Trusted Test CA")
