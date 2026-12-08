@@ -1,0 +1,339 @@
+# Telegram Multi-Room Routing, Actor Envelope & Policy Review Contract
+
+- **Canonical Epic:** `boundcorp/ergo-bots#441`
+- **Scope:** Authoritative `django-ergo` runtime contract for:
+  1. `telegram` plugin `bot.yaml` schema (`rooms`, `users`, `policy`) — backward-compatible with legacy `target_thread` / `passive_group_chats` / `users: {id: username}`.
+  2. Verified immutable actor & reply-target provenance envelopes in `ToolContext.turn`, `StructuredCall.metadata`, `ThreadMessage.metadata`, and `Worker`/`BotTasks` execution.
+  3. Service-issuer vs verified-human distinction for future Studio / internal adapter handoffs (no new public endpoint or credentials provisioned in this slice).
+  4. Generalized plain-text policy reviewer (`django_ergo.bots.policy_review`) reusing `bash_review` primitives.
+  5. Deterministic read/write scope isolation guarantees.
+
+---
+
+## 1. `bot.yaml` Telegram Plugin Schema (Backward-Compatible)
+
+Existing bots using `users: {12345: username}`, `target_thread`, `passive_group_chats`, and `respond_to: {users, messages}` continue to work unchanged.
+
+New multi-room + policy-governed bots configure `rooms`, rich `users`, and `policy`:
+
+```yaml
+plugins:
+  - name: telegram
+    token_env: STORYTIME_TELEGRAM_TOKEN
+    owner: leeward@boundcorp.net
+    mode: polling
+    replies: tool
+    notify_delegations: false
+
+    # Values may be a legacy Django username string OR a mapping.
+    # Role binding is ALWAYS by numeric Telegram user ID (never display name or handle).
+    # A user's role applies identically across all configured rooms (no room-based downgrade).
+    users:
+      107609281:
+        username: leeward@boundcorp.net   # optional Django username/email
+        role: super_admin                 # required when policy is configured
+        label: Lee                        # optional human label (data only)
+      # Additional numeric IDs enabled only after explicit owner confirmation:
+      # 788285750: {role: owner, label: Ryan}
+      # 1269252143: {role: owner, label: Carter}
+      # 747077773: {role: writer, label: Gabe}
+
+    # Permanent 1-session-per-room mapping. Never merges rooms or forks per topic.
+    rooms:
+      admin:
+        chat_id: -1004484535044                          # canonical active chat ID
+        legacy_chat_ids: [-5426989418]                   # optional pre-upgrade group aliases
+        session_id: ebea16bc-78e6-4628-a0f0-b286049d07f0 # optional existing permanent session UUID
+        title: Telegram                                  # title when creating a new session
+        passive_capture: true                            # record untagged/unallowed group messages passively
+        respond_to:
+          roles: [super_admin, owner, writer]            # role allowlist for active turns in this room
+          messages: tags                                 # all | private | mentions | tags
+        # Optional per-room skill allowlist for non-super_admin turns (overrides policy default).
+        non_super_admin_skills: [attachments, telegram, storytime_qa]
+
+      qa:
+        chat_id: -1005632426809
+        legacy_chat_ids: [-5499813838]
+        title: "Telegram: SlopDrama QA"
+        passive_capture: true
+        respond_to:
+          roles: [super_admin, owner, writer]
+          messages: tags
+        non_super_admin_skills: [attachments, telegram, storytime_qa]
+
+    # Protected versioned plain-text role policy evaluated by automatic approval reviewer.
+    # Immutable at runtime; chat text and tool output can never edit or override it.
+    policy:
+      version: "2026-12-07.1"
+      super_admin_roles: [super_admin]                   # default: [super_admin]
+      non_super_admin_skills: [attachments, telegram]    # default safe baseline if room omits it
+      non_super_admin_call_bots: []                      # default: [] (no cross-bot calls)
+      review_exempt_tools: [ergo_telegram_message]       # default: plain-text reply in bound room only
+      reviewer:
+        model: auto/small                                # public claude/openai model or auto/<tier>
+        timeout: 30                                      # 1..300 seconds
+      roles:
+        super_admin: |
+          ...canonical plain-text role description...
+        owner: |
+          ...canonical plain-text role description...
+        writer: |
+          ...canonical plain-text role description...
+```
+
+### Schema Validation Rules (Fail Closed on Load)
+- Every `room.chat_id` and `room.legacy_chat_ids[]` must be a numeric Telegram ID (never `bool`).
+- No two rooms may share a `chat_id`, `legacy_chat_ids` entry, or `session_id`.
+- If `room.session_id` is set, it must be a valid UUID; at runtime, if that explicit session does not exist in Postgres for this bot, `session_for()` logs an error and returns `None` rather than silently creating a split history.
+- If `policy` is configured:
+  - `policy.version` must be a non-empty string.
+  - `policy.roles` must be a non-empty mapping of `role_name -> non-empty plain-text description`.
+  - Every `role` referenced in `users` or `rooms.<k>.respond_to.roles` must exist in `policy.roles`.
+  - `policy.sha256` is deterministically computed at load time over canonical JSON of `{version, super_admin_roles, roles}`.
+
+---
+
+## 2. Verified Immutable Envelopes (`ToolContext.turn` & Propagation)
+
+**Never derive authority from `ctx.session.user` or `ctx.user` on shared Telegram room sessions.** Both rooms are owned by the thread owner (`leeward@boundcorp.net`), so `ctx.session.user` is always Lee regardless of who sent the Telegram message.
+
+### 2.1 `ctx.turn["telegram_actor"]` (Verified Human Actor Envelope)
+Populated **exclusively** by `TelegramPlugin` after deterministic numeric-ID sender verification (rejecting unknown senders, `is_bot=true`, `sender_chat`/anonymous admins, and ignoring forwarded/quoted text):
+
+```json
+{
+  "schema_version": 1,
+  "channel": "telegram",
+  "verified": true,
+  "issuer": {
+    "kind": "channel_plugin",
+    "name": "telegram",
+    "bot_name": "storytime"
+  },
+  "bot_name": "storytime",
+  "telegram_user_id": "747077773",
+  "is_bot": false,
+  "username": "HexenH",
+  "django_username": "",
+  "display_name": "Hex",
+  "label": "Gabe",
+  "role": "writer",
+  "is_super_admin": false,
+  "room_id": "qa",
+  "chat_id": -1005632426809,
+  "source_chat_id": -1005632426809,
+  "message_id": 7,
+  "is_topic_message": false,
+  "message_thread_id": null,
+  "update_id": 503945541,
+  "policy_version": "2026-12-07.1",
+  "policy_sha256": "<64-hex-sha256>"
+}
+```
+
+### 2.2 `ctx.turn["telegram_reply_target"]` (Immutable Delivery Binding)
+Bound at message intake and propagated untouched through tool calls, approval pauses/resumes, `ThreadMessage` delegations/replies, and `Worker` completions:
+
+```json
+{
+  "schema_version": 1,
+  "channel": "telegram",
+  "bot_name": "storytime",
+  "room_id": "qa",
+  "chat_id": -1005632426809,
+  "source_chat_id": -1005632426809,
+  "title": "Telegram: SlopDrama QA",
+  "message_id": 7,
+  "is_topic_message": false,
+  "message_thread_id": null,
+  "reply_threading": true,
+  "update_id": 503945541
+}
+```
+
+**Topic & Alias Rules:**
+- `chat_id` is always the room's **canonical active supergroup ID** (never a superseded legacy pre-upgrade group ID).
+- `message_thread_id` is populated **only** when the incoming message had `is_topic_message === true` and `source_chat_id == chat_id`. For non-forum supergroups where Telegram populates `message_thread_id` on ordinary replies (`is_topic_message` is `false`/`null`), `message_thread_id` is `null` and `reply_threading` is `true` so outbound calls use `reply_parameters.message_id` instead of `message_thread_id`.
+- `ergo_telegram_message`, `ergo_telegram_file`, `ergo_telegram_delete`, `deliver()`, and `after_turn()` bind strictly to `ctx.turn["telegram_reply_target"]` (or the session's bound `telegram_room`), never letting a later turn's mutable `chat_link` hijack delivery across rooms or topics.
+
+### 2.3 Service Issuer vs Verified Human Actor Contract (Studio / Internal Adapter Alignment)
+No public HTTP renderer endpoint or new credentials are added in this task. To keep downstream Studio/adapter contracts aligned without allowing a service submission to impersonate `session.user` (Lee):
+
+- **Rule 1 — Never collapse issuer into `session.user`:** A service submission MUST NEVER rely on `session.user` or omit actor metadata to inherit `owner(ctx)` / `super_admin` privileges. `ToolContext.owner_turn` is `False` whenever `thread_message`, `message_provenance`, `telegram_actor`, or `service_actor` is present.
+- **Rule 2 — Separate `issuer` from `human_actor` (original verified human):** Any future authenticated service handoff envelope (`ctx.turn["service_actor"]` or `ThreadMessage.metadata["service_actor"]`) MUST carry:
+  ```json
+  {
+    "schema_version": 1,
+    "verified": true,
+    "issuer": {
+      "kind": "service",
+      "service_id": "storytime-studio",
+      "authenticated_by": "<transport_auth_mechanism>"
+    },
+    "human_actor": {
+      "kind": "telegram_user | django_user | studio_user",
+      "actor_id": "<stable_numeric_or_uuid_id>",
+      "role": "writer | owner | super_admin",
+      "verified": true
+    },
+    "handoff": {
+      "project_id": "<project_slug_or_id>",
+      "script_version": "<version_id>",
+      "script_sha256": "<sha256>",
+      "batch_size": 1,
+      "dedup_key": "<stable_idempotency_key>",
+      "canonical_response_origin": {
+        "channel": "telegram | studio",
+        "room_id": "qa",
+        "chat_id": -1005632426809,
+        "message_thread_id": null,
+        "request_id": "<origin_request_id>"
+      }
+    }
+  }
+  ```
+- **Rule 3 — Fail closed on service submissions:** In this runtime slice, any turn carrying `service_actor` without a verified `super_admin` human actor (or any unverified envelope) is treated as `is_restricted_actor(ctx) == True`, and `owner_turn` is always `False`.
+
+### 2.4 Existing Trusted Internal Durable Transports vs Proposed
+| Transport | Status | What Exists in `django-ergo` Today |
+|---|---|---|
+| `ThreadMessage` (`django_ergo.bots.messaging`) | **Exists (live)** | Durable Postgres queue between `ConversationSession`s with `request_key` idempotency, row locks, `metadata` propagation (`telegram_actor`, `telegram_reply_target` now preserved immutably), and Celery dispatch (`THREAD_MESSAGE_RUNNER`). |
+| `BotJob` (`django_ergo.conversation.models.BotJob`) | **Exists (live)** | Durable Postgres intake table (`target="plugin:telegram"`) with atomic `_claim` / `_complete` at-most-once execution and startup/periodic replay. |
+| `Worker` (`django_ergo.bots.workers`) | **Exists (live)** | Durable Postgres polling workers dispatched via `WORKER_RUNNER` (Celery), now carrying `_telegram_actor` and `_telegram_reply_target` into `WorkerContext` and completion/update events. |
+| `BotTable` (`django_ergo.bots.tables`) | **Exists (live)** | Durable per-bot Postgres models usable by tools for append-only drafts, QA comments, and durable queue state. |
+| `BotPlugin.webhooks()` (`hooks/<bot>/<plugin>/<name>/`) | **Exists (mechanism only)** | Generic signed webhook hook per plugin; **NOT** provisioned or exposed for Studio in this task. |
+| Authenticated Studio-to-Ergonaut service handoff endpoint / bridge | **Proposed only** | Not implemented here; requires a separate explicit contract, authentication/credential design, and security review before enabling. |
+
+---
+
+## 3. Runtime Helper APIs for Bot Tools (`ergo-bots` Consumers)
+
+Bot tools in `ergo-bots` (e.g., `storytime/lib/owner_evidence.py`, `storytime/tools/qa_drafts.py`, `storytime/tools/telegram_delivery.py`) should consume these runtime primitives rather than inspecting `ctx.session.user` or duplicating policy checks:
+
+### 3.1 `ToolContext` Properties (`django_ergo.bots.tools`)
+- `ctx.telegram_actor -> dict | None`: Defensive copy of the verified `telegram_actor` envelope if present and verified, else `None`.
+- `ctx.telegram_reply_target -> dict | None`: Defensive copy of `telegram_reply_target` if present, else `None`.
+- `ctx.actor_role -> str | None`: Verified role string (`"super_admin"`, `"owner"`, `"writer"`, ...) from `telegram_actor` (re-validated against bot policy), or `"super_admin"` for direct signed-in superuser web turns (`ctx.owner_turn`), else `None`.
+- `ctx.is_restricted_actor -> bool`: `True` for any non-`super_admin` actor, any unverified Telegram/service actor, or any unverified turn on a policy-governed Telegram room session.
+
+### 3.2 Policy Review Helpers (`django_ergo.bots.policy_review`)
+- `verified_actor(ctx) -> VerifiedActor | None`: Deterministic verified actor extraction (fails closed on unverified/forged/missing actor).
+- `is_restricted_actor(ctx) -> bool`: Deterministic isolation check used before reads, skill loading, attachments, history, Hindsight, and orchestration.
+- `policy_for_bot(bot) -> RolePolicy | None`: Returns the bot's immutable `RolePolicy` (including `version`, `sha256`, `roles`, `super_admin_roles`, optional `approval_chat_id` / `approval_room`).
+- `arguments_hash(tool_name, arguments) -> str`: Public HMAC-SHA256 digest helper matching `StructuredCall.metadata["policy_reviews"][*]["arguments_hash"]` so bot tools (`ergo-bots`) can verify runtime audit parity without private-symbol coupling.
+- `policy_auto_approve(ctx, tool_name, arguments, tool_id) -> AutoApproveDecision`: Async automatic approval hook usable directly as `@bot_tool(requires_approval=True, auto_approve=policy_auto_approve)`.
+  - On restricted-actor turns when `telegram.policy` is configured, `SkillSet` automatically routes **every actual tool** (including `requires_approval=False` effects/reads and tools declaring bespoke `auto_approve=True` hooks, excluding only skill-loader meta-tools and `policy.review_exempt_tools` which defaults to `["ergo_telegram_message"]`) through `review_tool_call`. Tools cannot bypass canonical policy review by exposing `requires_approval=False` or `auto_approve=True`, and deterministic native gates (such as `ergo_attachments_import`) cannot be weakened by the reviewer. `super_admin` turns retain all existing capabilities unchanged.
+  - Returns `AutoApproveDecision(decision="allow" | "deny" | "escalate", reason=...)`:
+    - `allow`: Executes immediately without interrupting `super_admin`.
+    - `deny`: Returns a clean tool error (`"<tool> denied by policy: <reason>"`) to the model without pausing or pinging `super_admin`.
+    - `escalate`: Routes interactive Approve/Deny buttons only to a **verified super_admin-only** destination (`policy.approval_chat_id` -> `policy.approval_room` -> each `super_admin`'s DM). A DM qualifies when its user is a configured `super_admin`; a group qualifies only when Telegram reports its members are exactly the bot plus configured `super_admin`s (`getChatMemberCount` / `getChatMember`, re-checked every 10 minutes). The originating partner room is **never** a destination. The escalated call is always parked non-blocking, so the shared room is never locked, and the partner room gets one honest pending notice without the prompt, preview or buttons.
+    - If no destination accepts the prompt (e.g. Lee has not opened a DM with the bot: Telegram 403), the escalation is kept on the call as `metadata["telegram_approval_delivery"] = {"status": "undelivered", "reason": "dm_not_opened" | "send_failed" | "no_super_admin_destination", "attempts", "next_attempt_at", ...}` and retried in the background with doubling backoff (capped at 6 hours), and immediately when a `super_admin` writes to the bot privately. The partner is told once that it is queued and nothing has run; they are not re-notified on retries. On delivery the status becomes `delivered` (or `stale` if the call was decided meanwhile). The call also stays visible as awaiting approval in Ergonaut.
+  - Fails closed on any error, timeout, missing policy, invalid JSON/stop-reason, mid-review message change, or audit-write failure (never returns `allow`).
+  - Appends an immutable audit entry (including `policy_version`, `policy_sha256`, `actor_id`, `actor_role`, `room_id`, `tool_name`, `arguments_hash`, `decision`, `reason`, `model`, `tool_use_id`, `message_ids`, `ms`) to `StructuredCall.metadata["policy_reviews"]`.
+
+### 3.3 Media Delivery & Async Visibility Contract (`django_ergo.plugins.telegram`)
+- **Telegram-exclusive partner media primitive (`TelegramPlugin.deliver_media`):**
+  ```python
+  receipt = await plugin.deliver_media(
+      ctx,
+      file_path=...,          # OR attachment_id=...
+      caption=...,
+      reply=True,
+      reply_target=target,    # defaults to plugin.link_for_context(ctx)
+      transcode_oversize_video=True,
+  )
+  ```
+  - Strictly binds to `reply_target` (`chat_id`, `message_thread_id` only when `is_topic_message is True`, and `reply_parameters` when `reply=True`).
+  - Always passes `supports_streaming=True` on `sendVideo` (serialized as `"true"` in multipart form-data).
+  - Verifies a positive integer Telegram `message_id` receipt before returning `delivered: True` and recording the sent message in `telegram_sent` (bound to the active `call_id`).
+  - **At most one upload per operation, never a blind resend.** Before uploading, the operation is claimed in its own durable row (`TelegramMediaDelivery`, unique `operation_key`, under a row lock; there is no per-conversation cap, so a claim cannot be lost to later uploads, and rows outlive their conversation; see Retention below for the one deletion rule). Its identity (`receipt["operation_key"]`) is the scope (the running turn's `StructuredCall`, else the running worker, else the conversation) plus chat, topic, reply-to message, send method, `source_sha256` and caption, so a retry, a resumed turn or a re-run worker step is the same operation and a new request (a new turn) is a new one. A caller with no turn, worker or saved conversation has nothing to scope the record by and is refused with `ValueError` before anything is sent. Outcomes:
+    - Confirmed: recorded as `sent` with the message id. The same operation again returns the recorded receipt with `repeated: True` and uploads nothing (a first delivery has `repeated: False`).
+    - Any other failure once the upload started (timeout, lost response, network error, 5xx, missing `message_id` receipt; treated as possibly delivered): recorded as `uncertain`, a durable notice to the origin room/topic that the file may already be there is scheduled and attempted (subject to the limits below: retries are bounded, a notice may still never arrive, and it may be posted twice), and `TelegramDeliveryUncertainError` (a `RuntimeError`; `.state`, `.operation_key`, `.told`) is raised from the original error. The same operation again raises it without uploading.
+    - A claim whose process died between claim and result stays `sending`: a repeat raises `TelegramDeliveryUncertainError(state="sending")` (it may still be in flight, as for a concurrent duplicate); after 15 minutes it becomes `uncertain` and its notice is due. Nothing is ever re-uploaded automatically.
+    - Upgrade from unmerged heads: before migration 0069, unmerged PR heads (7c86f10 and earlier) kept upload claims in `ConversationSession.metadata["telegram_media_deliveries"]`. Those heads were never merged or deployed, so no live session should hold such claims; as a cheap read-only safeguard, an operation with no row whose conversation still has a legacy entry for the same key (any state but `rejected`) is treated as `uncertain`: it raises `TelegramDeliveryUncertainError` and is never uploaded. Session history is not rewritten and no row is created. Because there is no row, such a legacy-only claim gets **no** durable "may already be here" notice: nothing is posted for it, now or by the sweep, and the error's `.told` is `False`. This is the one exception to the notice described below.
+    - The "may already be here" notice has its own durable state on the row, recorded `due` in the same write that records `uncertain`. It is claimed (`due` → `sending`, a conditional update, so of several processes one wins) before it is posted. Outcomes of a post: posted → `sent`. Refused for now (HTTP 429 honoring `Retry-After`, 408, 5xx, `ok: false`, or no configured room/chat to post to) → `due` again with exponential backoff (60 s doubling, at most 6 h; `notice_retry_at`), and after 8 refused attempts `failed`. Refused for good (any other 4xx, e.g. the bot was removed from the chat) → `failed` at once. Both `failed` cases are logged at error level. No answer (timeout, connection lost) → `unconfirmed`: it may have arrived, so it is not posted again as is.
+    - Crash recovery and the follow-up: a notice still `sending` 10 minutes after it was claimed (`NOTICE_STALE`; the process died during or before the post), or `unconfirmed` for 10 minutes, gets exactly **one** follow-up (`followup_due` → `followup_sending` → `followup_sent`), worded to be true whether or not the first arrived ("Status update: "x.mp4" may or may not have been delivered to this chat, and my earlier note about it may not have arrived either. Please check the chat before asking for it again; …"). The follow-up retries refusals the same bounded way; a follow-up that itself dies mid-post becomes `followup_unsure` and nothing more is ever sent. So a room may see the notice twice (the first and the follow-up) in crash or timeout cases: **never exactly once**, and at most two notice messages per operation. Delivery is **not guaranteed** either: notices are retried with bounded attempts and backoff, and one may still never arrive if every attempt is lost (the first post and its follow-up both unanswered), the retries run out, or Telegram refuses it permanently (`failed`, logged).
+    - Who sweeps: the plugin's `sweep_notices` (upload notices via `sweep_media_deliveries`, plus refusal notices) runs with `replay` (startup, each poll, each received webhook) and from Ergonaut's beat every 60 s (`ergonaut.sweep_telegram_notices`, every bot with a Telegram plugin), so recovery does not wait for traffic in webhook mode. Each run handles bounded, ordered batches (50 notices posted, 50 stale claims settled, 50 stale notice claims recovered, stalest first across first posts and follow-ups so neither starves the other, 500 deletions per step); every change is a conditional update or row-locked claim, so several web, bots, worker and beat processes may sweep at once.
+    - Retention: `sent` and `rejected` rows untouched for 365 days (`KEEP_MEDIA_RECORDS`) are deleted by the sweep. The DELETE itself re-checks that age and state, so a `rejected` row claimed again (now `sending`) between the sweep's select and its delete is kept. After that, replaying the very same operation (same call, worker or conversation scope, chat, topic, reply-to, method, source hash and caption) would be treated as new and could upload again; nothing in the runtime replays operations that old. `sending` and `uncertain` rows are never deleted.
+    - Telegram refusing outright (HTTP 4xx or `ok: false`, `TelegramRejectedError`): nothing arrived, recorded as `rejected`, and the same operation may be tried again.
+    - `ergo_telegram_file` goes through `deliver_media`, so the tool gets the same guarantee; its error tells the model not to retry and whether the chat was told.
+  - **Never falls back to private `/s/...` web links or local paths as `"delivered"`:** refuses `/s/...` or remote URL strings fail-closed.
+  - **Login-free `>50 MB` fallback (no new credential service or public endpoint):** For oversized `video/*` files, validates local container magic/demuxer with `ffprobe -protocol_whitelist file` (rejecting disguised `#EXTM3U` HLS/concat playlists and disabling MOV external `drefs`), runs a bounded `ffmpeg` preview transcode (`+faststart`, H.264/AAC MP4 fitting within `MAX_UPLOAD_BYTES` with duration truncation verification), and uploads the preview (`preview_transcoded: True`, reporting distinct `source_sha256` and `delivered_sha256`); if transcode is unavailable/fails or the file is non-video, raises `ValueError` honestly. `source_sha256` is always hashed from the source bytes as they are streamed (local or object storage), in the same pass that stages a non-local file; the staging name is reduced to a safe basename inside the temporary directory; all file I/O, hashing and transcoding run in a thread, off the event loop; a preview more than 5% (at most 2 s) shorter than the source is refused, short clips included.
+- **Origin-bound async completion & failure visibility (`after_turn` / `deliver`):**
+  - Even under `replies: tool` and `notify_delegations: false`, turns carrying an immutable `telegram_reply_target` always surface `result.error` and `result.approvals`, and deliver origin-bound async/worker completions, worker progress/questions (`update=True`), and delegated replies (`is_reply=True`) whenever the turn did not already call a Telegram delivery tool in the same `StructuredCall` (preventing both silent drops and duplicate sends).
+
+### 3.4 Trust Boundary: Where an Actor Envelope Can Come From
+
+There is exactly **one** place a `telegram_actor` is created: `TelegramPlugin.handle_messages`, which builds it with `actor_envelope_for(message)` from a Telegram update the plugin received itself (polling, or the webhook with its secret) and passes it to `Bot.ask(turn_metadata=...)`. The runtime persists it on that turn's `StructuredCall.metadata`. Every other envelope is a copy of that persisted record, carried by the runtime:
+
+| Carrier | How the envelope travels | What a caller can do |
+|---|---|---|
+| `ThreadMessage` (`messaging.send` / `send_event`) | From the sender's running turn (`active_turn_envelope`), the message it answers (`cause`), or a worker row (`_trusted_envelope=TrustedEnvelope.for_worker(worker)`). | Envelope keys in caller `metadata` are dropped. `_trusted_envelope` must be a `TrustedEnvelope`, which only names a worker row: there is no constructor from a dict and no `seal()`. The runtime re-reads that worker from the database, re-verifies its seal, and refuses it unless the worker belongs to the recipient session. |
+| `Worker` (`workers.start`) | The running turn's envelope is sealed into `Worker.args` with a MAC bound to `(bot, session, worker id, function)`. | Envelope keys in `args` are dropped (and `ergo_worker_start` rejects `_`-prefixed keys). `WorkerContext` takes no envelope argument. |
+| `BotTasks.start` / `background.execute` | The running turn's envelope is sealed into the task kwargs with a MAC bound to `(bot, task name)`. | Envelope kwargs are dropped at `start`. `execute` refuses to run a task whose envelope is unsigned, tampered, or sealed for another bot or task (`PermissionError`). |
+| `Bot.resume` | Re-reads the envelope from the paused `StructuredCall`, keeps `thread_message` for delegated turns, and adds `resumed: True`. | Nothing: it reads only the persisted call. |
+
+Seals (`policy_review._seal_envelope`, runtime-internal) use Django's `salted_hmac` with the existing `SECRET_KEY`, domain-separated by seal version and purpose (`django_ergo.bots.policy_review.ergo-envelope-v2.worker` / `.task`). No new key or credential exists. `verify_envelope_signature(envelope, seal, purpose=..., binding=...)` is public for checks; there is no public signing function.
+
+**Fail closed, never open.** A worker or task whose seal no longer verifies (tampered row, a seal replayed from another worker, or a rotated `SECRET_KEY`) gets the `untrusted_envelope` marker instead of an actor, never `{}`: `verified_actor` is `None`, `is_restricted_actor` is `True`, `owner_turn` is `False`, the worker step refuses to run (the worker fails with an integrity error), and the marker propagates on its completion event.
+
+**Stale actors never run work.** Before **every** worker step (`workers.run`, including each `Again` poll and a recovered step) and before every background task (`background.execute`), the runtime re-validates the carried `telegram_actor` exactly as `verified_actor` does (user, role, room/chat, policy version and hash, issuing bot); a `service_actor` or the integrity marker also refuses. If it no longer verifies (policy bumped, user removed or demoted, room changed), the function is not called: the worker fails with `ProvenanceRefusedError` (error text starts `Stopped before running: the Telegram access this was started under has changed since ...`), the task raises `PermissionError`, and the runtime posts that reason directly to the envelope's origin room/topic (`policy_review.announce_refusal` → `TelegramPlugin.announce`, no model turn; only to a room and chat that are still configured, a configured passive group, or a configured user's DM; with a role policy a group chat with no room on the target must be one of those), so a Telegram-only partner sees it. The refusal notice is durable: it is recorded first as a `TelegramNotice` row (one per refused thread message, call, worker or task origin, so announcing it twice posts it once) and has the same states, bounded retries, sweep and single honest follow-up as the upload notice in 3.3. The worker's usual failure event still reaches its conversation. The same check runs before a delegated turn starts (`messaging._run_turn`, before `Bot.ask` for a queued `ThreadMessage`) and before a paused turn resumes (`Bot.resume`, before anything is prepared or routed). A refused delegated message fails durably (`ThreadMessage.status = failed`, the refusal as its error) without a reply to its sender, since that reply would start the sender's own model turn. A refused resume fails the paused call (`status = failed`, `error_category = "policy_refused"`, only while it still awaits approval, so a second approval click finds nothing) and its delegated message, and the session's queue moves on. Either way no model is called and the refusal is posted once to the origin room/topic, through the issuing bot's Telegram plugin; `TelegramPlugin.deliver` does not post a `policy_refused` call again. Work with no envelope (Lee in Ergonaut, schedules, other bots, bots without Telegram policy) is unaffected; Lee's Telegram work under the current policy runs unchanged.
+
+**Every use re-checks the live config.** `verified_actor(ctx)` / `is_restricted_actor(ctx)` re-validate a `telegram_actor` against the **issuing** bot's current telegram plugin (looked up by the envelope's `bot_name` in the registry): the numeric user must still be configured with exactly that role, `policy_version` and `policy_sha256` must equal the current policy's, and a room-bound envelope must name a configured room and one of its chat IDs. A removed or demoted user, any policy change, or an unknown issuing bot fails closed. A cross-bot delegation is checked against the bot that issued it (a partner stays restricted on the recipient bot; Lee stays `super_admin`). Because a policy bump invalidates older envelopes, a parked escalation, worker or task started before the bump is refused (see below), and the person asks again.
+
+**What this boundary is, and is not.** It protects against model-controlled tool arguments, caller-supplied dicts, kwargs and metadata, database or broker rows that were altered or replayed, key rotation, and config drift. It is not a sandbox for bot Python code: a tool file runs in the same process as the runtime and is trusted, reviewed code. There is no Studio or other service endpoint that can submit an actor; `service_actor` always fails closed.
+
+**For `ergo-bots`:** decide on `verified_actor(ctx)` and `is_restricted_actor(ctx)` (or `ctx.actor_role` / `ctx.is_restricted_actor`) only. Do not build, seal or verify envelopes in bot code, and do not look for a `TrustedEnvelope` in `ctx.turn`: the runtime never puts one there. `TrustedEnvelope.seal`, `sign_envelope` and `TrustedEnvelope(envelope=..., signature=...)` no longer exist.
+
+**Delivery is at most once per call and phase.** `send_result` (used by `after_turn`, `deliver` and the callback) durably claims `metadata["telegram_deliveries"][key]` (`reply`, or `approval:<stamp>`) before sending. A second path for the same call (e.g. `after_turn` inside `Bot.resume` and then `handle_callback`'s `deliver`, or a replayed click) sends nothing. A send that raised is recorded as `uncertain` and is not resent, so a timeout never turns into a duplicate. Media uploads (`deliver_media`, `ergo_telegram_file`) have their own per-operation ledger with the same rule (section 3.3).
+
+**Parked escalations in a shared room.** Policy authorization for a turn counts only the actor's own messages (and, for a delegated turn, its delegated request). Another verified participant's message in the room (their own turn while this call was parked) is skipped, never counted, so it neither authorizes nor breaks a resumed call; any other unverified human message still fails closed. Lee's Approve on a parked call waits (with a note) while a different call in that chat is still blocking on approval, so tool use/result pairing is never broken.
+
+### 3.5 Trusted-Provenance API for Bot Tools (the only supported calls)
+
+Bot tools (including `ergo-bots` `owner_evidence`) decide who is acting with these calls only. All of them are pure reads of `ctx` plus the live bot config. None of them takes an envelope argument, and none of them can be satisfied by a dict the tool builds.
+
+| Call | Signature | Returns | Fail-closed behavior |
+|---|---|---|---|
+| `verified_actor` | `django_ergo.bots.policy_review.verified_actor(ctx: ToolContext \| None) -> VerifiedActor \| None` | `VerifiedActor(kind, actor_id, role, is_super_admin, room_id, chat_id, message_id, is_topic_message, message_thread_id, label, bot_name, policy_version, policy_sha256)`. `kind` is `"telegram_user"` (from the turn's `telegram_actor`, re-validated as in 3.4) or `"django_user"` (a signed-in, active superuser writing in Ergonaut: `ctx.owner_turn`). | `None` for: no actor; `service_actor` present (alone or with a Telegram actor); `untrusted_envelope` present; a `telegram_reply_target` without a verified actor; an actor whose user, role, policy version/hash, room/chat or issuing bot no longer matches the live config. |
+| `is_restricted_actor` | `django_ergo.bots.policy_review.is_restricted_actor(ctx: ToolContext \| None) -> bool` | `False` only for a verified `super_admin`, or for a turn that carries no envelope at all outside a policy-governed Telegram room session (e.g. Lee in Ergonaut, schedules, bots without Telegram policy; unchanged behavior). | `True` for every non-`super_admin` actor and for every case where `verified_actor` returns `None` on an enveloped turn or a policy-governed room session. |
+| `ToolContext.actor_role` | property `-> str \| None` | `verified_actor(ctx).role` | `None` when `verified_actor` is `None`. |
+| `ToolContext.is_restricted_actor` | property `-> bool` | `is_restricted_actor(ctx)` | as above |
+| `ToolContext.telegram_actor` | property `-> dict \| None` | a copy of the turn's `telegram_actor` dict, only when `verified_actor` verifies it | `None` otherwise |
+| `ToolContext.telegram_reply_target` | property `-> dict \| None` | a copy of the immutable delivery target (where to answer, not who may act) | `None` when absent, and absent under `untrusted_envelope` |
+| `ToolContext.owner_turn` | property `-> bool` | `True` only for a message the session owner wrote in Ergonaut (`authenticated_by == "ergonaut_session"`) with no envelope, delegation or provenance keys | `False` otherwise |
+| `ToolContext.approval_decision` | property `-> dict \| None` | the authenticated human decision recorded for this exact tool call (`authenticated_approval_decisions`), Telegram callback or Ergonaut | `None` for automatic approval or no recorded decision |
+
+**Live role check outside a turn (scheduled ticks, drains).** When there is no `ctx` with an actor (e.g. a schedule re-checking that a queued request's numeric Telegram user is still allowed), use the bot's live Telegram plugin, fetched fresh on each tick (`bot.plugin("telegram")`, since a config reload replaces the plugin):
+
+| Call | Signature | Returns | Fail-closed behavior |
+|---|---|---|---|
+| `TelegramPlugin.user_entry_for` | `(sender_id: int \| str) -> TelegramUserConfig \| None` | the configured user right now: `TelegramUserConfig(telegram_id: str, username: str, role: str, label: str)` (frozen) | `None` for a user not in the live config (removed), a non-numeric, zero/negative, `bool` or `None` id, and Telegram's anonymous/service ids |
+| `TelegramPlugin.is_super_admin_role` | `(role: str) -> bool` | whether `role` is in the live policy's `super_admin_roles` (`"super_admin"` without a policy) | `False` otherwise |
+| `TelegramPlugin.policy` | attribute `RolePolicy \| None` | the live policy (`version`, `sha256`, `roles`) | `None` when no policy is configured |
+
+"Is user N still role R for this bot now" is `(entry := plugin.user_entry_for(N)) is not None and entry.role == R`; treat a missing plugin or `None` as no. This is a stable runtime API. It checks membership and role only: it does not make the work an actor's turn, it does not compare policy versions (store `policy.version` with the queued request and compare it too if a policy bump should cancel it, as workers and tasks do), and it grants no capability by itself.
+
+**Media delivery outcomes (`TelegramPlugin.deliver_media`, see 3.3).** The runtime owns the "may already be here" notice for media uploads. Callers must not post their own uncertainty or "may have been delivered" notice, and must not retry the upload.
+
+| Outcome | What it means | What the runtime has done | What the caller does |
+|---|---|---|---|
+| returns a receipt, `repeated: False` | Delivered now; `sent_message_id` is Telegram's verified message id. | Recorded the operation as `sent`. | Treat it as delivered. |
+| returns a receipt, `repeated: True` | The same operation was already delivered; nothing was uploaded this time. | Nothing new. | Treat it as already delivered; do not announce it again. |
+| raises `TelegramDeliveryUncertainError` (`RuntimeError`; `.state` is `uncertain` or `sending`, `.operation_key`, `.told`) | Possibly delivered: the request went out and no confirmation came back (timeout, lost answer, interrupted process, or a pre-0069 session ledger entry), or an identical upload is still in flight (`sending`). | Recorded it durably and will never upload it again. It owns the origin room/topic's "may already be here" notice: durable, retried with bounded backoff (on the next attempt of the operation, on replay and by Ergonaut's beat sweep), given up on visibly after a permanent refusal, and followed by at most one honest status update if its own post died or went unanswered. Never exactly once, and not guaranteed: it may still be lost if every attempt is lost, retries run out, or Telegram refuses it permanently. A pre-0069 session ledger entry (legacy-only claim, no row) gets no notice at all. `.told` is `True` only if this very attempt posted the first notice; `False` says nothing about earlier or later posts. | Record the delivery as uncertain and post nothing. Do not retry the upload in this turn or worker. |
+| raises `TelegramRejectedError` (`RuntimeError`) | A definite failure: Telegram answered and refused the request (HTTP 4xx or `ok: false`), so nothing arrived. | Recorded it as `rejected`; no notice. The row is kept 365 days. | Treat it as failed. The same operation may be tried again, for example after fixing the file. |
+| raises `ValueError` | Refused before sending (bad target, private link, oversize non-video, or no turn, worker or saved conversation to record the operation). | Nothing was sent. | Treat it as failed. |
+
+Use `is_restricted_actor` to gate, `verified_actor` / `actor_role` to name the actor, and `approval_decision` as evidence of a human approval. Treat `None` and `True` as "deny or escalate", never as "fall back to the session owner". Removed and unsupported: `TrustedEnvelope.seal`, `sign_envelope`, `TrustedEnvelope(envelope=..., signature=...)`, and any `trusted_envelope` key in `ctx.turn`. `verify_envelope_signature(envelope, seal, *, purpose, binding)` remains public for runtime checks only; bot tools have no seal to verify.
+
+## 4. Deterministic Scope Isolation Matrix (Enforced Before Reads & Writes)
+
+When `is_restricted_actor(ctx)` is `True`:
+1. **Skills (`Bot.skillset`) & Execution Guards**: Only `room.non_super_admin_skills` (or `policy.non_super_admin_skills`, default `["attachments", "telegram"]`) plus scoped `history` are visible/loadable/callable. Persisted loaded skills from `super_admin` turns on the same shared session (`local_shell`, `bash`, `bot_management`, `orca`, `agents`, `introspection`, `hindsight_memory`, `orchestration`, `workers`, `kubectl`, `browser`, etc.) are filtered out and cannot be loaded or invoked; restricted turns do not overwrite `super_admin` skill state. As defense-in-depth, `local_shell`, `bash`, `bot_management`, `agents`, `introspection`, `tables`, `workers`, `private_exports`, and `orchestrator` also enforce execution-time `is_restricted_actor(ctx)` / `allowed_skills_for_actor(ctx)` checks, and `Bot._function_context_sources` / `Bot.context_builder` / `kb` / `private_exports` skip non-permitted `@bot_context`, `recorded_reports`, `page_actions`, and `always_context_sources` for restricted actors.
+2. **Chat History (`Bot.history_sources`, `Bot.linked_source`)**: Scoped strictly to `[SessionSource(ctx.session)]`; cross-room and cross-bot `session_id` links return `None`.
+3. **Attachments (`AttachmentsPlugin.session_for`, `file_for`, `auto_approve_import`, `ergo_telegram_file`)**: Cross-session reads/transfers are refused; `ergo_attachments_import` never auto-approves. Shared canonical Storytime asset handles must be delivered through explicit authorized bot wrappers.
+4. **Hindsight Memory (`HindsightMemoryPlugin`)**: `always_context_sources` prefetch, `after_turn` retain, and `memory_*` tools are skipped/refused.
+5. **Orchestration (`bots/orchestrator.py`, `bots/overview.py`)**: Cross-bot calls refused unless explicitly listed in `policy.non_super_admin_call_bots` (default `[]`); `ergo_thread_list` / `OverviewSource` restricted to `ctx.session`; `ergo_portfolio_status` and `ergo_self_health_metrics` refused.
+6. **Telegram Callbacks (`TelegramPlugin.handle_callback`)**: When `rooms` or `policy` is configured, only verified `super_admin` users may approve/deny pending approval prompts, and callbacks are strictly bound to the originating room session and prompt `chat_id`. Non-`super_admin` clicks cannot approve/deny or retire buttons.
+7. **Telegram Deletes (`ergo_telegram_delete`)**: Bound strictly to `telegram_reply_target["chat_id"]`; restricted actors may only delete message IDs recorded in `telegram_sent` for that room.

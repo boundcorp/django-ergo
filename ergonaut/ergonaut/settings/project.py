@@ -551,6 +551,9 @@ CELERY_BEAT_SCHEDULE = {
     "recover-dead-turns": {"task": "ergonaut.recover_dead_turns", "schedule": 60},
     # Workers whose next step got lost (a restart) start again.
     "resume-workers": {"task": "ergonaut.resume_workers", "schedule": 60},
+    # Telegram runtime notices (upload uncertainty, refusals) not yet posted, or whose
+    # post died: retried with backoff and recovered even when no update arrives.
+    "sweep-telegram-notices": {"task": "ergonaut.sweep_telegram_notices", "schedule": 60},
     # Resource maintenance is independent of bot loading and worker cancellation.
     "reconcile-runpod": {"task": "ergonaut.reconcile_runpod", "schedule": 60},
     # Due one-shot and recurring thread wakes; occurrence failures are never retried automatically.

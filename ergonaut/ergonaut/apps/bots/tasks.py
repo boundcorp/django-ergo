@@ -1215,6 +1215,33 @@ def resume_workers() -> int:
     return count
 
 
+@shared_task(name="ergonaut.sweep_telegram_notices", ignore_result=True)
+def sweep_telegram_notices() -> int:
+    """Post due Telegram runtime notices for every bot (beat runs this).
+
+    Upload "may already be here" notices and refusal notices that could not be
+    posted, or whose post died mid-way, are retried, recovered and pruned by
+    each Telegram plugin's ``sweep_notices``, so a quiet webhook room is swept
+    without waiting for traffic. Bounded per run, and safe beside the bots
+    process's own sweeps: every claim is a conditional database update.
+    """
+    from django_ergo.bots import webhooks
+
+    registry = webhooks.get_registry()
+    posted = 0
+    for name in list(registry) if registry is not None else []:
+        bot = registry.get(name)
+        plugin = bot.plugin("telegram") if bot is not None else None
+        sweep = getattr(plugin, "sweep_notices", None)
+        if not callable(sweep):
+            continue
+        try:
+            posted += async_to_sync(sweep)()
+        except Exception:
+            logger.exception("Sweeping Telegram notices for %s failed", name)
+    return posted
+
+
 @shared_task(name="ergonaut.reconcile_runpod", ignore_result=True, queue="runpod_maintenance")
 def reconcile_runpod() -> dict:
     """Maintain durable rentals even when the bot/Worker/chat has disappeared."""

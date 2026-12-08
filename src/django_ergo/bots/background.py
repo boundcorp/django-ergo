@@ -47,6 +47,8 @@ if TYPE_CHECKING:
 
 PRIVACY_KWARG = "_ergo_privacy_origin"
 POLICY_KWARG = "_ergo_pool_policy"
+ENVELOPE_KWARG = "_ergo_turn_envelope"
+ENVELOPE_SIG_KWARG = "_ergo_turn_envelope_sig"
 _pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="ergo-bot-task")
 
 
@@ -97,10 +99,37 @@ def execute(
 ) -> Any:
     """Run a bot's task here and now (what a worker calls)."""
     from django_ergo.bots import pools
+    from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.bots.policy_review import current_envelope
+    from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import envelope_refusal
+    from django_ergo.bots.policy_review import verify_envelope_signature
 
     carried = kwargs.pop(PRIVACY_KWARG, None) or []
     policy = kwargs.pop(POLICY_KWARG, None)
+    enveloped = ENVELOPE_KWARG in kwargs or ENVELOPE_SIG_KWARG in kwargs
+    raw_envelope = kwargs.pop(ENVELOPE_KWARG, None)
+    seal = kwargs.pop(ENVELOPE_SIG_KWARG, None)
+    envelope: dict = {}
+    if enveloped:
+        # Only an envelope BotTasks.start sealed for this bot and task is
+        # trusted; anything else (unsigned, tampered, another task's, a rotated
+        # key) refuses to run rather than run with no actor.
+        if not verify_envelope_signature(
+            raw_envelope,
+            seal,
+            purpose="task",
+            binding={"bot": bot_name, "task": task_name},
+        ):
+            msg = f"Task {task_name!r} envelope failed its integrity check; not running it"
+            raise PermissionError(msg)
+        envelope = envelope_from_metadata(raw_envelope)
     bot = find_bot(bot_name, registry)
+    if refusal := envelope_refusal(envelope, bot):
+        # The actor it was queued for was removed or demoted, or the policy
+        # changed: the task never runs, and its origin room is told.
+        announce_refusal(bot, envelope, f"Task “{task_name}”: {refusal}")
+        raise PermissionError(refusal)
     function = bot.tasks.get(task_name)
     if function is None:
         known = ", ".join(sorted(bot.tasks)) or "none"
@@ -108,15 +137,19 @@ def execute(
         raise LookupError(msg)
     # The starting turn's privacy origin (bots.pools) restricts the task too,
     # and it runs on the pool and grant it was queued with, never wider.
-    with (
-        pools.origin_scope(
-            [str(n) for n in carried if isinstance(n, str)], replace=True
-        ),
-        pools.policy_scope(policy if isinstance(policy, dict) else None),
-    ):
-        if inspect.iscoroutinefunction(function):
-            return async_to_sync(function)(*args, **kwargs)
-        return function(*args, **kwargs)
+    env_token = current_envelope.set(envelope or None)
+    try:
+        with (
+            pools.origin_scope(
+                [str(n) for n in carried if isinstance(n, str)], replace=True
+            ),
+            pools.policy_scope(policy if isinstance(policy, dict) else None),
+        ):
+            if inspect.iscoroutinefunction(function):
+                return async_to_sync(function)(*args, **kwargs)
+            return function(*args, **kwargs)
+    finally:
+        current_envelope.reset(env_token)
 
 
 def thread_runner(bot: Bot, task_name: str, args: list, kwargs: dict) -> TaskHandle:
@@ -173,12 +206,33 @@ class BotTasks:
         forbid("start a background task")
         name = self._name(task)
         from django_ergo.bots import pools
+        from django_ergo.bots.policy_review import _seal_envelope
+        from django_ergo.bots.policy_review import active_turn_envelope
 
+        # Unconditionally strip caller-supplied internal runtime kwargs before
+        # conditionally attaching verified runtime-derived context.
+        kwargs = {
+            k: v
+            for k, v in kwargs.items()
+            if k
+            not in (PRIVACY_KWARG, POLICY_KWARG, ENVELOPE_KWARG, ENVELOPE_SIG_KWARG)
+        }
         if origin := pools.current_origin():
             # Persisted with the job, whichever runner (Celery) executes it.
             kwargs = {**kwargs, PRIVACY_KWARG: list(origin)}
         if policy := _captured_policy(self.bot):
             kwargs = {**kwargs, POLICY_KWARG: policy}
+        if envelope := active_turn_envelope():
+            # Sealed to this bot and task: execute() refuses anything else.
+            kwargs = {
+                **kwargs,
+                ENVELOPE_KWARG: envelope,
+                ENVELOPE_SIG_KWARG: _seal_envelope(
+                    envelope,
+                    purpose="task",
+                    binding={"bot": self.bot.name, "task": name},
+                ),
+            }
         runner = api_settings.BOT_TASK_RUNNER
         if runner is None:
             return thread_runner(self.bot, name, list(args), kwargs)

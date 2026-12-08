@@ -53,11 +53,9 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import os
 import re
 import time
-from collections import Counter
 from dataclasses import dataclass
 from dataclasses import field
 from typing import TYPE_CHECKING
@@ -67,23 +65,26 @@ from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.utils import timezone
 
+from django_ergo.bots.policy_review import AUTHENTICATED_BY
+from django_ergo.bots.policy_review import MAX_AUDIT_ENTRIES  # noqa: F401
+from django_ergo.bots.policy_review import MAX_AUTHORIZATION_CHARS
+from django_ergo.bots.policy_review import REDACTED  # noqa: F401
+from django_ergo.bots.policy_review import ReviewUnavailable  # noqa: F401
+from django_ergo.bots.policy_review import VerdictError  # noqa: F401
+from django_ergo.bots.policy_review import parse_verdict
+from django_ergo.bots.policy_review import record_review
+from django_ergo.bots.policy_review import redact
+from django_ergo.bots.policy_review import reviewer_engine
 from django_ergo.plugins._common import clip
-from django_ergo.protected_env import protected_env_prefixes
 
 if TYPE_CHECKING:
-    from django_ergo.bots.runtime import Bot
     from django_ergo.bots.tools import ToolContext
     from django_ergo.conversation.engine import Engine
 
 log = logging.getLogger(__name__)
 
-# Set by Ergonaut on a message sent from a signed-in browser session.
-AUTHENTICATED_BY = "ergonaut_session"
 LOCAL = "local"
 MAX_COMMAND_CHARS = 4000
-MAX_AUTHORIZATION_CHARS = 16000
-MAX_AUDIT_ENTRIES = 100
-REDACTED = "[REDACTED]"
 
 
 @dataclass(frozen=True)
@@ -392,80 +393,6 @@ def _check(argv: list[tuple[str, bool]], ssh_hosts, host: str) -> list[Step]:  #
     return [Step(host, tuple(word for word, _ in argv))]
 
 
-# -- secrets ------------------------------------------------------------------
-
-_PRIVATE_KEY = re.compile(
-    r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END[A-Z0-9 ]*PRIVATE KEY-----|\Z)",
-    re.DOTALL,
-)
-_TOKEN_FORMATS = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
-    r"|glpat-[A-Za-z0-9_-]{16,}|xox[abeoprs]-[A-Za-z0-9-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}"
-    r"|AIza[0-9A-Za-z_-]{30,}|fw_[A-Za-z0-9]{16,}"
-    r"|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})"
-)
-_URL_CREDENTIAL = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^\s/:@]*:)[^\s@/]+@")
-_AUTH_HEADER = re.compile(r"(?i)\b(bearer|basic|token)(\s+)[A-Za-z0-9._~+/=-]{8,}")
-_ASSIGNMENT = re.compile(
-    r"(?i)\b([a-z0-9_.-]*(?:pass(?:word|wd)?|secret|token|api[_-]?key|access[_-]?key"
-    r"|private[_-]?key|credential|auth|cookie|session[_-]?id|dsn)[a-z0-9_.-]*)"
-    r"(\s*[:=]\s*)(\"[^\"]*\"|'[^']*'|[^\s\"']+)"
-)
-_ENV_LINE = re.compile(r"(?m)^(\s*(?:export\s+)?[A-Z][A-Z0-9_]*\s*=\s*)(\S.*)$")
-_CANDIDATE = re.compile(r"[A-Za-z0-9+=_-]{20,}")
-_SECRET_NAME = re.compile(
-    r"(?i)pass|secret|token|key|credential|auth|cookie|session|dsn|database|_url$"
-)
-_MIN_SECRET_CHARS = 8
-
-
-def _entropy(text: str) -> float:
-    counts = Counter(text)
-    return -sum(n / len(text) * math.log2(n / len(text)) for n in counts.values())
-
-
-def _random_looking(token: str) -> bool:
-    """A long token that looks like key material rather than a word or name."""
-    if re.fullmatch(r"[0-9a-fA-F]{32,}", token):
-        return True
-    parts = [p for p in re.split(r"[-_]", token) if p]
-    if len(parts) > 2 and max(map(len, parts)) <= 12:  # noqa: PLR2004 — words-and-dashes names
-        return False
-    kinds = sum(bool(re.search(p, token)) for p in ("[a-z]", "[A-Z]", "[0-9]"))
-    entropy = _entropy(token)
-    return (kinds == 3 and entropy >= 3.5) or (kinds == 2 and entropy >= 4.0)  # noqa: PLR2004
-
-
-def _secret_env_values() -> list[str]:
-    prefixes = protected_env_prefixes()
-    return sorted(
-        (
-            value
-            for name, value in os.environ.items()
-            if len(value) >= _MIN_SECRET_CHARS
-            and (name.upper().startswith(prefixes) or _SECRET_NAME.search(name))
-        ),
-        key=len,
-        reverse=True,
-    )
-
-
-def redact(text: str) -> str:
-    """``text`` with likely secrets replaced by ``[REDACTED]``. Best-effort: a
-    secret in no recognizable form stays (an accepted risk, see the module)."""
-    for value in _secret_env_values():
-        text = text.replace(value, REDACTED)
-    text = _PRIVATE_KEY.sub(REDACTED, text)
-    text = _TOKEN_FORMATS.sub(REDACTED, text)
-    text = _URL_CREDENTIAL.sub(rf"\1{REDACTED}@", text)
-    text = _AUTH_HEADER.sub(rf"\1\2{REDACTED}", text)
-    text = _ASSIGNMENT.sub(rf"\1\2{REDACTED}", text)
-    text = _ENV_LINE.sub(rf"\1{REDACTED}", text)
-    return _CANDIDATE.sub(
-        lambda m: REDACTED if _random_looking(m.group()) else m.group(), text
-    )
-
-
 # -- authorization ------------------------------------------------------------
 
 _HUMAN_KINDS = ("django_user", "telegram_user")
@@ -587,43 +514,6 @@ def turn_authorization(ctx: ToolContext) -> tuple[Authorization | None, str]:
 
 # -- the reviewer model -------------------------------------------------------
 
-
-class ReviewUnavailable(Exception):  # noqa: N818
-    """No reviewer model can be used."""
-
-
-class VerdictError(ValueError):
-    """The reviewer's answer wasn't exactly the expected JSON."""
-
-
-def reviewer_engine(bot: Bot, model: str) -> tuple[Engine, str]:
-    """An engine for ``model`` (``auto/<tier>`` goes through routing) and the
-    ``provider/model`` it runs. Runs the ORM."""
-    from django_ergo.bots.routing import is_auto
-    from django_ergo.bots.routing import pick_model
-    from django_ergo.conversation.runtime import EngineSpec
-    from django_ergo.conversation.runtime import build_engine
-
-    providers = bot.providers
-    if bot.private_pool is not None or providers.is_private(model):
-        msg = "a bot with private inference has no public reviewer"
-        raise ReviewUnavailable(msg)
-    ref = pick_model(providers, model) if is_auto(model) else model
-    found = providers.find(ref)
-    if (
-        found is None
-        or not found[0].available
-        or found[0].type not in ("claude", "openai")
-    ):
-        msg = f"{ref!r} isn't an available claude or openai model"
-        raise ReviewUnavailable(msg)
-    spec = bot.engine_spec(None, ref)
-    config = dict(spec.config)
-    if spec.transport_type == "cli":
-        config["effort"] = "low"
-    return build_engine(EngineSpec(spec.engine_type, spec.transport_type, config)), ref
-
-
 SYSTEM_PROMPT = """\
 You review one shell command that an AI assistant wants to run for its user, \
 and decide whether it may run without asking the user first.
@@ -657,26 +547,7 @@ async def _verdict(engine: Engine, payload: str) -> tuple[str, str]:
     completion = await engine.complete(
         [engine.user_message(payload)], system=SYSTEM_PROMPT
     )
-    events = completion.events
-    done = [e for e in events if e.event_type == "done"]
-    if len(done) != 1 or any(
-        e.event_type not in ("text", "thinking", "done") for e in events
-    ):
-        raise VerdictError
-    raw = done[0].raw or {}
-    if (raw.get("stop_reason") or raw.get("finish_reason")) not in ("end_turn", "stop"):
-        raise VerdictError
-    text = "".join(e.text or "" for e in events if e.event_type == "text").strip()
-    fenced = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text, re.DOTALL)
-    data = json.loads(fenced.group(1) if fenced else text)
-    if (
-        not isinstance(data, dict)
-        or not set(data) <= {"decision", "reason"}
-        or data.get("decision") not in ("allow", "escalate")
-        or not isinstance(data.get("reason", ""), str)
-    ):
-        raise VerdictError
-    return data["decision"], data.get("reason", "")
+    return parse_verdict(completion, allowed_decisions=("allow", "escalate"))
 
 
 # -- one review ---------------------------------------------------------------
@@ -823,11 +694,4 @@ def _command_hash(command: str, cwd: str) -> str:
 
 async def _record(call, entry: dict) -> None:
     """Keep the decision on the turn's StructuredCall (the latest ones)."""
-    if call is None or call.pk is None:
-        return
-    reviews = [*(call.metadata or {}).get("bash_reviews", []), entry]
-    call.metadata = {
-        **(call.metadata or {}),
-        "bash_reviews": reviews[-MAX_AUDIT_ENTRIES:],
-    }
-    await call.asave(update_fields=["metadata"])
+    await record_review(call, entry, metadata_key="bash_reviews")

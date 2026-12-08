@@ -171,22 +171,32 @@ def overview(bot: Bot) -> dict:
 
 def introspection_toolkit(bot: Bot, ctx):
     """The ``introspection`` skill's tools."""
+    from django_ergo.bots.policy_review import is_restricted_actor
     from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.bots.tools import ToolError
     from django_ergo.bots.tools import bot_tool
+
+    def _require_unrestricted() -> None:
+        if is_restricted_actor(ctx):
+            msg = "Restricted actor turns cannot inspect bot configuration or Ergo source."
+            raise ToolError(msg)
 
     @bot_tool(name="ergo_self_overview")
     def self_overview() -> dict:
         """What you are made of: your folder, model, skills (and the file or plugin each comes from), plugins, tables, schedules, chats and sub-bots."""
+        _require_unrestricted()
         return overview(bot)
 
     @bot_tool(name="ergo_self_files")
     def self_files(path: str = ".") -> str:
         """List files in your bot folder (bot.yaml, agents.md, tools/, skills/, kb/, pages/...), or under a subfolder. Start the path with ergo: to list Ergo's own source instead, e.g. "ergo:plugins"."""
+        _require_unrestricted()
         return list_files(bot, path)
 
     @bot_tool(name="ergo_self_read")
     def self_read(path: str, start_line: int = 1, max_lines: int = MAX_LINES) -> str:
         """Read a file from your bot folder (e.g. "bot.yaml", "tools/x.py"), or Ergo's source with an ergo: path (e.g. "ergo:plugins/attachments.py"). Long files come in pieces of up to 400 lines; pass start_line to read on."""
+        _require_unrestricted()
         return read_file(bot, path, start_line, max_lines)
 
     return FunctionToolkit(

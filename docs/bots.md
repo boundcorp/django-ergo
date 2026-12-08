@@ -2539,7 +2539,18 @@ become `[image omitted: name (id=...)]`, and the bot can look again by id.
   mode: auto # webhook, polling, or auto
   secret_env: KITCHEN_TELEGRAM_SECRET # optional webhook secret
   notify_delegations: true # pass delegated replies in the main chat on to Telegram
+  # Multi-room permanent sessions & plain-text role policy (optional; see
+  # docs/telegram-room-policy-contract.md for full schema and envelopes):
+  # rooms:
+  #   admin: {chat_id: -1001, legacy_chat_ids: [-1], session_id: "<uuid>", passive_capture: true, respond_to: {roles: [super_admin, owner, writer], messages: tags}}
+  #   qa:    {chat_id: -1002, legacy_chat_ids: [-2], title: "Telegram: QA", passive_capture: true, respond_to: {roles: [super_admin, owner, writer], messages: tags}}
+  # policy:
+  #   version: "2026-12-07.1"
+  #   reviewer: {model: auto/small, timeout: 30}
+  #   roles: {super_admin: "...", owner: "...", writer: "..."}
 ```
+
+For multi-room permanent session routing, immutable `telegram_actor` / `telegram_reply_target` envelopes, deterministic non-`super_admin` isolation, and versioned plain-text policy review (`django_ergo.bots.policy_review`), see [Telegram room & policy contract](telegram-room-policy-contract.md).
 
 In `auto` mode Telegram uses a webhook when `BOT_WEBHOOK_BASE_URL` is set:
 `bot.serve()` registers it and returns, and updates arrive at
@@ -2708,7 +2719,11 @@ as `session_id`. The shared reference remains in the destination message and the
 original stays in its source session; no file is moved. URL-only attachments
 cannot be uploaded; uploads are limited to 50,000,000 bytes and inbound downloads
 to 20,000,000 bytes. Telegram can impose stricter limits. Approval prompts and
-errors reach the chat either way.
+errors reach the chat either way. An upload is recorded before it is sent and
+never sent twice: if Telegram's answer is lost, the runtime tells the chat the
+file may already be there (a durable notice, retried and, after a crash, followed
+by one status update), and the tool tells the model not to retry; see
+[the room policy contract](telegram-room-policy-contract.md) §3.3.
 
 Both send tools report the Telegram message id, and the conversation remembers
 the last 50 messages they sent (`telegram_sent` in its metadata).

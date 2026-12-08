@@ -575,12 +575,20 @@ def page_delete_preview(bot, table: str, id: int) -> str:  # noqa: A002
     )
 
 
-def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
+def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:  # noqa: C901
     """Query, add, update and delete tools over ``tables``."""
+    from django_ergo.bots.policy_review import allowed_skills_for_actor
+    from django_ergo.bots.tools import ToolError
     from django_ergo.bots.tools import bot_tool
 
     by_name = {t.__name__.lower(): t for t in tables}
     names = ", ".join(t.__name__ for t in tables)
+
+    def check_access(ctx) -> None:
+        allowed = allowed_skills_for_actor(ctx)
+        if allowed is not None and "tables" not in allowed:
+            msg = "Restricted actor turns cannot access generic table tools."
+            raise ToolError(msg)
 
     def lookup(name: str) -> type[BotTable]:
         found = by_name.get(str(name).lower())
@@ -591,6 +599,7 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
 
     @bot_tool(
         name="ergo_table_query",
+        takes_context=True,
         description=f"Find rows in a table ({names}). Filters use Django lookups, e.g. "
         '{"price__lte": 500000, "address__icontains": "oak"}.',
         parameters={
@@ -620,6 +629,7 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
         required=["table"],
     )
     def query(  # noqa: PLR0913
+        ctx,
         table: str,
         filters: dict | None = None,
         order_by: list | None = None,
@@ -630,6 +640,7 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
         exclude: dict | None = None,
         predicate: dict | None = None,
     ) -> Any:
+        check_access(ctx)
         from django_ergo.bots.table_query import query as run_query
 
         return run_query(
@@ -646,15 +657,18 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
 
     @bot_tool(
         name="ergo_table_schema",
+        takes_context=True,
         description="Inspect table fields, writable names, and declared unique keys.",
         parameters={"table": {"type": "string"}},
         required=["table"],
     )
-    def schema(table: str) -> dict:
+    def schema(ctx, table: str) -> dict:
+        check_access(ctx)
         return table_schema(lookup(table))
 
     @bot_tool(
         name="ergo_table_aggregate",
+        takes_context=True,
         description="Summarize rows with count, sum, avg, min, or max; optionally group by fields.",
         parameters={
             "table": {"type": "string"},
@@ -674,6 +688,7 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
         required=["table", "metrics"],
     )
     def aggregate(  # noqa: PLR0913
+        ctx,
         table: str,
         metrics: dict,
         group_by: list | None = None,
@@ -682,6 +697,7 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
         predicate: dict | None = None,
         limit: int = 100,
     ) -> Any:
+        check_access(ctx)
         from django_ergo.bots.table_query import aggregate as run_aggregate
 
         return run_aggregate(
@@ -690,6 +706,7 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
 
     @bot_tool(
         name="ergo_table_batch",
+        takes_context=True,
         description="Atomically add, update or upsert up to 100 rows in one table.",
         parameters={
             "table": {"type": "string"},
@@ -701,22 +718,26 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
         },
         required=["table", "operations"],
     )
-    def batch(table: str, operations: list) -> Any:
+    def batch(ctx, table: str, operations: list) -> Any:
+        check_access(ctx)
         from django_ergo.bots.table_batch import batch as run_batch
 
         return run_batch(lookup(table), operations)
 
     @bot_tool(
         name="ergo_table_add",
+        takes_context=True,
         description=f"Add a row to a table ({names}).",
         parameters={"table": {"type": "string"}, "values": {"type": "object"}},
         required=["table", "values"],
     )
-    def add(table: str, values: dict) -> dict:
+    def add(ctx, table: str, values: dict) -> dict:
+        check_access(ctx)
         return add_row(lookup(table), values)
 
     @bot_tool(
         name="ergo_table_update",
+        takes_context=True,
         description=f"Change fields of one row of a table ({names}) by id.",
         parameters={
             "table": {"type": "string"},
@@ -725,17 +746,20 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:
         },
         required=["table", "id", "values"],
     )
-    def update(table: str, id: int, values: dict) -> dict:  # noqa: A002
+    def update(ctx, table: str, id: int, values: dict) -> dict:  # noqa: A002
+        check_access(ctx)
         return update_row(lookup(table), id, values)
 
     @bot_tool(
         name="ergo_table_delete",
+        takes_context=True,
         description=f"Delete one row of a table ({names}) by id.",
         parameters={"table": {"type": "string"}, "id": {"type": "integer"}},
         required=["table", "id"],
         requires_approval=True,
     )
-    def delete(table: str, id: int) -> str:  # noqa: A002
+    def delete(ctx, table: str, id: int) -> str:  # noqa: A002
+        check_access(ctx)
         return delete_row(lookup(table), id)
 
     return [

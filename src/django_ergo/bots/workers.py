@@ -36,6 +36,8 @@ import json
 import logging
 import threading
 import traceback
+import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from typing import Any
@@ -183,6 +185,74 @@ class Again:
     progress: str = ""
 
 
+def _worker_seal_binding(worker: Worker) -> dict:
+    return {
+        "bot": worker.bot_name,
+        "session": str(worker.session_id),
+        "worker": str(worker.pk),
+        "function": worker.function,
+    }
+
+
+def worker_envelope(worker: Worker) -> dict:
+    """The verified actor/reply envelope a worker runs under.
+
+    A worker started by an enveloped turn carries the envelope sealed to that
+    worker (``start``). If the seal no longer verifies (tampered row, another
+    worker's seal, rotated ``SECRET_KEY``), the worker gets the fail-closed
+    ``untrusted_envelope`` marker: restricted, no actor, no reply target.
+    """
+    from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import untrusted_envelope
+    from django_ergo.bots.policy_review import verify_envelope_signature
+
+    worker_args = worker.args or {}
+    if TELEGRAM_ENVELOPE_ARG in worker_args or TELEGRAM_ENVELOPE_SIG_ARG in worker_args:
+        raw = worker_args.get(TELEGRAM_ENVELOPE_ARG)
+        sig = worker_args.get(TELEGRAM_ENVELOPE_SIG_ARG)
+        if isinstance(raw, dict) and verify_envelope_signature(
+            raw, sig, purpose="worker", binding=_worker_seal_binding(worker)
+        ):
+            env = envelope_from_metadata(raw)
+            if env:
+                return env
+        logger.warning("Worker %s envelope failed its integrity check", worker.pk)
+        return untrusted_envelope("worker_seal_invalid", worker=str(worker.pk))
+    origin = getattr(worker, "originating_message", None)
+    if origin is not None and origin.recipient_session_id == worker.session_id:
+        return envelope_from_metadata(origin.metadata)
+    return {}
+
+
+_worker_envelope_metadata = worker_envelope
+
+
+# The worker whose step is running (its id), for runtime code that needs a
+# stable per-worker identity, e.g. the Telegram upload ledger.
+current_worker: ContextVar[str | None] = ContextVar("ergo_current_worker", default=None)
+
+
+class ProvenanceRefusedError(PermissionError):
+    """A worker step refused because its actor's provenance no longer holds."""
+
+
+def _require_trusted_envelope(env: dict, bot: Bot | None = None) -> dict:
+    """A worker whose provenance failed its integrity check, or whose Telegram
+    actor no longer verifies against the live config (removed, demoted, room
+    changed, policy bumped), never runs. Checked before every step."""
+    from django_ergo.bots.policy_review import envelope_refusal
+
+    if refusal := envelope_refusal(env, bot):
+        raise ProvenanceRefusedError(refusal)
+    return env
+
+
+def _worker_trusted_envelope(worker: Worker):
+    from django_ergo.bots.policy_review import TrustedEnvelope
+
+    return TrustedEnvelope.for_worker(worker)
+
+
 class WorkerContext:
     """What a worker function gets as ``ctx``."""
 
@@ -194,7 +264,12 @@ class WorkerContext:
         self.session = worker.session
         self.user = worker.session.user
         self.state: dict = dict(worker.state or {})
-        self._tools = ToolContext(bot=bot, session=worker.session, user=self.user)
+        self._tools = ToolContext(
+            bot=bot,
+            session=worker.session,
+            user=self.user,
+            turn=dict(worker_envelope(worker)),
+        )
         self._progress_events = 0
 
     def progress(self, text: str) -> None:
@@ -247,6 +322,7 @@ class WorkerContext:
                 "worker_title": self.worker.title,
                 "update": True,
             },
+            _trusted_envelope=_worker_trusted_envelope(self.worker),
         )
 
     def activity(  # noqa: PLR0913
@@ -367,6 +443,8 @@ def resolve(bot: Bot, function: str):
 
 PRIVACY_ARG = "_privacy_origin"
 POLICY_ARG = "_pool_policy"
+TELEGRAM_ENVELOPE_ARG = "_telegram_envelope"
+TELEGRAM_ENVELOPE_SIG_ARG = "_telegram_envelope_sig"
 
 
 def start(  # noqa: PLR0913
@@ -409,6 +487,8 @@ def start(  # noqa: PLR0913
             pk=call_metadata.get("thread_message"), recipient_session=session
         ).first()
     from django_ergo.bots import pools
+    from django_ergo.bots.policy_review import active_turn_envelope
+    from django_ergo.bots.policy_review import envelope_from_metadata
 
     # The privacy origin of the turn that started it travels with the worker,
     # so its steps (in any process) stay restricted (bots.pools).
@@ -416,6 +496,7 @@ def start(  # noqa: PLR0913
     # So does the pool and grant it was started under (bots.pools): its steps
     # never pick up a later, wider pool choice.
     policy = pools.capture_policy(bot, session)
+    envelope = active_turn_envelope(session) or envelope_from_metadata(metadata)
     with transaction.atomic():
         from django_ergo.conversation.models import ConversationSession
 
@@ -427,15 +508,52 @@ def start(  # noqa: PLR0913
         if explicitly_resolved(locked_session):
             msg = "Reopen the resolved thread before starting a worker"
             raise ValueError(msg)
+        from django_ergo.bots.policy_review import _seal_envelope
+
+        worker_id = uuid.uuid4()
+        clean_args = {
+            k: v
+            for k, v in dict(args or {}).items()
+            if k
+            not in (
+                PRIVACY_ARG,
+                POLICY_ARG,
+                TELEGRAM_ENVELOPE_ARG,
+                TELEGRAM_ENVELOPE_SIG_ARG,
+            )
+        }
+        # The envelope comes only from the runtime's own record of the executing
+        # turn (its StructuredCall, the ThreadMessage it answers, or the verified
+        # envelope of the worker step/task running now), never from ``args``. It
+        # is sealed to this worker row, so it cannot be replayed onto another.
+        sealed = (
+            {
+                TELEGRAM_ENVELOPE_ARG: envelope,
+                TELEGRAM_ENVELOPE_SIG_ARG: _seal_envelope(
+                    envelope,
+                    purpose="worker",
+                    binding={
+                        "bot": bot.name,
+                        "session": str(session.pk),
+                        "worker": str(worker_id),
+                        "function": function,
+                    },
+                ),
+            }
+            if envelope
+            else {}
+        )
         worker = Worker.objects.create(
+            id=worker_id,
             session=session,
             bot_name=bot.name,
             title=(title or function)[:200],
             function=function,
             args={
-                **dict(args),
+                **clean_args,
                 **({PRIVACY_ARG: privacy_origin} if privacy_origin else {}),
                 **({POLICY_ARG: policy} if policy else {}),
+                **sealed,
             },
             notify=notify,
             recurring_origin=recurring_origin or None,
@@ -561,7 +679,7 @@ def run(worker_id: str, registry=None) -> str:
         return _run(worker_id, registry)
 
 
-def _run(worker_id: str, registry=None) -> str:
+def _run(worker_id: str, registry=None) -> str:  # noqa: PLR0915
     """Run one step of a worker (what a runner calls). Returns its status after."""
     from django_ergo.bots.background import find_bot
 
@@ -572,8 +690,17 @@ def _run(worker_id: str, registry=None) -> str:
     outcome: Any = None
     error = ""
     ctx = None
+    bot = None
+    refused_env: dict | None = None
     try:
         bot = find_bot(worker.bot_name, registry)
+        env_dict = worker_envelope(worker)
+        try:
+            # Before anything else, every step: revalidate the live actor.
+            _require_trusted_envelope(env_dict, bot)
+        except ProvenanceRefusedError:
+            refused_env = env_dict
+            raise
         function = resolve(bot, worker.function)
         ctx = WorkerContext(bot, worker)
         params = list(inspect.signature(function).parameters)
@@ -584,28 +711,38 @@ def _run(worker_id: str, registry=None) -> str:
         args.pop("_agent_mail_closed", None)
         carried = args.pop(PRIVACY_ARG, None) or []
         policy = args.pop(POLICY_ARG, None)
+        args.pop(TELEGRAM_ENVELOPE_ARG, None)
+        args.pop(TELEGRAM_ENVELOPE_SIG_ARG, None)
         from django_ergo.bots import pools
+        from django_ergo.bots.policy_review import current_envelope
 
-        with (
-            pools.origin_scope(
-                [str(n) for n in carried if isinstance(n, str)], replace=True
-            ),
-            pools.policy_scope(policy if isinstance(policy, dict) else None),
-        ):
-            outcome = (
-                function(ctx, **args)
-                if params and params[0] == "ctx"
-                else function(**args)
-            )
-            if inspect.isawaitable(outcome):
-                from asgiref.sync import async_to_sync
+        env_token = current_envelope.set(env_dict or None)
+        worker_pk = getattr(worker, "pk", None)
+        worker_token = current_worker.set(str(worker_pk) if worker_pk else None)
+        try:
+            with (
+                pools.origin_scope(
+                    [str(n) for n in carried if isinstance(n, str)], replace=True
+                ),
+                pools.policy_scope(policy if isinstance(policy, dict) else None),
+            ):
+                outcome = (
+                    function(ctx, **args)
+                    if params and params[0] == "ctx"
+                    else function(**args)
+                )
+                if inspect.isawaitable(outcome):
+                    from asgiref.sync import async_to_sync
 
-                # Awaited inside the scope: an async step's body runs here,
-                # and asgiref carries the context (origin, policy) into it.
-                async def wait(awaitable=outcome):
-                    return await awaitable
+                    # Awaited inside the scope: an async step's body runs here,
+                    # and asgiref carries the context (origin, policy) into it.
+                    async def wait(awaitable=outcome):
+                        return await awaitable
 
-                outcome = async_to_sync(wait)()
+                    outcome = async_to_sync(wait)()
+        finally:
+            current_worker.reset(worker_token)
+            current_envelope.reset(env_token)
         worker.state = ctx.state
     except Exception as exc:  # noqa: BLE001 — recorded on the worker
         error = f"{type(exc).__name__}: {exc}"
@@ -617,7 +754,24 @@ def _run(worker_id: str, registry=None) -> str:
             worker_id,
             "".join(traceback.format_exception(exc))[-4000:],
         )
-    return _apply_step(worker, outcome, error)
+    status = _apply_step(worker, outcome, error)
+    if refused_env is not None and status == "failed" and worker.error == error[:4000]:
+        # The partner may only be on Telegram: say so in the origin room/topic
+        # directly, without waiting on a model turn.
+        from django_ergo.bots.policy_review import announce_refusal
+
+        announce_refusal(
+            bot,
+            refused_env,
+            f"Worker “{worker.title}”: {_error_text(error)}",
+            key=f"worker:{worker.pk}",
+        )
+    return status
+
+
+def _error_text(error: str) -> str:
+    """A recorded ``Type: message`` error without its exception type."""
+    return error.split(": ", 1)[1] if ": " in error else error
 
 
 def _apply_step(worker: Worker, outcome: Any, error: str) -> str:
@@ -804,10 +958,12 @@ def _finish(worker: Worker, status: str, result: Any, error: str) -> None:
             "worker": str(worker.pk),
             "worker_title": worker.title,
             "worker_finished": True,
+            "worker_status": status,
             "originating_message": str(worker.originating_message_id)
             if worker.originating_message_id
             else None,
         },
+        _trusted_envelope=_worker_trusted_envelope(worker),
     )
 
 
@@ -908,19 +1064,28 @@ def describe(worker: Worker) -> dict:
 
 def worker_toolkit(bot: Bot, ctx):
     """The ``workers`` skill: list, start (the bot's @bot_task functions) and cancel."""
+    from django_ergo.bots.policy_review import is_restricted_actor
     from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.bots.tools import ToolError
     from django_ergo.bots.tools import bot_tool
 
     starter = WorkerStarter(bot, ctx.session)
 
+    def _require_unrestricted() -> None:
+        if is_restricted_actor(ctx):
+            msg = "Restricted actor turns cannot access background worker tools."
+            raise ToolError(msg)
+
     @bot_tool(name="ergo_worker_list")
     def list_workers(active_only: bool = False) -> list[dict]:
         """List the workers this chat started (long-running background work) and their status."""
+        _require_unrestricted()
         return [describe(w) for w in starter.list(active_only=active_only)]
 
     @bot_tool(name="ergo_worker_cancel")
     def cancel_worker(worker_id: str) -> str:
         """Cancel one of this chat's running workers."""
+        _require_unrestricted()
         found = next((w for w in starter.list() if str(w.pk) == str(worker_id)), None)
         if found is None:
             msg = f"No worker {worker_id} in this chat"
@@ -958,10 +1123,18 @@ def worker_toolkit(bot: Bot, ctx):
             required=["task", "title"],
         )
         def start_worker(task: str, title: str, args: dict | None = None) -> dict:
+            _require_unrestricted()
             if task not in startable:
                 msg = f"{task} can't be started here; use the tool the bot has for it"
                 raise ValueError(msg)
-            return describe(starter.start(task, title=title, **(args or {})))
+            task_args = dict(args or {})
+            reserved = sorted(
+                k for k in task_args if isinstance(k, str) and k.startswith("_")
+            )
+            if reserved:
+                msg = f"Reserved worker argument key(s) are not allowed: {', '.join(reserved)}"
+                raise ValueError(msg)
+            return describe(starter.start(task, title=title, **task_args))
 
         tools.append(start_worker)
     return FunctionToolkit([fn.__bot_tool__ for fn in tools], ctx)

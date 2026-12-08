@@ -154,6 +154,12 @@ def _target(ctx: ToolContext, bot: str, thread: str = "") -> Bot:
             msg = f"This user may not access {caller.name!r}."
             raise routing_denials.mark(ValueError(msg), "permission_denied")
         return caller
+    from django_ergo.bots.policy_review import allowed_call_bots_for_actor
+
+    allowed_bots = allowed_call_bots_for_actor(ctx)
+    if allowed_bots is not None and bot not in allowed_bots:
+        msg = f"Restricted actor turn may not message other bot {bot!r}."
+        raise routing_denials.mark(ValueError(msg), "permission_denied")
     registry = caller.registry
     starter = _is_starter(ctx.session, bot, (thread or "").strip())
     if registry is None or bot not in registry:
@@ -421,6 +427,13 @@ def _refusal(session: ConversationSession, action: str) -> str:
 
 
 def _session(target: Bot, ctx: ToolContext, thread_id: str) -> ConversationSession:
+    from django_ergo.bots.policy_review import is_restricted_actor
+
+    if is_restricted_actor(ctx) and (
+        target is ctx.bot and str(thread_id) != str(ctx.session.pk)
+    ):
+        msg = "Restricted actor turns cannot access other threads of this bot."
+        raise routing_denials.mark(ValueError(msg), "permission_denied")
     try:
         return target.sessions().filter(user_id=ctx.session.user_id).get(id=thread_id)
     except (ConversationSession.DoesNotExist, ValidationError, ValueError):
@@ -489,9 +502,17 @@ def _row(session: ConversationSession, current: ConversationSession) -> dict:
 @bot_tool(takes_context=True)
 def ergo_bot_list(ctx: ToolContext) -> str:
     """List the bots this bot can message, with their descriptions."""
+    from django_ergo.bots.policy_review import allowed_call_bots_for_actor
+
     registry = ctx.bot.registry
+    allowed_bots = allowed_call_bots_for_actor(ctx)
     bots = (
-        [b for b in registry.callable_bots(ctx.bot) if may_use(b, ctx.session.user)]
+        [
+            b
+            for b in registry.callable_bots(ctx.bot)
+            if may_use(b, ctx.session.user)
+            and (allowed_bots is None or b.name in allowed_bots)
+        ]
         if registry
         else []
     )
@@ -547,6 +568,11 @@ def ergo_portfolio_status(  # noqa: PLR0913
 ) -> dict:
     """One read-only STORED status snapshot of the user's work across the bots you can message: active chats and threads (with recorded state, stored summary and latest reply), recently resolved threads, workers, pull requests (stored check state; review state is "not stored") and recent files. It never calls GitHub, other bots or a model, so it is as fresh as what was last stored (see snapshot, coverage and freshness in the result). Use it first for "what's going on?" instead of listing and reading threads one by one."""
     from django_ergo.bots import snapshot
+    from django_ergo.bots.policy_review import is_restricted_actor
+
+    if is_restricted_actor(ctx):
+        msg = "Restricted actor turns cannot read cross-session portfolio status."
+        raise ToolError(msg)
 
     try:
         return snapshot.portfolio_status(
@@ -581,7 +607,12 @@ def ergo_self_health_metrics(
     ctx: ToolContext, end_utc: str, session_ids: list[str] | None = None
 ) -> dict:
     """Aggregate recorded health metrics over seven days for accessible sessions the owner classified non-personal (discovered automatically when session_ids is omitted, capped at 200); no message payloads. Reports excluded and truncated counts, and refused thread sends by kind (routing_denials). Counts have source and coverage limits."""
+    from django_ergo.bots.policy_review import is_restricted_actor
     from django_ergo.bots.self_health import report
+
+    if is_restricted_actor(ctx):
+        msg = "Restricted actor turns cannot read cross-session health metrics."
+        raise ToolError(msg)
 
     try:
         return report(ctx, end_utc, session_ids)
@@ -616,9 +647,13 @@ def ergo_thread_list(
     limit: int = 50,
 ) -> list[dict]:
     """List chats and threads. Use query to find a specific thread, including resolved ones. To read a known thread id, use chat history directly."""
+    from django_ergo.bots.policy_review import is_restricted_actor
+
     target = _target(ctx, bot)
     words = query.split()
     qs = target.sessions().filter(user_id=ctx.session.user_id).order_by("-updated_at")
+    if is_restricted_actor(ctx):
+        qs = qs.filter(pk=ctx.session.pk)
     if include_archived is None:
         include_archived = bool(words)
     if isinstance(include_archived, str):
@@ -963,7 +998,18 @@ def _recipient(
     ctx: ToolContext, target: Bot, thread: str, title: str, *, top_level: bool = False
 ) -> ConversationSession:
     """The chat ``thread`` names on ``target``: main, a named chat, "new" or an id."""
+    from django_ergo.bots.policy_review import is_restricted_actor
+
     forbid("send a thread message")  # before it can create a thread to send to
+    if (
+        is_restricted_actor(ctx)
+        and target is ctx.bot
+        and str(thread) != str(ctx.session.id)
+    ):
+        msg = (
+            "Restricted actor turns cannot message other chats or threads of this bot."
+        )
+        raise routing_denials.mark(ValueError(msg), "permission_denied")
     user = ctx.session.user
     if thread in roles.MAIN_NAMES or thread in target.definition.chats:
         recipient = async_to_sync(target.chat_session)(user, thread)
@@ -1329,6 +1375,11 @@ def _managed_thread(
     ctx: ToolContext, bot: str, thread_id: str, action: str
 ) -> ConversationSession:
     """A thread this bot may stop or resolve (``can_resolve``)."""
+    from django_ergo.bots.policy_review import is_restricted_actor
+
+    if is_restricted_actor(ctx):
+        msg = f"Restricted actor turns cannot {action} other threads."
+        raise ToolError(msg)
     target = _target(ctx, bot)
     thread = _session(target, ctx, thread_id)
     if roles.is_top(thread):
@@ -1373,7 +1424,12 @@ def resolve(  # noqa: C901 - permission, pending-work and completion checks shar
     ctx: ToolContext, thread_id: str = "", bot: str = "", summary: str = ""
 ) -> dict:
     """Resolve a finished thread (see ``ergo_thread_resolve``)."""
+    from django_ergo.bots.policy_review import is_restricted_actor
+
     current = ctx.session
+    if is_restricted_actor(ctx):
+        msg = "Restricted actor turns cannot resolve threads."
+        raise _refused(msg, current)
     if not thread_id or thread_id == str(current.id):
         current.refresh_from_db(fields=["is_permanent", "metadata"])
         if archival.self_resolve_disabled(current):
@@ -1545,13 +1601,19 @@ def _message_up(
 
 def upward_targets(ctx: ToolContext) -> list[str]:
     """Where ``ergo_message_up`` can send from this chat."""
-    targets = [] if _is_main(ctx.session) else ["main"]
+    from django_ergo.bots.policy_review import allowed_call_bots_for_actor
+    from django_ergo.bots.policy_review import is_restricted_actor
+
+    restricted = is_restricted_actor(ctx)
+    allowed_bots = allowed_call_bots_for_actor(ctx)
+    targets = [] if (_is_main(ctx.session) or restricted) else ["main"]
     registry = ctx.bot.registry
     if (
         _is_main(ctx.session)
         and registry
         and registry.is_parent(ctx.bot, ctx.bot.parent_name)
         and may_use(registry.get(ctx.bot.parent_name), ctx.session.user)
+        and (allowed_bots is None or ctx.bot.parent_name in allowed_bots)
     ):
         targets.append("parent")
     return targets

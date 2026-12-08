@@ -62,6 +62,10 @@ class _ReviewedBashToolkit(FunctionToolkit):
         self.plugin = plugin
 
     async def auto_approve(self, tool_name: str, arguments: dict, tool_id: str) -> bool:
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(self.context):
+            return False
         return tool_name == "ergo_bash_run" and await review(
             self.context, self.plugin, tool_id, arguments
         )
@@ -116,14 +120,18 @@ class BashPlugin(BotPlugin):
         return trim(f"Exit {proc.returncode}\n{output}")
 
     def toolkits(self, ctx: ToolContext) -> list[Toolkit]:
-        if not self._applies(ctx):
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx) or not self._applies(ctx):
             return []
         if self.reviewer is not None:
             return [_ReviewedBashToolkit(self, ctx)]
         return [FunctionToolkit(self._tools(), ctx)]
 
     def context_sources(self, ctx: ToolContext, message: str) -> list[ContextSource]:
-        if not self._applies(ctx):
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx) or not self._applies(ctx):
             return []
         if self.reviewer is not None:
             approval = (
@@ -145,10 +153,14 @@ class BashPlugin(BotPlugin):
         ]
 
     def _tools(self) -> list[BotTool]:
+        from django_ergo.bots.policy_review import is_restricted_actor
+        from django_ergo.bots.tools import ToolError
+
         plugin = self
 
         @bot_tool(
             name="ergo_bash_run",
+            takes_context=True,
             description=(
                 "Run a bash command on the host and return its exit code and output. "
                 "Optionally give a working directory."
@@ -163,7 +175,10 @@ class BashPlugin(BotPlugin):
             required=["command"],
             requires_approval=self.approve,
         )
-        def run(command: str, cwd: str = "") -> str:
+        def run(ctx: ToolContext, command: str, cwd: str = "") -> str:
+            if is_restricted_actor(ctx):
+                msg = "Restricted actor turns cannot run host bash commands."
+                raise ToolError(msg)
             return plugin.run(command, cwd)
 
         return [run.__bot_tool__]

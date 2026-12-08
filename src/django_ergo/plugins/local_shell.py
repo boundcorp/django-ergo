@@ -703,6 +703,11 @@ class LocalShellPlugin(BotPlugin):
             raise
 
     def start_agent(self, ctx, spec: AgentSpec) -> dict:
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx):
+            msg = "Restricted actor turns cannot start local_shell agents."
+            raise LocalShellError(msg)
         folder = self.folder(spec.workspace)
         agent = spec.agent or self.manager.default_agent
         if agent not in self.agents:
@@ -1300,10 +1305,16 @@ class LocalShellPlugin(BotPlugin):
         return ["agents"]
 
     def toolkits(self, ctx: ToolContext) -> list[Toolkit]:
-        return [FunctionToolkit(self._tools(), ctx)] if self._applies(ctx) else []
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx) or not self._applies(ctx):
+            return []
+        return [FunctionToolkit(self._tools(), ctx)]
 
     def context_sources(self, ctx: ToolContext, message: str) -> list[ContextSource]:
-        if not self._applies(ctx):
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        if is_restricted_actor(ctx) or not self._applies(ctx):
             return []
         return [
             TextContextSource(
@@ -1320,10 +1331,19 @@ class LocalShellPlugin(BotPlugin):
         ]
 
     def _tools(self) -> list[BotTool]:
+        from django_ergo.bots.policy_review import is_restricted_actor
+        from django_ergo.bots.tools import ToolError
+
         plugin = self
+
+        def _require_unrestricted(ctx: ToolContext) -> None:
+            if is_restricted_actor(ctx):
+                msg = "Restricted actor turns cannot access local_shell tools."
+                raise ToolError(msg)
 
         @bot_tool(
             name="local_shell_jobs",
+            takes_context=True,
             description=(
                 f"List job folders, newest first, and whether each is running "
                 f"(the newest {JOBS_LISTED} unless limit says otherwise)."
@@ -1336,7 +1356,8 @@ class LocalShellPlugin(BotPlugin):
             },
             required=[],
         )
-        def jobs(limit: int = JOBS_LISTED) -> list[dict]:
+        def jobs(ctx: ToolContext, limit: int = JOBS_LISTED) -> list[dict]:
+            _require_unrestricted(ctx)
             return plugin.jobs(limit)
 
         @bot_tool(
@@ -1350,6 +1371,7 @@ class LocalShellPlugin(BotPlugin):
             required=["job", "path"],
         )
         def attach(ctx: ToolContext, job: str, path: str) -> dict:
+            _require_unrestricted(ctx)
             return plugin.attach(ctx, job, path)
 
         @bot_tool(
@@ -1384,6 +1406,7 @@ class LocalShellPlugin(BotPlugin):
             folder: str = "inputs",
             session_id: str = "",
         ) -> list[dict]:
+            _require_unrestricted(ctx)
             return plugin.upload(ctx, job, files, folder, session_id)
 
         return [t.__bot_tool__ for t in (jobs, attach, upload)]
@@ -1411,7 +1434,9 @@ class LocalShellAgents(AgentManager):
         self.where = f"job folders under {plugin.root}"
 
     def available(self, ctx) -> bool:
-        return self.plugin._applies(ctx)  # noqa: SLF001
+        from django_ergo.bots.policy_review import is_restricted_actor
+
+        return not is_restricted_actor(ctx) and self.plugin._applies(ctx)  # noqa: SLF001
 
     def start(self, ctx, spec: AgentSpec) -> dict:
         return self.plugin.start_agent(ctx, spec)

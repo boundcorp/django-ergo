@@ -141,3 +141,60 @@ def test_telegram_direct_reply_reopens_explicit_completion(tmp_path):
     assert replied.pk == session.pk
     assert replied.status == "active"
     assert "resolved_at" not in replied.metadata
+
+
+@pytest.mark.django_db(transaction=True)
+def test_telegram_concurrent_first_messages_create_one_permanent_room_session(tmp_path):
+    from tests.test_telegram_rooms_and_roles import QA_CHAT
+    from tests.test_telegram_rooms_and_roles import _build_bot
+    from tests.test_telegram_rooms_and_roles import _msg_update
+
+    User.objects.create(username="lee", is_superuser=True)
+    bot, _, first = _build_bot(tmp_path / "r1")
+    _, _, second = _build_bot(tmp_path / "r2")
+    both_looked_up = Barrier(2)
+
+    def capture(plugin, update_id):
+        close_old_connections()
+        initial_lookup = True
+
+        def synchronize_missing_room(execute, sql, params, many, context):
+            nonlocal initial_lookup
+            result = execute(sql, params, many, context)
+            if initial_lookup and "telegram_room" in str(params):
+                initial_lookup = False
+                both_looked_up.wait(timeout=5)
+            return result
+
+        try:
+            with connection.execute_wrapper(synchronize_missing_room):
+                async_to_sync(plugin.capture_passive)(
+                    [
+                        _msg_update(
+                            update_id,
+                            chat_id=QA_CHAT,
+                            sender_id=9999,
+                            text=f"qa observation {update_id}",
+                            message_id=200 + update_id,
+                        )["message"]
+                    ]
+                )
+        finally:
+            connection.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [
+            pool.submit(capture, first, 1),
+            pool.submit(capture, second, 2),
+        ]
+        for fut in futures:
+            fut.result(timeout=10)
+
+    qa_sessions = list(bot.sessions().filter(metadata__telegram_room="qa"))
+    assert len(qa_sessions) == 1
+    qa = qa_sessions[0]
+    assert qa.is_permanent is True
+    assert list(qa.messages.values_list("sequence", flat=True)) == [0, 1]
+    assert set(
+        qa.messages.values_list("provenance__origin__message_id", flat=True)
+    ) == {201, 202}

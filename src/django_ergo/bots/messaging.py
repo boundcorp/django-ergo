@@ -318,7 +318,7 @@ def _record_dispatched(message_id: str) -> None:
 # -- sending -----------------------------------------------------------------
 
 
-def send(  # noqa: C901, PLR0913 - provenance and inherited execution restrictions
+def send(  # noqa: C901, PLR0912, PLR0913 - provenance and inherited execution restrictions
     sender: ConversationSession | None,
     recipient: ConversationSession,
     text: str,
@@ -329,6 +329,7 @@ def send(  # noqa: C901, PLR0913 - provenance and inherited execution restrictio
     depth: int = 0,
     intent: str = "",
     request_key: str = "",
+    _trusted_envelope: object = None,
 ) -> ThreadMessage:
     """Queue a message, or store it without a turn for ``reply_mode=record``.
 
@@ -364,6 +365,25 @@ def send(  # noqa: C901, PLR0913 - provenance and inherited execution restrictio
             # Restrictions follow requests and replies; this is not a recurring
             # occurrence and must not acquire quiet output or scheduler hooks.
             metadata["recurring_origin"] = origin
+    from django_ergo.bots.policy_review import ENVELOPE_KEYS
+    from django_ergo.bots.policy_review import TrustedEnvelope
+    from django_ergo.bots.policy_review import active_turn_envelope
+    from django_ergo.bots.policy_review import envelope_from_metadata
+
+    # Unconditionally strip caller-supplied envelope keys before attaching
+    # runtime-verified provenance so callers/tools can never forge an actor.
+    for env_key in ENVELOPE_KEYS:
+        metadata.pop(env_key, None)
+    trusted_env: dict = {}
+    if _trusted_envelope is not None:
+        if not isinstance(_trusted_envelope, TrustedEnvelope):
+            msg = "_trusted_envelope must be a verified TrustedEnvelope instance"
+            raise TypeError(msg)
+        trusted_env = _trusted_envelope.verified_dict(recipient)
+    cause_env = envelope_from_metadata(cause.metadata if cause else None)
+    active_env = active_turn_envelope(sender) if sender is not None else {}
+    for env_key, env_val in {**trusted_env, **cause_env, **active_env}.items():
+        metadata[env_key] = env_val
     if (
         cause
         and (cause.metadata or {}).get("voice_execution_mode") == "normal_thread"
@@ -578,6 +598,7 @@ def send_event(  # noqa: PLR0913
     registry: BotRegistry | None = None,
     metadata: dict | None = None,
     depth: int = 0,
+    _trusted_envelope: object = None,
 ) -> ThreadMessage:
     """Queue an automated notification and wake its recipient like any message."""
     metadata = {
@@ -593,7 +614,13 @@ def send_event(  # noqa: PLR0913
         },
     }
     return send(
-        None, recipient, text, registry=registry, metadata=metadata, depth=depth
+        None,
+        recipient,
+        text,
+        registry=registry,
+        metadata=metadata,
+        depth=depth,
+        _trusted_envelope=_trusted_envelope,
     )
 
 
@@ -677,7 +704,14 @@ def awaiting_approval() -> Q:
         kind=OuterRef("kind"),
         created_at__gt=OuterRef("created_at"),
     )
-    return Q(status=StructuredCallStatus.AWAITING_APPROVAL) & ~Exists(later)
+    non_blocking_clear = Q(metadata__telegram_non_blocking_escalation__isnull=True) | Q(
+        metadata__telegram_non_blocking_escalation=False
+    )
+    return (
+        Q(status=StructuredCallStatus.AWAITING_APPROVAL)
+        & non_blocking_clear
+        & ~Exists(later)
+    )
 
 
 def busy(session: ConversationSession) -> bool:
@@ -809,6 +843,8 @@ def _run_turn(message: ThreadMessage, registry: BotRegistry | None) -> None:
     if bot is None:
         fail(message, f"Bot {recipient.bot_name!r} is not loaded")
         return
+    if _refused_provenance(message, bot):
+        return
     try:
         budget = budget_of(message.metadata)
     except ValueError as exc:
@@ -846,6 +882,74 @@ def _run_turn(message: ThreadMessage, registry: BotRegistry | None) -> None:
         automatic_request_retries.reset(retry_token)
         if callable(getattr(control, "finish", None)):
             control.finish()
+
+
+def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
+    """A delegated message whose actor no longer verifies never starts a turn.
+
+    The same live check as every worker step and background task
+    (``policy_review.envelope_refusal``): a Telegram actor removed, demoted or
+    moved, a policy change, a failed integrity check or a service actor. The
+    message fails durably and its origin room/topic is told, with no model
+    call (not even the sender's: no reply is sent back to it). Messages with
+    no envelope (Lee in Ergonaut, other bots, schedules) are unaffected.
+    """
+    from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import envelope_refusal
+
+    envelope = envelope_from_metadata(message.metadata)
+    refusal = envelope_refusal(envelope, bot)
+    if not refusal:
+        return False
+    fail(message, refusal, notify_sender=False)
+    announce_refusal(
+        bot,
+        envelope,
+        f"Delegated request: {refusal}",
+        key=f"thread_message:{message.pk}",
+    )
+    return True
+
+
+def refuse_resume(bot: Bot, call, envelope: dict, refusal: str) -> bool:
+    """Fail a paused ``call`` whose actor no longer verifies (``Bot.resume``).
+
+    Run before anything is prepared or any model is called: the call fails
+    durably (only if it is still awaiting approval, so a refusal happens
+    once), its delegated message fails without a sender reply, the origin
+    room/topic is told, and the session's queue moves on. Returns whether
+    this call failed it (``call`` is refreshed); False if it was already
+    decided elsewhere.
+    """
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.conversation.models import StructuredCall
+
+    if not StructuredCall.objects.filter(
+        pk=call.pk, status=StructuredCallStatus.AWAITING_APPROVAL
+    ).update(
+        status=StructuredCallStatus.FAILED,
+        error=refusal,
+        error_category=POLICY_REFUSED_CATEGORY,
+        updated_at=timezone.now(),
+    ):
+        return False
+    call.refresh_from_db()
+    message_id = (call.metadata or {}).get("thread_message")
+    message = (
+        ThreadMessage.objects.filter(id=message_id).first() if message_id else None
+    )
+    if message is not None and message.status not in (
+        ThreadMessageStatus.ANSWERED,
+        ThreadMessageStatus.FAILED,
+    ):
+        fail(message, refusal, notify_sender=False)
+    announce_refusal(
+        bot, envelope, f"Approval not resumed: {refusal}", key=f"resume:{call.pk}"
+    )
+    redispatch_waiting(call.session_id, registry=getattr(bot, "registry", None))
+    return True
 
 
 def redispatch_waiting(
@@ -904,7 +1008,7 @@ def _oldest_per_idle_recipient(queued, limit: int, *, check_busy: bool) -> list[
     return ids
 
 
-def fail(message: ThreadMessage, error: str) -> None:
+def fail(message: ThreadMessage, error: str, *, notify_sender: bool = True) -> None:
     message.status = ThreadMessageStatus.FAILED
     message.error = error
     message.save(update_fields=["status", "error", "updated_at"])
@@ -913,7 +1017,8 @@ def fail(message: ThreadMessage, error: str) -> None:
 
     delivery_failed(message, error)
     if (
-        message.sender_session_id
+        notify_sender
+        and message.sender_session_id
         and message.in_reply_to_id is None
         and not (message.metadata or {}).get("notification")
     ):
@@ -1043,6 +1148,8 @@ def _report_worker_result(
         created_at__gte=message.created_at,
     ).exists():
         return  # the turn already told it
+    from django_ergo.bots.policy_review import envelope_from_metadata
+
     title = (message.metadata or {}).get("worker_title") or "a worker"
     try:
         send(
@@ -1051,6 +1158,7 @@ def _report_worker_result(
             f"[Result of {title}]\n\n{text}",
             registry=registry,
             metadata={
+                **envelope_from_metadata(message.metadata),
                 **return_policy(
                     starter,
                     question=question,

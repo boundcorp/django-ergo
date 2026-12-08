@@ -1535,7 +1535,8 @@ async def test_telegram_retires_saved_prompt_after_other_channel_decision(
     assert {
         key: value
         for key, value in paused.call.metadata.items()
-        if key != "telegram_approval_prompt"
+        # The prompt and the per-call delivery ledger are Telegram's own keys.
+        if key not in {"telegram_approval_prompt", "telegram_deliveries"}
     } == original_metadata
 
     if channel == "text":

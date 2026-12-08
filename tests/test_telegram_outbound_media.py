@@ -60,6 +60,16 @@ def test_send_saved_session_file(settings, tmp_path, media_type, method, field):
     )
 
     assert "Sent to Telegram" in result
+    expected_params = {
+        "chat_id": -123,
+        "caption": "Here",
+        "reply_parameters": {
+            "message_id": 7,
+            "allow_sending_without_reply": True,
+        },
+    }
+    if method == "sendVideo":
+        expected_params["supports_streaming"] = True
     assert plugin.api.uploads == [
         (
             method,
@@ -67,14 +77,7 @@ def test_send_saved_session_file(settings, tmp_path, media_type, method, field):
             "asset",
             media_type,
             b"file bytes",
-            {
-                "chat_id": -123,
-                "caption": "Here",
-                "reply_parameters": {
-                    "message_id": 7,
-                    "allow_sending_without_reply": True,
-                },
-            },
+            expected_params,
         )
     ]
     row.refresh_from_db()
@@ -109,7 +112,7 @@ def test_send_cannot_access_another_session(settings, tmp_path):
         ("report.pdf", "application/pdf", "sendDocument", "document"),
     ],
 )
-def test_send_file_shared_by_another_bot(  # noqa: PLR0913
+def test_send_file_shared_by_another_bot(  # noqa: PLR0913, PLR0915
     settings, tmp_path, filename, media_type, method, field
 ):
     settings.MEDIA_ROOT = tmp_path / "media"
@@ -166,6 +169,16 @@ def test_send_file_shared_by_another_bot(  # noqa: PLR0913
         },
     )
     assert "Sent to Telegram" in result
+    expected_params = {
+        "chat_id": -987,
+        "caption": "Report",
+        "reply_parameters": {
+            "message_id": 21,
+            "allow_sending_without_reply": True,
+        },
+    }
+    if method == "sendVideo":
+        expected_params["supports_streaming"] = True
     assert plugin.api.uploads == [
         (
             method,
@@ -173,14 +186,7 @@ def test_send_file_shared_by_another_bot(  # noqa: PLR0913
             filename,
             media_type,
             content,
-            {
-                "chat_id": -987,
-                "caption": "Report",
-                "reply_parameters": {
-                    "message_id": 21,
-                    "allow_sending_without_reply": True,
-                },
-            },
+            expected_params,
         )
     ]
     message.refresh_from_db()
