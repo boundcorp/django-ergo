@@ -743,18 +743,39 @@ def test_spend_problem_refuses_metered_and_unknown_routes():
 
     def bot(provider):
         return SimpleNamespace(
-            engine_spec=lambda _s: SimpleNamespace(config={"provider": "p"}),
+            # A second selection must never be consulted.
+            engine_spec=lambda _s: SimpleNamespace(config={"provider": "free"}),
             providers=SimpleNamespace(providers={"p": provider} if provider else {}),
+        )
+
+    def engine(**kw):
+        return SimpleNamespace(
+            _ergo_engine_spec=SimpleNamespace(config={"provider": "p"}), **kw
         )
 
     free = SimpleNamespace(metered=False)
     paid = SimpleNamespace(metered=True)
-    plain = SimpleNamespace()
-    guarded = SimpleNamespace(spend_guard=object())
-    assert service_intake.service_spend_problem(bot(free), None, plain) == ""
-    assert "metered" in service_intake.service_spend_problem(bot(free), None, guarded)
-    assert service_intake.service_spend_problem(bot(paid), None, plain)
-    assert service_intake.service_spend_problem(bot(None), None, plain)
+    assert service_intake.service_spend_problem(bot(free), None, engine()) == ""
+    assert "metered" in service_intake.service_spend_problem(
+        bot(free), None, engine(spend_guard=object())
+    )
+    assert service_intake.service_spend_problem(bot(paid), None, engine())
+    assert service_intake.service_spend_problem(bot(None), None, engine())
+    # No recorded route (an engine not built by Bot.make_engine): refused.
+    assert "verify" in service_intake.service_spend_problem(
+        bot(free), None, SimpleNamespace()
+    )
+    # A delegate route (no providers.yaml provider) stays fail-closed.
+    delegate = SimpleNamespace(
+        _ergo_engine_spec=SimpleNamespace(config={"delegate": "agy"})
+    )
+    assert service_intake.service_spend_problem(bot(free), None, delegate)
+
+
+def test_make_engine_records_the_route_it_selected(tmp_path):
+    bot, _ = _bot(tmp_path)
+    engine = bot.make_engine(None)
+    assert engine._ergo_engine_spec.config == bot.engine_spec(None).config
 
 
 @pytest.mark.django_db
@@ -960,8 +981,8 @@ def test_demotion_while_parked_refuses_resume_and_settles_outbox(  # noqa: PLR09
     assert call.error_category == policy_review.POLICY_REFUSED_CATEGORY
     assert result.call is not None
     row.refresh_from_db()
-    assert row.status == "failed"
-    assert row.error == service_intake.SERVICE_REFUSAL
+    assert row.status == "refused"
+    assert service_intake.SERVICE_REFUSAL in row.error
 
 
 @pytest.mark.django_db
@@ -1051,3 +1072,432 @@ def test_receiver_contract_admits_only_after_transport_auth(tmp_path, lee, runne
             stale.authenticated(key_id=key_id)
     finally:
         service_intake._reset_transports_for_tests()
+
+
+# -- review #457 regressions (adversarial) --------------------------------------------
+
+
+def _allowing(monkeypatch):
+    engine = FakeReviewerEngine(
+        json.dumps({"decision": "allow", "reason": "Full authority applies."})
+    )
+    monkeypatch.setattr(
+        policy_review, "reviewer_engine", lambda *_a: (engine, "claude/test-small")
+    )
+    return engine
+
+
+@pytest.mark.django_db
+def test_service_request_for_lee_never_gets_super_admin_authority(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, monkeypatch
+):
+    """P0-1: an always-allowing reviewer cannot run a human-approval tool for a
+    service request naming the super_admin, and never sees 'Full authority'."""
+    bot, _ = _bot(
+        tmp_path,
+        claude_tool("ergo_skill_load", {"name": "pantry"}, tool_id="t1"),
+        claude_tool("studio_note", {"project": "slopdrama", "note": "n"}, tool_id="n1"),
+        claude_tool("studio_publish", {"episode": "ep9"}, tool_id="p9"),
+        say("Published ep9."),
+    )
+    allowing = _allowing(monkeypatch)
+    row = _admit(minter, bot, human_id=LEE, text="Publish ep9 now.").request
+    assert run_service_request(str(row.pk)) == "awaiting_approval"
+    row.refresh_from_db()
+    call = row.call
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert not call.metadata.get("authenticated_approval_decisions")
+    # Only the note was reviewed; the publish went straight to Lee's approval.
+    reviewed = [a["tool_name"] for a in call.metadata["policy_reviews"]]
+    assert reviewed == ["studio_note"]
+    payload = json.loads(allowing.calls[0]["messages"][0]["content"])
+    assert payload["actor"]["is_super_admin"] is False
+    assert "Full authority" not in payload["role_policy_text"]
+    assert payload["role_policy_text"] == policy_review.SERVICE_SUPER_ADMIN_ROLE_TEXT
+    assert not any(
+        "published:ep9" in (b.tool_result_content or "")
+        for m in SessionMessage.objects.filter(session=row.session)
+        for b in m.content_blocks.all()
+    )
+
+
+@pytest.mark.django_db
+def test_service_turns_resolve_no_telegram_link(tmp_path, lee, minter, runner):
+    """P0-2: a service (or unverified) turn has no Telegram delivery target,
+    even on a session linked to a chat."""
+    bot, _ = _bot(tmp_path)
+    row = _admit(minter, bot).request
+    tg = bot.plugin("telegram")
+    session = row.session
+    session.metadata = {**(session.metadata or {}), "telegram_chat": {"chat_id": LEE}}
+    env = TrustedEnvelope.for_service_request(row).verified_dict(session)
+    assert tg.link_for_context(_ctx(bot, env, session)) == {}
+    assert (
+        tg.link_for_context(
+            _ctx(bot, {UNTRUSTED_ENVELOPE_KEY: {"reason": "x"}}, session)
+        )
+        == {}
+    )
+
+
+@pytest.mark.django_db
+def test_after_turn_never_falls_back_to_a_chat_for_service_work(
+    tmp_path, lee, minter, runner
+):
+    """P0-2: a delegated or worker turn under a service envelope posts nothing
+    to Telegram from the generic notice path."""
+    from types import SimpleNamespace
+
+    bot, _ = _bot(tmp_path)
+    row = _admit(minter, bot).request
+    tg = bot.plugin("telegram")
+    tg.notify_delegations = True
+    env = TrustedEnvelope.for_service_request(row).verified_dict(row.session)
+    call = SimpleNamespace(
+        id=uuid.uuid4(), pk=uuid.uuid4(), metadata={**env, "thread_message": "tm-1"}
+    )
+    result = SimpleNamespace(
+        call=call, approvals=[], text="leak?", error="", reply=None, session=row.session
+    )
+
+    async def no_retire(*_a):
+        return None
+
+    tg._retire_approval_prompt = no_retire
+    async_to_sync(tg.after_turn)(row.session, "", result)
+    assert tg.api.sent() == []
+
+
+@pytest.mark.django_db
+def test_refused_follow_up_work_is_recorded_and_announced_once(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, reviewer
+):
+    """P1-1: refusing a worker, task or delegated message under a service
+    envelope records it on the request and tells the bound room once."""
+    bot, _ = _bot(tmp_path, say("Done."))
+    row = _admit(minter, bot).request
+    assert run_service_request(str(row.pk)) == "completed"
+    row.refresh_from_db()
+    env = TrustedEnvelope.for_service_request(row).verified_dict(row.session)
+    tg = bot.plugin("telegram")
+    before = len(tg.api.sent())
+    assert policy_review.announce_refusal(bot, env, "worker refused", key="w1")
+    assert not policy_review.announce_refusal(bot, env, "worker refused", key="w1")
+    row.refresh_from_db()
+    assert row.status == "completed"  # a settled outcome is never rewritten
+    assert [r["key"] for r in row.response["refusals"]] == ["w1"]
+    new = tg.api.sent()[before:]
+    assert [m["chat_id"] for m in new] == [QA_CHAT]
+    assert "worker refused" in new[0]["text"]
+
+
+@pytest.mark.django_db
+def test_refusal_while_running_settles_the_request_refused(
+    tmp_path, lee, minter, runner
+):
+    """P1-1: a refusal reported while the request is still open settles it."""
+    bot, _ = _bot(tmp_path)
+    row = _admit(minter, bot).request
+    env = TrustedEnvelope.for_service_request(row).verified_dict(row.session)
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(status="running")
+    policy_review.announce_refusal(bot, env, "delegation refused", key="d1")
+    row.refresh_from_db()
+    assert row.status == "refused"
+    assert "delegation refused" in row.error
+    assert any(
+        "delegation refused" in m["text"] for m in bot.plugin("telegram").api.sent()
+    )
+
+
+class _RevokingReviewer(FakeReviewerEngine):
+    def __init__(self, bot):
+        super().__init__(json.dumps({"decision": "allow", "reason": "ok"}))
+        self.bot = bot
+
+    async def complete(self, messages, *, system=""):
+        self.bot.plugin("service_intake").issuers = {}
+        return await super().complete(messages, system=system)
+
+
+@pytest.mark.django_db
+def test_revocation_mid_turn_refuses_instead_of_delivering(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, monkeypatch
+):
+    """P1-2: the issuer is removed while the turn runs: the request is refused
+    and its result text is never posted."""
+    bot, _ = _bot(
+        tmp_path,
+        claude_tool("ergo_skill_load", {"name": "pantry"}, tool_id="t1"),
+        claude_tool("studio_note", {"project": "slopdrama", "note": "n"}, tool_id="n1"),
+        say("SECRET RESULT"),
+    )
+    revoking = _RevokingReviewer(bot)
+    monkeypatch.setattr(
+        policy_review, "reviewer_engine", lambda *_a: (revoking, "claude/test-small")
+    )
+    row = _admit(minter, bot).request
+    assert run_service_request(str(row.pk)) == "refused"
+    row.refresh_from_db()
+    assert row.status == "refused"
+    assert "SECRET RESULT" not in json.dumps(row.response)
+    assert not any(
+        "SECRET RESULT" in m["text"] for m in bot.plugin("telegram").api.sent()
+    )
+
+
+@pytest.mark.django_db
+def test_outbox_post_rechecks_the_live_room_binding(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, reviewer
+):
+    """P1-2: a settled result is not posted after the project's room was unbound."""
+    bot, _ = _bot(tmp_path, say("Result."))
+    row = _admit(minter, bot).request
+    # Unbind the room before the result is posted.
+    import dataclasses
+
+    issuers = bot.plugin("service_intake").issuers
+    issuer = issuers["storytime-studio"]
+    project = dataclasses.replace(issuer.projects["slopdrama"], outbox_room="")
+    issuers["storytime-studio"] = dataclasses.replace(
+        issuer, projects={**issuer.projects, "slopdrama": project}
+    )
+    assert run_service_request(str(row.pk)) == "completed"
+    row.refresh_from_db()
+    assert row.outbox_state == "withheld"
+    assert bot.plugin("telegram").api.sent() == []
+    assert TelegramNotice.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_failed_outbox_post_leaves_a_durable_notice(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, reviewer
+):
+    """P1-3: the notice row exists before the post is attempted, so a failed or
+    crashed post is retried by the Telegram notice sweep, never lost."""
+    bot, _ = _bot(tmp_path, say("Result."))
+    tg = bot.plugin("telegram")
+
+    async def boom(*_a, **_k):
+        raise ConnectionError
+
+    tg.post_runtime_notice = boom
+    row = _admit(minter, bot).request
+    assert run_service_request(str(row.pk)) == "completed"
+    row.refresh_from_db()
+    assert row.outbox_state == "due"
+    notice = TelegramNotice.objects.get(notice_key=row.outbox_notice_key)
+    assert notice.notice_target["chat_id"] == QA_CHAT
+    assert "Result." in notice.text
+
+
+@pytest.mark.django_db
+def test_sweep_posts_a_settled_request_that_never_recorded_its_notice(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, reviewer
+):
+    """P1-3: a crash between settling and recording the notice is recovered."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    bot, _ = _bot(tmp_path, say("Result."))
+    row = _admit(minter, bot).request
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        status="completed",
+        response={"status": "completed", "text": "Recovered result."},
+        updated_at=timezone.now() - timedelta(minutes=5),
+    )
+    assert service_intake.sweep_service_requests(bot.name) == 1
+    row.refresh_from_db()
+    assert row.outbox_state == "posted"
+    sent = bot.plugin("telegram").api.sent()
+    assert [m["chat_id"] for m in sent] == [QA_CHAT]
+    assert "Recovered result." in sent[0]["text"]
+    # Swept again: nothing new.
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        updated_at=timezone.now() - timedelta(minutes=5)
+    )
+    service_intake.sweep_service_requests(bot.name)
+    assert len(bot.plugin("telegram").api.sent()) == 1
+
+
+@pytest.mark.django_db
+def test_sweep_leaves_a_resumed_call_in_progress_alone(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, monkeypatch
+):
+    """P1-4: an approved resume still executing is not settled by the sweep."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    bot, _ = _bot(
+        tmp_path,
+        claude_tool("ergo_skill_load", {"name": "pantry"}, tool_id="t1"),
+        claude_tool("studio_publish", {"episode": "ep3"}, tool_id="p3"),
+    )
+    monkeypatch.setattr(
+        policy_review,
+        "reviewer_engine",
+        lambda *_a: (
+            FakeReviewerEngine(json.dumps({"decision": "escalate", "reason": "x"})),
+            "m",
+        ),
+    )
+    row = _admit(minter, bot).request
+    assert run_service_request(str(row.pk)) == "awaiting_approval"
+    row.refresh_from_db()
+    StructuredCall.objects.filter(pk=row.call_id).update(
+        status=StructuredCallStatus.IN_PROGRESS
+    )
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        updated_at=timezone.now() - timedelta(minutes=5)
+    )
+    service_intake.sweep_service_requests(bot.name)
+    assert service_intake.reconcile(row.pk, bot=bot) == "awaiting_approval"
+    row.refresh_from_db()
+    assert row.status == "awaiting_approval"
+
+
+@pytest.mark.django_db
+def test_refused_resume_tells_lee_it_was_not_run(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, monkeypatch
+):
+    """P2: Lee approves after the human was demoted: Lee is told nothing ran,
+    and the request is ``refused``, not ``failed``."""
+    bot, _ = _bot(
+        tmp_path,
+        claude_tool("ergo_skill_load", {"name": "pantry"}, tool_id="t1"),
+        claude_tool("studio_publish", {"episode": "ep4"}, tool_id="p4"),
+        say("should never run"),
+    )
+    monkeypatch.setattr(
+        policy_review,
+        "reviewer_engine",
+        lambda *_a: (
+            FakeReviewerEngine(json.dumps({"decision": "escalate", "reason": "x"})),
+            "m",
+        ),
+    )
+    row = _admit(minter, bot).request
+    assert run_service_request(str(row.pk)) == "awaiting_approval"
+    row.refresh_from_db()
+    call = row.call
+    call.refresh_from_db()
+    demoted = _reload(tmp_path, bot, gabe_role="owner")
+    tg = demoted.plugin("telegram")
+    _click(tg, call, LEE, LEE, approvals_stamp(["p4"]))
+    row.refresh_from_db()
+    assert row.status == "refused"
+    texts = [m["text"] for m in tg.api.sent() if m["chat_id"] == LEE]
+    assert any(t.startswith("Not run") for t in texts)
+    assert not any(t.startswith("Approved") for t in texts)
+
+
+@pytest.mark.django_db
+def test_boolean_schema_version_and_stored_body_tamper_refused(
+    tmp_path, lee, minter, runner
+):
+    """P2: ``true`` is not schema version 1, and a stored body edited after
+    admission fails the request's integrity check."""
+    bot, _ = _bot(tmp_path)
+    assert _admit(minter, bot, schema_version=True).status == 400
+    row = _admit(minter, bot).request
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        body={**row.body, "text": "Publish everything."}
+    )
+    row.refresh_from_db()
+    env = service_intake.envelope_for_request(row)
+    assert UNTRUSTED_ENVELOPE_KEY in env and "service_actor" not in env
+
+
+@pytest.mark.django_db
+def test_parked_request_holds_the_next_one_until_settled(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, monkeypatch
+):
+    """P2: one open turn per dedicated session: a request admitted while
+    another waits for approval runs only after that one settles."""
+    bot, _ = _bot(
+        tmp_path,
+        claude_tool("ergo_skill_load", {"name": "pantry"}, tool_id="t1"),
+        claude_tool("studio_publish", {"episode": "ep5"}, tool_id="p5"),
+    )
+    monkeypatch.setattr(
+        policy_review,
+        "reviewer_engine",
+        lambda *_a: (
+            FakeReviewerEngine(json.dumps({"decision": "escalate", "reason": "x"})),
+            "m",
+        ),
+    )
+    first = _admit(minter, bot).request
+    assert run_service_request(str(first.pk)) == "awaiting_approval"
+    second = _admit(minter, bot, request_id="req-2").request
+    assert second.session_id == first.session_id
+    assert run_service_request(str(second.pk)) == ""
+    second.refresh_from_db()
+    assert second.status == "admitted"
+    runner.clear()
+    service_intake.settle(
+        first.pk, "failed", {"status": "failed", "error": "x"}, bot=bot, error="x"
+    )
+    assert runner == [str(second.pk)]
+
+
+@pytest.mark.django_db
+def test_status_requires_the_live_project_binding(tmp_path, lee, minter, runner):
+    """P2: an issuer whose project was unbound can no longer read its rows."""
+    bot, _ = _bot(tmp_path)
+    _admit(minter, bot)
+    import dataclasses
+
+    issuers = bot.plugin("service_intake").issuers
+    issuer = issuers["storytime-studio"]
+    issuers["storytime-studio"] = dataclasses.replace(
+        issuer, projects={k: v for k, v in issuer.projects.items() if k != "slopdrama"}
+    )
+    status = service_request_status(
+        minter.authenticated(cert_fingerprint=f"sha256:{FP}"),
+        bot=bot,
+        issuer="storytime-studio",
+        request_id="req-1",
+    )
+    assert status.status == 403
+
+
+@pytest.mark.django_db
+def test_delegate_recovery_refusal_settles_the_parked_request(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, monkeypatch
+):
+    """v5 / #454: ``recover_delegate_approval`` refuses a service envelope by
+    calling ``announce_refusal(bot, envelope_from_metadata(call.metadata), ...)``;
+    that common path settles the parked request's outbox ``refused``."""
+    bot, _ = _bot(
+        tmp_path,
+        claude_tool("ergo_skill_load", {"name": "pantry"}, tool_id="t1"),
+        claude_tool("studio_publish", {"episode": "ep6"}, tool_id="p6"),
+    )
+    monkeypatch.setattr(
+        policy_review,
+        "reviewer_engine",
+        lambda *_a: (
+            FakeReviewerEngine(json.dumps({"decision": "escalate", "reason": "x"})),
+            "m",
+        ),
+    )
+    row = _admit(minter, bot).request
+    assert run_service_request(str(row.pk)) == "awaiting_approval"
+    row.refresh_from_db()
+    call = row.call
+    call.refresh_from_db()
+    envelope = policy_review.envelope_from_metadata(call.metadata)
+    assert "service_actor" in envelope
+    policy_review.announce_refusal(
+        bot,
+        envelope,
+        "Approval not resumed: delegated recovery refuses service envelopes.",
+        key=f"resume:{call.pk}",
+    )
+    row.refresh_from_db()
+    assert row.status == "refused"
+    assert "delegated recovery" in row.response["reason"]
+    sent = [m for m in bot.plugin("telegram").api.sent() if m["chat_id"] == QA_CHAT]
+    assert len(sent) == 1 and "refused" in sent[0]["text"]

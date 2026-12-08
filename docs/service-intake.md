@@ -119,8 +119,9 @@ outbox (`detail` is its JSON: `status` of `admitted`, `running`,
    and body hash. `TrustedEnvelope.for_service_request(row)` re-reads and
    re-verifies it; a broken seal yields the integrity marker.
 3. `run_service_request` (via `DJANGO_ERGO["SERVICE_REQUEST_RUNNER"]`, else a
-   thread) runs one turn at a time per dedicated session
-   (`metadata.service_intake = {issuer, project}`, owned by the telegram
+   thread) runs one turn at a time per dedicated session: a request admitted
+   while another is running or parked for approval waits until that one
+   settles (`metadata.service_intake = {issuer, project}`, owned by the telegram
    plugin's owner) with `Bot.ask`. The user message is stored with author
    `{"kind": "service_request", "ref": <request pk>}` and provenance
    `{"kind": "service", ...}`; it never claims to be a Telegram message.
@@ -133,28 +134,47 @@ outbox (`detail` is its JSON: `status` of `admitted`, `running`,
 5. Every tool goes through the existing policy review. The reviewer payload
    and the audit entry (`StructuredCall.metadata["policy_reviews"]`) carry
    `basis`, issuer, transport, project, script and request; the role's
-   plain-text policy decides. There is no separate allowlist.
+   plain-text policy decides. There is no separate allowlist. A service
+   request naming a super_admin is never reviewed under the super_admin
+   role text: the reviewer gets `SERVICE_SUPER_ADMIN_ROLE_TEXT` (free,
+   project-bound drafts only; escalate the rest). A tool that requires human
+   approval and has no `auto_approve` hook is never reviewer-approved for a
+   service request: it always goes to the super_admin approval route.
 6. `envelope_refusal` re-checks the service actor before the turn, before
    every worker step and background task, before a delegated turn and before
-   a resume.
-7. Free only: before the model is called (and again on resume), the turn's
-   route must be a providers.yaml provider billed as a subscription, with no
+   a resume, and once more before a finished turn's result is recorded: a
+   revocation while the turn ran settles it `refused`, without its text.
+   Refused follow-up work (a worker, task, delegated message or delegate
+   approval) goes through the common `announce_refusal`: it is appended to
+   the request's `response.refusals`, settles a still-open request
+   `refused`, and posts one notice per refusal to the bound room.
+7. Free only: before the model is called (and again on resume), the route
+   of the engine the turn actually built (`Bot.make_engine` records it; no
+   second selection) must be a providers.yaml provider billed as a subscription, with no
    spend guard. Metered routes, private pools, unknown providers and the
    legacy default engine are refused; the request fails with the reason.
+   Delegate routes are refused too.
 8. Approvals: an `escalate` goes to the bot's verified super_admin-only
    Telegram destination (approval chat, approval room, or a super_admin's
    DM) with the usual buttons, and is parked. Only that click resumes it. A
    service cannot decide an approval, and its text never counts as one.
-   After the click the approver sees a confirmation; the result goes to the
-   outbox.
+   After the click the approver sees a confirmation ("Not run …" when the
+   resume was refused); the result goes to the outbox.
 9. Results: the outbox row (`status`, `response`). With `outbox_room`, the
    result is also posted to that room as a durable `TelegramNotice`
-   (`TelegramPlugin.announce`: retries, sweep, honest follow-up). No other
-   Telegram delivery.
+   (recorded in the same transaction that claims the post, then posted;
+   retries, sweep, honest follow-up). The binding is re-checked live first:
+   if the issuer, credential, project or room no longer match, the post is
+   withheld (`outbox_state="withheld"`). No other Telegram delivery: a
+   service turn has no Telegram link (`link_for_context` is empty) and the
+   generic delegation notice never falls back to a user's chat.
 
-`sweep_service_requests()` re-dispatches admitted requests nobody ran and
+`sweep_service_requests()` re-dispatches admitted requests nobody ran,
 settles open ones whose turn ended without the hook (for example a refused
-resume). It never re-runs a request that started a turn.
+resume), and posts settled results whose bound-room notice was never
+recorded. It never re-runs a request that started a turn and never settles
+a call still in progress. The issuer status read also requires the live
+project binding.
 
 ## Not in this change
 
