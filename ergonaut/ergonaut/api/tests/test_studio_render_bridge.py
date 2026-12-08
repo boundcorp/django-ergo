@@ -3129,7 +3129,7 @@ def test_sweep_bridge_jobs_immutable_cursor_zero_churn_and_bounded_reachability(
 
         def set(self, key: str, value: str, ex: int | None = None, nx: bool = False):
             if nx and key in self.store:
-                return False
+                return None
             self.store[key] = value
             return True
 
@@ -3328,7 +3328,7 @@ def test_sweep_bridge_jobs_concurrent_workers_no_duplicate_processing_on_postgre
         def set(self, key: str, value: str, ex: int | None = None, nx: bool = False):
             with self._lock:
                 if nx and key in self.store:
-                    return False
+                    return None
                 self.store[key] = value
                 return True
 
@@ -3630,3 +3630,819 @@ def test_partial_production_dispatch_queue_unavailable_and_prewrite_failures_wri
         )
     assert exc_non_ascii.value.status_code == 401
     assert exc_non_ascii.value.code == "unauthorized"
+
+
+def _pg_url_from_connection() -> str:
+    from django.db import connection
+
+    db_cfg = connection.settings_dict
+    pg_host = db_cfg["HOST"]
+    pg_port = db_cfg.get("PORT") or ""
+    pg_user = db_cfg["USER"]
+    pg_pass = db_cfg.get("PASSWORD") or ""
+    pg_name = db_cfg["NAME"]
+    if pg_host.startswith("/"):
+        return f"postgresql://{pg_user}:{pg_pass}@/{pg_name}?host={pg_host}"
+    return f"postgresql://{pg_user}:{pg_pass}@{pg_host}:{pg_port or 5432}/{pg_name}"
+
+
+def _pg_advisory_lock_pids(lock_key: int) -> list[int]:
+    from django.db import connection
+
+    with connection.cursor() as cur:
+        cur.execute(
+            "SELECT pid FROM pg_locks "
+            "WHERE locktype = 'advisory' AND granted = true "
+            "AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = %s",
+            [lock_key],
+        )
+        return [row[0] for row in cur.fetchall()]
+
+
+def _open_real_redis_for_test():
+    """Return a real disposable Redis client (from env or ephemeral local redis-server), or None."""
+    import os
+    import shutil
+    import socket
+    import subprocess
+    import tempfile
+    import time
+
+    import redis as redis_lib
+
+    url = os.environ.get("ERGO_TEST_REDIS_URL") or os.environ.get("ERGO_REVIEW_REDIS_URL")
+    if url:
+        client = redis_lib.Redis.from_url(url, socket_connect_timeout=3, socket_timeout=3)
+        assert client.ping() is True
+        return client, url, None
+
+    binary = shutil.which("redis-server")
+    if not binary:
+        return None, None, None
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    tmpdir = tempfile.mkdtemp(prefix="ergonaut-redis-test-")
+    proc = subprocess.Popen(
+        [binary, "--bind", "127.0.0.1", "--port", str(port), "--save", "", "--appendonly", "no", "--dir", tmpdir],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    url = f"redis://127.0.0.1:{port}/0"
+    client = redis_lib.Redis.from_url(url, socket_connect_timeout=2, socket_timeout=2)
+    for _ in range(40):
+        try:
+            if client.ping():
+                return client, url, (proc, tmpdir)
+        except Exception:
+            time.sleep(0.05)
+    proc.terminate()
+    proc.wait(timeout=5)
+    shutil.rmtree(tmpdir, ignore_errors=True)
+    raise AssertionError("Failed to start disposable local redis-server for test")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_sweep_lock_redis_nx_none_contention_owner_release_and_unreachable_fallback(bridge_env, monkeypatch):
+    """P1-1 regression test (always runs without needing an external Redis daemon):
+    1) redis-py returns None (not False) when SET NX contends: _sweep_lock() MUST yield False
+       and MUST NOT fall through to PostgreSQL pg_try_advisory_lock or touch the holder's key.
+    2) Atomic SET passes nx=True and ex=SWEEP_LOCK_TTL_SECONDS in a single call.
+    3) Release uses owner-token compare-and-delete (Lua eval or get+delete) and never deletes
+       another owner's token.
+    4) Unreachable Redis (dead TCP port with real redis.Redis) falls back to PG advisory lock
+       with zero duplicate processing and no permanent blockage."""
+    import socket
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import redis as redis_lib
+    from django.db import close_old_connections, connection
+
+    from ergonaut.apps.bots import tasks
+    from ergonaut.studio_bridge import recovery
+
+    class _RedisPyFaithfulFake:
+        """Exact redis-py semantics: SET NX returns True on acquire and None (never False) on contention."""
+
+        def __init__(self):
+            self.store: dict[str, bytes] = {}
+            self.set_calls: list[dict] = []
+            self.eval_calls: list[tuple] = []
+            self._lock = threading.Lock()
+
+        def get(self, key: str):
+            with self._lock:
+                return self.store.get(key)
+
+        def set(self, key: str, value: str, ex: int | None = None, nx: bool = False):
+            with self._lock:
+                self.set_calls.append({"key": key, "value": value, "ex": ex, "nx": nx})
+                if nx and key in self.store:
+                    return None  # Real redis-py returns None on NX contention!
+                self.store[key] = value.encode("utf-8") if isinstance(value, str) else value
+                return True
+
+        def eval(self, script: str, numkeys: int, *keys_and_args):
+            with self._lock:
+                self.eval_calls.append((script, numkeys, keys_and_args))
+                key, token = keys_and_args[0], keys_and_args[1]
+                expected = token.encode("utf-8") if isinstance(token, str) else token
+                if self.store.get(key) == expected:
+                    del self.store[key]
+                    return 1
+                return 0
+
+        def delete(self, key: str):
+            with self._lock:
+                return 1 if self.store.pop(key, None) is not None else 0
+
+    fake_r = _RedisPyFaithfulFake()
+    monkeypatch.setattr(tasks, "redis_client", lambda: fake_r)
+
+    # 1. Simulate Worker A holding the Redis lock; confirm SET NX returns None.
+    assert fake_r.set(recovery.SWEEP_LOCK_KEY, "worker-a-owner-token", ex=55, nx=True) is True
+    assert fake_r.set(recovery.SWEEP_LOCK_KEY, "probe", ex=55, nx=True) is None
+
+    # Spy on connection.copy() / pg_try_advisory_lock to prove Worker B short-circuits before PG!
+    pg_copy_calls = 0
+    pg_queries: list[str] = []
+    db_wrapper_cls = type(connections["default"])
+    orig_copy = db_wrapper_cls.copy
+
+    def _spy_copy(self, *a, **kw):
+        nonlocal pg_copy_calls
+        pg_copy_calls += 1
+        return orig_copy(self, *a, **kw)
+
+    def _sql_spy(execute, sql, params, many, context):
+        if "pg_try_advisory_lock" in (sql or ""):
+            pg_queries.append(sql)
+        return execute(sql, params, many, context)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(db_wrapper_cls, "copy", _spy_copy)
+        with connection.execute_wrapper(_sql_spy), recovery._sweep_lock() as worker_b_acquired:
+            assert worker_b_acquired is False
+    assert pg_copy_calls == 0
+    assert pg_queries == []
+    assert fake_r.get(recovery.SWEEP_LOCK_KEY) == b"worker-a-owner-token"
+
+    # 2. Atomic SET NX EX + owner-only Lua release (must not clobber a different owner's token).
+    fake_r.delete(recovery.SWEEP_LOCK_KEY)
+    fake_r.set_calls.clear()
+    fake_r.eval_calls.clear()
+    with recovery._sweep_lock() as acquired:
+        assert acquired is True
+        assert fake_r.set_calls[-1]["nx"] is True
+        assert fake_r.set_calls[-1]["ex"] == recovery.SWEEP_LOCK_TTL_SECONDS
+        fake_r.store[recovery.SWEEP_LOCK_KEY] = b"different-owner-token"
+    assert len(fake_r.eval_calls) == 1
+    assert fake_r.get(recovery.SWEEP_LOCK_KEY) == b"different-owner-token"
+    fake_r.delete(recovery.SWEEP_LOCK_KEY)
+
+    # 3. Normal acquire + release deletes own token cleanly via Lua.
+    with recovery._sweep_lock() as acquired:
+        assert acquired is True
+        assert fake_r.get(recovery.SWEEP_LOCK_KEY) is not None
+    assert fake_r.get(recovery.SWEEP_LOCK_KEY) is None
+
+    # 4. Unreachable real redis.Redis (dead local TCP port) falls back to PG advisory lock,
+    #    prevents double processing across concurrent threads, and never blocks later sweeps.
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    dead_port = sock.getsockname()[1]
+    sock.close()
+    dead_redis = redis_lib.Redis(host="127.0.0.1", port=dead_port, socket_connect_timeout=0.2, socket_timeout=0.2)
+    monkeypatch.setattr(tasks, "redis_client", lambda: dead_redis)
+    tasks._RECOVERY_CURSORS.clear()
+
+    body = _sample_submit_body(intents=[{**_sample_submit_body()["intents"][0], "intent_id": "p1-1-dead-redis-shot"}])
+    r = _submit(Client(), body=body, idempotency_key="p1-1-dead-redis-job")
+    assert r.status_code == 201
+    bridge_env.adapter.complete_intent_with_synthetic_png(
+        project="title-e", episode="ep01", intent_id="p1-1-dead-redis-shot"
+    )
+    reads_before = bridge_env.adapter.status_reads
+    barrier = threading.Barrier(4)
+
+    def _sweep_worker(_i: int) -> int:
+        close_old_connections()
+        try:
+            barrier.wait(timeout=10)
+            return recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=10)
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(_sweep_worker, range(4)))
+    assert sum(results) == 1
+    assert bridge_env.adapter.status_reads - reads_before == 1
+    assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_sweep_lock_real_redis_contention_expiry_flush_and_multiprocess(bridge_env, monkeypatch):
+    """P1-1 real Redis 7 integration test:
+    Verifies against a real disposable Redis server:
+    1) SET NX returns None on contention and _sweep_lock() yields False without hitting PostgreSQL.
+    2) Atomic TTL on SET NX EX + owner-only Lua release.
+    3) Two+ real threads and two+ real OS processes contending on the same real Redis + PG.
+    4) Redis TTL expiry mid-sweep and FLUSHDB mid-sweep never cause double processing or blockage.
+    5) Unreachable Redis falls back cleanly and recovers once Redis returns."""
+    import os
+    import shutil
+    import socket
+    import subprocess
+    import sys
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    import redis as redis_lib
+    from django.db import close_old_connections, connection
+
+    from ergonaut.apps.bots import tasks
+    from ergonaut.studio_bridge import recovery
+
+    real_r, redis_url, spawned = _open_real_redis_for_test()
+    if real_r is None:
+        pytest.skip("No disposable real Redis server available (set ERGO_TEST_REDIS_URL or install redis-server)")
+
+    try:
+        real_r.flushdb()
+        monkeypatch.setattr(tasks, "redis_client", lambda: real_r)
+        tasks._RECOVERY_CURSORS.clear()
+
+        # 1. Real redis-py returns None on SET NX contention -> _sweep_lock() MUST yield False
+        #    and MUST NOT hit PostgreSQL or clobber the active holder's key!
+        assert real_r.set(recovery.SWEEP_LOCK_KEY, "worker-a-real-token", ex=55, nx=True) is True
+        assert real_r.set(recovery.SWEEP_LOCK_KEY, "probe", ex=55, nx=True) is None
+
+        pg_queries: list[str] = []
+
+        def _sql_spy(execute, sql, params, many, context):
+            if "pg_try_advisory_lock" in (sql or ""):
+                pg_queries.append(sql)
+            return execute(sql, params, many, context)
+
+        db_wrapper_cls = type(connections["default"])
+        orig_copy = db_wrapper_cls.copy
+        copy_calls = 0
+
+        def _spy_copy(self, *a, **kw):
+            nonlocal copy_calls
+            copy_calls += 1
+            return orig_copy(self, *a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(db_wrapper_cls, "copy", _spy_copy)
+            with connection.execute_wrapper(_sql_spy), recovery._sweep_lock() as worker_b_acquired:
+                assert worker_b_acquired is False
+        assert pg_queries == []
+        assert copy_calls == 0
+        assert real_r.get(recovery.SWEEP_LOCK_KEY) == b"worker-a-real-token"
+        real_r.delete(recovery.SWEEP_LOCK_KEY)
+
+        # 2. Atomic TTL + owner-only Lua release on real Redis.
+        with recovery._sweep_lock() as acquired:
+            assert acquired is True
+            assert real_r.get(recovery.SWEEP_LOCK_KEY) is not None
+            ttl_now = real_r.ttl(recovery.SWEEP_LOCK_KEY)
+            assert 1 <= ttl_now <= recovery.SWEEP_LOCK_TTL_SECONDS
+            real_r.set(recovery.SWEEP_LOCK_KEY, "other-owner-live-token", ex=60)
+        assert real_r.get(recovery.SWEEP_LOCK_KEY) == b"other-owner-live-token"
+        real_r.delete(recovery.SWEEP_LOCK_KEY)
+
+        # Normal release removes own key cleanly.
+        with recovery._sweep_lock() as acquired:
+            assert acquired is True
+            assert real_r.get(recovery.SWEEP_LOCK_KEY) is not None
+        assert real_r.get(recovery.SWEEP_LOCK_KEY) is None
+
+        # 3. Real multi-thread contention on sweep_bridge_jobs with real Redis + real PG.
+        body = _sample_submit_body(intents=[{**_sample_submit_body()["intents"][0], "intent_id": "real-redis-thr-1"}])
+        r = _submit(Client(), body=body, idempotency_key="real-redis-thr-job")
+        assert r.status_code == 201
+        bridge_env.adapter.complete_intent_with_synthetic_png(
+            project="title-e", episode="ep01", intent_id="real-redis-thr-1"
+        )
+        reads_before = bridge_env.adapter.status_reads
+        barrier = threading.Barrier(4)
+
+        def _thr_sweep(_i: int) -> int:
+            close_old_connections()
+            try:
+                barrier.wait(timeout=10)
+                return recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=10)
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            res_thr = list(pool.map(_thr_sweep, range(4)))
+        assert sum(res_thr) == 1
+        assert bridge_env.adapter.status_reads - reads_before == 1
+        assert real_r.get(recovery.SWEEP_LOCK_KEY) is None
+
+        # 4. TTL expiry mid-sweep: contender acquires Redis lock, fails PG advisory lock -> yields False,
+        #    cleans up its own Redis token, zero duplicate processing.
+        monkeypatch.setattr(recovery, "SWEEP_LOCK_TTL_SECONDS", 1)
+        entered = threading.Event()
+        release_holder = threading.Event()
+        contender_out: dict[str, bool] = {}
+
+        def _holder():
+            close_old_connections()
+            try:
+                with recovery._sweep_lock() as acq:
+                    assert acq is True
+                    entered.set()
+                    release_holder.wait(timeout=10)
+            finally:
+                close_old_connections()
+
+        t_hold = threading.Thread(target=_holder)
+        t_hold.start()
+        assert entered.wait(timeout=5)
+        time.sleep(1.3)
+        assert real_r.get(recovery.SWEEP_LOCK_KEY) is None
+
+        def _contender():
+            close_old_connections()
+            try:
+                with recovery._sweep_lock() as acq:
+                    contender_out["acquired"] = acq
+            finally:
+                close_old_connections()
+
+        t_cont = threading.Thread(target=_contender)
+        t_cont.start()
+        t_cont.join(timeout=10)
+        assert contender_out["acquired"] is False
+        assert real_r.get(recovery.SWEEP_LOCK_KEY) is None
+        release_holder.set()
+        t_hold.join(timeout=10)
+        monkeypatch.setattr(recovery, "SWEEP_LOCK_TTL_SECONDS", 55)
+
+        # 5. Redis FLUSHDB mid-sweep: PG advisory lock still serializes contender; no permanent blockage after.
+        entered2 = threading.Event()
+        release2 = threading.Event()
+        contender2_out: dict[str, bool] = {}
+
+        def _holder_flush():
+            close_old_connections()
+            try:
+                with recovery._sweep_lock() as acq:
+                    assert acq is True
+                    entered2.set()
+                    release2.wait(timeout=10)
+            finally:
+                close_old_connections()
+
+        t_h2 = threading.Thread(target=_holder_flush)
+        t_h2.start()
+        assert entered2.wait(timeout=5)
+        real_r.flushdb()
+        assert real_r.get(recovery.SWEEP_LOCK_KEY) is None
+
+        def _contender_flush():
+            close_old_connections()
+            try:
+                with recovery._sweep_lock() as acq:
+                    contender2_out["acquired"] = acq
+            finally:
+                close_old_connections()
+
+        t_c2 = threading.Thread(target=_contender_flush)
+        t_c2.start()
+        t_c2.join(timeout=10)
+        assert contender2_out["acquired"] is False
+        release2.set()
+        t_h2.join(timeout=10)
+
+        with recovery._sweep_lock() as after_flush:
+            assert after_flush is True
+
+        # 6. Redis unreachable -> PG fallback -> recovers cleanly when Redis returns.
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        dead_port = sock.getsockname()[1]
+        sock.close()
+        dead_r = redis_lib.Redis(host="127.0.0.1", port=dead_port, socket_connect_timeout=0.2, socket_timeout=0.2)
+        monkeypatch.setattr(tasks, "redis_client", lambda: dead_r)
+        with recovery._sweep_lock() as dead_acq:
+            assert dead_acq is True
+        monkeypatch.setattr(tasks, "redis_client", lambda: real_r)
+        with recovery._sweep_lock() as recovered_acq:
+            assert recovered_acq is True
+        assert real_r.get(recovery.SWEEP_LOCK_KEY) is None
+
+        # 7. Real multi-process contention against the SAME real Redis 7 & SAME real PostgreSQL.
+        mp_script = """
+import json, os, sys, time
+import django
+os.environ["DJANGO_SETTINGS_MODULE"] = "ergonaut.settings.test_settings"
+django.setup()
+from ergonaut.studio_bridge import recovery
+
+start_at = float(sys.argv[1])
+hold_s = float(sys.argv[2])
+now = time.time()
+if start_at > now:
+    time.sleep(start_at - now)
+
+with recovery._sweep_lock() as acquired:
+    if acquired:
+        time.sleep(hold_s)
+    print(json.dumps({"pid": os.getpid(), "acquired": bool(acquired)}))
+"""
+        real_r.flushdb()
+        start_at = time.time() + 1.0
+        proc_env = {
+            **os.environ,
+            "DATABASE_URL": _pg_url_from_connection(),
+            "REDIS_URL": redis_url,
+            "ERGO_TEST_ISOLATED": "0",
+        }
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", mp_script, str(start_at), "0.8"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=proc_env,
+            )
+            for _ in range(3)
+        ]
+        outputs = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=20)
+            assert proc.returncode == 0, f"Child failed (rc={proc.returncode}): {err}"
+            outputs.append(json.loads(out.strip().splitlines()[-1]))
+        assert sum(1 for item in outputs if item["acquired"]) == 1, f"Expected 1 winner, got {outputs}"
+        assert real_r.get(recovery.SWEEP_LOCK_KEY) is None
+        assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+    finally:
+        real_r.flushdb()
+        if spawned is not None:
+            proc, tmpdir = spawned
+            proc.terminate()
+            proc.wait(timeout=5)
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_sweep_lock_pg_advisory_lock_release_on_exceptions_aborted_tx_pooling_crash_and_multiprocess(
+    bridge_env, monkeypatch
+):
+    """P1-2 regression test on real PostgreSQL:
+    Proves the dedicated non-pooled PG advisory lock connection is NEVER placed on the shared/pooled
+    django.db.connection and is ALWAYS released across:
+    1) aborted transactions (DatabaseError inside transaction.atomic());
+    2) arbitrary Python exceptions inside the sweep body;
+    3) pg_advisory_unlock failure (holder.close() still releases the session lock);
+    4) pooled connections (OPTIONS['pool'] configured on django.db.connection);
+    5) crashed sweep (SIGKILL of a real OS process holding _sweep_lock());
+    6) real multi-thread and multi-process contention on real PostgreSQL without Redis."""
+    import os
+    import subprocess
+    import sys
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import DatabaseError, close_old_connections, connection, transaction
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.apps.bots import tasks
+    from ergonaut.studio_bridge import recovery
+
+    monkeypatch.setattr(tasks, "redis_client", lambda: None)
+    tasks._RECOVERY_CURSORS.clear()
+
+    def _create_ready_job(key: str, intent_id: str) -> StudioBridgeJob:
+        if ExternalServiceRequest.objects.exists():
+            ExternalServiceRequest.objects.first().session.messages.all().delete()
+        body = _sample_submit_body(intents=[{**_sample_submit_body()["intents"][0], "intent_id": intent_id}])
+        r = _submit(Client(), body=body, idempotency_key=key)
+        assert r.status_code == 201
+        bridge_env.adapter.complete_intent_with_synthetic_png(project="title-e", episode="ep01", intent_id=intent_id)
+        return StudioBridgeJob.objects.get(idempotency_key=key)
+
+    # 1. Verify lock is held on a DEDICATED PG backend (NOT django.db.connection's backend PID!).
+    with connection.cursor() as cur:
+        cur.execute("SELECT pg_backend_pid()")
+        shared_pid = cur.fetchone()[0]
+    with recovery._sweep_lock() as acq:
+        assert acq is True
+        lock_pids = _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY)
+        assert len(lock_pids) == 1
+        assert lock_pids[0] != shared_pid
+    assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+
+    # 2. Aborted transaction inside transaction.atomic() MUST NOT leak the advisory lock or wedge other workers.
+    job_aborted = _create_ready_job("p1-2-aborted-tx", "p1-2-aborted-shot")
+    with pytest.raises(DatabaseError), transaction.atomic(), recovery._sweep_lock() as acq:
+        assert acq is True
+        with connection.cursor() as cur:
+            cur.execute("SELECT 1 / 0")
+    assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+
+    other_res: list[int] = []
+
+    def _other_worker():
+        close_old_connections()
+        try:
+            other_res.append(recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=10))
+        finally:
+            close_old_connections()
+
+    t_other = threading.Thread(target=_other_worker)
+    t_other.start()
+    t_other.join(timeout=10)
+    assert other_res == [1]
+    job_aborted.refresh_from_db()
+    assert job_aborted.status == StudioBridgeJob.Status.COMPLETED
+
+    # 3. Arbitrary Python exception inside sweep body releases lock cleanly.
+    with pytest.raises(RuntimeError, match="sweep boom"), recovery._sweep_lock() as acq:
+        assert acq is True
+        raise RuntimeError("sweep boom")
+    assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+
+    # 4. Even if pg_advisory_unlock raises an exception, closing pg_holder releases the lock!
+    db_wrapper_cls = type(connections["default"])
+    orig_copy = db_wrapper_cls.copy
+    holders_seen = []
+
+    def _copy_with_failing_unlock(self, *a, **kw):
+        holder = orig_copy(self, *a, **kw)
+        holders_seen.append(holder)
+        orig_cursor = holder.cursor
+
+        def _failing_unlock_cursor(*ca, **ckw):
+            cm = orig_cursor(*ca, **ckw)
+
+            class _ProxyCursor:
+                def __enter__(self):
+                    self._cur = cm.__enter__()
+                    return self
+
+                def __exit__(self, exc_type, exc, tb):
+                    return cm.__exit__(exc_type, exc, tb)
+
+                def execute(self, sql, params=None):
+                    if "pg_advisory_unlock" in sql:
+                        raise DatabaseError("simulated unlock failure")
+                    return self._cur.execute(sql, params)
+
+                def fetchone(self):
+                    return self._cur.fetchone()
+
+            return _ProxyCursor()
+
+        holder.cursor = _failing_unlock_cursor
+        return holder
+
+    with monkeypatch.context() as mp:
+        mp.setattr(db_wrapper_cls, "copy", _copy_with_failing_unlock)
+        with recovery._sweep_lock() as acq:
+            assert acq is True
+    assert len(holders_seen) == 1
+    assert holders_seen[0].connection is None  # Dedicated holder connection was closed in finally!
+
+    # Wait briefly for PostgreSQL backend termination after close() if needed; lock MUST clear!
+    deadline = time.monotonic() + 5.0
+    while _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+
+    # 5. Pooled connection settings & CONN_MAX_AGE (and live psycopg_pool.ConnectionPool when available):
+    #    pg_holder strips OPTIONS["pool"] & CONN_MAX_AGE, never joins the pool, and leaves zero
+    #    advisory locks on any pooled backend.
+    import importlib.util
+
+    orig_options = dict(connection.settings_dict.get("OPTIONS", {}))
+    orig_conn_max_age = connection.settings_dict.get("CONN_MAX_AGE")
+    config_holders = []
+
+    def _spy_config_copy(self, *a, **kw):
+        holder = orig_copy(self, *a, **kw)
+        config_holders.append(holder)
+        return holder
+
+    # 5a. Persistent CONN_MAX_AGE > 0 is reset to 0 on pg_holder.
+    try:
+        connection.settings_dict["CONN_MAX_AGE"] = 60
+        with monkeypatch.context() as mp:
+            mp.setattr(db_wrapper_cls, "copy", _spy_config_copy)
+            with recovery._sweep_lock() as acq:
+                assert acq is True
+                assert len(config_holders) == 1
+                assert config_holders[0].settings_dict["CONN_MAX_AGE"] == 0
+                assert config_holders[0].pool is None
+        assert config_holders[0].connection is None
+    finally:
+        connection.settings_dict["CONN_MAX_AGE"] = orig_conn_max_age
+    assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+
+    # 5b. OPTIONS["pool"] is stripped on pg_holder (even when CONN_MAX_AGE == 0).
+    config_holders.clear()
+    try:
+        connection.settings_dict["OPTIONS"] = {**orig_options, "pool": {"min_size": 1, "max_size": 2}}
+        connection.settings_dict["CONN_MAX_AGE"] = 0
+        with monkeypatch.context() as mp:
+            mp.setattr(db_wrapper_cls, "copy", _spy_config_copy)
+            with recovery._sweep_lock() as acq:
+                assert acq is True
+                assert len(config_holders) == 1
+                assert "pool" not in config_holders[0].settings_dict.get("OPTIONS", {})
+                assert config_holders[0].settings_dict["CONN_MAX_AGE"] == 0
+                assert config_holders[0].pool is None
+        assert config_holders[0].connection is None
+    finally:
+        connection.settings_dict["OPTIONS"] = orig_options
+        connection.settings_dict["CONN_MAX_AGE"] = orig_conn_max_age
+    assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+
+    # 5c. Live psycopg_pool.ConnectionPool on recovery.connection when psycopg_pool is installed.
+    if importlib.util.find_spec("psycopg_pool") is not None:
+        pooled_conn = orig_copy(connections["default"])
+        pooled_conn.settings_dict["OPTIONS"] = {
+            **dict(pooled_conn.settings_dict.get("OPTIONS", {})),
+            "pool": {"min_size": 1, "max_size": 2},
+        }
+        pooled_conn.settings_dict["CONN_MAX_AGE"] = 0
+        pooled_holders = []
+
+        def _spy_pooled_copy(self, *a, **kw):
+            holder = orig_copy(self, *a, **kw)
+            pooled_holders.append(holder)
+            return holder
+
+        try:
+            with pooled_conn.cursor() as cur:
+                cur.execute("SELECT pg_backend_pid()")
+                pooled_backend_pid = cur.fetchone()[0]
+            assert pooled_conn.pool is not None
+
+            with monkeypatch.context() as mp:
+                mp.setattr(db_wrapper_cls, "copy", _spy_pooled_copy)
+                mp.setattr(recovery, "connection", pooled_conn)
+                with recovery._sweep_lock() as acq:
+                    assert acq is True
+                    assert len(pooled_holders) == 1
+                    assert "pool" not in pooled_holders[0].settings_dict.get("OPTIONS", {})
+                    assert pooled_holders[0].settings_dict["CONN_MAX_AGE"] == 0
+                    assert pooled_holders[0].pool is None
+                    lock_pids_pooled = _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY)
+                    assert len(lock_pids_pooled) == 1
+                    assert lock_pids_pooled[0] != pooled_backend_pid
+            assert pooled_holders[0].connection is None
+            assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+        finally:
+            pooled_conn.close()
+            pooled_conn.close_pool()
+
+    # 6. Crashed sweep (SIGKILL of a real OS subprocess holding _sweep_lock()):
+    #    PostgreSQL releases the advisory lock when the crashed child's socket closes -> recovery continues!
+    crash_script = """
+import os, sys, time
+import django
+os.environ["DJANGO_SETTINGS_MODULE"] = "ergonaut.settings.test_settings"
+django.setup()
+from ergonaut.studio_bridge import recovery
+
+with recovery._sweep_lock() as acquired:
+    assert acquired is True
+    print("LOCK_HELD", flush=True)
+    time.sleep(60)
+"""
+    proc_env = {
+        **os.environ,
+        "DATABASE_URL": _pg_url_from_connection(),
+        "ERGO_TEST_ISOLATED": "0",
+    }
+    proc_env.pop("REDIS_URL", None)
+    crash_proc = subprocess.Popen(
+        [sys.executable, "-c", crash_script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=proc_env,
+    )
+    try:
+        ready_line = crash_proc.stdout.readline().strip()
+        assert ready_line == "LOCK_HELD", f"Unexpected child output: {ready_line!r}, err={crash_proc.stderr.read()}"
+        # While child holds lock, parent MUST NOT acquire!
+        with recovery._sweep_lock() as contended:
+            assert contended is False
+        # Hard crash (SIGKILL) — finally block in child CANNOT run!
+        crash_proc.kill()
+        crash_proc.wait(timeout=10)
+    finally:
+        if crash_proc.poll() is None:
+            crash_proc.kill()
+            crash_proc.wait(timeout=5)
+
+    deadline = time.monotonic() + 5.0
+    while _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+
+    job_after_crash = _create_ready_job("p1-2-after-crash", "p1-2-after-crash-shot")
+    assert recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=10) == 1
+    job_after_crash.refresh_from_db()
+    assert job_after_crash.status == StudioBridgeJob.Status.COMPLETED
+
+    # 7. Real multi-thread AND multi-process contention on real PostgreSQL (without Redis).
+    job_mt = _create_ready_job("p1-2-mt-pg", "p1-2-mt-pg-shot")
+    reads_mt = bridge_env.adapter.status_reads
+    barrier_mt = threading.Barrier(4)
+
+    def _mt_worker(_i: int) -> int:
+        close_old_connections()
+        try:
+            barrier_mt.wait(timeout=10)
+            return recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=10)
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        mt_results = list(pool.map(_mt_worker, range(4)))
+    assert sum(mt_results) == 1
+    assert bridge_env.adapter.status_reads - reads_mt == 1
+    job_mt.refresh_from_db()
+    assert job_mt.status == StudioBridgeJob.Status.COMPLETED
+
+    mp_pg_script = """
+import json, os, sys, time
+import django
+os.environ["DJANGO_SETTINGS_MODULE"] = "ergonaut.settings.test_settings"
+django.setup()
+from ergonaut.studio_bridge import recovery
+
+start_at = float(sys.argv[1])
+hold_s = float(sys.argv[2])
+now = time.time()
+if start_at > now:
+    time.sleep(start_at - now)
+
+with recovery._sweep_lock() as acquired:
+    if acquired:
+        time.sleep(hold_s)
+    print(json.dumps({"pid": os.getpid(), "acquired": bool(acquired)}))
+"""
+    start_at = time.time() + 1.0
+    mp_procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", mp_pg_script, str(start_at), "0.8"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=proc_env,
+        )
+        for _ in range(4)
+    ]
+    mp_outs = []
+    for proc in mp_procs:
+        out, err = proc.communicate(timeout=20)
+        assert proc.returncode == 0, f"PG child failed (rc={proc.returncode}): {err}"
+        mp_outs.append(json.loads(out.strip().splitlines()[-1]))
+    assert sum(1 for item in mp_outs if item["acquired"]) == 1, f"Expected 1 PG winner, got {mp_outs}"
+    assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
+
+
+def test_preflight_accepts_skill_tool_modules():
+    """StorytimeBotQueueAdapter.preflight and _resolve_tool find queue tools in skill_tool_modules too."""
+    from ergonaut.studio_bridge.config import BridgeError
+
+    adapter = StorytimeBotQueueAdapter()
+
+    def _dummy_fn(*_a, **_kw):
+        return {}
+
+    skill_bot = SimpleNamespace(
+        table=lambda _n: SimpleNamespace(),
+        tool_modules=(),
+        skill_tool_modules={
+            "image_queue": SimpleNamespace(
+                tools=[
+                    SimpleNamespace(name="ryan_image_queue_enqueue", function=_dummy_fn),
+                    SimpleNamespace(name="ryan_image_queue_authorize_free", function=_dummy_fn),
+                ]
+            )
+        },
+    )
+    adapter.preflight(skill_bot, required_tools=("ryan_image_queue_enqueue", "ryan_image_queue_authorize_free"))
+    assert adapter._resolve_tool(SimpleNamespace(bot=skill_bot), "ryan_image_queue_enqueue") is _dummy_fn
+    with pytest.raises(BridgeError) as exc_missing:
+        adapter.preflight(skill_bot, required_tools=("ryan_image_queue_auto",))
+    assert exc_missing.value.status_code == 503
+    assert exc_missing.value.code == "queue_unavailable"
+    with pytest.raises(BridgeError) as exc_disallowed:
+        adapter.preflight(skill_bot, required_tools=("paid_tool",))
+    assert exc_disallowed.value.status_code == 403
+    assert exc_disallowed.value.code == "tool_not_allowed"

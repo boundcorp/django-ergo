@@ -36,6 +36,7 @@ SWEEP_LOCK_TTL_SECONDS = 55
 # Signed 64-bit PostgreSQL advisory lock key derived from ASCII "STBRIDGE".
 SWEEP_ADVISORY_LOCK_KEY = 0x5354425249444745
 _REDIS_RELEASE_LUA = "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end"
+_REDIS_LOCK_FALLBACK = object()
 _LOCAL_SWEEP_LOCK = threading.Lock()
 
 
@@ -44,36 +45,43 @@ def _sweep_lock():
     """Serialize ``sweep_bridge_jobs`` across beat workers and threads without blocking.
 
     Uses a non-blocking Redis lock (when Redis supports ``SET NX EX``) layered
-    with a PostgreSQL session advisory lock (or an in-process lock on non-PG
-    backends) so concurrent beat replicas never scan the same page twice or
-    regress the shared cursor even across Redis resets or fake test clients.
+    with a dedicated non-pooled PostgreSQL session advisory lock connection (or
+    an in-process lock on non-PG backends) so concurrent beat replicas never
+    scan the same page twice or regress the shared cursor even across Redis
+    resets, aborted transactions, pooled connections, or fake test clients.
     """
     from ergonaut.apps.bots import tasks
 
     redis_client = tasks.redis_client()
     redis_token = secrets.token_hex(16)
     redis_acquired = False
-
-    if redis_client is not None and callable(getattr(redis_client, "set", None)):
-        try:
-            acquired = redis_client.set(SWEEP_LOCK_KEY, redis_token, ex=SWEEP_LOCK_TTL_SECONDS, nx=True)
-        except TypeError:
-            # Minimal test stand-ins that omit ``nx`` fall through to PG/local locking.
-            acquired = None
-        except Exception:  # noqa: BLE001 — fall through to PG/local locking if Redis is degraded
-            log.warning("Studio bridge sweep Redis lock failed; falling back to DB advisory lock", exc_info=True)
-            acquired = None
-        if acquired is False:
-            yield False
-            return
-        if acquired:
-            redis_acquired = True
-
+    pg_holder = None
     pg_acquired = False
     local_acquired = False
+
     try:
+        if redis_client is not None and callable(getattr(redis_client, "set", None)):
+            acquired: object = _REDIS_LOCK_FALLBACK
+            try:
+                acquired = redis_client.set(SWEEP_LOCK_KEY, redis_token, ex=SWEEP_LOCK_TTL_SECONDS, nx=True)
+            except TypeError:
+                # Minimal test stand-ins that omit ``nx`` fall through to PG/local locking.
+                acquired = _REDIS_LOCK_FALLBACK
+            except Exception:  # noqa: BLE001 — fall through to PG/local locking if Redis is degraded
+                log.warning("Studio bridge sweep Redis lock failed; falling back to DB advisory lock", exc_info=True)
+                acquired = _REDIS_LOCK_FALLBACK
+            if acquired is not _REDIS_LOCK_FALLBACK:
+                if not acquired:
+                    yield False
+                    return
+                redis_acquired = True
+
         if connection.vendor == "postgresql":
-            with connection.cursor() as cur:
+            pg_holder = connection.copy()
+            pg_holder.settings_dict["OPTIONS"] = dict(pg_holder.settings_dict.get("OPTIONS", {}))
+            pg_holder.settings_dict["OPTIONS"].pop("pool", None)
+            pg_holder.settings_dict["CONN_MAX_AGE"] = 0
+            with pg_holder.cursor() as cur:
                 cur.execute("SELECT pg_try_advisory_lock(%s)", [SWEEP_ADVISORY_LOCK_KEY])
                 row = cur.fetchone()
                 pg_acquired = bool(row and row[0])
@@ -87,9 +95,20 @@ def _sweep_lock():
                 return
         yield True
     finally:
-        if pg_acquired:
-            with contextlib.suppress(Exception), connection.cursor() as cur:
-                cur.execute("SELECT pg_advisory_unlock(%s)", [SWEEP_ADVISORY_LOCK_KEY])
+        if pg_holder is not None:
+            try:
+                if pg_acquired:
+                    try:
+                        with pg_holder.cursor() as cur:
+                            cur.execute("SELECT pg_advisory_unlock(%s)", [SWEEP_ADVISORY_LOCK_KEY])
+                    except Exception:  # noqa: BLE001 — closing the dedicated connection releases the session lock
+                        log.warning(
+                            "Could not unlock Studio bridge sweep advisory lock; closing dedicated connection",
+                            exc_info=True,
+                        )
+            finally:
+                with contextlib.suppress(Exception):
+                    pg_holder.close()
         if local_acquired:
             _LOCAL_SWEEP_LOCK.release()
         if redis_acquired and redis_client is not None:

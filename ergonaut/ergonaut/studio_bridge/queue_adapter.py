@@ -82,13 +82,19 @@ class StorytimeBotQueueAdapter:
 
     is_fixture: bool = False
 
+    def _iter_tool_modules(self, bot: Any) -> Iterator[Any]:
+        yield from getattr(bot, "tool_modules", ()) or ()
+        skill_modules = getattr(bot, "skill_tool_modules", None)
+        if isinstance(skill_modules, dict):
+            yield from skill_modules.values()
+
     def _resolve_tool(self, ctx: Any, name: str):
         if name not in ALLOWLISTED_BOT_TOOLS:
             raise BridgeError(403, "tool_not_allowed", f"Tool {name!r} is not on the bridge allowlist")
         bot = getattr(ctx, "bot", None)
         if bot is None:
             raise BridgeError(503, "queue_unavailable", "Storytime bot is not loaded")
-        for module in getattr(bot, "tool_modules", ()) or ():
+        for module in self._iter_tool_modules(bot):
             for tool in getattr(module, "tools", ()) or ():
                 if getattr(tool, "name", "") == name:
                     return tool.function
@@ -139,7 +145,7 @@ class StorytimeBotQueueAdapter:
             raise BridgeError(503, "queue_unavailable", "Storytime queue tables are not available") from exc
 
     def _has_tool(self, bot: Any, name: str) -> bool:
-        for module in getattr(bot, "tool_modules", ()) or ():
+        for module in self._iter_tool_modules(bot):
             for tool in getattr(module, "tools", ()) or ():
                 if getattr(tool, "name", "") == name:
                     return True
