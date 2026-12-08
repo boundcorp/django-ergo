@@ -2094,7 +2094,7 @@ class Bot:
         )
 
     @async_execution
-    async def resume(  # noqa: C901, PLR0912, PLR0913
+    async def resume(  # noqa: C901, PLR0911, PLR0912, PLR0913, PLR0915
         self,
         session: ConversationSession,
         decisions: dict[str, bool] | bool,
@@ -2133,10 +2133,15 @@ class Bot:
         from django_ergo.bots.policy_review import envelope_from_metadata
         from django_ergo.bots.policy_review import envelope_refusal
 
+        is_delegated = call.engine_type == "antigravity"
         resume_turn = envelope_from_metadata(call.metadata)
-        if refusal := envelope_refusal(resume_turn, self):
-            # The actor it paused for no longer verifies: fail it and tell its
-            # origin room, before any preparation, routing or model call.
+        refusal = envelope_refusal(resume_turn, self)
+        if not refusal and is_delegated and resume_turn:
+            refusal = "Delegated approval resume does not accept Telegram or external-service envelopes."
+        if refusal:
+            # The actor it paused for no longer verifies (or an external envelope
+            # reached a delegated call): fail it durably and tell its origin room,
+            # before any preparation, routing or model call.
             refused = await sync_to_async(
                 messaging.refuse_resume, thread_sensitive=True
             )(self, call, resume_turn, refusal)
@@ -2147,58 +2152,91 @@ class Bot:
             # reads its delegated request messages).
             if thread_message := (call.metadata or {}).get("thread_message"):
                 resume_turn["thread_message"] = thread_message
-        await sync_to_async(self.route, thread_sensitive=True)(session)
-        from django_ergo.bots.delegate import delegate_enabled
+        carried_origin = await _carried_origin_for_call(call)
+        with pools.origin_scope(
+            [
+                *pools.bot_policy_names(self),
+                *pools.session_origin(session),
+                *carried_origin,
+            ],
+        ):
+            from django_ergo.bots.delegate import delegate_enabled
 
-        is_delegated = call.engine_type == "antigravity"
-        if is_delegated:
-            turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
-                session,
-                turn=resume_turn or None,
-                allow_fallback=False,
-            )
-        elif delegate_enabled(self):
-            turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
-                session,
-                allow_delegate=False,
-            )
-        else:
-            turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
-                session
-            )
-        prepare_turn = dict(resume_turn)
-        if getattr(turn_engine, "delegates_turn", False):
-            prepare_turn["delegate_owner"] = getattr(turn_engine, "owner", "")
-        toolkits, builder = await self._prepare(
-            session, "", incoming=False, turn=prepare_turn or None
-        )
-        from django_ergo.bots.recurring_reply import apply_notification_policy
+            try:
+                await sync_to_async(self.route, thread_sensitive=True)(session)
+                if is_delegated:
+                    turn_engine = await sync_to_async(
+                        self.make_engine, thread_sensitive=True
+                    )(
+                        session,
+                        turn=resume_turn or None,
+                        allow_fallback=False,
+                    )
+                    if hard_refusal := str(
+                        getattr(turn_engine, "hard_refusal", "") or ""
+                    ):
+                        refused = await sync_to_async(
+                            messaging.refuse_resume, thread_sensitive=True
+                        )(
+                            self,
+                            call,
+                            resume_turn,
+                            f"Refused to run this turn on agy: {hard_refusal}.",
+                        )
+                        return TurnResult(
+                            session=session, call=call if refused else None
+                        )
+                elif delegate_enabled(self):
+                    turn_engine = await sync_to_async(
+                        self.make_engine, thread_sensitive=True
+                    )(
+                        session,
+                        allow_delegate=False,
+                    )
+                else:
+                    turn_engine = await sync_to_async(
+                        self.make_engine, thread_sensitive=True
+                    )(session)
+                prepare_turn = dict(resume_turn)
+                if getattr(turn_engine, "delegates_turn", False):
+                    prepare_turn["delegate_owner"] = getattr(turn_engine, "owner", "")
+                toolkits, builder = await self._prepare(
+                    session, "", incoming=False, turn=prepare_turn or None
+                )
+            except PolicyError as exc:
+                if not is_delegated:
+                    raise
+                refused = await sync_to_async(
+                    messaging.refuse_resume, thread_sensitive=True
+                )(self, call, resume_turn, str(exc))
+                return TurnResult(session=session, call=call if refused else None)
+            from django_ergo.bots.recurring_reply import apply_notification_policy
 
-        spec = apply_notification_policy(
-            self.reply_spec(toolkits, session), call.metadata or {}
-        )
-        try:
-            outcome = await resume_structured_call(
-                spec,
-                call,
-                decisions,
-                engine=turn_engine,
-                context_builder=builder,
-                control=control,
-                revalidate_digest=revalidate_digest,
+            spec = apply_notification_policy(
+                self.reply_spec(toolkits, session), call.metadata or {}
             )
-        except StructuredCallError:
-            return TurnResult(session=session)  # someone else answered it first
-        result = TurnResult.from_call(session, outcome)
-        for plugin in self.plugins:
-            await _maybe_await(plugin.after_turn(session, call.request, result))
-        await sync_to_async(messaging.finish_turn, thread_sensitive=True)(
-            self, session, result
-        )
-        return result
+            try:
+                outcome = await resume_structured_call(
+                    spec,
+                    call,
+                    decisions,
+                    engine=turn_engine,
+                    context_builder=builder,
+                    control=control,
+                    revalidate_digest=revalidate_digest,
+                )
+            except StructuredCallError:
+                return TurnResult(session=session)  # someone else answered it first
+            result = TurnResult.from_call(session, outcome)
+            for plugin in self.plugins:
+                await _maybe_await(plugin.after_turn(session, call.request, result))
+            await sync_to_async(messaging.finish_turn, thread_sensitive=True)(
+                self, session, result
+            )
+            return result
 
     @async_execution
-    async def recover_delegate_approval(  # noqa: C901
+    async def recover_delegate_approval(
         self, session, call, *, control=None
     ) -> TurnResult:
         """Recover a dead delegated approval under the host's session lock."""
@@ -2217,15 +2255,7 @@ class Bot:
             )(self, call, resume_turn, refusal)
             return TurnResult(session=session, call=call if refused else None)
 
-        carried_origin: list[str] = []
-        if tm_id := (call.metadata or {}).get("thread_message"):
-            from django_ergo.conversation.models import ThreadMessage
-
-            tm = await ThreadMessage.objects.filter(pk=tm_id).afirst()
-            if tm is not None:
-                raw_origin = (tm.metadata or {}).get(pools.ORIGIN_KEY)
-                if isinstance(raw_origin, list):
-                    carried_origin = [str(n) for n in raw_origin]
+        carried_origin = await _carried_origin_for_call(call)
         with pools.origin_scope(
             [
                 *pools.bot_policy_names(self),
@@ -2281,6 +2311,20 @@ class Bot:
     async def serve(self) -> None:
         """Run every plugin's long-running ``serve`` (e.g. chat channels)."""
         await asyncio.gather(*(plugin.serve() for plugin in self.plugins))
+
+
+async def _carried_origin_for_call(call) -> list[str]:
+    """Privacy origins carried on the ThreadMessage linked to ``call``, if any."""
+    tm_id = (call.metadata or {}).get("thread_message")
+    if not tm_id:
+        return []
+    from django_ergo.conversation.models import ThreadMessage
+
+    tm = await ThreadMessage.objects.filter(pk=tm_id).afirst()
+    if tm is None:
+        return []
+    raw_origin = (tm.metadata or {}).get(pools.ORIGIN_KEY)
+    return [str(n) for n in raw_origin] if isinstance(raw_origin, list) else []
 
 
 def refuse_delegate_recovery(bot, call, resume_turn: dict, reason: str) -> bool:

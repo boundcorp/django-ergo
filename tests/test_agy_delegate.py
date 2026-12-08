@@ -3463,38 +3463,57 @@ async def test_privacy_origin_hard_refusal_blocks_ask_resume_and_recovery(  # no
     try:
         with pools.origin_scope(["medical"], replace=True):
             resumed = await bot.resume(clean_sess, {tool_id: True})
+            resumed_again = await bot.resume(clean_sess, {tool_id: True})
     finally:
         authenticated_approval_batch.reset(token)
-    assert resumed.call is None
-    await call.arefresh_from_db()
-    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
-    assert "tool_invocations" not in (call.metadata or {})
+    assert resumed.call is not None
+    assert resumed.call.status == StructuredCallStatus.FAILED
+    assert resumed.call.error_category == "policy_refused"
+    assert "privacy policy or private origin" in resumed.call.error
+    assert "tool_invocations" not in (resumed.call.metadata or {})
+    assert resumed_again.call is None
     assert len(agy.log()) == before_count
 
-    # Recovery under active privacy origin_scope fails durably with policy_refused before tool runs.
-    call.status = StructuredCallStatus.IN_PROGRESS
-    call.metadata = {
-        **call.metadata,
+    # Recovery under active privacy origin_scope on a separate paused call also fails durably.
+    rec_sess = await bot.create_session(user, title="Clean recovery")
+    agy.plan({"call": "add_to_list", "arguments": {"item": "eggs", "qty": 6}})
+    rec_paused = await bot.ask(rec_sess, "Add eggs")
+    rec_call = rec_paused.call
+    rec_pending = rec_call.metadata["pending_approvals"]
+    rec_tool_id = rec_pending[0]["id"]
+    rec_batch = {
+        "id": "batch-privacy-rec",
+        "actor_id": str(user.pk),
+        "call_id": str(rec_call.pk),
+        "decisions": {rec_tool_id: True},
+        "pending_sha256": approval_pending_digest(rec_pending),
+        "shown_verified": True,
+    }
+    rec_call.status = StructuredCallStatus.IN_PROGRESS
+    rec_call.metadata = {
+        **rec_call.metadata,
+        "authenticated_approval_decisions": [rec_batch],
         "delegate_approval_recovery": {
-            "batch_id": batch["id"],
-            "pending": pending,
-            "decisions": {tool_id: True},
-            "tool_revisions": dict(call.metadata["delegate_tool_revisions"]),
-            "expires_at": call.metadata["delegate_approval_expires_at"],
+            "batch_id": rec_batch["id"],
+            "pending": rec_pending,
+            "decisions": {rec_tool_id: True},
+            "tool_revisions": dict(rec_call.metadata["delegate_tool_revisions"]),
+            "expires_at": rec_call.metadata["delegate_approval_expires_at"],
             "phase": "approval_claimed",
         },
     }
-    await call.asave(update_fields=["status", "metadata"])
+    await rec_call.asave(update_fields=["status", "metadata"])
+    before_rec = len(agy.log())
     with pools.origin_scope(["medical"], replace=True):
-        recovered = await bot.recover_delegate_approval(clean_sess, call)
-        recovered_again = await bot.recover_delegate_approval(clean_sess, call)
+        recovered = await bot.recover_delegate_approval(rec_sess, rec_call)
+        recovered_again = await bot.recover_delegate_approval(rec_sess, rec_call)
     assert recovered.call is not None
     assert recovered.call.status == StructuredCallStatus.FAILED
     assert recovered.call.error_category == "policy_refused"
     assert "privacy policy or private origin" in recovered.call.error
     assert "tool_invocations" not in (recovered.call.metadata or {})
     assert recovered_again.call is None
-    assert len(agy.log()) == before_count
+    assert len(agy.log()) == before_rec
 
 
 @pytest.mark.django_db(transaction=True)
@@ -3595,37 +3614,303 @@ async def test_privacy_origin_fallback_engine_ask_and_refused_resume_recovery(  
             resumed = await bot.resume(clean_sess, {tool_id: True})
     finally:
         authenticated_approval_batch.reset(token)
-    assert resumed.call is None
-    await call.arefresh_from_db()
-    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
-    assert "tool_invocations" not in (call.metadata or {})
-    assert len(agy.log()) == before_count
-
-    call.status = StructuredCallStatus.IN_PROGRESS
-    call.metadata = {
-        **call.metadata,
-        "delegate_approval_recovery": {
-            "batch_id": batch["id"],
-            "pending": pending,
-            "decisions": {tool_id: True},
-            "tool_revisions": dict(call.metadata["delegate_tool_revisions"]),
-            "expires_at": call.metadata["delegate_approval_expires_at"],
-            "phase": "approval_claimed",
-        },
-    }
-    await call.asave(update_fields=["status", "metadata"])
-    with pools.origin_scope(["medical"], replace=True):
-        recovered = await bot.recover_delegate_approval(clean_sess, call)
-    assert recovered.call is not None
-    assert recovered.call.status == StructuredCallStatus.FAILED
-    assert recovered.call.error_category == "policy_refused"
-    assert "privacy policy or private origin" in recovered.call.error
-    assert "tool_invocations" not in (recovered.call.metadata or {})
+    assert resumed.call is not None
+    assert resumed.call.status == StructuredCallStatus.FAILED
+    assert resumed.call.error_category == "policy_refused"
+    assert "privacy policy or private origin" in resumed.call.error
+    assert "tool_invocations" not in (resumed.call.metadata or {})
     assert len(agy.log()) == before_count
     assert await sync(messaging.busy)(clean_sess) is False
     await linked_tm.arefresh_from_db()
     assert linked_tm.status == ThreadMessageStatus.FAILED
     assert await ThreadMessage.objects.filter(in_reply_to=linked_tm).acount() == 0
+
+    # Recovery on a separate paused call also settles durably under active privacy origin_scope.
+    rec_sess = await bot.create_session(user, title="Clean fallback recovery")
+    rec_tm = await ThreadMessage.objects.acreate(
+        sender_session=sender_sess,
+        recipient_session=rec_sess,
+        text="Add eggs",
+        status=ThreadMessageStatus.WAITING,
+    )
+    agy.plan({"call": "add_to_list", "arguments": {"item": "eggs", "qty": 6}})
+    rec_paused = await bot.ask(rec_sess, "Add eggs")
+    rec_call = rec_paused.call
+    rec_pending = rec_call.metadata["pending_approvals"]
+    rec_tool_id = rec_pending[0]["id"]
+    rec_batch = {
+        "id": "batch-privacy-fb-rec",
+        "actor_id": str(user.pk),
+        "call_id": str(rec_call.pk),
+        "decisions": {rec_tool_id: True},
+        "pending_sha256": approval_pending_digest(rec_pending),
+        "shown_verified": True,
+    }
+    rec_call.status = StructuredCallStatus.IN_PROGRESS
+    rec_call.metadata = {
+        **rec_call.metadata,
+        "thread_message": str(rec_tm.pk),
+        "authenticated_approval_decisions": [rec_batch],
+        "delegate_approval_recovery": {
+            "batch_id": rec_batch["id"],
+            "pending": rec_pending,
+            "decisions": {rec_tool_id: True},
+            "tool_revisions": dict(rec_call.metadata["delegate_tool_revisions"]),
+            "expires_at": rec_call.metadata["delegate_approval_expires_at"],
+            "phase": "approval_claimed",
+        },
+    }
+    await rec_call.asave(update_fields=["status", "metadata"])
+    before_rec = len(agy.log())
+    with pools.origin_scope(["medical"], replace=True):
+        recovered = await bot.recover_delegate_approval(rec_sess, rec_call)
+    assert recovered.call is not None
+    assert recovered.call.status == StructuredCallStatus.FAILED
+    assert recovered.call.error_category == "policy_refused"
+    assert "privacy policy or private origin" in recovered.call.error
+    assert "tool_invocations" not in (recovered.call.metadata or {})
+    assert len(agy.log()) == before_rec
+    assert await sync(messaging.busy)(rec_sess) is False
+    await rec_tm.arefresh_from_db()
+    assert rec_tm.status == ThreadMessageStatus.FAILED
+    assert await ThreadMessage.objects.filter(in_reply_to=rec_tm).acount() == 0
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_bot_resume_carried_origin_valid_envelope_and_policy_error_settle_durably(  # noqa: PLR0915
+    tmp_path, agy, monkeypatch
+):
+    from django_ergo.bots import messaging
+    from django_ergo.bots import pools
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.conversation.models import TelegramNotice
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+    from tests.test_bot_plugins import FakeTelegram
+
+    await sync(quota)()
+    monkeypatch.setenv("TG_RESUME_TEST_TOKEN", "fake-token")
+    story_yaml = f"""
+        name: storytime
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: telegram
+            token_env: TG_RESUME_TEST_TOKEN
+            owner: {OWNER}
+            users:
+              "1001": {{role: super_admin, label: Lee}}
+            rooms:
+              qa: {{chat_id: -100777888, title: QA}}
+            policy:
+              version: "v1"
+              super_admin_roles: [super_admin]
+              roles: {{super_admin: "Full"}}
+              reviewer: {{model: claude-haiku}}
+    """
+    storytime = load_bot(tmp_path / "storytime", story_yaml, name="storytime")
+    fake_tg = FakeTelegram()
+    storytime.plugin("telegram").api = fake_tg
+    bot_dir = tmp_path / "ficsit_res"
+    fb_yaml = FICSIT_YAML.replace(
+        "      enabled: true\n",
+        "      enabled: true\n      fallback: engine\n",
+    )
+    bot = load_bot(bot_dir, fb_yaml)
+    registry = BotRegistry()
+    registry.add(storytime)
+    registry.add(bot)
+
+    user = await User.objects.acreate(username=OWNER, email=OWNER, is_superuser=True)
+    sender_sess = await storytime.create_session(user, title="QA")
+
+    # 1. Carried ThreadMessage privacy_origin refuses on Bot.resume outside outer origin_scope.
+    s1 = await bot.create_session(user, title="Carried origin")
+    agy.plan({"call": "add_to_list", "arguments": {"item": "rx", "qty": 1}})
+    c1 = (await bot.ask(s1, "Refill")).call
+    p1 = c1.metadata["pending_approvals"]
+    t1 = p1[0]["id"]
+    b1 = {
+        "id": "batch-c1",
+        "actor_id": str(user.pk),
+        "call_id": str(c1.pk),
+        "decisions": {t1: True},
+        "pending_sha256": approval_pending_digest(p1),
+        "shown_verified": True,
+    }
+    tm1 = await ThreadMessage.objects.acreate(
+        sender_session=sender_sess,
+        recipient_session=s1,
+        text="Refill",
+        status=ThreadMessageStatus.WAITING,
+        metadata={pools.ORIGIN_KEY: ["medical"], "report": True},
+    )
+    c1.metadata = {
+        **c1.metadata,
+        "thread_message": str(tm1.pk),
+        "authenticated_approval_decisions": [b1],
+    }
+    await c1.asave(update_fields=["metadata"])
+    before1 = len(agy.log())
+    tok = authenticated_approval_batch.set(b1)
+    try:
+        r1 = await bot.resume(s1, {t1: True})
+    finally:
+        authenticated_approval_batch.reset(tok)
+    assert r1.call is not None and r1.call.status == StructuredCallStatus.FAILED
+    assert r1.call.error_category == "policy_refused"
+    assert "tool_invocations" not in (r1.call.metadata or {})
+    assert len(agy.log()) == before1
+    await tm1.arefresh_from_db()
+    assert tm1.status == ThreadMessageStatus.FAILED
+    assert await sync(messaging.busy)(s1) is False
+
+    # 2. Valid Telegram envelope on delegated call settles durably with one origin notice.
+    s2 = await bot.create_session(user, title="Valid TG envelope")
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk", "qty": 1}})
+    c2 = (await bot.ask(s2, "Milk")).call
+    p2 = c2.metadata["pending_approvals"]
+    t2 = p2[0]["id"]
+    b2 = {
+        "id": "batch-c2",
+        "actor_id": str(user.pk),
+        "call_id": str(c2.pk),
+        "decisions": {t2: True},
+        "pending_sha256": approval_pending_digest(p2),
+        "shown_verified": True,
+    }
+    policy = storytime.plugin("telegram").policy
+    tg_env = {
+        "telegram_actor": {
+            "verified": True,
+            "channel": "telegram",
+            "telegram_user_id": "1001",
+            "role": "super_admin",
+            "label": "Lee",
+            "bot_name": "storytime",
+            "room_id": "qa",
+            "chat_id": -100777888,
+            "policy_version": policy.version,
+            "policy_sha256": policy.sha256,
+        },
+        "telegram_reply_target": {
+            "chat_id": -100777888,
+            "message_thread_id": 42,
+            "message_id": 555,
+        },
+    }
+    tm2 = await ThreadMessage.objects.acreate(
+        sender_session=sender_sess,
+        recipient_session=s2,
+        text="Milk",
+        status=ThreadMessageStatus.WAITING,
+        metadata=tg_env,
+    )
+    c2.metadata = {
+        **c2.metadata,
+        **tg_env,
+        "thread_message": str(tm2.pk),
+        "authenticated_approval_decisions": [b2],
+    }
+    await c2.asave(update_fields=["metadata"])
+    tok = authenticated_approval_batch.set(b2)
+    try:
+        r2 = await bot.resume(s2, {t2: True})
+    finally:
+        authenticated_approval_batch.reset(tok)
+    assert r2.call is not None and r2.call.status == StructuredCallStatus.FAILED
+    assert r2.call.error_category == "policy_refused"
+    await tm2.arefresh_from_db()
+    assert tm2.status == ThreadMessageStatus.FAILED
+    assert await TelegramNotice.objects.acount() == 1
+    assert len(fake_tg.sent()) == 1
+
+    # 2b. Decline under hard_refusal (session privacy_origin) also settles durably instead of wedging.
+    s2b = await bot.create_session(user, title="Decline under privacy origin")
+    agy.plan({"call": "add_to_list", "arguments": {"item": "tea", "qty": 1}})
+    c2b = (await bot.ask(s2b, "Tea")).call
+    p2b = c2b.metadata["pending_approvals"]
+    t2b = p2b[0]["id"]
+    b2b = {
+        "id": "batch-c2b-decline",
+        "actor_id": str(user.pk),
+        "call_id": str(c2b.pk),
+        "decisions": {t2b: False},
+        "pending_sha256": approval_pending_digest(p2b),
+        "shown_verified": True,
+    }
+    tm2b = await ThreadMessage.objects.acreate(
+        sender_session=sender_sess,
+        recipient_session=s2b,
+        text="Tea",
+        status=ThreadMessageStatus.WAITING,
+    )
+    c2b.metadata = {
+        **c2b.metadata,
+        "thread_message": str(tm2b.pk),
+        "authenticated_approval_decisions": [b2b],
+    }
+    await c2b.asave(update_fields=["metadata"])
+    s2b.metadata = {**(s2b.metadata or {}), pools.ORIGIN_KEY: ["medical"]}
+    await s2b.asave(update_fields=["metadata"])
+    tok = authenticated_approval_batch.set(b2b)
+    try:
+        r2b = await bot.resume(s2b, {t2b: False})
+    finally:
+        authenticated_approval_batch.reset(tok)
+    assert r2b.call is not None and r2b.call.status == StructuredCallStatus.FAILED
+    assert r2b.call.error_category == "policy_refused"
+    assert "tool_invocations" not in (r2b.call.metadata or {})
+    await tm2b.arefresh_from_db()
+    assert tm2b.status == ThreadMessageStatus.FAILED
+    assert await sync(messaging.busy)(s2b) is False
+
+    # 3. Hot-reloaded PolicyError on Bot.resume settles durably without wedging the session.
+    s3 = await bot.create_session(user, title="PolicyError reload")
+    agy.plan({"call": "add_to_list", "arguments": {"item": "bread", "qty": 1}})
+    c3 = (await bot.ask(s3, "Bread")).call
+    p3 = c3.metadata["pending_approvals"]
+    t3 = p3[0]["id"]
+    b3 = {
+        "id": "batch-c3",
+        "actor_id": str(user.pk),
+        "call_id": str(c3.pk),
+        "decisions": {t3: True},
+        "pending_sha256": approval_pending_digest(p3),
+        "shown_verified": True,
+    }
+    tm3 = await ThreadMessage.objects.acreate(
+        sender_session=sender_sess,
+        recipient_session=s3,
+        text="Bread",
+        status=ThreadMessageStatus.WAITING,
+    )
+    c3.metadata = {
+        **c3.metadata,
+        "thread_message": str(tm3.pk),
+        "authenticated_approval_decisions": [b3],
+    }
+    await c3.asave(update_fields=["metadata"])
+    reloaded = load_bot(
+        tmp_path / "ficsit_res_reloaded",
+        fb_yaml.replace(
+            f"permissions: {{users: [{OWNER}]}}",
+            f"permissions: {{users: [{OWNER}, ryan@example.com]}}",
+        ),
+    )
+    tok = authenticated_approval_batch.set(b3)
+    try:
+        r3 = await reloaded.resume(s3, {t3: True})
+    finally:
+        authenticated_approval_batch.reset(tok)
+    assert r3.call is not None and r3.call.status == StructuredCallStatus.FAILED
+    assert r3.call.error_category == "policy_refused"
+    assert "permissions.users" in r3.call.error
+    await tm3.arefresh_from_db()
+    assert tm3.status == ThreadMessageStatus.FAILED
+    assert await sync(messaging.busy)(s3) is False
 
 
 def sync(fn):
