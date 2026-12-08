@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import datetime
+import decimal
 import enum
 import functools
 import hashlib
 import inspect
 import json
+import re
+import secrets
 import sys
+import uuid
 from abc import ABC
 from abc import abstractmethod
 from contextvars import ContextVar
@@ -90,16 +95,107 @@ def _module_source_sha256(module_name: str, target=None) -> str:
 _FINGERPRINT_MAX_DEPTH = 8
 
 
+def _mro_source_digests(cls: type) -> list[list[str]]:
+    sources = []
+    for base in cls.__mro__:
+        if base is object:
+            continue
+        if src := _module_source_sha256(base.__module__, base):
+            sources.append([f"{base.__module__}.{base.__qualname__}", src])
+    return sources
+
+
+def _is_framework_handle(value) -> bool:
+    cls = type(value)
+    mod = getattr(cls, "__module__", "")
+    if mod.startswith("django.db.models") or hasattr(value, "_meta"):
+        return True
+    return mod in {
+        "django_ergo.bots.runtime",
+        "django_ergo.bots.tools",
+        "django_ergo.bots.registry",
+        "django_ergo.bots.plugins",
+    } or cls.__name__ in {"Bot", "ToolContext", "BotRegistry"}
+
+
+def _object_state_fingerprint(  # noqa: C901, PLR0912
+    value, *, _seen: set[int], _depth: int
+):
+    """Fingerprint an object instance's deterministic state or fail closed."""
+    cls = type(value)
+    type_name = f"{cls.__module__}.{cls.__qualname__}"
+    if _is_framework_handle(value):
+        summary: dict = {"type": type_name}
+        if isinstance(getattr(value, "name", None), str):
+            summary["name"] = value.name
+        if isinstance(getattr(value, "config", None), dict):
+            summary["config"] = _value_fingerprint(
+                value.config, _seen=_seen, _depth=_depth + 1
+            )
+        if getattr(value, "pk", None) is not None and hasattr(value, "_meta"):
+            summary["pk"] = str(value.pk)
+        return ["framework_object", summary]
+    # BotPlugin subclasses expose deterministic config + name + MRO sources.
+    if isinstance(getattr(value, "config", None), dict) and isinstance(
+        getattr(value, "name", None), str
+    ):
+        return [
+            "configured_object",
+            {
+                "type": type_name,
+                "name": value.name,
+                "config": _value_fingerprint(
+                    value.config, _seen=_seen, _depth=_depth + 1
+                ),
+                "sources": _mro_source_digests(cls),
+            },
+        ]
+    state: dict = {}
+    has_inspectable_storage = False
+    if hasattr(value, "__dict__") and isinstance(value.__dict__, dict):
+        has_inspectable_storage = True
+        for k, v in sorted(value.__dict__.items()):
+            state[str(k)] = _value_fingerprint(v, _seen=_seen, _depth=_depth + 1)
+    for base in cls.__mro__:
+        slots = getattr(base, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots or ():
+            if slot in {"__dict__", "__weakref__"}:
+                continue
+            has_inspectable_storage = True
+            if hasattr(value, slot):
+                state[str(slot)] = _value_fingerprint(
+                    getattr(value, slot), _seen=_seen, _depth=_depth + 1
+                )
+            else:
+                state[str(slot)] = ["unset_slot"]
+    if not has_inspectable_storage:
+        return ["unsupported_object", type_name, secrets.token_hex(16)]
+    return [
+        "object_state",
+        {"type": type_name, "sources": _mro_source_digests(cls), "state": state},
+    ]
+
+
 def _value_fingerprint(  # noqa: C901, PLR0911, PLR0912
     value, *, _seen: set[int] | None = None, _depth: int = 0
 ):
-    """Deterministic, memory-address-free fingerprint of defaults/closure values."""
+    """Deterministic, memory-address-free fingerprint of defaults/closure/state values."""
     if value is None or isinstance(value, bool | int | float | str):
         return ["prim", type(value).__name__, value]
     if isinstance(value, bytes | bytearray):
         return ["bytes", bytes(value).hex()]
     if isinstance(value, Path):
         return ["path", str(value)]
+    if isinstance(value, uuid.UUID | decimal.Decimal):
+        return [type(value).__name__, str(value)]
+    if isinstance(value, datetime.datetime | datetime.date | datetime.time):
+        return [type(value).__name__, value.isoformat()]
+    if isinstance(value, datetime.timedelta):
+        return ["timedelta", value.total_seconds()]
+    if isinstance(value, re.Pattern):
+        return ["regex", value.pattern, value.flags]
     if isinstance(value, enum.Enum):
         return [
             "enum",
@@ -153,16 +249,7 @@ def _value_fingerprint(  # noqa: C901, PLR0911, PLR0912
                 for field_name in value.__dataclass_fields__
             },
         ]
-    summary: dict = {
-        "type": f"{type(value).__module__}.{type(value).__qualname__}",
-    }
-    if isinstance(getattr(value, "name", None), str):
-        summary["name"] = value.name
-    if isinstance(getattr(value, "config", None), dict):
-        summary["config"] = _value_fingerprint(
-            value.config, _seen=next_seen, _depth=_depth + 1
-        )
-    return ["object", summary]
+    return _object_state_fingerprint(value, _seen=next_seen, _depth=_depth + 1)
 
 
 def _closure_fingerprint(fn, *, _seen: set[int], _depth: int) -> list:
@@ -185,10 +272,99 @@ def _closure_fingerprint(fn, *, _seen: set[int], _depth: int) -> list:
     return items
 
 
-def callable_fingerprint(  # noqa: C901, PLR0912
-    fn, *, _seen: set[int] | None = None, _depth: int = 0
+def _single_callable_fingerprint(  # noqa: C901
+    obj, *, _seen: set[int], _depth: int
 ) -> dict:
-    """Deterministic implementation fingerprint for a callable across reloads."""
+    """Fingerprint one callable layer without unwrapping ``__wrapped__``."""
+    if isinstance(obj, functools.partial):
+        return {
+            "kind": "partial",
+            "func": callable_fingerprint(obj.func, _seen=_seen, _depth=_depth + 1),
+            "args": _value_fingerprint(obj.args, _seen=_seen, _depth=_depth + 1),
+            "keywords": _value_fingerprint(
+                obj.keywords or {}, _seen=_seen, _depth=_depth + 1
+            ),
+        }
+    if inspect.ismethod(obj):
+        return {
+            "kind": "method",
+            "func": callable_fingerprint(obj.__func__, _seen=_seen, _depth=_depth + 1),
+            "self": _value_fingerprint(obj.__self__, _seen=_seen, _depth=_depth + 1),
+        }
+    code = getattr(obj, "__code__", None)
+    if code is not None:
+        module_name = getattr(obj, "__module__", "")
+        data: dict = {
+            "kind": "function",
+            "module": module_name,
+            "qualname": getattr(obj, "__qualname__", type(obj).__qualname__),
+            "code": _code_fingerprint(code),
+        }
+        if source_sha := _module_source_sha256(module_name, obj):
+            data["module_source_sha256"] = source_sha
+        defaults = getattr(obj, "__defaults__", None)
+        if defaults is not None:
+            data["defaults"] = _value_fingerprint(
+                defaults, _seen=_seen, _depth=_depth + 1
+            )
+        kwdefaults = getattr(obj, "__kwdefaults__", None)
+        if kwdefaults is not None:
+            data["kwdefaults"] = _value_fingerprint(
+                kwdefaults, _seen=_seen, _depth=_depth + 1
+            )
+        closure = _closure_fingerprint(obj, _seen=_seen, _depth=_depth + 1)
+        if closure:
+            data["closure"] = closure
+        return data
+    if not isinstance(obj, type) and callable(obj):
+        cls = type(obj)
+        call_attr = getattr(cls, "__call__", None)  # noqa: B004
+        if call_attr is not None and (
+            hasattr(call_attr, "__code__")
+            or isinstance(call_attr, functools.partial)
+            or hasattr(call_attr, "__wrapped__")
+        ):
+            return {
+                "kind": "callable_instance",
+                "type": f"{cls.__module__}.{cls.__qualname__}",
+                "sources": _mro_source_digests(cls),
+                "call": callable_fingerprint(call_attr, _seen=_seen, _depth=_depth + 1),
+                "state": _object_state_fingerprint(obj, _seen=_seen, _depth=_depth + 1),
+            }
+    if isinstance(obj, type):
+        init_fn = getattr(obj, "__init__", None)
+        new_fn = getattr(obj, "__new__", None)
+        if hasattr(init_fn, "__code__") or hasattr(new_fn, "__code__"):
+            return {
+                "kind": "class",
+                "module": obj.__module__,
+                "qualname": obj.__qualname__,
+                "sources": _mro_source_digests(obj),
+                "init": callable_fingerprint(init_fn, _seen=_seen, _depth=_depth + 1)
+                if hasattr(init_fn, "__code__")
+                else None,
+                "new": callable_fingerprint(new_fn, _seen=_seen, _depth=_depth + 1)
+                if hasattr(new_fn, "__code__")
+                else None,
+            }
+    # Conservative fail-closed identity for uninspectable C/opaque callables.
+    return {
+        "kind": "unsupported_callable",
+        "type": f"{type(obj).__module__}.{type(obj).__qualname__}",
+        "qualname": getattr(obj, "__qualname__", ""),
+        "unverifiable_nonce": secrets.token_hex(16),
+    }
+
+
+def callable_fingerprint(fn, *, _seen: set[int] | None = None, _depth: int = 0) -> dict:
+    """Deterministic implementation fingerprint for a callable across reloads.
+
+    Fingerprints the entire executing ``__wrapped__`` decorator chain (including
+    each wrapper's bytecode, defaults, closures, and source digest), partials,
+    bound methods, and Python callable instances (``__call__`` + instance state).
+    Uninspectable/opaque callables receive a fail-closed nonce so revision
+    verification never silently accepts an unverifiable implementation.
+    """
     if fn is None:
         return {}
     if _depth >= _FINGERPRINT_MAX_DEPTH:
@@ -198,58 +374,21 @@ def callable_fingerprint(  # noqa: C901, PLR0912
     if obj_id in seen:
         return {"cycle": f"{type(fn).__module__}.{type(fn).__qualname__}"}
     next_seen = seen | {obj_id}
-    if isinstance(fn, functools.partial):
-        return {
-            "partial": True,
-            "func": callable_fingerprint(fn.func, _seen=next_seen, _depth=_depth + 1),
-            "args": _value_fingerprint(fn.args, _seen=next_seen, _depth=_depth + 1),
-            "keywords": _value_fingerprint(
-                fn.keywords or {}, _seen=next_seen, _depth=_depth + 1
-            ),
-        }
-    target = inspect.unwrap(fn)
-    code = getattr(target, "__code__", None)
-    module_name = getattr(target, "__module__", "")
-    data: dict = {
-        "module": module_name,
-        "qualname": getattr(target, "__qualname__", type(target).__qualname__),
-    }
-    if source_sha := _module_source_sha256(module_name, target):
-        data["module_source_sha256"] = source_sha
-    if code is not None:
-        data["code"] = _code_fingerprint(code)
-    defaults = getattr(target, "__defaults__", None)
-    if defaults is not None:
-        data["defaults"] = _value_fingerprint(
-            defaults, _seen=next_seen, _depth=_depth + 1
+    chain: list[dict] = []
+    visited_chain: set[int] = set()
+    current = fn
+    while current is not None and id(current) not in visited_chain:
+        visited_chain.add(id(current))
+        chain.append(
+            _single_callable_fingerprint(current, _seen=next_seen, _depth=_depth + 1)
         )
-    kwdefaults = getattr(target, "__kwdefaults__", None)
-    if kwdefaults is not None:
-        data["kwdefaults"] = _value_fingerprint(
-            kwdefaults, _seen=next_seen, _depth=_depth + 1
-        )
-    closure = _closure_fingerprint(target, _seen=next_seen, _depth=_depth + 1)
-    if closure:
-        data["closure"] = closure
-    if fn is not target:
-        wrapper_defaults = getattr(fn, "__defaults__", None)
-        wrapper_kwdefaults = getattr(fn, "__kwdefaults__", None)
-        wrapper_closure = _closure_fingerprint(fn, _seen=next_seen, _depth=_depth + 1)
-        if wrapper_defaults is not None:
-            data["wrapper_defaults"] = _value_fingerprint(
-                wrapper_defaults, _seen=next_seen, _depth=_depth + 1
-            )
-        if wrapper_kwdefaults is not None:
-            data["wrapper_kwdefaults"] = _value_fingerprint(
-                wrapper_kwdefaults, _seen=next_seen, _depth=_depth + 1
-            )
-        if wrapper_closure:
-            data["wrapper_closure"] = wrapper_closure
-    if inspect.ismethod(fn):
-        data["self"] = _value_fingerprint(
-            fn.__self__, _seen=next_seen, _depth=_depth + 1
-        )
-    return data
+        nxt = getattr(current, "__wrapped__", None)
+        if nxt is current:
+            break
+        current = nxt
+    if len(chain) == 1:
+        return chain[0]
+    return {"kind": "wrapped_chain", "chain": chain}
 
 
 def tool_revision_for(toolkits: list[Toolkit], tool_name: str) -> str:

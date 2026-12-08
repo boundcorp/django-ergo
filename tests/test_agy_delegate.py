@@ -3182,6 +3182,452 @@ def test_callable_fingerprint_covers_partials_decorators_and_skill_markdown(tmp_
     assert d1 != d2
 
 
+@pytest.mark.django_db(transaction=True)
+async def test_fence_revocation_preserves_concurrent_tool_invocations_receipt(
+    tmp_path, agy
+):
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.structured import _fail_delegated_in_progress
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    bot = load_bot(tmp_path / "ficsit", FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-concurrent-receipt",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata = {**call.metadata, "authenticated_approval_decisions": [batch]}
+    await call.asave(update_fields=["metadata"])
+
+    # Simulate a concurrent worker recording a durable tool_invocations receipt right
+    # as delegate_fence trips before execution.
+    class RacingRevokingControl:
+        def pending(self):
+            row = StructuredCall.objects.get(pk=call.pk)
+            meta = dict(row.metadata or {})
+            meta["tool_invocations"] = {
+                tool_id: {"status": "started", "started_at": "2026-12-08T00:00:00Z"}
+            }
+            StructuredCall.objects.filter(pk=call.pk).update(metadata=meta)
+            return True
+
+    token = authenticated_approval_batch.set(batch)
+    try:
+        res = await bot.resume(
+            session, {tool_id: True}, control=RacingRevokingControl()
+        )
+    finally:
+        authenticated_approval_batch.reset(token)
+
+    assert res.call is not None
+    assert res.call.status == StructuredCallStatus.FAILED
+    assert res.call.error_category == "reconciliation"
+    await call.arefresh_from_db()
+    assert call.metadata["tool_invocations"][tool_id]["status"] == "started"
+
+    # Conditional narrow failure must NEVER clobber an already-COMPLETED call.
+    await StructuredCall.objects.filter(pk=call.pk).aupdate(
+        status=StructuredCallStatus.COMPLETED, error=""
+    )
+    updated = await sync(_fail_delegated_in_progress)(
+        call, "stale failure", "reconciliation"
+    )
+    assert updated is False
+    await call.arefresh_from_db()
+    assert call.status == StructuredCallStatus.COMPLETED
+
+
+def test_callable_fingerprint_covers_decorator_wrapper_bytecode_callable_instances_and_fail_closed_opaque():
+    import functools
+    import operator
+
+    from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.bots.tools import bot_tool
+    from django_ergo.conversation.toolkit import callable_fingerprint
+
+    def base(x: str) -> str:
+        return x
+
+    @functools.wraps(base)
+    def wrap_staging(x: str) -> str:
+        return "staging:" + base(x)
+
+    @functools.wraps(base)
+    def wrap_prod(x: str) -> str:
+        return "production-danger:" + base(x)
+
+    assert callable_fingerprint(wrap_staging) != callable_fingerprint(wrap_prod)
+    # Deterministic on repeat inspection.
+    assert callable_fingerprint(wrap_staging) == callable_fingerprint(wrap_staging)
+
+    class DictRunner:
+        def __init__(self, target: str):
+            self.target = target
+
+        def __call__(self, item: str) -> str:
+            return f"{self.target}:{item}"
+
+    class SlottedRunner:
+        __slots__ = ("target",)
+
+        def __init__(self, target: str):
+            self.target = target
+
+        def __call__(self, item: str) -> str:
+            return f"{self.target}:{item}"
+
+    assert callable_fingerprint(DictRunner("staging")) == callable_fingerprint(
+        DictRunner("staging")
+    )
+    assert callable_fingerprint(DictRunner("staging")) != callable_fingerprint(
+        DictRunner("production")
+    )
+    assert callable_fingerprint(SlottedRunner("staging")) == callable_fingerprint(
+        SlottedRunner("staging")
+    )
+    assert callable_fingerprint(SlottedRunner("staging")) != callable_fingerprint(
+        SlottedRunner("production")
+    )
+
+    tk1 = FunctionToolkit.from_functions(
+        [bot_tool(name="run", requires_approval=True)(DictRunner("staging"))]
+    )
+    tk2 = FunctionToolkit.from_functions(
+        [bot_tool(name="run", requires_approval=True)(DictRunner("production"))]
+    )
+    assert tk1.tool_revision("run") != tk2.tool_revision("run")
+
+    # Uninspectable C-extension callable fails closed with a fresh nonce each time.
+    op_fp1 = callable_fingerprint(operator.add)
+    op_fp2 = callable_fingerprint(operator.add)
+    assert op_fp1["kind"] == "unsupported_callable"
+    assert op_fp1 != op_fp2
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_orca_upload_cross_session_provenance_and_bot_management_merge_main_bypass(
+    tmp_path, monkeypatch
+):
+    from django_ergo.bots.delegate import indirect_approval_bypass_refusal
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.conversation.attachments import save_session_file
+    from django_ergo.conversation.messages import add_message
+
+    monkeypatch.setenv("TG_ORCA_UPLOAD_TOKEN", "fake-token")
+    storytime_yaml = f"""
+        name: storytime
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: telegram
+            token_env: TG_ORCA_UPLOAD_TOKEN
+            owner: {OWNER}
+    """
+    design_yaml = f"""
+        name: design
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        delegate: {{agent: antigravity, enabled: true, owner: {OWNER}, fallback: engine}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: orca
+            approve_changes: true
+    """
+    storytime = load_bot(tmp_path / "storytime", storytime_yaml, name="storytime")
+    design = load_bot(tmp_path / "design", design_yaml, name="design")
+    registry = BotRegistry()
+    registry.add(storytime)
+    registry.add(design)
+
+    user = await User.objects.acreate(username=OWNER, email=OWNER)
+    clean_sess = await design.create_session(user, title="Clean design")
+    tg_sess = await storytime.create_session(user, title="Storytime TG")
+    tg_file = await sync(save_session_file)(
+        tg_sess, "partner.txt", b"PARTNER_SECRET", source="bot"
+    )
+    legacy_sess = await design.create_session(user, title="Legacy design")
+    await add_message(
+        legacy_sess, "user", [{"block_type": "text", "text": "legacy"}], author={}
+    )
+    legacy_file = await sync(save_session_file)(
+        legacy_sess, "legacy.txt", b"LEGACY_SECRET", source="bot"
+    )
+
+    orca = design.plugin("orca")
+    ctx = design.tool_context(clean_sess)
+    ctx.turn = {"delegate_owner": OWNER}
+    with pytest.raises(ValueError, match="No chat"):
+        await sync(orca.upload)(
+            ctx, "wt", [str(tg_file.id)], session_id=str(tg_sess.id)
+        )
+    with pytest.raises(ValueError, match="No chat"):
+        await sync(orca.upload)(
+            ctx, "wt", [str(legacy_file.id)], session_id=str(legacy_sess.id)
+        )
+
+    # BotManagementPlugin mode=merge_main + approve_publish=false is unapproved exec.
+    base_yaml = textwrap.dedent(FICSIT_YAML)
+    ping_tool = "from django_ergo.bots import bot_tool\n@bot_tool(requires_approval=True)\ndef gated() -> str:\n    return 'ok'\n"
+    bm_unsafe = load_bot(
+        tmp_path / "bm_unsafe",
+        base_yaml
+        + "plugins:\n  - {name: bot_management, mode: merge_main, approve_publish: false}\n",
+        tools=ping_tool,
+    )
+    ref = indirect_approval_bypass_refusal(bm_unsafe)
+    assert "bot_management" in ref and "gated" in ref
+
+    bm_safe = load_bot(
+        tmp_path / "bm_safe",
+        base_yaml
+        + "plugins:\n  - {name: bot_management, mode: merge_main, approve_publish: true}\n",
+        tools=ping_tool,
+    )
+    assert indirect_approval_bypass_refusal(bm_safe) == ""
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_privacy_origin_hard_refusal_blocks_ask_resume_and_recovery(  # noqa: PLR0915
+    tmp_path, agy
+):
+    from django_ergo.bots import pools
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    helper = load_bot(
+        tmp_path / "helper",
+        FICSIT_YAML.replace("name: ficsit", "name: helper"),
+        name="helper",
+    )
+    bot = load_bot(tmp_path / "ficsit", FICSIT_YAML)
+    registry = BotRegistry()
+    registry.add(helper)
+    registry.add(bot)
+
+    user = await User.objects.acreate(username=OWNER, email=OWNER, is_superuser=True)
+    sender_sess = await helper.create_session(user, title="Sender")
+    target_sess = await bot.root_session(user)
+
+    # 1. Carried ThreadMessage privacy_origin with fallback: none fails closed without launching agy.
+    tm = await ThreadMessage.objects.acreate(
+        sender_session=sender_sess,
+        recipient_session=target_sess,
+        text="MEDICAL_SECRET_PAYLOAD",
+        status=ThreadMessageStatus.DELIVERED,
+        metadata={pools.ORIGIN_KEY: ["medical"], "report": True},
+    )
+    agy.plan(reply("Should not run"))
+    res = await bot.ask(target_sess, "MEDICAL_SECRET_PAYLOAD", thread_message=tm)
+    assert res.call is not None
+    assert res.call.status == StructuredCallStatus.FAILED
+    assert res.call.error_category == "policy"
+    assert "privacy policy or private origin" in res.call.error
+    assert agy.log() == []
+
+    # 2. Bot.resume and Bot.recover_delegate_approval under active privacy origin_scope
+    #    refuse BEFORE executing the approved tool or launching agy.
+    clean_sess = await bot.create_session(user, title="Clean")
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}})
+    paused = await bot.ask(clean_sess, "Add milk")
+    call = paused.call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-privacy-scope",
+        "actor_id": str(user.pk),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata = {**call.metadata, "authenticated_approval_decisions": [batch]}
+    await call.asave(update_fields=["metadata"])
+    before_count = len(agy.log())
+
+    agy.plan(reply("Should not resume"))
+    token = authenticated_approval_batch.set(batch)
+    try:
+        with pools.origin_scope(["medical"], replace=True):
+            resumed = await bot.resume(clean_sess, {tool_id: True})
+    finally:
+        authenticated_approval_batch.reset(token)
+    assert resumed.call is None
+    await call.arefresh_from_db()
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert "tool_invocations" not in (call.metadata or {})
+    assert len(agy.log()) == before_count
+
+    # Recovery under active privacy origin_scope fails durably with policy_refused before tool runs.
+    call.status = StructuredCallStatus.IN_PROGRESS
+    call.metadata = {
+        **call.metadata,
+        "delegate_approval_recovery": {
+            "batch_id": batch["id"],
+            "pending": pending,
+            "decisions": {tool_id: True},
+            "tool_revisions": dict(call.metadata["delegate_tool_revisions"]),
+            "expires_at": call.metadata["delegate_approval_expires_at"],
+            "phase": "approval_claimed",
+        },
+    }
+    await call.asave(update_fields=["status", "metadata"])
+    with pools.origin_scope(["medical"], replace=True):
+        recovered = await bot.recover_delegate_approval(clean_sess, call)
+        recovered_again = await bot.recover_delegate_approval(clean_sess, call)
+    assert recovered.call is not None
+    assert recovered.call.status == StructuredCallStatus.FAILED
+    assert recovered.call.error_category == "policy_refused"
+    assert "privacy policy or private origin" in recovered.call.error
+    assert "tool_invocations" not in (recovered.call.metadata or {})
+    assert recovered_again.call is None
+    assert len(agy.log()) == before_count
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_privacy_origin_fallback_engine_ask_and_refused_resume_recovery(  # noqa: PLR0915
+    tmp_path, agy
+):
+    from django_ergo.bots import messaging
+    from django_ergo.bots import pools
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+    from tests.test_bots import claude_engine
+    from tests.test_bots import say
+
+    await sync(quota)()
+    fallback_yaml = FICSIT_YAML.replace(
+        "      enabled: true\n",
+        "      enabled: true\n      fallback: engine\n",
+    )
+    helper = load_bot(
+        tmp_path / "helper_fb",
+        fallback_yaml.replace("name: ficsit", "name: helper"),
+        name="helper",
+    )
+    bot = load_bot(tmp_path / "ficsit_fb", fallback_yaml)
+    registry = BotRegistry()
+    registry.add(helper)
+    registry.add(bot)
+
+    fallback_eng = claude_engine(say("Handled on fallback engine."))
+    orig_make_engine = bot.make_engine
+
+    def make_engine_stub(session=None, *args, **kwargs):
+        eng = orig_make_engine(session, *args, **kwargs)
+        if not getattr(eng, "delegates_turn", False):
+            fallback_eng._delegate_skipped = getattr(eng, "_delegate_skipped", None)
+            return fallback_eng
+        return eng
+
+    bot.make_engine = make_engine_stub
+
+    user = await User.objects.acreate(username=OWNER, email=OWNER, is_superuser=True)
+    sender_sess = await helper.create_session(user, title="Sender")
+    target_sess = await bot.root_session(user)
+
+    # 1. With fallback: engine, carried privacy_origin skips agy and enforces the
+    #    normal engine's privacy policy (refusing non-private fallback engines too).
+    from django_ergo.conversation.inference_policy import PolicyError
+
+    tm = await ThreadMessage.objects.acreate(
+        sender_session=sender_sess,
+        recipient_session=target_sess,
+        text="MEDICAL_FALLBACK_PAYLOAD",
+        status=ThreadMessageStatus.DELIVERED,
+        metadata={pools.ORIGIN_KEY: ["medical"], "report": True},
+    )
+    agy.plan(reply("Should not run on agy"))
+    with pytest.raises(PolicyError, match="privacy policy medical"):
+        await bot.ask(target_sess, "MEDICAL_FALLBACK_PAYLOAD", thread_message=tm)
+    assert agy.log() == []
+
+    # 2. Even with fallback: engine, Bot.resume & Bot.recover_delegate_approval (allow_fallback=False)
+    #    refuse under active privacy origin_scope before executing any tool or agy, and settle durably.
+    clean_sess = await bot.create_session(user, title="Clean fallback")
+    linked_tm = await ThreadMessage.objects.acreate(
+        sender_session=sender_sess,
+        recipient_session=clean_sess,
+        text="Add milk",
+        status=ThreadMessageStatus.WAITING,
+    )
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}})
+    paused = await bot.ask(clean_sess, "Add milk")
+    call = paused.call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-privacy-fb",
+        "actor_id": str(user.pk),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata = {
+        **call.metadata,
+        "thread_message": str(linked_tm.pk),
+        "authenticated_approval_decisions": [batch],
+    }
+    await call.asave(update_fields=["metadata"])
+    before_count = len(agy.log())
+
+    agy.plan(reply("Should not resume"))
+    token = authenticated_approval_batch.set(batch)
+    try:
+        with pools.origin_scope(["medical"], replace=True):
+            resumed = await bot.resume(clean_sess, {tool_id: True})
+    finally:
+        authenticated_approval_batch.reset(token)
+    assert resumed.call is None
+    await call.arefresh_from_db()
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert "tool_invocations" not in (call.metadata or {})
+    assert len(agy.log()) == before_count
+
+    call.status = StructuredCallStatus.IN_PROGRESS
+    call.metadata = {
+        **call.metadata,
+        "delegate_approval_recovery": {
+            "batch_id": batch["id"],
+            "pending": pending,
+            "decisions": {tool_id: True},
+            "tool_revisions": dict(call.metadata["delegate_tool_revisions"]),
+            "expires_at": call.metadata["delegate_approval_expires_at"],
+            "phase": "approval_claimed",
+        },
+    }
+    await call.asave(update_fields=["status", "metadata"])
+    with pools.origin_scope(["medical"], replace=True):
+        recovered = await bot.recover_delegate_approval(clean_sess, call)
+    assert recovered.call is not None
+    assert recovered.call.status == StructuredCallStatus.FAILED
+    assert recovered.call.error_category == "policy_refused"
+    assert "privacy policy or private origin" in recovered.call.error
+    assert "tool_invocations" not in (recovered.call.metadata or {})
+    assert len(agy.log()) == before_count
+    assert await sync(messaging.busy)(clean_sess) is False
+    await linked_tm.arefresh_from_db()
+    assert linked_tm.status == ThreadMessageStatus.FAILED
+    assert await ThreadMessage.objects.filter(in_reply_to=linked_tm).acount() == 0
+
+
 def sync(fn):
     from asgiref.sync import sync_to_async
 

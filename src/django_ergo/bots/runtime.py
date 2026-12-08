@@ -2198,7 +2198,7 @@ class Bot:
         return result
 
     @async_execution
-    async def recover_delegate_approval(
+    async def recover_delegate_approval(  # noqa: C901
         self, session, call, *, control=None
     ) -> TurnResult:
         """Recover a dead delegated approval under the host's session lock."""
@@ -2217,14 +2217,36 @@ class Bot:
             )(self, call, resume_turn, refusal)
             return TurnResult(session=session, call=call if refused else None)
 
+        carried_origin: list[str] = []
+        if tm_id := (call.metadata or {}).get("thread_message"):
+            from django_ergo.conversation.models import ThreadMessage
+
+            tm = await ThreadMessage.objects.filter(pk=tm_id).afirst()
+            if tm is not None:
+                raw_origin = (tm.metadata or {}).get(pools.ORIGIN_KEY)
+                if isinstance(raw_origin, list):
+                    carried_origin = [str(n) for n in raw_origin]
         with pools.origin_scope(
-            [*pools.bot_policy_names(self), *pools.session_origin(session)],
-            replace=True,
+            [
+                *pools.bot_policy_names(self),
+                *pools.session_origin(session),
+                *carried_origin,
+            ],
         ):
             try:
                 turn_engine = await sync_to_async(
                     self.make_engine, thread_sensitive=True
                 )(session, allow_fallback=False)
+                if hard_refusal := str(getattr(turn_engine, "hard_refusal", "") or ""):
+                    refused = await sync_to_async(
+                        refuse_delegate_recovery, thread_sensitive=True
+                    )(
+                        self,
+                        call,
+                        resume_turn,
+                        f"Refused to run this turn on agy: {hard_refusal}.",
+                    )
+                    return TurnResult(session=session, call=call if refused else None)
                 prepare_turn: dict = {"resumed": True}
                 if thread_message := (call.metadata or {}).get("thread_message"):
                     prepare_turn["thread_message"] = thread_message

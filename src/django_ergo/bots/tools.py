@@ -464,12 +464,13 @@ def bot_tool(  # noqa: PLR0913
             req = list(parameters.keys()) if required is None else list(required)
         else:
             props, req = _infer_parameters(fn, skip_first=takes_context)
+        fn_name = getattr(fn, "__name__", type(fn).__name__)
         if seed and req:
-            msg = f"{fn.__name__}: a seeded tool can't have required parameters"
+            msg = f"{fn_name}: a seeded tool can't have required parameters"
             raise ValueError(msg)
         fn.__bot_tool__ = BotTool(
-            name=name or fn.__name__,
-            description=description or (inspect.getdoc(fn) or fn.__name__),
+            name=name or fn_name,
+            description=description or (inspect.getdoc(fn) or fn_name),
             function=fn,
             parameters=props,
             required=req,

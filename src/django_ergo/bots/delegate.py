@@ -65,6 +65,31 @@ def session_owner_only_refusal(
     )
 
 
+def delegate_session_readable(ctx, session: ConversationSession) -> bool:
+    """Whether a delegated turn may read content or attachments from ``session``."""
+    if getattr(ctx, "session", None) is not None and session.id == ctx.session.id:
+        return True
+    delegate_owner = str(
+        ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+    )
+    if not delegate_owner:
+        return True
+    bot = getattr(ctx, "bot", None)
+    registry = getattr(bot, "registry", None)
+    target_bot = (
+        bot
+        if bot is not None and session.bot_name == bot.name
+        else (
+            registry.get(session.bot_name)
+            if registry is not None and session.bot_name in registry
+            else None
+        )
+    )
+    if not delegate_bot_owner_only(target_bot, delegate_owner):
+        return False
+    return not session_owner_only_refusal(session, delegate_owner, registry=registry)
+
+
 def delegate_bot_owner_only(bot: Bot | None, owner: str) -> bool:
     """Whether ``bot`` is strictly owner-only for ``owner`` with no shared or private scope."""
     if bot is None or not owner:
@@ -401,10 +426,9 @@ def select_delegate(  # noqa: C901, PLR0911
             if can_fallback and fallback_safe:
                 return None, {"reason": reason, "stage": "provenance"}
             # Hard refusal (or fallback disabled): never fall through to quota
-            # fallback; return a delegate spec carrying the exact policy refusal
-            # so run_delegated fails the StructuredCall with error_category="policy".
-            if not fallback_safe:
-                config["hard_refusal"] = reason
+            # fallback; always carry the exact refusal so resume/recovery and
+            # run_delegated fail closed before running tools or launching agy.
+            config["hard_refusal"] = reason
             config["usage_targets"] = targets_for(bot.providers, AGY_ACCOUNT)
             return (
                 EngineSpec(
@@ -417,8 +441,7 @@ def select_delegate(  # noqa: C901, PLR0911
     elif turn_refusal := turn_delegate_refusal(bot, None, owner, turn):
         if can_fallback and "bot" in turn_refusal:
             return None, {"reason": turn_refusal, "stage": "provenance"}
-        if "bot" not in turn_refusal:
-            config["hard_refusal"] = turn_refusal
+        config["hard_refusal"] = turn_refusal
         config["usage_targets"] = targets_for(bot.providers, AGY_ACCOUNT)
         return (
             EngineSpec(

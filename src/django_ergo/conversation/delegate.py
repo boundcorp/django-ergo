@@ -583,7 +583,9 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     if refusal:
         _fail(call, f"Refused to run this turn on agy: {refusal}.", "policy")
         await transcript.finish()
-        await call.asave()
+        await call.asave(
+            update_fields=["status", "error", "error_category", "updated_at"]
+        )
         return StructuredCallResult(call=call, parsed=None)
 
     messages = await sync_to_async(engine.reconstruct_messages, thread_sensitive=True)(
@@ -619,7 +621,9 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
             call, "Delegate instructions and context exceed their size limit.", "policy"
         )
         await transcript.finish()
-        await call.asave()
+        await call.asave(
+            update_fields=["status", "error", "error_category", "updated_at"]
+        )
         return StructuredCallResult(call=call, parsed=None)
     previous_calls = int((call.metadata or {}).get("delegate_tool_call_count", 0))
     bridge = DelegateToolBridge(run, max_calls=max(spec.max_turns - previous_calls, 0))

@@ -250,31 +250,9 @@ class AttachmentsPlugin(BotPlugin):
     def _delegate_session_allowed(
         self, ctx: ToolContext, session: ConversationSession
     ) -> bool:
-        if session.id == ctx.session.id:
-            return True
-        delegate_owner = str(
-            ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
-        )
-        if not delegate_owner:
-            return True
-        from django_ergo.bots.delegate import delegate_bot_owner_only
-        from django_ergo.bots.delegate import session_owner_only_refusal
+        from django_ergo.bots.delegate import delegate_session_readable
 
-        registry = getattr(ctx.bot, "registry", None)
-        target_bot = (
-            ctx.bot
-            if session.bot_name == ctx.bot.name
-            else (
-                registry.get(session.bot_name)
-                if registry is not None and session.bot_name in registry
-                else None
-            )
-        )
-        if not delegate_bot_owner_only(target_bot, delegate_owner):
-            return False
-        return not session_owner_only_refusal(
-            session, delegate_owner, registry=registry
-        )
+        return delegate_session_readable(ctx, session)
 
     def session_for(
         self, ctx: ToolContext, session_id: str = ""

@@ -2096,6 +2096,27 @@ def _delegated_recovery_evidence(call_id):  # noqa: C901, PLR0911, PLR0912
     }
 
 
+def _fail_delegated_in_progress(call, error: str, category: str) -> bool:
+    """Conditionally fail an IN_PROGRESS delegated call without overwriting metadata.
+
+    Using a narrow, locked UPDATE preserves any concurrently written durable
+    receipts (such as ``metadata["tool_invocations"]``) and avoids clobbering
+    an already-terminal call status.
+    """
+    now = timezone.now()
+    with transaction.atomic():
+        updated = StructuredCall.objects.filter(
+            pk=call.pk, status=StructuredCallStatus.IN_PROGRESS
+        ).update(
+            status=StructuredCallStatus.FAILED,
+            error=error[:MAX_ERROR_CHARS],
+            error_category=category,
+            updated_at=now,
+        )
+    call.refresh_from_db()
+    return bool(updated)
+
+
 @budgeted
 async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
     spec: StructuredCallSpec,
@@ -2118,8 +2139,12 @@ async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
         raise StructuredCallError(msg)
     session = call.session
     reason = ""
+    category = "reconciliation"
     if not evidence or session is None or not getattr(engine, "delegates_turn", False):
         reason = "Delegated approval recovery could not validate the original decision and transcript."
+    elif getattr(engine, "hard_refusal", ""):
+        reason = f"Refused to run this turn on agy: {engine.hard_refusal}."
+        category = "policy"
     elif evidence["state"] == "unknown":
         reason = "The approved tool may have started; its outcome is unknown. Reconcile the external action before retrying."
     elif await sync_to_async(owner_only_refusal, thread_sensitive=True)(
@@ -2134,8 +2159,9 @@ async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
     ):
         reason = "The request changed before delegated approval recovery."
     if reason:
-        _fail(call, reason, "reconciliation")
-        await call.asave()
+        await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
+            call, reason, category
+        )
         return StructuredCallResult(call=call, parsed=None)
 
     transcript = _SessionTranscript(
@@ -2156,30 +2182,27 @@ async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
     batch = evidence["batch"]
     if evidence["state"] == "unstarted":
         if _delegate_approval_expired(call.metadata):
-            _fail(
+            await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
                 call,
                 "The delegated approval expired before recovery; the tool was not run.",
                 "reconciliation",
             )
-            await call.asave()
             return StructuredCallResult(call=call, parsed=None)
         if not run.needs_approval(item["name"]):
-            _fail(
+            await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
                 call,
                 "The approved tool is no longer approval-gated; it was not run.",
                 "reconciliation",
             )
-            await call.asave()
             return StructuredCallResult(call=call, parsed=None)
         if not _delegate_tool_revision_matches(
             run.toolkits, item, evidence.get("tool_revisions")
         ):
-            _fail(
+            await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
                 call,
                 "The approved tool's implementation or configuration changed before recovery; it was not run.",
                 "reconciliation",
             )
-            await call.asave()
             return StructuredCallResult(call=call, parsed=None)
 
         def fence():
@@ -2211,12 +2234,11 @@ async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
             authenticated_approval_batch.reset(batch_token)
             approval_decision.reset(token)
         if result is _REVOKED:
-            _fail(
+            await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
                 call,
                 "The request changed before the approved tool started.",
                 "reconciliation",
             )
-            await call.asave()
             return StructuredCallResult(call=call, parsed=None)
         recorded = False
     else:
@@ -2317,6 +2339,7 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         approving_any = any(value is True for value in decisions.values())
         if (
             revalidate_digest
+            or bool(getattr(active, "hard_refusal", ""))
             or any(
                 key in (call.metadata or {}) for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS
             )
@@ -2485,12 +2508,13 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 )
                 if result is _REVOKED:
                     if delegated:
-                        _fail(
+                        await sync_to_async(
+                            _fail_delegated_in_progress, thread_sensitive=True
+                        )(
                             call,
                             "Delegated approval was revoked before execution; the tool was not run.",
                             "reconciliation",
                         )
-                        await call.asave()
                         return StructuredCallResult(call=call, parsed=None)
                     result, is_error = _NOT_RUN, True
             finally:
