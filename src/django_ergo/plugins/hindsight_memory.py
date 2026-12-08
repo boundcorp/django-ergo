@@ -712,6 +712,9 @@ class HindsightMemoryPlugin(BotPlugin):
     name = "hindsight_memory"
     description = "Recall or save long-term Hindsight memory; reflect is slower"
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     @property
     def skill_name(self) -> str:
         return "hindsight_memory"
@@ -1093,7 +1096,15 @@ class HindsightMemoryPlugin(BotPlugin):
 
     # -- tools -----------------------------------------------------------------
 
-    def make_toolkit(self, ctx):
+    def _delegate_bank_blocked(self, ctx) -> bool:
+        from django_ergo.bots.delegate import delegate_hindsight_bank_safe
+
+        owner = str(((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or "")
+        return bool(
+            owner and not delegate_hindsight_bank_safe(self.bot, self._bank(ctx), owner)
+        )
+
+    def make_toolkit(self, ctx):  # noqa: C901
         plugin = self
 
         @bot_tool(name="memory_recall")
@@ -1103,6 +1114,8 @@ class HindsightMemoryPlugin(BotPlugin):
 
             if is_restricted_actor(ctx):
                 return "Memory recall is not available for restricted actor turns."
+            if plugin._delegate_bank_blocked(ctx):  # noqa: SLF001
+                return "Memory recall is disabled on delegated turns for shared or unverified Hindsight banks."
             return plugin._recall(ctx.session, query, timeout=plugin.timeout)  # noqa: SLF001
 
         @bot_tool(name="memory_reflect")
@@ -1112,6 +1125,8 @@ class HindsightMemoryPlugin(BotPlugin):
 
             if is_restricted_actor(ctx):
                 return "Memory reflect is not available for restricted actor turns."
+            if plugin._delegate_bank_blocked(ctx):  # noqa: SLF001
+                return "Memory reflect is disabled on delegated turns for shared or unverified Hindsight banks."
             refusal = plugin._privacy(ctx.session, reflect=True)[0]  # noqa: SLF001
             if refusal:
                 return f"Memory reflect refused: {refusal}."
@@ -1144,13 +1159,16 @@ class HindsightMemoryPlugin(BotPlugin):
     def toolkits(self, ctx):
         return [self.make_toolkit(ctx)] if self.enabled else []
 
-    def always_context_sources(self, ctx, message):
+    def always_context_sources(self, ctx, message):  # noqa: PLR0911
         from django_ergo.bots.policy_review import is_restricted_actor
 
         if not self.enabled or not message.strip() or self.prefetch == "off":
             return []
         if is_restricted_actor(ctx):
             self._emit("prefetch", "skipped", reason="restricted_actor")
+            return []
+        if self._delegate_bank_blocked(ctx):
+            self._emit("prefetch", "skipped", reason="delegate_shared_bank")
             return []
         if self._privacy(ctx.session)[0]:
             self._emit("prefetch", "skipped", reason="privacy")

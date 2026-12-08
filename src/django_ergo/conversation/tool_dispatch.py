@@ -169,8 +169,15 @@ def _tool_finished(name: str, *, is_error: bool, duration: float) -> None:
     )
 
 
-def dispatch_tool_once(
-    call, tool_id: str, name: str, args: dict, toolkits: list[Toolkit]
+def dispatch_tool_once(  # noqa: PLR0913
+    call,
+    tool_id: str,
+    name: str,
+    args: dict,
+    toolkits: list[Toolkit],
+    *,
+    fence=None,
+    revoked=None,
 ) -> tuple[Any, bool]:
     """Durably claim one provider invocation before side effects; never replay an uncertain write.
 
@@ -179,13 +186,24 @@ def dispatch_tool_once(
     """
     from django.db import transaction
 
+    from django_ergo.conversation.models import ConversationSession
     from django_ergo.conversation.models import StructuredCall
 
     signature = hashlib.sha256(
         json.dumps([name, args], sort_keys=True, ensure_ascii=False).encode()
     ).hexdigest()
     with transaction.atomic():
+        if fence is not None and call.session_id is not None:
+            ConversationSession.objects.select_for_update(no_key=True).get(
+                pk=call.session_id
+            )
         row = StructuredCall.objects.select_for_update().get(pk=call.pk)
+        if fence is not None:
+            try:
+                if fence():
+                    return revoked, True
+            except Exception:  # noqa: BLE001 — an uncertain fence fails closed
+                return revoked, True
         ledger = dict((row.metadata or {}).get("tool_invocations", {}))
         prior = ledger.get(tool_id)
         if prior:
@@ -214,8 +232,10 @@ def dispatch_tool_once(
     # Rich results retain a bounded textual receipt instead of replaying side effects.
     try:
         receipt = json.loads(json.dumps(result))
+        recoverable = True
     except (TypeError, ValueError):
         receipt = str(result)
+        recoverable = False
     with transaction.atomic():
         row = StructuredCall.objects.select_for_update().get(pk=call.pk)
         ledger = dict((row.metadata or {}).get("tool_invocations", {}))
@@ -224,6 +244,7 @@ def dispatch_tool_once(
             "status": "completed",
             "result": receipt,
             "is_error": is_error,
+            "recoverable": recoverable,
         }
         call.metadata = {**row.metadata, "tool_invocations": ledger}
         row.metadata = call.metadata

@@ -113,6 +113,7 @@ DEFAULTS = {
     # than this, in error or halted, or any window is at least this full.
     "AGY_DELEGATE_USAGE_MAX_AGE_SECONDS": 15 * 60,
     "AGY_DELEGATE_HALT_USED_PERCENT": 90,
+    "AGY_DELEGATE_APPROVAL_TTL_SECONDS": 60 * 60,
     # Login observations older than three hourly checks cannot admit workers.
     "LOGIN_HEALTH_MAX_AGE_SECONDS": 3 * 60 * 60,
     # Callable(message_id) that delivers a bot-to-bot thread message, e.g. by

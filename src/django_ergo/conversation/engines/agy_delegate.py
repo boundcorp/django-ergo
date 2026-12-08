@@ -334,6 +334,7 @@ class AgyDelegateEngine(ClaudeAPIEngine):
         self.fallback = str(config.get("fallback") or "none")
         self.fallback_spec = dict(config.get("fallback_spec") or {})
         self.usage_targets = list(config.get("usage_targets") or [])
+        self.hard_refusal = str(config.get("hard_refusal") or "")
 
     # -- never a model proxy ------------------------------------------------
 

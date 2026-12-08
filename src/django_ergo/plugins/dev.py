@@ -379,6 +379,9 @@ class DevPlugin(BotPlugin):
     name = "dev"
     description = "Review plans, changes and apps using reusable review perspectives."
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     def toolkits(self, ctx):
         catalog = "; ".join(
             f"{d['name']} ({', '.join(d['aliases'])}): {d['summary']}"

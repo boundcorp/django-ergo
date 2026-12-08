@@ -959,7 +959,13 @@ class _Run:
             try:
                 if once:
                     return dispatch_tool_once(
-                        self.call, tool_id, name, args, self.toolkits
+                        self.call,
+                        tool_id,
+                        name,
+                        args,
+                        self.toolkits,
+                        fence=fence,
+                        revoked=_REVOKED,
                     )
                 return dispatch_tool(name, args, self.toolkits)
             finally:
@@ -1639,7 +1645,7 @@ async def _delegated_or_fallback(
         return await _loop(fb_run)
 
 
-async def _delegated(run: _Run) -> StructuredCallResult:
+async def _delegated(run: _Run, *, continuation=None) -> StructuredCallResult:
     """An external agent runs the whole turn (conversation.delegate)."""
     from django_ergo.conversation.delegate import DelegatePreStartFallback
     from django_ergo.conversation.delegate import run_delegated
@@ -1648,7 +1654,7 @@ async def _delegated(run: _Run) -> StructuredCallResult:
     token = current_call.set(call)
     try:
         with _observed(call):
-            return await run_delegated(run)
+            return await run_delegated(run, continuation=continuation)
     except DelegatePreStartFallback:
         raise
     except BaseException as e:
@@ -1735,16 +1741,530 @@ def _current_pending_review(call_id, pending, *, claimed=False, tool_id=None):  
     return True
 
 
-def _claim_pending_review(call, pending, claimed_at):
+def _delegate_tool_revision_matches(toolkits, item: dict, revisions) -> bool:
+    """Verify the live tool implementation/config matches the approved digest."""
+    import hmac
+
+    from django_ergo.conversation.toolkit import tool_revision_for
+
+    if not isinstance(revisions, dict):
+        return False
+    expected = revisions.get(item.get("id"))
+    if not isinstance(expected, str) or not expected:
+        return False
+    current = tool_revision_for(toolkits, str(item.get("name") or ""))
+    return bool(current) and hmac.compare_digest(current, expected)
+
+
+def _delegate_approval_expired(metadata: dict | None, *, now=None) -> bool:
+    """Whether a delegated approval card is missing or past its expiry timestamp."""
+    from datetime import UTC
+    from datetime import datetime
+
+    meta = metadata or {}
+    raw = meta.get("delegate_approval_expires_at") or (
+        (meta.get("delegate_approval_recovery") or {}).get("expires_at")
+    )
+    if not raw or not isinstance(raw, str):
+        return True
+    try:
+        expires = datetime.fromisoformat(raw)
+    except ValueError:
+        return True
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    current = timezone.now() if now is None else now
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    return expires <= current
+
+
+def _claim_pending_review(call, pending, claimed_at, *, delegate_batch=None):
     with transaction.atomic():
-        StructuredCall.objects.select_for_update().get(pk=call.pk)
+        row = StructuredCall.objects.select_for_update().get(pk=call.pk)
         if not _current_pending_review(call.pk, pending):
             return False
+        metadata = dict(row.metadata or {})
+        if delegate_batch is not None:
+            from django_ergo.conversation.delegate import (
+                DELEGATE_FORBIDDEN_ENVELOPE_KEYS,
+            )
+
+            revisions = metadata.get("delegate_tool_revisions")
+            approving_any = any(
+                value is True
+                for value in (delegate_batch.get("decisions") or {}).values()
+            )
+            if (
+                any(key in metadata for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS)
+                or (
+                    approving_any
+                    and _delegate_approval_expired(metadata, now=claimed_at)
+                )
+                or delegate_batch
+                not in metadata.get("authenticated_approval_decisions", [])
+                or delegate_batch.get("call_id") != str(call.pk)
+                or delegate_batch.get("pending_sha256")
+                != approval_pending_digest(pending)
+                or delegate_batch.get("shown_verified") is not True
+                or not delegate_batch.get("id")
+                or not row.session.user_id
+                or not row.session.user.is_active
+                or str(delegate_batch.get("actor_id")) != str(row.session.user_id)
+                or (
+                    approving_any
+                    and (
+                        not isinstance(revisions, dict)
+                        or any(
+                            delegate_batch["decisions"].get(item.get("id")) is True
+                            and not (
+                                isinstance(revisions.get(item.get("id")), str)
+                                and revisions.get(item.get("id"))
+                            )
+                            for item in pending
+                        )
+                    )
+                )
+            ):
+                return False
+            metadata["delegate_approval_recovery"] = {
+                "batch_id": delegate_batch["id"],
+                "pending": copy.deepcopy(pending),
+                "decisions": copy.deepcopy(delegate_batch["decisions"]),
+                "tool_revisions": copy.deepcopy(revisions)
+                if isinstance(revisions, dict)
+                else {},
+                "expires_at": metadata.get("delegate_approval_expires_at", ""),
+                "phase": "approval_claimed",
+            }
         return bool(
             StructuredCall.objects.filter(
                 pk=call.pk, status=StructuredCallStatus.AWAITING_APPROVAL
-            ).update(status=StructuredCallStatus.IN_PROGRESS, updated_at=claimed_at)
+            ).update(
+                status=StructuredCallStatus.IN_PROGRESS,
+                updated_at=claimed_at,
+                metadata=metadata,
+            )
         )
+
+
+def _mark_delegate_continuation(call, *, fence=None):
+    """Reserve the fresh delegate segment once before it can have effects."""
+    with transaction.atomic():
+        ConversationSession.objects.select_for_update(no_key=True).get(
+            pk=call.session_id
+        )
+        row = StructuredCall.objects.select_for_update().get(pk=call.pk)
+        metadata = dict(row.metadata or {})
+        journal = dict(metadata.get("delegate_approval_recovery") or {})
+        if (
+            row.status != StructuredCallStatus.IN_PROGRESS
+            or journal.get("phase") != "result_persisted"
+        ):
+            return False
+        if fence is not None:
+            try:
+                if fence():
+                    return False
+            except Exception:  # noqa: BLE001 — uncertain control fails closed
+                return False
+        pending = journal.get("pending") or []
+        if len(pending) != 1:
+            return False
+        later = list(
+            MessageBlock.objects.filter(
+                message__session_id=row.session_id,
+                message__sequence__gt=row.last_sequence,
+            ).values_list("block_type", "tool_result_for")
+        )
+        if later != [("tool_result", pending[0].get("id"))]:
+            return False
+        journal["phase"] = "delegate_started"
+        metadata["delegate_approval_recovery"] = journal
+        row.metadata = metadata
+        row.save(update_fields=["metadata"])
+        call.metadata = metadata
+        return True
+
+
+def _persist_delegate_result_marker(call):
+    """Merge the result phase into the durable row without losing tool receipts."""
+    expected = ((call.metadata or {}).get("delegate_approval_recovery") or {}).get(
+        "batch_id"
+    )
+    with transaction.atomic():
+        row = StructuredCall.objects.select_for_update().get(pk=call.pk)
+        metadata = dict(row.metadata or {})
+        journal = dict(metadata.get("delegate_approval_recovery") or {})
+        if (
+            row.status != StructuredCallStatus.IN_PROGRESS
+            or not expected
+            or journal.get("batch_id") != expected
+            or journal.get("phase") not in {"approval_claimed", "result_persisted"}
+        ):
+            return False
+        metadata.pop("pending_approvals", None)
+        journal["phase"] = "result_persisted"
+        metadata["delegate_approval_recovery"] = journal
+        row.metadata = metadata
+        row.save(update_fields=["metadata"])
+        call.metadata = metadata
+        return True
+
+
+async def _append_delegate_result_once(call, item, result, is_error):
+    """Store one result under the session lock, or accept an identical prior one."""
+    from django_ergo.conversation.messages import next_sequence
+    from django_ergo.conversation.messages import tool_result_content
+    from django_ergo.conversation.models import SessionMessage
+
+    content = await tool_result_content(call.session, result)
+
+    def store():
+        with transaction.atomic():
+            session = ConversationSession.objects.select_for_update(no_key=True).get(
+                pk=call.session_id
+            )
+            row = StructuredCall.objects.select_for_update().get(pk=call.pk)
+            journal = (row.metadata or {}).get("delegate_approval_recovery") or {}
+            if (
+                row.status != StructuredCallStatus.IN_PROGRESS
+                or journal.get("phase") not in {"approval_claimed", "result_persisted"}
+                or journal.get("pending") != [item]
+            ):
+                return False
+            existing = list(
+                MessageBlock.objects.filter(
+                    message__session_id=session.pk,
+                    block_type="tool_result",
+                    tool_result_for=item["id"],
+                ).values_list("tool_result_content", "is_error")
+            )
+            if existing:
+                return existing == [(content, is_error)]
+            message = SessionMessage.objects.create(
+                session=session, role="user", sequence=next_sequence(session)
+            )
+            MessageBlock.objects.create(
+                message=message,
+                sequence=0,
+                block_type="tool_result",
+                tool_result_for=item["id"],
+                tool_result_content=content,
+                is_error=is_error,
+            )
+            return True
+
+    return await sync_to_async(store, thread_sensitive=True)()
+
+
+def _delegated_recovery_evidence(call_id):  # noqa: C901, PLR0911, PLR0912
+    """Validate one abandoned approval without trusting its model or caller."""
+    import hashlib
+    import json
+
+    from django_ergo.conversation.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+
+    row = StructuredCall.objects.select_related("session").get(pk=call_id)
+    meta = row.metadata or {}
+    if any(key in meta for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS):
+        return None
+    journal = meta.get("delegate_approval_recovery") or {}
+    pending = journal.get("pending")
+    decisions = journal.get("decisions")
+    if (
+        row.status != StructuredCallStatus.IN_PROGRESS
+        or row.engine_type != "antigravity"
+        or row.session_id is None
+        or row.session.user_id is None
+        or not row.session.user.is_active
+        or row.first_sequence is None
+        or row.last_sequence is None
+        or journal.get("phase") not in {"approval_claimed", "result_persisted"}
+        or not isinstance(pending, list)
+        or len(pending) != 1
+        or not isinstance(pending[0], dict)
+        or not isinstance(decisions, dict)
+    ):
+        return None
+    item = pending[0]
+    tool_id = item.get("id")
+    name = item.get("name")
+    args = item.get("input")
+    if (
+        not isinstance(tool_id, str)
+        or not tool_id
+        or not isinstance(name, str)
+        or not isinstance(args, dict)
+        or item.get("preview_error")
+        or set(decisions) != {tool_id}
+        or type(decisions[tool_id]) is not bool
+    ):
+        return None
+    batch = next(
+        (
+            b
+            for b in meta.get("authenticated_approval_decisions", [])
+            if isinstance(b, dict) and b.get("id") == journal.get("batch_id")
+        ),
+        None,
+    )
+    if (
+        not batch
+        or batch.get("shown_verified") is not True
+        or batch.get("call_id") != str(row.pk)
+        or str(batch.get("actor_id")) != str(row.session.user_id)
+        or batch.get("decisions") != decisions
+        or batch.get("pending_sha256") != approval_pending_digest(pending)
+        or row.session.structured_calls.exclude(pk=row.pk)
+        .filter(created_at__gte=row.created_at)
+        .exists()
+    ):
+        return None
+    blocks = MessageBlock.objects.filter(message__session_id=row.session_id)
+    uses = list(
+        blocks.filter(block_type="tool_use", tool_use_id=tool_id).values_list(
+            "message__sequence", "tool_name", "tool_input"
+        )
+    )
+    if (
+        len(uses) != 1
+        or not row.first_sequence <= uses[0][0] <= row.last_sequence
+        or uses[0][1] != name
+        or approval_pending_digest(uses[0][2]) != approval_pending_digest(args)
+    ):
+        return None
+    later = list(
+        blocks.filter(message__sequence__gt=row.last_sequence).values_list(
+            "block_type", "tool_result_for", "tool_result_content", "is_error"
+        )
+    )
+    if len(later) > 1 or any(b[0] != "tool_result" or b[1] != tool_id for b in later):
+        return None
+    receipt = (meta.get("tool_invocations") or {}).get(tool_id)
+    if receipt is not None:
+        signature = hashlib.sha256(
+            json.dumps([name, args], sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()
+        if (
+            not isinstance(receipt, dict)
+            or receipt.get("signature") != signature
+            or decisions[tool_id] is not True
+        ):
+            return None
+        if receipt.get("status") == "claimed":
+            return {"state": "unknown"}
+        if (
+            receipt.get("status") != "completed"
+            or receipt.get("recoverable") is not True
+        ):
+            return {"state": "unknown"}
+        result, is_error = receipt.get("result"), receipt.get("is_error")
+        if type(is_error) is not bool:
+            return None
+    elif decisions[tool_id]:
+        revisions = journal.get("tool_revisions")
+        if not isinstance(revisions, dict):
+            revisions = meta.get("delegate_tool_revisions")
+        if (
+            later
+            or journal["phase"] != "approval_claimed"
+            or not isinstance(revisions, dict)
+            or not isinstance(revisions.get(tool_id), str)
+            or not revisions.get(tool_id)
+        ):
+            return None
+        return {
+            "state": "unstarted",
+            "pending": pending,
+            "batch": batch,
+            "tool_revisions": dict(revisions),
+        }
+    else:
+        result, is_error = "The user declined this tool call.", True
+    if later and (later[0][2] != str(result) or later[0][3] is not is_error):
+        return None
+    if journal["phase"] == "result_persisted" and not later:
+        return None
+    return {
+        "state": "result",
+        "pending": pending,
+        "batch": batch,
+        "result": result,
+        "is_error": is_error,
+        "recorded": bool(later),
+    }
+
+
+def _fail_delegated_in_progress(call, error: str, category: str) -> bool:
+    """Conditionally fail an IN_PROGRESS delegated call without overwriting metadata.
+
+    Using a narrow, locked UPDATE preserves any concurrently written durable
+    receipts (such as ``metadata["tool_invocations"]``) and avoids clobbering
+    an already-terminal call status.
+    """
+    now = timezone.now()
+    with transaction.atomic():
+        updated = StructuredCall.objects.filter(
+            pk=call.pk, status=StructuredCallStatus.IN_PROGRESS
+        ).update(
+            status=StructuredCallStatus.FAILED,
+            error=error[:MAX_ERROR_CHARS],
+            error_category=category,
+            updated_at=now,
+        )
+    call.refresh_from_db()
+    return bool(updated)
+
+
+@budgeted
+async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
+    spec: StructuredCallSpec,
+    call: StructuredCall,
+    *,
+    engine: Engine,
+    workflow=None,
+    context_builder: ContextBuilder | None = None,
+    control: TurnControl | None = None,
+) -> StructuredCallResult:
+    """Resume a dead approval without re-executing a started tool or delegate."""
+    from django_ergo.conversation.delegate import owner_only_refusal
+
+    evidence = await sync_to_async(_delegated_recovery_evidence, thread_sensitive=True)(
+        call.pk
+    )
+    call = await StructuredCall.objects.select_related("session").aget(pk=call.pk)
+    if call.status != StructuredCallStatus.IN_PROGRESS:
+        msg = "Delegated approval is no longer in progress"
+        raise StructuredCallError(msg)
+    session = call.session
+    reason = ""
+    category = "reconciliation"
+    if not evidence or session is None or not getattr(engine, "delegates_turn", False):
+        reason = "Delegated approval recovery could not validate the original decision and transcript."
+    elif getattr(engine, "hard_refusal", ""):
+        reason = f"Refused to run this turn on agy: {engine.hard_refusal}."
+        category = "policy"
+    elif evidence["state"] == "unknown":
+        reason = "The approved tool may have started; its outcome is unknown. Reconcile the external action before retrying."
+    elif await sync_to_async(owner_only_refusal, thread_sensitive=True)(
+        session,
+        engine.owner,
+        bot_owner_only=getattr(engine, "bot_owner_only", None),
+    ):
+        reason = "Delegated approval recovery no longer has owner-only scope."
+    elif (
+        callable(getattr(control, "pending", None))
+        and await sync_to_async(control.pending, thread_sensitive=True)()
+    ):
+        reason = "The request changed before delegated approval recovery."
+    if reason:
+        await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
+            call, reason, category
+        )
+        return StructuredCallResult(call=call, parsed=None)
+
+    transcript = _SessionTranscript(
+        engine, call, await _extra_system(spec, context_builder)
+    )
+    user, workflow = await _session_people(session)
+    run = _Run(
+        engine,
+        transcript,
+        call,
+        spec,
+        user,
+        workflow,
+        allow_approvals=True,
+        control=control,
+    )
+    item = evidence["pending"][0]
+    batch = evidence["batch"]
+    if evidence["state"] == "unstarted":
+        if _delegate_approval_expired(call.metadata):
+            await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
+                call,
+                "The delegated approval expired before recovery; the tool was not run.",
+                "reconciliation",
+            )
+            return StructuredCallResult(call=call, parsed=None)
+        if not run.needs_approval(item["name"]):
+            await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
+                call,
+                "The approved tool is no longer approval-gated; it was not run.",
+                "reconciliation",
+            )
+            return StructuredCallResult(call=call, parsed=None)
+        if not _delegate_tool_revision_matches(
+            run.toolkits, item, evidence.get("tool_revisions")
+        ):
+            await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
+                call,
+                "The approved tool's implementation or configuration changed before recovery; it was not run.",
+                "reconciliation",
+            )
+            return StructuredCallResult(call=call, parsed=None)
+
+        def fence():
+            return (
+                (callable(getattr(control, "pending", None)) and control.pending())
+                or _delegate_approval_expired(call.metadata)
+                or not _delegate_tool_revision_matches(
+                    run.toolkits, item, evidence.get("tool_revisions")
+                )
+                or not _current_pending_review(
+                    call.pk, evidence["pending"], claimed=True, tool_id=item["id"]
+                )
+            )
+
+        token = approval_decision.set(
+            {
+                "id": batch["id"],
+                "actor_id": batch["actor_id"],
+                "call_id": batch["call_id"],
+                "tool_use_id": item["id"],
+            }
+        )
+        batch_token = authenticated_approval_batch.set(batch)
+        try:
+            result, is_error = await run.run_tool(
+                item["name"], item["input"], item["id"], fence=fence, force_once=True
+            )
+        finally:
+            authenticated_approval_batch.reset(batch_token)
+            approval_decision.reset(token)
+        if result is _REVOKED:
+            await sync_to_async(_fail_delegated_in_progress, thread_sensitive=True)(
+                call,
+                "The request changed before the approved tool started.",
+                "reconciliation",
+            )
+            return StructuredCallResult(call=call, parsed=None)
+        recorded = False
+    else:
+        result, is_error, recorded = (
+            evidence["result"],
+            evidence["is_error"],
+            evidence["recorded"],
+        )
+    if not recorded:
+        if not await _append_delegate_result_once(call, item, result, is_error):
+            msg = "Delegated approval result was superseded"
+            raise StructuredCallError(msg)
+    if not await sync_to_async(_persist_delegate_result_marker, thread_sensitive=True)(
+        call
+    ):
+        msg = "Delegated approval result was superseded"
+        raise StructuredCallError(msg)
+    if not await sync_to_async(_mark_delegate_continuation, thread_sensitive=True)(
+        call, fence=getattr(control, "pending", None)
+    ):
+        msg = "Delegated approval recovery was already continued"
+        raise StructuredCallError(msg)
+    return await _delegated(
+        run,
+        continuation=[{"name": item["name"], "result": result, "is_error": is_error}],
+    )
 
 
 @budgeted
@@ -1806,6 +2326,56 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         allow_approvals=True,
         control=control,
     )
+    delegated = call.engine_type == "antigravity"
+    if not delegated and getattr(active, "delegates_turn", False):
+        msg = "Cannot resume a non-delegated call on a delegate engine"
+        raise StructuredCallError(msg)
+    if delegated:
+        from django_ergo.conversation.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+        from django_ergo.conversation.delegate import owner_only_refusal
+
+        batch = authenticated_approval_batch.get()
+        revisions = (call.metadata or {}).get("delegate_tool_revisions")
+        approving_any = any(value is True for value in decisions.values())
+        if (
+            revalidate_digest
+            or bool(getattr(active, "hard_refusal", ""))
+            or any(
+                key in (call.metadata or {}) for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+            )
+            or (approving_any and _delegate_approval_expired(call.metadata))
+            or not getattr(active, "delegates_turn", False)
+            or call.session_id is None
+            or not isinstance(pending, list)
+            or len(pending) != 1
+            or not isinstance(batch, dict)
+            or batch.get("shown_verified") is not True
+            or str(batch.get("actor_id")) != str(session.user_id)
+            or batch.get("decisions") != decisions
+            or any(
+                not isinstance(item, dict)
+                or (
+                    decisions.get(item.get("id")) is True
+                    and (
+                        not run.needs_approval(item.get("name", ""))
+                        or not _delegate_tool_revision_matches(
+                            run.toolkits, item, revisions
+                        )
+                    )
+                )
+                for item in pending
+            )
+            or await sync_to_async(owner_only_refusal, thread_sensitive=True)(
+                session,
+                active.owner,
+                bot_owner_only=getattr(active, "bot_owner_only", None),
+            )
+            or not await sync_to_async(_current_pending_review, thread_sensitive=True)(
+                call.pk, pending
+            )
+        ):
+            msg = "Delegated approval requires the authenticated owner and the current displayed call"
+            raise StructuredCallError(msg)
     if revalidate_digest:
         for item in pending:
             toolkit = find_toolkit(run.toolkits, item["name"])
@@ -1836,9 +2406,9 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 msg = "Pending call was not automatically approved"
                 raise StructuredCallError(msg)
     claimed_at = timezone.now()
-    if revalidate_digest:
+    if revalidate_digest or delegated:
         claimed = await sync_to_async(_claim_pending_review, thread_sensitive=True)(
-            call, pending, claimed_at
+            call, pending, claimed_at, delegate_batch=batch if delegated else None
         )
     else:
         claimed = await StructuredCall.objects.filter(
@@ -1914,9 +2484,39 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 else None
             )
             try:
+
+                def delegate_fence(item=item):
+                    revs = (call.metadata or {}).get("delegate_tool_revisions")
+                    return (
+                        (
+                            callable(getattr(control, "pending", None))
+                            and control.pending()
+                        )
+                        or _delegate_approval_expired(call.metadata)
+                        or not _delegate_tool_revision_matches(run.toolkits, item, revs)
+                        or not _current_pending_review(
+                            call.pk, pending, claimed=True, tool_id=item["id"]
+                        )
+                    )
+
                 result, is_error = await run.run_tool(
-                    item["name"], item["input"], item["id"]
+                    item["name"],
+                    item["input"],
+                    item["id"],
+                    fence=delegate_fence if delegated else None,
+                    force_once=delegated,
                 )
+                if result is _REVOKED:
+                    if delegated:
+                        await sync_to_async(
+                            _fail_delegated_in_progress, thread_sensitive=True
+                        )(
+                            call,
+                            "Delegated approval was revoked before execution; the tool was not run.",
+                            "reconciliation",
+                        )
+                        return StructuredCallResult(call=call, parsed=None)
+                    result, is_error = _NOT_RUN, True
             finally:
                 approval_decision.reset(token)
         elif item.get("preview_error"):
@@ -1925,7 +2525,13 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
             result, is_error = "The user declined this tool call.", True
         results.append((item["id"], result, is_error))
     deferred_closed = bool((call.metadata or {}).get("deferred_tool_result_closed"))
-    if deferred_closed:
+    if delegated:
+        item = pending[0]
+        _, result, is_error = results[0]
+        if not await _append_delegate_result_once(call, item, result, is_error):
+            msg = "Delegated approval result was superseded"
+            raise StructuredCallError(msg)
+    elif deferred_closed:
         lines = []
         by_id = {item["id"]: item for item in pending}
         for tool_use_id, tool_result, is_err in results:
@@ -1951,23 +2557,43 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if call.session_id is None:
         await transcript.finish()
         fields.append("transcript")
-    call.metadata = {
-        k: v
-        for k, v in call.metadata.items()
-        if k
-        not in (
-            "pending_approvals",
-            "telegram_non_blocking_escalation",
-            "deferred_tool_result_closed",
-        )
-    }
-    await call.asave(update_fields=fields)
+    if delegated:
+        if not await sync_to_async(
+            _persist_delegate_result_marker, thread_sensitive=True
+        )(call):
+            msg = "Delegated approval result was superseded"
+            raise StructuredCallError(msg)
+    else:
+        call.metadata = {
+            k: v
+            for k, v in call.metadata.items()
+            if k
+            not in (
+                "pending_approvals",
+                "telegram_non_blocking_escalation",
+                "deferred_tool_result_closed",
+            )
+        }
+        await call.asave(update_fields=fields)
     await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
         call, pending, "resumed"
     )
     await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
         call, pending, "blocker_resolved"
     )
+    if delegated:
+        if not await sync_to_async(_mark_delegate_continuation, thread_sensitive=True)(
+            call, fence=getattr(control, "pending", None)
+        ):
+            msg = "Delegated approval continuation was already started"
+            raise StructuredCallError(msg)
+        return await _delegated(
+            run,
+            continuation=[
+                {"name": item["name"], "result": result, "is_error": error}
+                for item, (_, result, error) in zip(pending, results, strict=True)
+            ],
+        )
     return await _loop(run)
 
 

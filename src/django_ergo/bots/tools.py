@@ -275,6 +275,7 @@ class BotTool:
     seed: bool = False  # run before the chat's first model call (see FunctionToolkit)
     auto_approve: Callable | None = None
     revalidate_pending: bool = False
+    repeat_safe: bool = False
 
     def json_schema(self) -> dict:
         return {
@@ -437,6 +438,7 @@ def bot_tool(  # noqa: PLR0913
     requires_approval: bool = False,
     auto_approve: Callable | None = None,
     revalidate_pending: bool = False,
+    repeat_safe: bool = False,
     approval_preview: Callable | None = None,
     takes_context: bool = False,
     seed: bool = False,
@@ -451,6 +453,9 @@ def bot_tool(  # noqa: PLR0913
     ``auto_approve(ctx, tool_name, arguments, tool_id)`` may synchronously
     approve an exact call requiring approval. Anything other than True, or an
     error, leaves the usual human approval in place.
+
+    ``repeat_safe=True`` opts a read-only tool into repeated identical calls
+    in a delegated turn. Approval-gated tools can never opt out of replay guards.
     """
 
     def decorate(fn: Callable) -> Callable:
@@ -459,18 +464,20 @@ def bot_tool(  # noqa: PLR0913
             req = list(parameters.keys()) if required is None else list(required)
         else:
             props, req = _infer_parameters(fn, skip_first=takes_context)
+        fn_name = getattr(fn, "__name__", type(fn).__name__)
         if seed and req:
-            msg = f"{fn.__name__}: a seeded tool can't have required parameters"
+            msg = f"{fn_name}: a seeded tool can't have required parameters"
             raise ValueError(msg)
         fn.__bot_tool__ = BotTool(
-            name=name or fn.__name__,
-            description=description or (inspect.getdoc(fn) or fn.__name__),
+            name=name or fn_name,
+            description=description or (inspect.getdoc(fn) or fn_name),
             function=fn,
             parameters=props,
             required=req,
             requires_approval=requires_approval,
             auto_approve=auto_approve,
             revalidate_pending=revalidate_pending,
+            repeat_safe=repeat_safe,
             approval_preview=approval_preview,
             takes_context=takes_context,
             seed=seed,
@@ -623,6 +630,10 @@ class FunctionToolkit(Toolkit):
     def requires_approval(self, tool_name: str) -> bool:
         return self.tools[tool_name].requires_approval
 
+    def repeat_safe(self, tool_name: str) -> bool:
+        tool = self.tools.get(tool_name)
+        return bool(tool and tool.repeat_safe is True and not tool.requires_approval)
+
     def supports_pending_revalidation(self, tool_name: str) -> bool:
         tool = self.tools.get(tool_name)
         return bool(
@@ -631,6 +642,57 @@ class FunctionToolkit(Toolkit):
             and tool.auto_approve
             and tool.revalidate_pending
         )
+
+    def tool_revision(self, tool_name: str) -> str:
+        from django_ergo.conversation.toolkit import _module_source_sha256
+        from django_ergo.conversation.toolkit import callable_fingerprint
+
+        tool = self.tools.get(tool_name)
+        if tool is None:
+            return ""
+        plugin = getattr(self, "plugin", None)
+        plugin_payload = None
+        if plugin is not None:
+            plugin_cls = type(plugin)
+            plugin_methods = {}
+            plugin_sources = []
+            for cls in plugin_cls.__mro__:
+                if cls is object:
+                    continue
+                if src := _module_source_sha256(cls.__module__, cls):
+                    plugin_sources.append([f"{cls.__module__}.{cls.__qualname__}", src])
+                if cls.__module__ == "django_ergo.bots.plugins":
+                    continue
+                for attr_name, attr_val in sorted(vars(cls).items()):
+                    if attr_name.startswith("__"):
+                        continue
+                    if callable(attr_val) and attr_name not in plugin_methods:
+                        plugin_methods[attr_name] = callable_fingerprint(attr_val)
+            plugin_payload = {
+                "name": getattr(plugin, "name", ""),
+                "type": f"{plugin_cls.__module__}.{plugin_cls.__qualname__}",
+                "config": getattr(plugin, "config", None),
+                "sources": plugin_sources,
+                "methods": plugin_methods,
+            }
+        payload = {
+            "toolkit": f"{type(self).__module__}.{type(self).__qualname__}",
+            "tool_name": tool.name,
+            "description": tool.description,
+            "schema": tool.json_schema(),
+            "requires_approval": bool(tool.requires_approval),
+            "repeat_safe": bool(tool.repeat_safe),
+            "revalidate_pending": bool(tool.revalidate_pending),
+            "takes_context": bool(tool.takes_context),
+            "fn": callable_fingerprint(tool.function),
+            "auto_approve": callable_fingerprint(tool.auto_approve),
+            "approval_preview": callable_fingerprint(tool.approval_preview),
+            "plugin": plugin_payload,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        return hashlib.sha256(encoded.encode()).hexdigest()
 
     async def auto_approve(
         self, tool_name: str, arguments: dict, tool_id: str

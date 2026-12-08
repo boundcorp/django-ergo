@@ -211,6 +211,9 @@ class BrowserPlugin(BotPlugin):
     name = "browser"
     description = "Drive a Chrome browser (open pages, read them, click and type)"
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     def task_model(self, session, model: str = "") -> str:  # noqa: PLR0915, C901, PLR0912
         """Resolve the browser's model at execution, without an API fallback."""
         from django_ergo.bots import routing

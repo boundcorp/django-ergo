@@ -10,8 +10,8 @@ when the engine says ``delegates_turn`` (``engines.agy_delegate``). Then:
 2. **The bridge** serves the bot's own tools to agy's MCP relay over a
    private Unix socket. Each call goes through the same dispatch as a normal
    turn. A tool that needs approval runs only if its toolkit's automatic
-   review allows it; otherwise agy gets a refusal. A delegated turn never
-   pauses for a person and never skips an approval.
+   review allows it; otherwise the delegate stops and the owner can approve
+   the exact persisted call before a fresh delegate continues the turn.
 3. **agy's final reply** ends the turn: ideally through the bot's output tool
    (``send_reply``) over MCP, else agy's final text as a plain reply.
 
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import hmac
 import json
 import logging
@@ -49,10 +50,15 @@ APPROVAL_REFUSED = (
     "do it or ask again in a normal chat."
 )
 TOOL_LIMIT = "Not run: this turn reached its limit of {limit} tool calls."
-# Authors that are not another human. Ergo itself (nudges, schedules,
-# worker reports) and Ergo bots may start or message a thread for the
-# owner. The chat's own user is matched separately.
-OWN_AUTHOR_KINDS = {"system", "bot"}
+HISTORY_MAX_CHARS = 120_000
+RULES_MAX_CHARS = 160_000
+# Turn/call metadata keys that carry external or untrusted actor envelopes.
+DELEGATE_FORBIDDEN_ENVELOPE_KEYS = (
+    "telegram_actor",
+    "telegram_reply_target",
+    "service_actor",
+    "untrusted_envelope",
+)
 
 
 class DelegatePreStartFallback(Exception):  # noqa: N818
@@ -77,27 +83,122 @@ def owner_matches(user, owner: str) -> bool:
     return owner in names
 
 
-def owner_only_refusal(session: ConversationSession, owner: str) -> str:
-    """Why this chat may not run on the owner's agy subscription; "" when it may.
+def owner_only_decision(  # noqa: C901, PLR0911, PLR0912
+    session: ConversationSession, owner: str, *, bot_owner_only=None
+) -> tuple[str, bool]:
+    """Return ``(refusal_reason, fallback_allowed)`` for running ``session`` on agy.
 
-    One account, one user (Google's terms): the owner must be the chat's only
-    human participant. Bot and system messages from Ergo are allowed, so a
-    thread a bot started for the owner can run. Another human's post, or a
-    chat that belongs to someone else, is refused."""
+    Hard owner/account violations (wrong chat owner, another Django user,
+    missing owner, unknown participant kind) are checked FIRST and always return
+    ``fallback_allowed=False`` so they can never silently fall back via
+    ``privacy_origin``, legacy content, or quota checks. Legacy/mixed provenance
+    (unattributed user content/attachments, privacy origin, historical Telegram
+    messages, or private/unknown/non-owner-only bot messages) returns
+    ``fallback_allowed=True`` so ``fallback: engine`` can preserve existing
+    sessions on their original engine without sending their history to Google.
+
+    ``bot_owner_only`` is an optional ``(bot_name, owner) -> bool`` predicate
+    injected by the bots layer so ``conversation`` never imports upward. When
+    omitted, messages authored by other bots fail closed as unverified.
+    """
     if not owner:
-        return "the bot's delegate config names no owner"
+        return "the bot's delegate config names no owner", False
     if not owner_matches(session.user, owner):
-        return "this chat doesn't belong to the subscription holder"
+        return "this chat doesn't belong to the subscription holder", False
+    from django.db.models import Q
+
+    # Phase 1: check EVERY user message for hard participant violations FIRST,
+    # before returning any fallback-eligible legacy/privacy reason.
     own_ref = str(session.user_id)
-    for author in session.messages.filter(role="user").values_list("author", flat=True):
+    verified_bots = set()
+    legacy_fallback_reason = ""
+    attributed_user_sequences: list[int] = []
+    for sequence, author in session.messages.filter(role="user").values_list(
+        "sequence", "author"
+    ):
         author = author or {}  # noqa: PLW2901
         kind = author.get("kind")
-        if not author or kind in OWN_AUTHOR_KINDS:
+        if not author or kind is None:
             continue
-        if kind == "django_user" and str(author.get("ref")) == own_ref:
+        if kind == "system":
+            attributed_user_sequences.append(sequence)
             continue
-        return f"this chat has another participant ({kind or 'unknown'})"
-    return ""
+        if kind == "django_user":
+            if str(author.get("ref")) == own_ref:
+                attributed_user_sequences.append(sequence)
+                continue
+            return "this chat has another participant (django_user)", False
+        if kind == "bot":
+            name = str(author.get("ref") or "")
+            if name and (name == session.bot_name or name in verified_bots):
+                attributed_user_sequences.append(sequence)
+                continue
+            if not name or not callable(bot_owner_only):
+                legacy_fallback_reason = (
+                    legacy_fallback_reason
+                    or "this chat contains content from an unverified bot"
+                )
+                continue
+            if not bot_owner_only(name, owner):
+                legacy_fallback_reason = (
+                    legacy_fallback_reason
+                    or "this chat contains content from a private or non-owner-only bot"
+                )
+                continue
+            verified_bots.add(name)
+            attributed_user_sequences.append(sequence)
+            continue
+        if kind == "telegram_user":
+            legacy_fallback_reason = (
+                legacy_fallback_reason
+                or "this chat has another participant (telegram_user)"
+            )
+            continue
+        return f"this chat has another participant ({kind or 'unknown'})", False
+
+    # Phase 2: fallback-eligible legacy/privacy provenance checks.
+    if (session.metadata or {}).get("privacy_origin"):
+        return "this chat has a private origin", True
+    if session.attachments.filter(private_export__isnull=False).exists():
+        return "this chat has a private origin", True
+
+    envelope_q = Q()
+    for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS:
+        envelope_q |= Q(metadata__has_key=key)
+    if session.structured_calls.filter(envelope_q).exists():
+        return "this chat contains a Telegram or external-service turn", True
+
+    if legacy_fallback_reason:
+        return legacy_fallback_reason, True
+
+    unattributed = session.messages.filter(role="user").filter(
+        Q(author={}) | Q(author__isnull=True) | Q(author__kind__isnull=True)
+    )
+    if (
+        unattributed.filter(content_blocks__isnull=False)
+        .exclude(content_blocks__block_type="tool_result")
+        .exists()
+    ):
+        return "this chat contains user content with unverified authorship", True
+
+    # Positive attachment attribution: every non-bot attachment must be bound
+    # to a verified user message sequence (message_sequence=None uploads or
+    # orphaned/unattributed sequences fail closed to provenance fallback).
+    non_bot_attachments = session.attachments.exclude(source="bot")
+    if non_bot_attachments.filter(
+        Q(message_sequence__isnull=True)
+        | ~Q(message_sequence__in=attributed_user_sequences)
+    ).exists():
+        return "this chat contains user content with unverified authorship", True
+    return "", False
+
+
+def owner_only_refusal(
+    session: ConversationSession, owner: str, *, bot_owner_only=None
+) -> str:
+    """Why this chat may not run on the owner's agy subscription; "" when it may."""
+    reason, _ = owner_only_decision(session, owner, bot_owner_only=bot_owner_only)
+    return reason
 
 
 def quota_refusal(targets: list[str], *, now: float | None = None) -> str:  # noqa: PLR0911
@@ -137,7 +238,7 @@ def quota_refusal(targets: list[str], *, now: float | None = None) -> str:  # no
 # ---------------------------------------------------------------------------
 
 
-def _block_text(block: Any) -> str:
+def _block_text(block: Any, *, include_results: bool = False) -> str:  # noqa: PLR0911
     if isinstance(block, str):
         return block
     if not isinstance(block, dict):
@@ -146,22 +247,39 @@ def _block_text(block: Any) -> str:
     if kind == "text":
         return str(block.get("text") or "")
     if kind == "tool_use":
-        return f"[used tool {block.get('name')}]"
+        args = (
+            f" {json.dumps(block.get('input'), default=str)[:4000]}"
+            if include_results
+            else ""
+        )
+        return f"[used tool {block.get('name')}{args}]"
+    if kind == "tool_result" and include_results:
+        return f"[tool result: {str(block.get('content') or '')[:4000]}]"
     if kind in ("image", "document", "file"):
         return f"[{kind} attachment]"
-    return ""  # tool results stay out: agy can call the tools again
+    return ""  # other block types have no textual representation
 
 
-def render_history(messages: list[dict], keep: int) -> str:
-    """The chat so far as plain text, newest ``keep`` messages."""
+def render_history(
+    messages: list[dict], keep: int, *, include_results: bool = False
+) -> str:
+    """The newest messages, capped by both count and rendered character size."""
     lines = []
     for message in messages[-keep:] if keep else []:
         content = message.get("content")
         blocks = content if isinstance(content, list) else [content]
-        text = "\n".join(t for t in map(_block_text, blocks) if t).strip()
+        text = "\n".join(
+            t
+            for block in blocks
+            if (t := _block_text(block, include_results=include_results))
+        ).strip()
         if text:
             lines.append(f"{message.get('role', 'user')}: {text}")
-    return "\n\n".join(lines)
+    history = "\n\n".join(lines)
+    if len(history) > HISTORY_MAX_CHARS:
+        marker = "[Earlier conversation truncated]\n\n"
+        return marker + history[-(HISTORY_MAX_CHARS - len(marker)) :]
+    return history
 
 
 def build_prompt(history: str, tool_name: str | None) -> str:
@@ -192,6 +310,12 @@ class DelegateToolBridge:
         self.calls = 0
         self.steps: list[dict] = []
         self.token = secrets.token_urlsafe(32)
+        self.pending = None
+        self.pending_revision = ""
+        self.blocked = False
+        self.steered = False
+        self.lock = asyncio.Lock()
+        self.active_connections: set[asyncio.Task] = set()
 
     def list_tools(self) -> dict:
         schemas = collect_toolkit_schemas(self.run.toolkits, self.run.adapter)
@@ -207,13 +331,54 @@ class DelegateToolBridge:
         return {"tools": tools}
 
     async def call_tool(self, params: dict) -> dict:
+        async with self.lock:
+            return await self._call_tool(params)
+
+    async def _call_tool(self, params: dict) -> dict:
+        from django_ergo.conversation.tool_dispatch import find_toolkit
+
         name = str(params.get("name") or "")
         args = params.get("arguments") or {}
         if not isinstance(args, dict):
             return _tool_result("Arguments must be an object.", is_error=True)
-        tool_id = f"agy_{uuid.uuid4().hex[:16]}"
+        if self.pending is not None or self.blocked:
+            return _tool_result(
+                "The turn is waiting for approval; no further tools can run.",
+                is_error=True,
+            )
+        signature = hashlib.sha256(
+            json.dumps([name, args], sort_keys=True, ensure_ascii=False).encode()
+        ).hexdigest()
+        tool_id = f"agy_{uuid.uuid4().hex}"
+        toolkit = find_toolkit(self.run.toolkits, name)
+        repeat_safe = getattr(toolkit, "repeat_safe", None)
+        safe_to_repeat = bool(
+            callable(repeat_safe)
+            and repeat_safe(name) is True
+            and not self.run.needs_approval(name)
+        )
+        if not safe_to_repeat and any(
+            receipt.get("signature") == signature
+            for receipt in (self.run.call.metadata or {})
+            .get("tool_invocations", {})
+            .values()
+            if isinstance(receipt, dict)
+        ):
+            return _tool_result(
+                "This tool call already started in this turn; it will not be replayed.",
+                is_error=True,
+            )
         started = time.monotonic()
         result, is_error, outcome = await self._dispatch(name, args, tool_id)
+        if (
+            outcome in {"ran", "auto_approved"}
+            and name != self.run.spec.output_tool_name
+        ):
+            from django_ergo.conversation.engine import SeededToolCall
+
+            await self.run.transcript.append_tool_exchange(
+                [SeededToolCall(tool_id, name, args, result, is_error)]
+            )
         self.steps.append(
             {
                 "tool": name,
@@ -224,7 +389,7 @@ class DelegateToolBridge:
         )
         return _tool_result(result, is_error=is_error)
 
-    async def _dispatch(self, name: str, args: dict, tool_id: str):
+    async def _dispatch(self, name: str, args: dict, tool_id: str):  # noqa: C901, PLR0911
         from django_ergo.conversation.structured import _REVOKED
 
         run = self.run
@@ -232,17 +397,73 @@ class DelegateToolBridge:
             return TOOL_LIMIT.format(limit=self.max_calls), True, "limit"
         self.calls += 1
         if run.needs_approval(name):
-            # Only the toolkit's own automatic review can let it through; a
-            # person can't be asked mid-turn, so anything else is refused.
-            if run.allow_approvals and await run.autoapprove(name, args, tool_id):
-                result, is_error = await run.run_tool(
-                    name, args, tool_id, fence=run.fence, automatically_approved=True
+            # Only the toolkit's own automatic review can let it through without
+            # pausing; policy denials stop immediately; anything else pauses for
+            # the authenticated owner.
+            if run.allow_approvals:
+                verdict = await run.autoapprove(name, args, tool_id)
+                decision = getattr(verdict, "decision", None)
+                if verdict is True or decision == "allow":
+                    result, is_error = await run.run_tool(
+                        name,
+                        args,
+                        tool_id,
+                        fence=run.fence,
+                        automatically_approved=True,
+                        force_once=True,
+                    )
+                    if result is _REVOKED:
+                        self.blocked = True
+                        return "Not run: the request changed.", True, "revoked"
+                    return result, is_error, "auto_approved"
+                if decision == "deny":
+                    reason = getattr(verdict, "reason", "")
+                    detail = f": {reason}" if reason else ""
+                    return f"{name} denied by policy{detail}", True, "policy_denied"
+            if run.allow_approvals and run.review_signal is None:
+                from django_ergo.conversation.runner import PendingApproval
+                from django_ergo.conversation.toolkit import tool_revision_for
+
+                revision = tool_revision_for(run.toolkits, name)
+                if not revision:
+                    return (
+                        "The tool revision could not be verified; the tool was not executed.",
+                        True,
+                        "revision_error",
+                    )
+                preview = await run.approval_preview(name, args)
+                if preview and preview.is_error:
+                    return (
+                        "The approval preview failed; the tool was not executed.",
+                        True,
+                        "preview_error",
+                    )
+                self.pending = PendingApproval(
+                    tool_id,
+                    name,
+                    args,
+                    preview.text if preview else "",
+                    preview.is_error if preview else False,
                 )
-                if result is _REVOKED:
-                    return "Not run: the request changed.", True, "revoked"
-                return result, is_error, "auto_approved"
+                self.pending_revision = revision
+                return (
+                    "The turn is paused for the user's approval.",
+                    True,
+                    "approval_pending",
+                )
+            if run.review_signal is not None:
+                self.blocked = True
             return APPROVAL_REFUSED.format(name=name), True, "approval_refused"
-        result, is_error = await run.run_tool(name, args, tool_id)
+        result, is_error = await run.run_tool(
+            name,
+            args,
+            tool_id,
+            fence=run.fence,
+            force_once=run.submit is None or name != run.spec.output_tool_name,
+        )
+        if result is _REVOKED:
+            self.blocked = True
+            return "Not run: the request changed.", True, "revoked"
         return result, is_error, "ran"
 
     async def handle(self, request: dict) -> dict:
@@ -257,22 +478,36 @@ class DelegateToolBridge:
 
     async def serve(self, socket_path: str):
         async def on_connect(reader, writer):
+            task = asyncio.current_task()
+            self.active_connections.add(task)
             try:
-                line = await reader.readline()
                 try:
-                    request = json.loads(line)
-                except ValueError:
-                    request = {}
-                reply = await self.handle(request if isinstance(request, dict) else {})
-            except Exception as exc:  # noqa: BLE001 — agy gets an error, never a crash
-                log.warning("Delegate bridge failed (%s)", type(exc).__name__)
-                reply = {"error": "Ergo couldn't run that tool call"}
-            writer.write(json.dumps(reply, default=str).encode() + b"\n")
-            with contextlib.suppress(Exception):
-                await writer.drain()
+                    line = await asyncio.wait_for(reader.readline(), timeout=10)
+                    try:
+                        request = json.loads(line)
+                    except ValueError:
+                        request = {}
+                    reply = await self.handle(
+                        request if isinstance(request, dict) else {}
+                    )
+                except Exception as exc:  # noqa: BLE001 — agy gets an error, never a crash
+                    log.warning("Delegate bridge failed (%s)", type(exc).__name__)
+                    reply = {"error": "Ergo couldn't run that tool call"}
+                writer.write(json.dumps(reply, default=str).encode() + b"\n")
+                with contextlib.suppress(Exception):
+                    await writer.drain()
+            finally:
                 writer.close()
+                self.active_connections.discard(task)
 
         return await asyncio.start_unix_server(on_connect, path=socket_path)
+
+    async def wait_idle(self):
+        # Closing a listening socket does not join handlers. A tool that has
+        # started must finish before the turn is saved or offered for approval.
+        await asyncio.sleep(0)
+        while self.active_connections:
+            await asyncio.gather(*self.active_connections, return_exceptions=True)
 
 
 def _tool_result(result: Any, *, is_error: bool) -> dict:
@@ -285,7 +520,7 @@ def _tool_result(result: Any, *, is_error: bool) -> dict:
 # ---------------------------------------------------------------------------
 
 
-async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
+async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0915
     """Run ``run``'s turn on its delegate engine; returns a StructuredCallResult."""
     from django_ergo.conversation.models import StructuredCallStatus
     from django_ergo.conversation.structured import MAX_ERROR_CHARS
@@ -297,23 +532,46 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
     call, spec, transcript, engine = run.call, run.spec, run.transcript, run.engine
     session = getattr(transcript, "session", None)
     parsed = None
-    refusal = ""
-    if session is None:
+    refusal = str(getattr(engine, "hard_refusal", "") or "")
+    if not refusal and session is None:
         refusal = "a delegate engine runs chat turns only"
-    elif run.meter is not None:
+    elif not refusal and run.meter is not None:
         refusal = (
             "a budgeted turn can't be delegated: agy's requests aren't metered per call"
         )
     if not refusal:
-        refusal = await sync_to_async(owner_only_refusal, thread_sensitive=True)(
-            session, engine.owner
+        meta = call.metadata or {}
+        if any(key in meta for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS):
+            refusal = (
+                "delegated turns do not accept Telegram or external-service envelopes"
+            )
+    if not refusal:
+        refusal, fallback_safe = await sync_to_async(
+            owner_only_decision, thread_sensitive=True
+        )(
+            session,
+            engine.owner,
+            bot_owner_only=getattr(engine, "bot_owner_only", None),
         )
+        if (
+            refusal
+            and fallback_safe
+            and continuation is None
+            and getattr(engine, "fallback", "none") == "engine"
+            and getattr(engine, "fallback_spec", None)
+        ):
+            raise DelegatePreStartFallback(
+                reason=refusal,
+                stage="provenance",
+                fallback_spec=dict(engine.fallback_spec),
+            )
     if not refusal:
         refusal = await sync_to_async(quota_refusal, thread_sensitive=True)(
             engine.usage_targets
         )
         if (
             refusal
+            and continuation is None
             and getattr(engine, "fallback", "none") == "engine"
             and getattr(engine, "fallback_spec", None)
         ):
@@ -325,33 +583,82 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
     if refusal:
         _fail(call, f"Refused to run this turn on agy: {refusal}.", "policy")
         await transcript.finish()
-        await call.asave()
+        await call.asave(
+            update_fields=["status", "error", "error_category", "updated_at"]
+        )
         return StructuredCallResult(call=call, parsed=None)
 
     messages = await sync_to_async(engine.reconstruct_messages, thread_sensitive=True)(
         session
     )
     prompt = build_prompt(
-        render_history(messages, engine.history_messages),
+        render_history(
+            messages,
+            max(engine.history_messages, 2 * spec.max_turns + 5)
+            if continuation is not None
+            else engine.history_messages,
+            include_results=continuation is not None,
+        ),
         spec.output_tool_name if run.submit is not None else None,
     )
+    if continuation is not None:
+        transition = (
+            "The owner revised the request during the previous delegate turn."
+            if isinstance(continuation, dict) and "steering" in continuation
+            else "The previous delegate turn stopped for approval. The approved or declined tool outcome follows."
+        )
+        prompt += (
+            f"\n\n{transition} Do not repeat any action that already started:\n"
+            + json.dumps(continuation, default=str)[:20000]
+            + "\n\nOriginal request (possibly truncated):\n"
+            + str(call.request or "")[:20000]
+        )
     own = await sync_to_async(session_system_prompt, thread_sensitive=True)(session)
     extra = getattr(transcript, "extra_system", "") or spec.system_prompt
     rules = "\n\n".join(p for p in (own, extra) if p)
-    bridge = DelegateToolBridge(run, max_calls=max(spec.max_turns, 1))
+    if len(rules) > RULES_MAX_CHARS:
+        _fail(
+            call, "Delegate instructions and context exceed their size limit.", "policy"
+        )
+        await transcript.finish()
+        await call.asave(
+            update_fields=["status", "error", "error_category", "updated_at"]
+        )
+        return StructuredCallResult(call=call, parsed=None)
+    previous_calls = int((call.metadata or {}).get("delegate_tool_call_count", 0))
+    bridge = DelegateToolBridge(run, max_calls=max(spec.max_turns - previous_calls, 0))
 
     async def should_stop() -> bool:
         # agy's headless run can't take a message mid-turn. A stop ends it; a
         # steering message goes into the history for the next turn.
+        if bridge.pending is not None:
+            return True
+        if bridge.blocked:
+            signal = run.review_signal
+            if signal is None and run.control is not None:
+                signal = await run.control.check()
+            if signal is not None:
+                for message in signal.messages:
+                    await transcript.append_user(
+                        message.text, message.attachments, author=message.author
+                    )
+                self_steered = bool(signal.messages) and not signal.stop
+                bridge.steered = self_steered
+            return True
+        if run.control is None:
+            return False
         pending = getattr(run.control, "pending", None)
         if callable(pending) and not await sync_to_async(pending)():
             return False
         signal = await run.control.check()
+        if signal.stop or signal.messages:
+            bridge.blocked = True
+            bridge.steered = bool(signal.messages) and not signal.stop
         for message in signal.messages:
             await transcript.append_user(
                 message.text, message.attachments, author=message.author
             )
-        return signal.stop
+        return signal.stop or bool(signal.messages)
 
     workdir = engine.new_workdir()
     try:
@@ -364,17 +671,20 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
                 socket_path=socket_path,
                 token=bridge.token,
                 workdir=workdir.name,
-                should_stop=should_stop if run.control is not None else None,
+                should_stop=should_stop,
             )
         finally:
+            bridge.blocked = True
             server.close()
             with contextlib.suppress(Exception):
                 await server.wait_closed()
+            await bridge.wait_idle()
     finally:
         workdir.cleanup()
 
     if (
         outcome.pre_start
+        and continuation is None
         and bridge.calls == 0
         and not outcome.init_seen
         and getattr(engine, "fallback", "none") == "engine"
@@ -389,8 +699,14 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
     transport = "ssh" if engine.resolved_ssh_command() else "local"
     reported_model = outcome.reported_model
     resolved_model = reported_model or engine.agy_model
+    previous_delegate = (call.metadata or {}).get("delegate")
+    prior_segments = list((call.metadata or {}).get("delegate_previous_segments") or [])
+    if continuation is not None and previous_delegate:
+        prior_segments.append(previous_delegate)
     call.metadata = {
         **(call.metadata or {}),
+        "delegate_tool_call_count": previous_calls + bridge.calls,
+        "delegate_previous_segments": prior_segments,
         "delegate": {
             "agent": "antigravity",
             "transport": transport,
@@ -414,10 +730,75 @@ async def run_delegated(run):  # noqa: C901, PLR0912, PLR0915
     # agy 1.5.25: total_tokens = input + output, so thinking is inside output.
     call.reasoning_tokens += int(usage.get("thinking_tokens") or 0)
     call.cache_read_input_tokens += int(usage.get("cache_read_tokens") or 0)
-    call.turns_used = outcome.num_turns
+    call.turns_used += outcome.num_turns
     # cost_usd stays unset: the turn is on the agy subscription, not metered.
     call.model_name = resolved_model or "agy"
 
+    if bridge.pending is not None and run.control is not None:
+        check_pending = getattr(run.control, "pending", None)
+        if not callable(check_pending) or await sync_to_async(check_pending)():
+            signal = await run.control.check()
+            for message in signal.messages:
+                await transcript.append_user(
+                    message.text, message.attachments, author=message.author
+                )
+            if signal.stop or signal.messages:
+                bridge.pending = None
+                outcome.status = "stopped"
+                bridge.steered = bool(signal.messages) and not signal.stop
+
+    if bridge.steered:
+        if run.submit is not None:
+            run.submit.accepted = None
+        return await run_delegated(
+            run,
+            continuation={
+                "steering": "The owner revised the request; follow the latest message."
+            },
+        )
+
+    if bridge.pending is not None:
+        from datetime import timedelta
+
+        from django.utils import timezone
+
+        from django_ergo.conversation.messages import add_message
+        from django_ergo.conversation.messages import tool_use_block
+        from django_ergo.conversation.structured import _lifecycle_approvals
+        from django_ergo.settings import api_settings
+
+        a = bridge.pending
+        ttl_seconds = float(
+            getattr(api_settings, "AGY_DELEGATE_APPROVAL_TTL_SECONDS", 3600) or 3600
+        )
+        expires_at = (timezone.now() + timedelta(seconds=ttl_seconds)).isoformat()
+        await add_message(
+            session,
+            "assistant",
+            [tool_use_block(a.tool_use_id, a.tool_name, a.arguments)],
+            stop_reason="tool_use",
+        )
+        call.status = StructuredCallStatus.AWAITING_APPROVAL
+        call.metadata = {
+            **call.metadata,
+            "delegate_tool_revisions": {a.tool_use_id: bridge.pending_revision},
+            "delegate_approval_expires_at": expires_at,
+            "pending_approvals": [
+                {
+                    "id": a.tool_use_id,
+                    "name": a.tool_name,
+                    "input": a.arguments,
+                    **({"preview": a.preview} if a.preview else {}),
+                    **({"preview_error": True} if a.preview_error else {}),
+                }
+            ],
+        }
+        await transcript.finish()
+        await call.asave()
+        await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
+            call, [a], "blocker_created"
+        )
+        return StructuredCallResult(call=call, parsed=None, approvals=[a])
     if outcome.status == "stopped":
         _stop(call)
     elif outcome.status == "timeout":

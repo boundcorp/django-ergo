@@ -62,6 +62,47 @@ def test_without_redis_nothing_is_touched(cook, monkeypatch):  # noqa: F811
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("phase", ["approval_claimed", "result_persisted", "delegate_started"])
+def test_dead_delegate_approval_recovery_is_scheduled_only_before_continuation(cook, monkeypatch, phase):  # noqa: F811
+    session = ConversationSession.objects.create(user=cook, bot_name="ficsit")
+    row = call(session, 30)
+    StructuredCall.objects.filter(pk=row.pk).update(
+        engine_type="antigravity", metadata={"delegate_approval_recovery": {"phase": phase}}
+    )
+    queued = []
+    monkeypatch.setattr(tasks, "redis_client", lambda: Exists(set()))
+    monkeypatch.setattr(tasks.recover_delegate_approval, "delay", lambda *args: queued.append(args))
+    assert tasks.recover_dead_turns() == 1
+    row.refresh_from_db()
+    if phase == "delegate_started":
+        assert row.status == "failed"
+        assert "reconcile" in row.error
+        assert not queued
+    else:
+        assert row.status == "in_progress"
+        assert queued == [(str(session.pk), str(row.pk))]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_delegate_recovery_rechecks_admin_authority(cook, recovery, monkeypatch):  # noqa: F811
+    session = ConversationSession.objects.create(user=cook, bot_name="ficsit")
+    row = call(session, 30)
+    StructuredCall.objects.filter(pk=row.pk).update(
+        engine_type="antigravity",
+        metadata={"delegate_approval_recovery": {"phase": "approval_claimed", "decisions": {"tool": True}}},
+    )
+    bot = SimpleNamespace(
+        plugin=lambda _name: True, recover_delegate_approval=lambda *_args, **_kwargs: pytest.fail("must not execute")
+    )
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _session_id: None)
+    tasks.recover_delegate_approval.run(str(session.pk), str(row.pk))
+    row.refresh_from_db()
+    assert row.status == "failed"
+    assert "authority changed" in row.error
+
+
+@pytest.mark.django_db
 def test_stop_fails_a_dead_turn_at_once(cook, monkeypatch):  # noqa: F811
     """A worker killed mid-turn (OOM) leaves no lock; pressing stop shouldn't wait for beat."""
     session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
@@ -241,3 +282,202 @@ def test_stop_recovers_only_its_own_orphaned_delivery(cook, recovery):  # noqa: 
     other.refresh_from_db()
     assert message.status == "failed"
     assert other.status == "delivered"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recover_delegate_approval_task_runs_envelope_refusal_before_admin_gate(cook, recovery, monkeypatch):  # noqa: F811
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    from ergonaut.api import bots as api_bots
+
+    cook.is_superuser = False
+    cook.save(update_fields=["is_superuser"])
+    message, row = delivery(cook, status=ThreadMessageStatus.WAITING)
+    row.engine_type = "antigravity"
+    row.status = "in_progress"
+    row.metadata = {
+        **(row.metadata or {}),
+        "thread_message": str(message.pk),
+        "service_actor": {"channel": "service", "verified": True, "role": "super_admin"},
+        "delegate_approval_recovery": {
+            "phase": "approval_claimed",
+            "decisions": {"tu_1": True},
+        },
+    }
+    row.save(update_fields=["engine_type", "status", "metadata"])
+
+    admin_gate_called = []
+
+    def fail_admin(_bot, _user):
+        admin_gate_called.append(True)
+        raise PermissionError("admin required")
+
+    bot = SimpleNamespace(
+        plugin=lambda _name: None,
+        registry=None,
+        recover_delegate_approval=lambda *_a, **_kw: pytest.fail("must not execute"),
+    )
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _session_id: None)
+    monkeypatch.setattr(api_bots, "require_admin_for_risky_tools", fail_admin)
+    tasks.recover_delegate_approval.run(str(message.recipient_session_id), str(row.pk))
+
+    row.refresh_from_db()
+    message.refresh_from_db()
+    assert row.status == "failed"
+    assert row.error_category == POLICY_REFUSED_CATEGORY
+    assert message.status == ThreadMessageStatus.FAILED
+    # Envelope refusal ran before admin gate.
+    assert admin_gate_called == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recover_delegate_approval_task_admin_gate_uses_shared_durable_refusal(cook, recovery, monkeypatch):  # noqa: F811
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    from ergonaut.api import bots as api_bots
+
+    cook.is_superuser = False
+    cook.save(update_fields=["is_superuser"])
+    message, row = delivery(cook, status=ThreadMessageStatus.WAITING)
+    row.engine_type = "antigravity"
+    row.status = "in_progress"
+    row.metadata = {
+        **(row.metadata or {}),
+        "thread_message": str(message.pk),
+        "delegate_approval_recovery": {
+            "phase": "approval_claimed",
+            "decisions": {"tu_1": True},
+        },
+    }
+    row.save(update_fields=["engine_type", "status", "metadata"])
+
+    def fail_admin(_bot, _user):
+        raise PermissionError("admin required")
+
+    bot = SimpleNamespace(
+        plugin=lambda _name: True,
+        registry=None,
+        recover_delegate_approval=lambda *_a, **_kw: pytest.fail("must not execute"),
+    )
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _session_id: None)
+    monkeypatch.setattr(api_bots, "require_admin_for_risky_tools", fail_admin)
+    tasks.recover_delegate_approval.run(str(message.recipient_session_id), str(row.pk))
+
+    row.refresh_from_db()
+    message.refresh_from_db()
+    assert row.status == "failed"
+    assert row.error_category == POLICY_REFUSED_CATEGORY
+    assert "Approval authority changed" in row.error
+    assert message.status == ThreadMessageStatus.FAILED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_delegate_recovery_and_dead_turn_sweep_respect_admission_drain(cook, recovery, settings, monkeypatch):  # noqa: F811
+    from datetime import timedelta
+
+    from celery.exceptions import Retry
+    from django_ergo.bots import admission_drain
+    from django_ergo.conversation.models import AdmissionDrain
+
+    AdmissionDrain.objects.get_or_create(pk=1)
+    settings.DJANGO_ERGO = {**getattr(settings, "DJANGO_ERGO", {}), "ADMISSION_DRAIN_ENABLED": True}
+    token = admission_drain.acquire(timedelta(seconds=30), timedelta(seconds=60))
+    assert token is not None
+    try:
+        session = ConversationSession.objects.create(user=cook, bot_name="ficsit")
+        row = call(session, 30)
+        StructuredCall.objects.filter(pk=row.pk).update(
+            engine_type="antigravity",
+            metadata={"delegate_approval_recovery": {"phase": "approval_claimed", "decisions": {"tool": True}}},
+        )
+        queued = []
+        monkeypatch.setattr(tasks.recover_delegate_approval, "delay", lambda *args: queued.append(args))
+        assert tasks.recover_dead_turns() == 0
+        assert tasks.fail_dead_calls(StructuredCall.objects.filter(pk=row.pk)) == 0
+        assert queued == []
+
+        bot = SimpleNamespace(recover_delegate_approval=lambda *_a, **_kw: pytest.fail("must not run while draining"))
+        monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+        with pytest.raises(Retry):
+            tasks.recover_delegate_approval.apply(args=[str(session.pk), str(row.pk)], throw=True)
+        row.refresh_from_db()
+        assert row.status == "in_progress"
+    finally:
+        admission_drain.release(token)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recover_dead_turns_resumes_interrupted_delegate_refusal_settlement(cook, recovery, monkeypatch):  # noqa: F811
+    from django_ergo.bots import messaging, policy_review
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    sender = ConversationSession.objects.create(user=cook, bot_name="storytime")
+    recipient = ConversationSession.objects.create(user=cook, bot_name="ficsit")
+    tm = ThreadMessage.objects.create(
+        sender_session=sender,
+        recipient_session=recipient,
+        text="Add milk",
+        status=ThreadMessageStatus.WAITING,
+    )
+    row = call(recipient, 1)
+    StructuredCall.objects.filter(pk=row.pk).update(
+        engine_type="antigravity",
+        status="in_progress",
+        metadata={
+            "thread_message": str(tm.pk),
+            "telegram_actor": {"verified": True, "bot_name": "storytime", "role": "writer"},
+            "delegate_approval_recovery": {"phase": "approval_claimed", "decisions": {"tu_1": True}},
+        },
+    )
+
+    redispatched = []
+    orig_redispatch = messaging.redispatch_waiting
+    fault_fired = {"done": False}
+
+    def fail_redispatch_once(sess_id, *args, **kwargs):
+        if not fault_fired["done"]:
+            fault_fired["done"] = True
+            raise RuntimeError("injected crash before redispatch_waiting")
+        redispatched.append(str(sess_id))
+        return orig_redispatch(sess_id, *args, **kwargs)
+
+    bot = SimpleNamespace(
+        name="ficsit",
+        plugin=lambda _name: None,
+        registry=None,
+        recover_delegate_approval=lambda *_a, **_kw: pytest.fail("must not execute"),
+    )
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _session_id: None)
+    monkeypatch.setattr(messaging, "redispatch_waiting", fail_redispatch_once)
+
+    with pytest.raises(RuntimeError, match="injected crash"):
+        tasks.recover_delegate_approval.run(str(recipient.pk), str(row.pk))
+
+    row.refresh_from_db()
+    tm.refresh_from_db()
+    assert row.status == "failed"
+    assert row.error_category == policy_review.POLICY_REFUSED_CATEGORY
+    assert row.metadata["delegate_refusal_settlement"]["state"] == "pending"
+    assert tm.status == ThreadMessageStatus.FAILED
+
+    # Beat sweep discovers the pending refusal settlement and enqueues recovery.
+    queued = []
+    monkeypatch.setattr(tasks.recover_delegate_approval, "delay", lambda *args: queued.append(args))
+    assert tasks.recover_dead_turns() == 1
+    assert queued == [(str(recipient.pk), str(row.pk))]
+
+    # Retried recovery task finishes settlement without re-running tools.
+    tasks.recover_delegate_approval.run(str(recipient.pk), str(row.pk))
+    row.refresh_from_db()
+    assert row.metadata["delegate_refusal_settlement"]["state"] == "settled"
+    assert str(recipient.pk) in redispatched
+
+    # Beat sweep no longer re-enqueues settled refusals.
+    queued.clear()
+    assert tasks.recover_dead_turns() == 0
+    assert queued == []

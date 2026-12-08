@@ -579,6 +579,9 @@ class OrcaPlugin(BotPlugin):
     name = "orca"
     description = "Manage Orca worktrees, terminals and workers"
 
+    def delegate_unapproved_exec(self) -> bool:
+        return not getattr(self, "approve_changes", True)
+
     def on_load(self) -> None:
         self.environment = str(self.config.get("environment") or "")
         self.executable = str(
@@ -922,10 +925,20 @@ class OrcaPlugin(BotPlugin):
             raise ValueError(msg)
         source = ctx.session
         if session_id and session_id != str(ctx.session.id):
+            from django_ergo.bots.delegate import delegate_session_readable
+            from django_ergo.bots.policy_review import is_restricted_actor
+
+            if is_restricted_actor(ctx):
+                msg = "This turn can only upload files from its current room session."
+                raise ValueError(msg)
             source = ConversationSession.objects.filter(
                 id=session_id, user_id=ctx.session.user_id
             ).first()
-            if source is None or closed_to(ctx.bot, source):
+            if (
+                source is None
+                or closed_to(ctx.bot, source)
+                or not delegate_session_readable(ctx, source)
+            ):
                 msg = f"No chat {session_id} of yours"
                 raise ValueError(msg)
         rows = [find_session_file(source, ref) for ref in files]
@@ -2747,6 +2760,7 @@ class OrcaPlugin(BotPlugin):
 
         @bot_tool(
             name="orca_read",
+            repeat_safe=True,
             description=(
                 "Run a read-only Orca CLI command: status, worktree ps/list/show, "
                 "terminal list/read/show, repo list/show, orchestration "

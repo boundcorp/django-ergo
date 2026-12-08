@@ -36,6 +36,9 @@ class PrivateExportsPlugin(BotPlugin):
         "Export an exact brief and selected file snapshots with human approval"
     )
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     def on_load(self):
         if not self.bot.definition.private:
             msg = "private_exports requires private: true"

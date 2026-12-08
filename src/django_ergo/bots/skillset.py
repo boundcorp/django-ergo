@@ -70,6 +70,38 @@ class SkillDef:
     source: str = ""
 
 
+def _bot_dir_security_digest(bot) -> str:
+    """SHA-256 over the bot's config, instructions, skill files, and Python modules."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    definition = getattr(bot, "definition", None)
+    root = getattr(definition, "root_dir", None)
+    if root is None:
+        return ""
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return ""
+    skip_dirs = {"__pycache__", ".git", ".venv", "node_modules"}
+    extensions = {".py", ".yaml", ".yml", ".md"}
+    entries: list[tuple[str, str]] = []
+    for path in sorted(root_path.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in extensions:
+            continue
+        rel = path.relative_to(root_path)
+        if any(part in skip_dirs or part.startswith(".") for part in rel.parts):
+            continue
+        try:
+            entries.append(
+                (rel.as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
+            )
+        except OSError:
+            entries.append((rel.as_posix(), "unreadable"))
+    encoded = json.dumps(entries, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 class SkillSet(Toolkit):
     """A chat's skills for one turn: the loader tools, plus the tools of loaded skills."""
 
@@ -349,9 +381,61 @@ class SkillSet(Toolkit):
         found = self.owner_of(tool_name)
         return bool(found and found[1].requires_approval(tool_name))
 
+    def repeat_safe(self, tool_name: str) -> bool:
+        found = self.owner_of(tool_name)
+        checker = getattr(found[1], "repeat_safe", None) if found else None
+        return bool(callable(checker) and checker(tool_name) is True)
+
     def supports_pending_revalidation(self, tool_name: str) -> bool:
         found = self.owner_of(tool_name)
         return bool(found and found[1].supports_pending_revalidation(tool_name))
+
+    def tool_revision(self, tool_name: str) -> str:
+        import hashlib
+        import json
+
+        found = self.owner_of(tool_name)
+        if found is None:
+            return ""
+        skill_name, toolkit = found
+        inner = toolkit.tool_revision(tool_name)
+        if not inner:
+            return ""
+        bot = getattr(self.ctx, "bot", None)
+        plugin_configs = [
+            {
+                "name": getattr(plugin, "name", ""),
+                "type": f"{type(plugin).__module__}.{type(plugin).__qualname__}",
+                "config": getattr(plugin, "config", None),
+            }
+            for plugin in (getattr(bot, "plugins", ()) or () if bot is not None else ())
+            if getattr(plugin, "skill_name", "") == skill_name
+            or getattr(plugin, "name", "") == skill_name
+        ]
+        definition = getattr(bot, "definition", None)
+        bot_config = (
+            {
+                "allowed_users": getattr(definition, "allowed_users", None),
+                "delegate": getattr(definition, "delegate", None),
+                "chats": getattr(definition, "chats", None),
+                "skill_includes": getattr(definition, "skill_includes", None),
+                "skill_requires": getattr(definition, "skill_requires", None),
+            }
+            if definition is not None
+            else None
+        )
+        payload = {
+            "skill": skill_name,
+            "inner": inner,
+            "requires_approval": bool(self.requires_approval(tool_name)),
+            "plugins": plugin_configs,
+            "bot_config": bot_config,
+            "bot_dir_digest": _bot_dir_security_digest(bot),
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        return hashlib.sha256(encoded.encode()).hexdigest()
 
     async def auto_approve(
         self, tool_name: str, arguments: dict, tool_id: str
