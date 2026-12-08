@@ -134,6 +134,14 @@ class _FakeRegistry:
 # -- Ephemeral test-only self-signed CA + server certs (NEVER live creds) ----
 
 
+@pytest.fixture(autouse=True)
+def _remove_ephemeral_test_keys(request):
+    yield
+    if "tmp_path" in request.fixturenames:
+        for path in request.getfixturevalue("tmp_path").glob("*_srv.key"):
+            path.unlink(missing_ok=True)
+
+
 def _generate_ephemeral_test_pki(tmp_path: Path, *, ca_name: str = "Test Bridge CA", dns_names=("localhost",)):
     now = datetime.datetime.now(datetime.UTC)
     ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
@@ -1531,3 +1539,102 @@ def test_queue_binding_is_global_across_projects(bridge_env):
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "intent_conflict"
     assert bridge_env.adapter.enqueue_calls == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_queue_binding_survives_queue_failure(bridge_env, monkeypatch):
+    from ergonaut.apps.bots.models import StudioBridgeQueueBinding
+    from ergonaut.studio_bridge.queue_ids import queue_intent_id
+
+    def fail_enqueue(*args, **kwargs):
+        raise BridgeError(503, "queue_unavailable", "Synthetic queue failure")
+
+    monkeypatch.setattr(bridge_env.adapter, "enqueue", fail_enqueue)
+    body = _sample_submit_body()
+    body["intents"][0]["intent_id"] = "a" * 64
+    response = Client().post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(body),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="binding-failure"),
+    )
+    assert response.status_code == 503
+    assert StudioBridgeQueueBinding.objects.filter(queue_intent_id=queue_intent_id("a" * 64)).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_unknown_post_does_not_resubmit_after_queue_write(bridge_env, monkeypatch):
+    original_enqueue = bridge_env.adapter.enqueue
+
+    def enqueue_then_lose_response(*args, **kwargs):
+        original_enqueue(*args, **kwargs)
+        raise BridgeError(503, "queue_unavailable", "Synthetic lost queue response")
+
+    monkeypatch.setattr(bridge_env.adapter, "enqueue", enqueue_then_lose_response)
+    client = Client()
+    body = _sample_submit_body()
+    response = client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(body),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="lost-post"),
+    )
+    assert response.status_code == 503
+    lookup = client.get("/api/studio-render-bridge/v1/jobs/by-idempotency/lost-post", **_bridge_headers())
+    assert lookup.status_code == 200
+    assert lookup.json()["status"] == "uncertain"
+    assert lookup.json()["reconciliation_required"] is True
+    replay = client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(body),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="lost-post"),
+    )
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "uncertain"
+    assert bridge_env.adapter.enqueue_calls == 1
+    assert len(bridge_env.adapter.rows) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("lost_operation", ["authorize_free", "set_auto"])
+def test_unknown_authorization_or_auto_outcome_stays_uncertain(bridge_env, monkeypatch, lost_operation):
+    policy = json.loads(bridge_env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON)
+    project = policy["account_bindings"]["studio_user:lee"]["approved_projects"]["title-e"]
+    project["auto_authorize_free"] = True
+    project["auto_drain_enabled"] = True
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON = json.dumps(policy)
+    original = getattr(bridge_env.adapter, lost_operation)
+
+    def lose_response(*args, **kwargs):
+        original(*args, **kwargs)
+        raise BridgeError(503, "queue_unavailable", "Synthetic lost response")
+
+    monkeypatch.setattr(bridge_env.adapter, lost_operation, lose_response)
+    client = Client()
+    body = _sample_submit_body(authorize_free=True, enable_auto_drain=True)
+    response = client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(body),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="lost-" + lost_operation),
+    )
+    assert response.status_code == 503
+    lookup = client.get(
+        "/api/studio-render-bridge/v1/jobs/by-idempotency/lost-" + lost_operation,
+        **_bridge_headers(),
+    )
+    assert lookup.status_code == 200
+    assert lookup.json()["status"] == "uncertain"
+    assert lookup.json()["reconciliation_required"] is True
+    replay = client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(body),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="lost-" + lost_operation),
+    )
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "uncertain"
+    assert bridge_env.adapter.enqueue_calls == 1
+    assert bridge_env.adapter.authorize_calls == 1
+    assert bridge_env.adapter.auto_calls == (1 if lost_operation == "set_auto" else 0)

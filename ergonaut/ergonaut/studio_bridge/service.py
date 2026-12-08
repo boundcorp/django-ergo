@@ -294,6 +294,8 @@ def _build_ctx_for_job(actor: VerifiedBridgeActor, job: StudioBridgeJob, *, inte
 
 
 def _derive_job_status(job: StudioBridgeJob, intents: list[StudioBridgeIntent]) -> str:
+    if job.last_error_code in {"enqueue_pending", "authorization_pending", "auto_pending"}:
+        return StudioBridgeJob.Status.UNCERTAIN
     if any(i.reconciliation_required or i.state in RECONCILIATION_STATES for i in intents):
         return StudioBridgeJob.Status.UNCERTAIN
     if intents and all(i.state == "done" and hasattr(i, "artifact") for i in intents):
@@ -503,7 +505,8 @@ def serialize_job(job: StudioBridgeJob) -> dict[str, Any]:
         "status": job.status,
         "paused": job.paused,
         "pause_reason": job.pause_reason,
-        "reconciliation_required": any(i["reconciliation_required"] for i in intents_out),
+        "reconciliation_required": job.status == StudioBridgeJob.Status.UNCERTAIN
+        or any(i["reconciliation_required"] for i in intents_out),
         "intents": intents_out,
         "artifacts": artifacts_out,
         "created_at": job.created_at.isoformat(),
@@ -728,9 +731,9 @@ def submit_bridge_job(
                     409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding"
                 )
 
-    source_job_label = f"studio-bridge:{handoff_id}:{script_revision}:{idempotency_key[:24]}"[:120]
+    source_job_label = f"studio-bridge:{uuid.uuid4()}"
     try:
-        with transaction.atomic():
+        with transaction.atomic(durable=True):
             job = StudioBridgeJob.objects.create(
                 service_id=credential.service_id,
                 credential_slot=credential.slot,
@@ -765,7 +768,8 @@ def submit_bridge_job(
                 max_in_flight=req_max_in_flight,
                 max_attempts=req_max_attempts,
                 is_fixture=bool(adapter.is_fixture),
-                status=StudioBridgeJob.Status.ENQUEUED,
+                status=StudioBridgeJob.Status.UNCERTAIN,
+                last_error_code="enqueue_pending",
             )
             StudioBridgeIntent.objects.bulk_create(
                 [
@@ -783,48 +787,12 @@ def submit_bridge_job(
                         expand_prompt=item.expand_prompt,
                         seed=item.seed,
                         fingerprint=item.fingerprint,
-                        state="queued",
+                        state="unknown",
+                        reconciliation_required=True,
                     )
                     for item in intents
                 ]
             )
-            ctx = _build_ctx_for_job(actor, job, intent_count=len(intents))
-            queue_items = [
-                item.queue_item(storytime_project=proj.storytime_project, episode=episode) for item in intents
-            ]
-            adapter.enqueue(ctx, items_json=canonical_json(queue_items), job=source_job_label)
-
-            if authorize_free and proj.auto_authorize_free and proj.free_route_only:
-                auth_result = adapter.authorize_free(
-                    ctx,
-                    project=proj.storytime_project,
-                    episode=episode,
-                    intent_ids_json=canonical_json([queue_intent_id(item.intent_id) for item in intents]),
-                    job=source_job_label,
-                )
-                job.authorized_free = True
-                job.free_authorization_id = str(auth_result.get("authorization_id", ""))[:64]
-                job.cost_basis = str(auth_result.get("cost_basis") or FREE_COST_BASIS)[:128]
-                job.status = StudioBridgeJob.Status.AUTHORIZED_FREE
-                if enable_auto_drain and proj.auto_drain_enabled:
-                    adapter.set_auto(
-                        ctx,
-                        project=proj.storytime_project,
-                        episode=episode,
-                        enabled=True,
-                        reason=f"Studio bridge job {job.id} ({script_approval_ref or handoff_id})",
-                    )
-                    job.auto_drain_enabled = True
-                job.save(
-                    update_fields=[
-                        "authorized_free",
-                        "free_authorization_id",
-                        "cost_basis",
-                        "status",
-                        "auto_drain_enabled",
-                        "updated_at",
-                    ]
-                )
     except IntegrityError as exc:
         # Concurrent race on the same (service_id, idempotency_key): resolve deterministically.
         raced = StudioBridgeJob.objects.filter(
@@ -844,6 +812,45 @@ def submit_bridge_job(
             "idempotency_conflict",
             "Concurrent submission collided on Idempotency-Key with a different payload",
         ) from exc
+
+    # The job and its uncertainty marker are committed before touching the
+    # separate queue database. A lost response must never cause a new enqueue.
+    ctx = _build_ctx_for_job(actor, job, intent_count=len(intents))
+    queue_items = [item.queue_item(storytime_project=proj.storytime_project, episode=episode) for item in intents]
+    adapter.enqueue(ctx, items_json=canonical_json(queue_items), job=source_job_label)
+    job.last_error_code = ""
+    job.save(update_fields=["last_error_code", "updated_at"])
+
+    if authorize_free and proj.auto_authorize_free and proj.free_route_only:
+        job.last_error_code = "authorization_pending"
+        job.save(update_fields=["last_error_code", "updated_at"])
+        auth_result = adapter.authorize_free(
+            ctx,
+            project=proj.storytime_project,
+            episode=episode,
+            intent_ids_json=canonical_json([queue_intent_id(item.intent_id) for item in intents]),
+            job=source_job_label,
+        )
+        job.authorized_free = True
+        job.free_authorization_id = str(auth_result.get("authorization_id", ""))[:64]
+        job.cost_basis = str(auth_result.get("cost_basis") or FREE_COST_BASIS)[:128]
+        job.last_error_code = ""
+        job.save(
+            update_fields=["authorized_free", "free_authorization_id", "cost_basis", "last_error_code", "updated_at"]
+        )
+        if enable_auto_drain and proj.auto_drain_enabled:
+            job.last_error_code = "auto_pending"
+            job.save(update_fields=["last_error_code", "updated_at"])
+            adapter.set_auto(
+                ctx,
+                project=proj.storytime_project,
+                episode=episode,
+                enabled=True,
+                reason=f"Studio bridge job {job.id} ({script_approval_ref or handoff_id})",
+            )
+            job.auto_drain_enabled = True
+            job.last_error_code = ""
+            job.save(update_fields=["auto_drain_enabled", "last_error_code", "updated_at"])
 
     refreshed = sync_job_from_queue(job=job, actor=actor, adapter=adapter)
     record_audit(

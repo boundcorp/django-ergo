@@ -227,7 +227,7 @@ When an intent completes (`state="done"`) and passes server-side containment + S
 ```
 
 ### 3.3 `GET /api/studio-render-bridge/v1/jobs/by-idempotency/{idempotency_key}`
-Safe unknown-POST reconciliation endpoint. If a `POST /submit` times out or returns a network error, Studio **must NOT blindly resubmit with a new key**: query this endpoint first with a fresh `X-Bridge-Nonce` to determine whether the job exists (`200`) or was never recorded (`404`).
+Safe unknown-POST reconciliation endpoint. If a `POST /submit` times out or returns a network error, Studio **must NOT blindly resubmit with a new key**: query this endpoint first with a fresh `X-Bridge-Nonce`. The receiver records a job before calling the queue; an interrupted queue operation remains `uncertain` and must be reconciled, not automatically resubmitted. A `404` indicates no receiver job was recorded.
 
 ### 3.4 `GET /api/studio-render-bridge/v1/jobs/{job_id}/artifacts/{artifact_id}`
 Streams verified raw bytes (`image/png`, `image/jpeg`, `image/webp`, `<= 10 MiB`, `<= 8192x8192`, `<= 16M` pixels) after re-verifying:
