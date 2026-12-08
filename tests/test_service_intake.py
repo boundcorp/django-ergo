@@ -1501,3 +1501,710 @@ def test_delegate_recovery_refusal_settles_the_parked_request(  # noqa: PLR0913
     assert "delegated recovery" in row.response["reason"]
     sent = [m for m in bot.plugin("telegram").api.sent() if m["chat_id"] == QA_CHAT]
     assert len(sent) == 1 and "refused" in sent[0]["text"]
+
+
+# -- 15. Re-review P1/P2 closures & #454 composition ---------------------------
+
+
+@pytest.mark.django_db
+def test_reconcile_without_bot_fails_closed_and_completed_post_outbox_rechecks_live_policy(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, reviewer, monkeypatch
+):
+    """P1-1: reconcile(bot=None) never completes a call without live checks, and
+    post_outbox for a completed row re-checks live human, role, policy, seal and
+    body integrity before delivering."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    bot, _ = _bot(tmp_path, say("Draft that must not be delivered."))
+    row = _admit(minter, bot, project="slopdrama").request
+    call = StructuredCall.objects.create(
+        session=row.session,
+        engine_type="claude",
+        model_name="test-free",
+        request=row.body["text"],
+        response={"text": "Draft that must not be delivered."},
+        status=StructuredCallStatus.COMPLETED,
+        metadata={"service_actor": row.envelope},
+    )
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        status="running",
+        call=call,
+        updated_at=timezone.now() - timedelta(minutes=10),
+    )
+
+    revoked_bot = _reload(tmp_path, bot, gabe_role="", policy_version="2026-12-07.2")
+
+    # Sweep without the bot loaded must fail closed and leave the row open.
+    monkeypatch.setattr(service_intake, "_find_bot", lambda *_a, **_kw: None)
+    assert service_intake.sweep_service_requests(bot.name, stale_after=60) == 0
+    monkeypatch.undo()
+    row.refresh_from_db()
+    assert row.status == "running"
+    assert service_intake.reconcile(row.pk, bot=None) == "running"
+    row.refresh_from_db()
+    assert row.status == "running"
+
+    # Once the bot is loaded, reconcile runs live_refusal, settles refused, and
+    # sends one refusal notice to the still-bound QA room (never the draft text).
+    assert service_intake.reconcile(row.pk, bot=revoked_bot) == "refused"
+    row.refresh_from_db()
+    assert row.status == "refused"
+    assert row.outbox_state == "posted"
+    assert "must not be delivered" not in json.dumps(row.response)
+    sent = revoked_bot.plugin("telegram").api.sent()
+    assert len(sent) == 1 and sent[0]["chat_id"] == QA_CHAT
+    assert "refused" in sent[0]["text"]
+    assert "must not be delivered" not in sent[0]["text"]
+
+    # An already-completed row whose human/policy was revoked before delivery
+    # is withheld by post_outbox, never delivered.
+    row2 = _admit(minter, bot, project="slopdrama", request_id="req-2").request
+    ExternalServiceRequest.objects.filter(pk=row2.pk).update(
+        status="completed",
+        response={"status": "completed", "text": "Completed after revoke."},
+    )
+    service_intake.post_outbox(row2.pk, revoked_bot)
+    row2.refresh_from_db()
+    assert row2.outbox_state == "withheld"
+    assert len(revoked_bot.plugin("telegram").api.sent()) == 1
+
+    # An already-completed row whose stored body was tampered is also withheld.
+    row3 = _admit(minter, bot, project="slopdrama", request_id="req-3").request
+    ExternalServiceRequest.objects.filter(pk=row3.pk).update(
+        status="completed",
+        body={**row3.body, "text": "TAMPERED"},
+        response={"status": "completed", "text": "Tampered result."},
+    )
+    service_intake.post_outbox(row3.pk, bot)
+    row3.refresh_from_db()
+    assert row3.outbox_state == "withheld"
+    assert bot.plugin("telegram").api.sent() == []
+
+
+async def _fail_503(*_a, **_kw):
+    import urllib.error
+
+    url = "https://api.telegram.org/bot/sendMessage"
+    msg = "Service Unavailable"
+    raise urllib.error.HTTPError(url, 503, msg, {}, None)
+
+
+def _queue_transient_service_notice(
+    bot, row, *, status: str, response: dict, monkeypatch
+):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        status=status, response=response, error=str(response.get("reason") or "")
+    )
+    tg = bot.plugin("telegram")
+    monkeypatch.setattr(tg, "send_text", _fail_503)
+    service_intake.post_outbox(row.pk, bot)
+    monkeypatch.undo()
+    row.refresh_from_db()
+    assert row.outbox_state == "due"
+    notice = TelegramNotice.objects.get(notice_key=row.outbox_notice_key)
+    assert notice.notice == "due"
+    TelegramNotice.objects.filter(pk=notice.pk).update(
+        notice_retry_at=timezone.now() - timedelta(minutes=1)
+    )
+    return notice
+
+
+@pytest.mark.django_db
+def test_sweep_notices_retries_valid_and_refuses_revoked_completed_outbox(
+    tmp_path, lee, minter, runner, monkeypatch
+):
+    """P1-1 + P2-2: TelegramPlugin.sweep_notices / post_runtime_notice re-verify
+    originating service requests and live bindings before every send; valid
+    retries advance outbox_state to 'posted', revoked retries fail closed."""
+    bot, _ = _bot(tmp_path / "valid")
+    tg = bot.plugin("telegram")
+
+    # (a) Transient 503 followed by valid retry -> delivered once & posted.
+    row = _admit(minter, bot, project="slopdrama", request_id="retry-ok").request
+    notice = _queue_transient_service_notice(
+        bot,
+        row,
+        status="completed",
+        response={"status": "completed", "text": "Transient then ok."},
+        monkeypatch=monkeypatch,
+    )
+    assert notice.notice_target["service_request"] == str(row.pk)
+    assert async_to_sync(tg.sweep_notices)() == 1
+    row.refresh_from_db()
+    notice.refresh_from_db()
+    assert row.outbox_state == "posted"
+    assert notice.notice == "sent"
+    sent = tg.api.sent()
+    assert len(sent) == 1 and "Transient then ok." in sent[0]["text"]
+
+    # (b) Transient 503, then issuer dropped (room still exists) -> withheld & failed.
+    row_drop = _admit(minter, bot, project="slopdrama", request_id="retry-drop").request
+    notice_drop = _queue_transient_service_notice(
+        bot,
+        row_drop,
+        status="completed",
+        response={"status": "completed", "text": "Must not send after drop."},
+        monkeypatch=monkeypatch,
+    )
+    reloaded_drop = _reload(tmp_path / "valid", bot, drop_issuer=True)
+    assert async_to_sync(reloaded_drop.plugin("telegram").sweep_notices)() == 0
+    row_drop.refresh_from_db()
+    notice_drop.refresh_from_db()
+    assert row_drop.outbox_state == "withheld"
+    assert notice_drop.notice == "failed"
+    assert reloaded_drop.plugin("telegram").api.sent() == []
+
+    # (c) Transient 503 on completed row, then Gabe removed & policy bumped (room
+    # still bound) -> withheld & failed, never delivers completed text.
+    row_pol = _admit(minter, bot, project="slopdrama", request_id="retry-pol").request
+    notice_pol = _queue_transient_service_notice(
+        bot,
+        row_pol,
+        status="completed",
+        response={"status": "completed", "text": "Must not send after policy bump."},
+        monkeypatch=monkeypatch,
+    )
+    reloaded_pol = _reload(
+        tmp_path / "valid", bot, gabe_role="", policy_version="2026-12-07.2"
+    )
+    assert async_to_sync(reloaded_pol.plugin("telegram").sweep_notices)() == 0
+    row_pol.refresh_from_db()
+    notice_pol.refresh_from_db()
+    assert row_pol.outbox_state == "withheld"
+    assert notice_pol.notice == "failed"
+    assert reloaded_pol.plugin("telegram").api.sent() == []
+
+
+@pytest.mark.django_db
+def test_sweep_notices_refusal_retry_uses_bound_origin_only_and_rejects_orphans(
+    tmp_path, lee, minter, runner, monkeypatch
+):
+    """P1-1: retried refusal notices still reach a still-bound origin room after
+    human/policy changes, never reach an unbound/revoked room, and orphaned
+    service notices fail closed."""
+    bot, _ = _bot(tmp_path / "ref")
+    tg = bot.plugin("telegram")
+
+    # (a) Refusal notice retried after human removal + policy bump (room STILL bound).
+    row_ref = _admit(minter, bot, project="slopdrama", request_id="retry-ref").request
+    notice_ref = _queue_transient_service_notice(
+        bot,
+        row_ref,
+        status="refused",
+        response={"status": "refused", "reason": "policy changed"},
+        monkeypatch=monkeypatch,
+    )
+    reloaded_pol = _reload(
+        tmp_path / "ref", bot, gabe_role="", policy_version="2026-12-07.2"
+    )
+    assert async_to_sync(reloaded_pol.plugin("telegram").sweep_notices)() == 1
+    row_ref.refresh_from_db()
+    notice_ref.refresh_from_db()
+    assert row_ref.outbox_state == "posted"
+    assert notice_ref.notice == "sent"
+    ref_sent = reloaded_pol.plugin("telegram").api.sent()
+    assert len(ref_sent) == 1 and ref_sent[0]["chat_id"] == QA_CHAT
+    assert "refused" in ref_sent[0]["text"]
+
+    # (b) Refusal notice retried after issuer dropped -> withheld & failed.
+    row_ref2 = _admit(
+        minter, bot, project="slopdrama", request_id="retry-ref-drop"
+    ).request
+    notice_ref2 = _queue_transient_service_notice(
+        bot,
+        row_ref2,
+        status="refused",
+        response={"status": "refused", "reason": "issuer dropped"},
+        monkeypatch=monkeypatch,
+    )
+    reloaded_drop = _reload(tmp_path / "ref", bot, drop_issuer=True)
+    assert async_to_sync(reloaded_drop.plugin("telegram").sweep_notices)() == 0
+    row_ref2.refresh_from_db()
+    notice_ref2.refresh_from_db()
+    assert row_ref2.outbox_state == "withheld"
+    assert notice_ref2.notice == "failed"
+    assert reloaded_drop.plugin("telegram").api.sent() == []
+
+    # (c) Orphaned / forged kind='service' TelegramNotice fails closed.
+    orphan = TelegramNotice.objects.create(
+        notice_key="service:" + "0" * 40,
+        bot_name=bot.name,
+        kind="service",
+        text="forged notice",
+        notice="due",
+        notice_target={
+            "chat_id": QA_CHAT,
+            "room_id": "qa",
+            "service_request": str(uuid.uuid4()),
+        },
+    )
+    assert async_to_sync(tg.sweep_notices)() == 0
+    orphan.refresh_from_db()
+    assert orphan.notice == "failed"
+    assert tg.api.sent() == []
+
+
+def _xbot_yamls():
+    primary_yaml = f"""
+name: storytime_xbot
+tools: [tools/pantry.py]
+plugins:
+  - name: telegram
+    token_env: TEST_TELEGRAM_TOKEN
+    owner: lee
+    replies: tool
+    users:
+      {LEE}: {{username: lee, role: super_admin, label: Lee}}
+      {GABE}: {{role: writer, label: Gabe}}
+    rooms:
+      qa:
+        chat_id: {QA_CHAT}
+        title: "Telegram: QA"
+        respond_to: {{roles: [super_admin, writer], messages: tags}}
+    policy:
+      version: "2026-12-07.1"
+      reviewer: {{model: claude/small, timeout: 15}}
+      non_super_admin_skills: [telegram, pantry]
+      non_super_admin_call_bots: [helper_xbot]
+      roles:
+        super_admin: Full authority.
+        writer: Drafts only.
+        owner: Owner.
+  - name: service_intake
+    issuers:
+      storytime-studio:
+        transport: direct_tls
+        auth: {{cert_fingerprint: "sha256:{FP}"}}
+        projects:
+          slopdrama: {{humans: [{GABE}], outbox_room: qa}}
+"""
+    helper_yaml = f"""
+name: helper_xbot
+plugins:
+  - name: telegram
+    token_env: TEST_TELEGRAM_TOKEN
+    owner: lee
+    replies: tool
+    users:
+      {LEE}: {{username: lee, role: super_admin, label: Lee}}
+      {GABE}: {{role: writer, label: Gabe}}
+    policy:
+      version: "2026-12-07.1"
+      reviewer: {{model: claude/small, timeout: 15}}
+      roles:
+        super_admin: Full authority.
+        writer: Read-only.
+"""
+    return primary_yaml, helper_yaml
+
+
+@pytest.mark.django_db
+def test_announce_service_refusal_routes_cross_bot_via_bot_registry(
+    tmp_path, lee, minter, runner
+):
+    """P1-2: cross-bot refusal on helper in a non-global BotRegistry resolves
+    the issuing bot through helper.registry and posts to its bound QA room."""
+    from django_ergo.bots import messaging
+
+    primary_yaml, helper_yaml = _xbot_yamls()
+    registry = BotRegistry()
+    primary, _ = make_bot(
+        tmp_path / "p1", yaml_text=primary_yaml, name="storytime_xbot", tools=TOOLS
+    )
+    helper, _ = make_bot(tmp_path / "h1", yaml_text=helper_yaml, name="helper_xbot")
+    primary.plugin("telegram").api = FakeTelegram()
+    helper.plugin("telegram").api = FakeTelegram()
+    registry.add(primary)
+    registry.add(helper)
+
+    row = _admit(minter, primary, project="slopdrama", request_id="xbot-1").request
+    env = TrustedEnvelope.for_service_request(row).verified_dict(row.session)
+    helper_main = async_to_sync(helper.root_session)(lee)
+    tok = current_envelope.set(env)
+    try:
+        tm = messaging.send(
+            row.session, helper_main, "delegate work", registry=registry
+        )
+    finally:
+        current_envelope.reset(tok)
+
+    demoted_yaml = primary_yaml.replace(
+        f"{GABE}: {{role: writer, label: Gabe}}",
+        f"{GABE}: {{role: owner, label: Gabe}}",
+    )
+    demoted_primary, _ = make_bot(
+        tmp_path / "p2", yaml_text=demoted_yaml, name="storytime_xbot", tools=TOOLS
+    )
+    demoted_primary.plugin("telegram").api = FakeTelegram()
+    demoted_reg = BotRegistry()
+    demoted_reg.add(demoted_primary)
+    demoted_reg.add(helper)
+    messaging.KNOWN_BOTS.pop("storytime_xbot", None)
+
+    assert messaging._refused_provenance(tm, helper) is True
+    row.refresh_from_db()
+    assert row.status == "refused"
+    assert row.outbox_state == "posted"
+    sent = demoted_primary.plugin("telegram").api.sent()
+    assert len(sent) == 1 and sent[0]["chat_id"] == QA_CHAT
+    assert "refused" in sent[0]["text"]
+
+
+@pytest.mark.django_db
+def test_announce_service_refusal_prefers_current_bot_over_stale_global_and_handles_missing(
+    tmp_path, lee, minter, runner
+):
+    """P1-2: passed current bot beats a stale global bot of the same name, and
+    an absent issuing bot settles 'refused' without falsely withholding."""
+    from django_ergo.bots import messaging
+
+    # (a) Passed reloaded bot (issuer dropped) beats stale global KNOWN_BOTS entry.
+    stale_bot, _ = _bot(tmp_path / "stale")
+    row_stale = _admit(
+        minter, stale_bot, project="slopdrama", request_id="stale-1"
+    ).request
+    env_stale = TrustedEnvelope.for_service_request(row_stale).verified_dict(
+        row_stale.session
+    )
+    revoked_current = _reload(tmp_path / "stale", stale_bot, drop_issuer=True)
+    messaging.KNOWN_BOTS[stale_bot.name] = stale_bot
+    try:
+        policy_review.announce_refusal(
+            revoked_current, env_stale, "issuer dropped", key="stale-k"
+        )
+    finally:
+        messaging.KNOWN_BOTS.pop(stale_bot.name, None)
+    row_stale.refresh_from_db()
+    assert row_stale.status == "refused"
+    assert row_stale.outbox_state == "withheld"
+    assert stale_bot.plugin("telegram").api.sent() == []
+    assert revoked_current.plugin("telegram").api.sent() == []
+
+    # (b) Missing issuing bot on cross-bot refusal settles 'refused' without
+    # falsely withholding, so a sweep with the issuing bot loaded still delivers.
+    primary_yaml, helper_yaml = _xbot_yamls()
+    primary, _ = make_bot(
+        tmp_path / "p1", yaml_text=primary_yaml, name="storytime_xbot", tools=TOOLS
+    )
+    primary.plugin("telegram").api = FakeTelegram()
+    row_missing = _admit(
+        minter, primary, project="slopdrama", request_id="missing-1"
+    ).request
+    env_missing = TrustedEnvelope.for_service_request(row_missing).verified_dict(
+        row_missing.session
+    )
+    isolated_helper, _ = make_bot(
+        tmp_path / "h2", yaml_text=helper_yaml, name="helper_xbot"
+    )
+    isolated_helper.plugin("telegram").api = FakeTelegram()
+    messaging.KNOWN_BOTS.pop("storytime_xbot", None)
+    assert (
+        policy_review.announce_refusal(
+            isolated_helper, env_missing, "helper refused", key="miss-1"
+        )
+        is True
+    )
+    row_missing.refresh_from_db()
+    assert row_missing.status == "refused"
+    assert row_missing.outbox_state == ""  # NOT falsely withheld
+    assert isolated_helper.plugin("telegram").api.sent() == []
+    service_intake.post_outbox(row_missing.pk, primary)
+    row_missing.refresh_from_db()
+    assert row_missing.outbox_state == "posted"
+    assert len(primary.plugin("telegram").api.sent()) == 1
+
+
+@pytest.mark.django_db
+def test_announce_service_refusal_rejects_forged_unsealed_and_mismatched_envelopes(
+    tmp_path, lee, minter, runner
+):
+    """P1-2: announce_service_refusal verifies HMAC seal and exact
+    bot/session/request/body bindings BEFORE any mutation or Telegram notice."""
+    bot, _ = _bot(tmp_path)
+    victim = _admit(minter, bot, project="slopdrama", request_id="victim-1").request
+    valid_env = TrustedEnvelope.for_service_request(victim).verified_dict(
+        victim.session
+    )
+
+    # 1. Forged / unsealed service_actor dict.
+    forged_env = {
+        "service_actor": {
+            "schema_version": 1,
+            "verified": True,
+            "basis": "service",
+            "bot_name": bot.name,
+            "handoff": {
+                "service_request": str(victim.pk),
+                "session_id": str(victim.session_id),
+                "body_sha256": victim.body_sha256,
+            },
+            "seal": "forged-bad-seal",
+        }
+    }
+    assert (
+        policy_review.announce_refusal(bot, forged_env, "FORGED", key="forged-1")
+        is False
+    )
+    victim.refresh_from_db()
+    assert victim.status == "admitted"
+    assert victim.response == {}
+    assert victim.outbox_state == ""
+    assert bot.plugin("telegram").api.sent() == []
+
+    # 2. Tampered field on a previously sealed actor (breaks HMAC).
+    tampered_actor = copy.deepcopy(valid_env["service_actor"])
+    tampered_actor["bot_name"] = "other_bot"
+    assert (
+        policy_review.announce_refusal(
+            bot, {"service_actor": tampered_actor}, "TAMPERED", key="tamp-1"
+        )
+        is False
+    )
+    victim.refresh_from_db()
+    assert victim.status == "admitted"
+    assert victim.response == {}
+    assert bot.plugin("telegram").api.sent() == []
+
+    # 3. Sealed actor whose stored row body was tampered in DB.
+    ExternalServiceRequest.objects.filter(pk=victim.pk).update(
+        body={**victim.body, "text": "DB-TAMPERED"}
+    )
+    assert (
+        policy_review.announce_refusal(bot, valid_env, "AFTER-TAMPER", key="tamp-2")
+        is False
+    )
+    victim.refresh_from_db()
+    assert victim.status == "admitted"
+    assert victim.response == {}
+    assert bot.plugin("telegram").api.sent() == []
+
+
+@pytest.mark.django_db
+def test_announce_service_refusal_lost_settle_race_still_records_and_notifies(
+    tmp_path, lee, minter, runner, monkeypatch
+):
+    """P2-3: if row transitions from running -> completed between the refusal
+    check and settle(), announce_service_refusal preserves the refusal entry and
+    falls through to post the follow-up refusal notice instead of losing it."""
+    bot, _ = _bot(tmp_path)
+    row = _admit(minter, bot, project="slopdrama", request_id="race-1").request
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(status="running")
+    env = TrustedEnvelope.for_service_request(row).verified_dict(row.session)
+    orig_settle = service_intake.settle
+
+    def racing_settle(request_pk, status, response, **kwargs):
+        # Concurrent winner completes the request before our refusal settle runs.
+        ExternalServiceRequest.objects.filter(pk=request_pk, status="running").update(
+            status="completed",
+            response={"status": "completed", "text": "finished first"},
+        )
+        return orig_settle(request_pk, status, response, **kwargs)
+
+    monkeypatch.setattr(service_intake, "settle", racing_settle)
+    assert (
+        policy_review.announce_refusal(bot, env, "worker stopped late", key="race-w1")
+        is True
+    )
+    row.refresh_from_db()
+    assert row.status == "completed"
+    assert any(r.get("key") == "race-w1" for r in (row.response.get("refusals") or []))
+    sent = [m for m in bot.plugin("telegram").api.sent() if m["chat_id"] == QA_CHAT]
+    assert (
+        len(sent) == 1 and "follow-up refused: worker stopped late" in sent[0]["text"]
+    )
+
+
+@pytest.mark.django_db
+def test_mid_turn_revocation_refuses_before_escalating_approval_to_lee(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, monkeypatch
+):
+    """P2-1: mid-turn revocation before a human-approval-only tool refuses
+    immediately without escalating approval buttons to Lee."""
+    # Case 1: issuer dropped mid-turn -> refused, withheld, zero Lee messages.
+    bot, _ = _bot(
+        tmp_path / "drop",
+        claude_tool("ergo_skill_load", {"name": "pantry"}, tool_id="t1"),
+        claude_tool(
+            "studio_note", {"project": "slopdrama", "note": "s1"}, tool_id="t2"
+        ),
+        claude_tool("studio_publish", {"episode": "ep11"}, tool_id="p11"),
+        say("done"),
+    )
+    revoking = _RevokingReviewer(bot)
+    monkeypatch.setattr(
+        policy_review,
+        "reviewer_engine",
+        lambda *_a: (revoking, "claude/test-small"),
+    )
+    row = _admit(minter, bot, project="slopdrama", request_id="mid-drop").request
+    assert run_service_request(str(row.pk)) == "refused"
+    row.refresh_from_db()
+    assert row.status == "refused"
+    assert row.outbox_state == "withheld"
+    assert row.call is not None
+    row.call.refresh_from_db()
+    assert row.call.status == StructuredCallStatus.FAILED
+    assert row.call.error_category == policy_review.POLICY_REFUSED_CATEGORY
+    assert bot.plugin("telegram").api.sent() == []
+
+    # Case 2: Gabe demoted mid-turn (room still bound) -> refused, zero Lee
+    # messages, and one refusal notice posted to QA_CHAT.
+    bot2, _ = _bot(
+        tmp_path / "demote",
+        claude_tool("ergo_skill_load", {"name": "pantry"}, tool_id="t1"),
+        claude_tool(
+            "studio_note", {"project": "slopdrama", "note": "s1"}, tool_id="t2"
+        ),
+        claude_tool("studio_publish", {"episode": "ep12"}, tool_id="p12"),
+        say("done"),
+    )
+    inner = FakeReviewerEngine(json.dumps({"decision": "allow", "reason": "ok"}))
+
+    tg2 = bot2.plugin("telegram")
+    orig_entry = tg2.user_entry_for
+
+    class DemotingReviewer:
+        async def complete(self, messages, *, system=""):
+            res = await inner.complete(messages, system=system)
+            monkeypatch.setattr(
+                tg2,
+                "user_entry_for",
+                lambda uid: None if str(uid) == str(GABE) else orig_entry(uid),
+            )
+            return res
+
+        def user_message(self, text):
+            return inner.user_message(text)
+
+    monkeypatch.setattr(
+        policy_review,
+        "reviewer_engine",
+        lambda *_a: (DemotingReviewer(), "claude/test-small"),
+    )
+    row2 = _admit(minter, bot2, project="slopdrama", request_id="mid-demote").request
+    assert run_service_request(str(row2.pk)) == "refused"
+    row2.refresh_from_db()
+    assert row2.status == "refused"
+    assert row2.outbox_state == "posted"
+    sent2 = bot2.plugin("telegram").api.sent()
+    assert not any(m["chat_id"] == LEE for m in sent2)
+    assert len(sent2) == 1 and sent2[0]["chat_id"] == QA_CHAT
+    assert "refused" in sent2[0]["text"]
+
+
+@pytest.mark.django_db
+def test_concurrent_post_outbox_keeps_posted_state_monotonic(
+    tmp_path, lee, minter, runner, monkeypatch
+):
+    """P2-2: a losing concurrent post_outbox whose post_runtime_notice returns
+    False never downgrades outbox_state from 'posted' back to 'due'."""
+    from asgiref.sync import sync_to_async
+
+    bot, _ = _bot(tmp_path)
+    row = _admit(minter, bot, project="slopdrama", request_id="conc-1").request
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        status="completed",
+        response={"status": "completed", "text": "hello"},
+    )
+    tg = bot.plugin("telegram")
+    orig_post = tg.post_runtime_notice
+
+    async def racing_post(key, target, text):
+        # Simulate winning writer posting and marking outbox_state='posted',
+        # then losing writer observing False from post_runtime_notice.
+        assert await orig_post(key, target, text) is True
+        await sync_to_async(
+            ExternalServiceRequest.objects.filter(pk=row.pk).update,
+            thread_sensitive=True,
+        )(outbox_state="posted")
+        return False
+
+    monkeypatch.setattr(tg, "post_runtime_notice", racing_post)
+    service_intake.post_outbox(row.pk, bot)
+    row.refresh_from_db()
+    assert row.outbox_state == "posted"
+    assert len(tg.api.sent()) == 1
+
+    # Calling post_outbox again after 'posted' is a no-op.
+    monkeypatch.undo()
+    service_intake.post_outbox(row.pk, bot)
+    row.refresh_from_db()
+    assert row.outbox_state == "posted"
+    assert len(tg.api.sent()) == 1
+
+
+@pytest.mark.django_db
+def test_schema_version_requires_exact_integer_one(tmp_path, lee, minter, runner):
+    """P2-3: schema_version accepts exact integer 1 and rejects float 1.0,
+    booleans, strings, null, and other values."""
+    bot, _ = _bot(tmp_path)
+    for bad in (1.0, True, False, "1", 2):
+        res = _admit(
+            minter,
+            bot,
+            schema_version=bad,
+            request_id=f"sv-{type(bad).__name__}-{bad}",
+        )
+        assert (res.status, res.code) == (400, "unsupported_schema_version")
+    null_body = json.loads(_body(request_id="sv-null"))
+    null_body["schema_version"] = None
+    res_null = admit_service_request(
+        minter.authenticated(cert_fingerprint=f"sha256:{FP}"),
+        bot=bot,
+        body=json.dumps(null_body).encode(),
+    )
+    assert (res_null.status, res_null.code) == (400, "unsupported_schema_version")
+    ok = _admit(minter, bot, schema_version=1, request_id="sv-ok")
+    assert (ok.status, ok.code) == (201, "admitted")
+
+
+@pytest.mark.django_db
+def test_service_intake_plugin_delegate_override_and_service_turn_ineligibility(
+    tmp_path, lee, minter, runner, monkeypatch
+):
+    """#454 composition: ServiceIntakePlugin exposes no tools and returns False
+    from delegate_unapproved_exec() so normal owner turns aren't blocked;
+    service turns themselves remain ineligible for agy delegate and paid routes."""
+    from django_ergo.conversation.runtime import EngineSpec
+
+    bot, _ = _bot(tmp_path, say("never"))
+    plugin = bot.plugin("service_intake")
+    assert plugin.delegate_unapproved_exec() is False
+    session = async_to_sync(bot.root_session)(lee)
+    assert plugin.toolkits(ToolContext(session=session, user=lee, bot=bot)) == []
+
+    # Service turns themselves remain ineligible for antigravity delegate routes
+    # and paid/metered fallback routes before any model call.
+    class FakeDelegateEngine:
+        spend_guard = None
+        _ergo_engine_spec = EngineSpec(
+            engine_type="antigravity", config={"owner": "lee"}
+        )
+
+    assert "free (subscription)" in service_intake.service_spend_problem(
+        bot, session, FakeDelegateEngine()
+    )
+
+    class FakePaidFallbackEngine:
+        spend_guard = object()
+        _ergo_engine_spec = EngineSpec(
+            engine_type="claude", config={"provider": "paid-fallback"}
+        )
+
+    assert "metered" in service_intake.service_spend_problem(
+        bot, session, FakePaidFallbackEngine()
+    )
+
+    # End-to-end: Bot.ask refuses a service turn whose engine is an agy delegate.
+    row = _admit(minter, bot, project="slopdrama", request_id="no-agy").request
+    monkeypatch.setattr(bot, "make_engine", lambda *_a, **_kw: FakeDelegateEngine())
+    assert run_service_request(str(row.pk)) == "failed"
+    row.refresh_from_db()
+    assert row.status == "failed"
+    assert "free (subscription)" in row.error
