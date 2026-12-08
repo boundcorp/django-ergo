@@ -656,11 +656,18 @@ def envelope_refusal(env: dict | None, bot: Bot | None) -> str:
     return ""
 
 
-def announce_refusal(bot: Bot | None, env: dict | None, text: str) -> bool:
+def announce_refusal(
+    bot: Bot | None, env: dict | None, text: str, *, key: str = ""
+) -> bool:
     """Tell the envelope's origin room/topic that its work was refused (sync).
 
     Deterministic and model-free, so a Telegram-only partner sees it even when
-    no turn follows. Best effort: returns whether a notice was sent.
+    no turn follows. Durable: the notice is recorded first
+    (``TelegramPlugin.announce``, a ``TelegramNotice`` row per ``key``) and
+    retried with backoff by the plugin's sweep if it cannot be posted now, so
+    announcing the same ``key`` twice posts it once. ``key`` names the refused
+    work (a thread message, a call, a worker); without one it is derived from
+    the origin and the text. Returns whether this call posted it.
     """
     target = (env or {}).get("telegram_reply_target")
     if bot is None or not isinstance(target, dict) or target.get("chat_id") is None:
@@ -673,16 +680,36 @@ def announce_refusal(bot: Bot | None, env: dict | None, text: str) -> bool:
     if plugin is None:
         plugin_fn = getattr(bot, "plugin", None)
         plugin = plugin_fn("telegram") if callable(plugin_fn) else None
-    notify = getattr(plugin, "notify_reply_target", None)
-    if not callable(notify):
+    announce = getattr(plugin, "announce", None)
+    if not callable(announce):
         return False
     from asgiref.sync import async_to_sync
 
+    notice_key = _refusal_notice_key(
+        getattr(getattr(plugin, "bot", None), "name", "") or "", target, text, key
+    )
     try:
-        return bool(async_to_sync(notify)(target, text))
+        return bool(async_to_sync(announce)(notice_key, target, text))
     except Exception:  # noqa: BLE001 — the refusal itself stands; log only
-        log.warning("Could not announce a refused job to its Telegram origin")
+        log.warning("Could not record a refused job's Telegram notice")
         return False
+
+
+def _refusal_notice_key(bot_name: str, target: dict, text: str, key: str) -> str:
+    """The stable identity of one refusal notice (``TelegramNotice.notice_key``)."""
+    identity = json.dumps(
+        {
+            "bot": bot_name,
+            "key": key,
+            "chat_id": target.get("chat_id"),
+            "thread": target.get("message_thread_id"),
+            "message_id": target.get("message_id"),
+            "text": "" if key else text,
+        },
+        sort_keys=True,
+        default=str,
+    )
+    return "refusal:" + hashlib.sha256(identity.encode()).hexdigest()[:40]
 
 
 def untrusted_envelope(reason: str, **detail: str) -> dict:

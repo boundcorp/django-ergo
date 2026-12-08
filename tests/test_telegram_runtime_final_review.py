@@ -165,11 +165,19 @@ def test_failed_uncertainty_notice_is_retried_until_posted_once(monkeypatch, tmp
     assert (first.state, first.told) == ("uncertain", False)
     assert TelegramMediaDelivery.objects.get().notice == "due"
 
+    # A notice that could not be posted waits out a bounded backoff
+    # (notice_retry_at) before it is tried again; let it pass.
+    held = _retry(plugin, session, tmp_path)
+    assert held.told is False
+    assert plugin._tell_media_uncertain.await_count == 1
+    TelegramMediaDelivery.objects.update(notice_retry_at=None)
+
     second = _retry(plugin, session, tmp_path)  # still nowhere to post it
     assert second.told is False
     assert plugin._tell_media_uncertain.await_count == 2
 
     plugin._tell_media_uncertain.return_value = True
+    TelegramMediaDelivery.objects.update(notice_retry_at=None)
     third = _retry(plugin, session, tmp_path)
     assert third.told is True
     assert TelegramMediaDelivery.objects.get().notice == "sent"
@@ -202,7 +210,9 @@ def test_crash_after_recording_uncertainty_still_posts_notice_once(
 
 @pytest.mark.django_db
 def test_notice_with_unknown_outcome_is_never_posted_again(monkeypatch, tmp_path):
-    """A notice whose send timed out may have arrived: never a second one."""
+    """A notice whose send timed out may have arrived: never posted again as
+    is (only its one honest follow-up, after ``NOTICE_STALE``; see
+    ``test_telegram_notice_recovery``)."""
     session = _session("notice-timeout")
     plugin = _notice_plugin(session, monkeypatch)
     plugin._tell_media_uncertain = AsyncMock(side_effect=TimeoutError("lost"))

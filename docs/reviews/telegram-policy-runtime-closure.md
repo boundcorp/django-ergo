@@ -1,13 +1,15 @@
 # Telegram room policy: runtime review closure (PR #453)
 
 This page records how the runtime side of PR #453 addresses the independent
-final runtime reviews of commits `263f8f4`, `43e3c2c` and `7c86f10`. The trust boundary itself is
+final runtime reviews of commits `263f8f4`, `43e3c2c`, `7c86f10` and `e5725ef`. The trust boundary itself is
 specified in
 [the Telegram room & policy contract](../telegram-room-policy-contract.md),
 section 3.4. Each finding has a regression test in
 `tests/test_telegram_policy_trust_boundary.py` (the `43e3c2c` findings in
 `tests/test_telegram_revocation_and_upload_ledger.py`, the `7c86f10` findings
-in `tests/test_telegram_runtime_final_review.py`). The test replays the
+in `tests/test_telegram_runtime_final_review.py`, the `e5725ef` findings in
+`tests/test_telegram_notice_recovery.py` and Ergonaut's
+`apps/bots/tests/test_telegram_notice_sweep.py`). The test replays the
 reviewer's held-out repro and checks the fixed behavior. The tests are
 synthetic: Telegram's API is faked and they make no network or model calls.
 
@@ -30,6 +32,12 @@ contract (see "For ergo-bots" below) and needs a separate review.
 | P1 (review of `7c86f10`): the upload ledger was capped at 200 entries per conversation (JSONB order not even preserved), so an uncertain, in-flight or confirmed claim could be evicted and the operation uploaded again; with no saved conversation the ledger was process-local. | Each operation is its own `TelegramMediaDelivery` row (migration `0069`, a new table only) with a unique `operation_key`, claimed under a row lock; nothing is evicted. Only `sent`/`rejected` rows untouched for a year are deleted by the sweep; `sending` and `uncertain` rows never are. Rows outlive their conversation. A caller with no turn, worker or conversation to scope the record is refused before sending. | `tests/test_telegram_runtime_final_review.py`: `test_upload_claim_is_never_evicted_by_later_uploads` (uncertain, sending, sent), `test_upload_records_outlive_their_conversation`, `test_media_sweep_forgets_only_old_confirmed_or_refused_records` |
 | P1 (review of `7c86f10`): a delegated `ThreadMessage` and `Bot.resume` started a turn without the live-actor gate. | `messaging._run_turn` runs `envelope_refusal` before `Bot.ask`; `Bot.resume` runs it (`messaging.refuse_resume`) before preparing or routing. A refusal makes no model call, fails the message (no sender reply, which would be a model turn) or the paused call (`error_category = "policy_refused"`, once), and posts one notice to the origin room/topic through the issuing bot's plugin. `TelegramPlugin.deliver` skips `policy_refused` calls, so the approval callback does not post it twice. | `test_revoked_delegated_message_never_enters_a_bot_turn`, `test_live_or_unenveloped_delegated_message_still_runs` (Gabe live, Lee live, no envelope), `test_resume_refuses_a_revoked_actor_before_any_preparation`, `test_resume_of_a_live_actor_proceeds` |
 | P1 (review of `7c86f10`): a failed uncertainty notice, or one lost to a crash after `uncertain` was recorded, was never retried. | The notice has its own state on the row (`due` → `sending` → `sent`, or `unconfirmed` if the send timed out), set `due` in the same write as `uncertain`. A retry of the operation or the periodic `sweep_media_deliveries` (run with `replay`) posts a due notice; the claim makes it at most one delivered notice; the file is never uploaded again. | `test_failed_uncertainty_notice_is_retried_until_posted_once`, `test_crash_after_recording_uncertainty_still_posts_notice_once`, `test_notice_with_unknown_outcome_is_never_posted_again` |
+| P1-1 (review of `e5725ef`): claims in the pre-0069 session ledger (`metadata["telegram_media_deliveries"]`) were ignored, so a replayed operation could upload again. | That ledger only existed on unmerged heads (`7c86f10` and earlier); production runs `61bcee8` and #453 was never deployed, so no data migration is needed. As a cheap read-only safeguard, a claim with no row whose conversation still has a legacy entry for the key (any state but `rejected`) is `uncertain`: no upload, no new row, session history untouched. | `test_legacy_session_ledger_claim_is_uncertain_and_never_reuploaded` (uncertain, sending, sent), `test_legacy_rejected_claim_may_be_tried_again` |
+| P1-2a (review of `e5725ef`): a notice stuck in `sending` (the process died mid-post) was never recovered. | After `NOTICE_STALE` (10 min) the sweep moves a stale `sending` or an `unconfirmed` notice to `followup_due` and posts one follow-up worded to be true either way ("Status update: … may or may not have been delivered …"). A follow-up that dies is `followup_unsure`; nothing more is sent. Migration `0070` adds two nullable columns and one new table. | `test_crashed_notice_claim_gets_exactly_one_honest_followup`, `test_fresh_notice_claim_is_left_alone`, `test_followup_that_dies_mid_post_is_never_retried`, `test_unconfirmed_notice_gets_one_followup_after_the_stale_window` |
+| P1-2b (review of `e5725ef`): in webhook mode the sweep only ran when traffic arrived. | Beat runs `ergonaut.sweep_telegram_notices` every 60 s for every bot with a Telegram plugin (existing beat; no new deployment). Claims are conditional updates, so it is safe beside the bots process's own sweep and several replicas. | `test_telegram_notice_sweep_runs_on_beat`, `test_sweep_task_sweeps_every_telegram_bot`, `test_concurrent_sweeps_post_a_due_notice_once` |
+| P1-2c (review of `e5725ef`): an HTTP 4xx or `ok: false` on the notice was recorded `unconfirmed`. | `_notice_failure` classifies: 429 (honoring `Retry-After`), 408, 5xx and `ok: false` are retried with exponential backoff (60 s doubling, 6 h cap, 8 attempts); any other 4xx is `failed` at once; both failures are logged at error level. The text API's `ok: false` now raises `TelegramRejectedError` (still a `RuntimeError`). Only no answer is `unconfirmed`. | `test_permanent_4xx_notice_rejection_fails_visibly_not_unconfirmed`, `test_rate_limited_notice_waits_retry_after_then_posts`, `test_transient_notice_rejection_retries_with_bounded_backoff`, `test_text_api_ok_false_is_a_rejection`, `test_notice_with_no_token_in_this_process_stays_due_uncounted` |
+| P1-2d (review of `e5725ef`): `announce_refusal` was best effort. | It records a `TelegramNotice` row first (keyed by the refused thread message, call, worker, or the task origin and text) and posts it through the same state machine, so a failed refusal notice is retried by the sweep and announced once. | `test_refusal_notice_that_fails_is_retried_by_the_sweep_once`, `test_refusal_notice_crashed_mid_post_gets_one_followup`, `test_refusal_with_a_permanent_rejection_gives_up` |
+| P2 (review of `e5725ef`): unbounded sweep; contract overstated retention and notice certainty; a group notice target with no room had no configured-chat check. | Each sweep step works one ordered, limited batch (no whole querysets). Contract 3.3/3.5 now state the 365-day retention of `sent`/`rejected` rows, at-least-once (never exactly-once) notices, and what `.told` and the two errors mean. With a role policy, a group target with no room must be a configured room chat or passive group. | `test_sweep_handles_one_bounded_batch_per_run`, `test_group_notice_target_without_room_must_be_configured`, `test_unpoliced_legacy_group_bot_keeps_group_notices` |
 | P2-RT-7: `context_builder` ignored `turn` when called without `skillset=`. An error was hidden when the reply also had partial text. Repo hygiene. | `context_builder` passes `turn` to `skillset`. An error is appended to any partial text. This page replaces the earlier review artifact that was committed to the repo. Lint passes with the repo's ruff. | `test_p2_rt7_context_builder_restricts_without_skillset` |
 
 ## Not changed, by design
@@ -42,8 +50,10 @@ contract (see "For ergo-bots" below) and needs a separate review.
   escalations, workers, tasks). They fail closed, the origin room is told,
   and the person asks again. This includes Lee's own Telegram-started work;
   Lee's Ergonaut work carries no envelope and is unaffected.
-- An upload notice whose send timed out is `unconfirmed` and is not posted
-  again: at most one notice can reach the room, so one may be missing.
+- Runtime notices are at least once where Telegram accepts them, never
+  exactly once: after a crash or timeout the room may get the first notice
+  and its one follow-up. A notice Telegram refuses for good is given up on
+  (`failed`, logged), not retried forever.
 - The skill set hides the optional privileged plugins (`orca`, `kubectl`,
   `browser`, `dev`, `runpod`) from restricted actors. They have no
   additional guard at execution time. That would be a P2 defense-in-depth
@@ -70,8 +80,10 @@ the same turn or worker. Unchanged since `7c86f10`: the signature, receipt
 and error shape are the same. `deliver_media` now refuses (`ValueError`, nothing
 sent) only a caller with no turn, worker or saved conversation, which bot tools
 and workers always have. A repeat after the chat was already told says so in
-the error text. The runtime owns the uncertainty notice: exactly one per
-operation, durable and retried. On `TelegramDeliveryUncertainError` record the
+the error text. The runtime owns the uncertainty notice: durable, retried
+with bounded backoff, and followed by at most one status update after a crash
+(at least once, not exactly once; `.told` only says whether this attempt
+posted the first notice). On `TelegramDeliveryUncertainError` record the
 delivery as uncertain and post nothing; on `TelegramRejectedError` treat it as
 a definite failure (nothing arrived). The table in contract section 3.5 spells
 out each outcome. Telegram's outright refusals raise

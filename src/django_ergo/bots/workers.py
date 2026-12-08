@@ -761,7 +761,10 @@ def _run(worker_id: str, registry=None) -> str:  # noqa: PLR0915
         from django_ergo.bots.policy_review import announce_refusal
 
         announce_refusal(
-            bot, refused_env, f"Worker “{worker.title}”: {_error_text(error)}"
+            bot,
+            refused_env,
+            f"Worker “{worker.title}”: {_error_text(error)}",
+            key=f"worker:{worker.pk}",
         )
     return status
 

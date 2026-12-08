@@ -2158,8 +2158,11 @@ class TelegramMediaDelivery(models.Model):
     replayed. Only confirmed (``sent``) or refused (``rejected``) rows older
     than ``KEEP_MEDIA_RECORDS`` are ever removed; ``sending`` and ``uncertain``
     rows stay. ``notice`` is the "may already be here" notice's own state
-    (``due``, ``sending``, ``sent``, ``unconfirmed``), kept apart from the
-    upload's so a missed notice is posted later and at most once.
+    (``TelegramPlugin`` notice states: ``due``, ``sending``, ``sent``,
+    ``unconfirmed``, ``followup_due``, ``followup_sending``, ``followup_sent``,
+    ``followup_unsure``, ``failed``), kept apart from the upload's so a missed
+    notice is posted later. ``notice_attempts`` and ``notice_retry_at`` bound
+    and space out its retries.
     """
 
     operation_key = models.CharField(max_length=64, unique=True)
@@ -2181,6 +2184,8 @@ class TelegramMediaDelivery(models.Model):
     notice = models.CharField(max_length=16, blank=True, default="")
     notice_target = models.JSONField(default=dict, blank=True)
     notice_at = models.DateTimeField(null=True, blank=True)
+    notice_attempts = models.PositiveSmallIntegerField(null=True, blank=True)
+    notice_retry_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -2192,3 +2197,32 @@ class TelegramMediaDelivery(models.Model):
 
     def __str__(self):
         return f"{self.operation_key} {self.state}"
+
+
+class TelegramNotice(models.Model):
+    """A durable runtime notice to a Telegram room/topic (no model turn).
+
+    Used for refusals (``policy_review.announce_refusal``): one row per
+    ``notice_key`` (unique, so announcing the same refusal twice posts it
+    once), with the same notice states, bounded retries and crash recovery
+    as ``TelegramMediaDelivery.notice``. Settled rows older than
+    ``KEEP_MEDIA_RECORDS`` are deleted by the plugin's sweep.
+    """
+
+    notice_key = models.CharField(max_length=64, unique=True)
+    bot_name = models.CharField(max_length=100, blank=True, default="")
+    kind = models.CharField(max_length=32, blank=True, default="")
+    text = models.TextField()
+    notice = models.CharField(max_length=16, default="due")
+    notice_target = models.JSONField(default=dict, blank=True)
+    notice_at = models.DateTimeField(null=True, blank=True)
+    notice_attempts = models.PositiveSmallIntegerField(null=True, blank=True)
+    notice_retry_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["bot_name", "notice"])]
+
+    def __str__(self):
+        return f"{self.notice_key} {self.notice}"

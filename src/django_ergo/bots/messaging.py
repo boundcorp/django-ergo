@@ -903,7 +903,12 @@ def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
     if not refusal:
         return False
     fail(message, refusal, notify_sender=False)
-    announce_refusal(bot, envelope, f"Delegated request: {refusal}")
+    announce_refusal(
+        bot,
+        envelope,
+        f"Delegated request: {refusal}",
+        key=f"thread_message:{message.pk}",
+    )
     return True
 
 
@@ -940,7 +945,9 @@ def refuse_resume(bot: Bot, call, envelope: dict, refusal: str) -> bool:
         ThreadMessageStatus.FAILED,
     ):
         fail(message, refusal, notify_sender=False)
-    announce_refusal(bot, envelope, f"Approval not resumed: {refusal}")
+    announce_refusal(
+        bot, envelope, f"Approval not resumed: {refusal}", key=f"resume:{call.pk}"
+    )
     redispatch_waiting(call.session_id, registry=getattr(bot, "registry", None))
     return True
 

@@ -136,6 +136,20 @@ KEEP_MEDIA_RECORDS = timedelta(days=365)
 # A claim still "sending" after this long was interrupted (process died between
 # claim and result): it becomes "uncertain", never an automatic resend.
 MEDIA_CLAIM_STALE = timedelta(minutes=15)
+# Runtime notices (an upload's "may already be here", a refusal) have durable
+# states: due -> sending -> sent, or back to due after a definite refusal
+# (bounded backoff, NOTICE_MAX_ATTEMPTS, then failed), or unconfirmed when the
+# post may have arrived. A post still "sending" after NOTICE_STALE died
+# mid-post; it, and an unconfirmed one, get exactly one honest follow-up
+# (followup_due -> followup_sending -> followup_sent / followup_unsure). The
+# follow-up never leads to another, so nothing loops; a notice is therefore
+# at least once in crash cases, never "exactly once".
+NOTICE_STALE = timedelta(minutes=10)
+NOTICE_RETRY_BASE = 60  # seconds before the first retry of a refused notice
+NOTICE_RETRY_MAX = 6 * 3600  # cap on one notice's backoff
+NOTICE_MAX_ATTEMPTS = 8  # refused posts per phase before giving up (failed)
+NOTICE_SWEEP_BATCH = 50  # rows one sweep step handles (ordered, bounded)
+LEGACY_MEDIA_LEDGER_KEY = "telegram_media_deliveries"  # pre-0069 session ledger
 _current_job: contextvars.ContextVar = contextvars.ContextVar(
     "telegram_update_job", default=None
 )
@@ -170,6 +184,10 @@ def _retry_after(error: urllib.error.HTTPError) -> int:
 
 class TelegramRejectedError(RuntimeError):
     """Telegram answered and refused the request: nothing was delivered."""
+
+
+class TelegramNotConfiguredError(RuntimeError):
+    """This process has no Telegram token: nothing was sent."""
 
 
 class TelegramDeliveryUncertainError(RuntimeError):
@@ -211,6 +229,160 @@ def _mark_uncertain(row, reason: str) -> None:
         row.notice = "due"
 
 
+def _notice_failure(error: BaseException) -> tuple[str, int]:  # noqa: PLR0911
+    """Classify a failed notice post: ``(outcome, minimum wait in seconds)``.
+
+    ``retry``: Telegram answered and refused it for now (429, 5xx, ``ok:
+    false``, a plain rejection), so it was not posted and may be retried.
+    ``failed``: a permanent 4xx (bad request, bot removed or blocked); giving
+    up. ``release``: this process cannot post at all (no token), so the notice
+    is left due for one that can, uncounted. ``unsure``: no answer (timeout,
+    connection lost), so it may have been posted and is not posted again (only
+    the one follow-up).
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code == 429:  # noqa: PLR2004
+            return "retry", _retry_after(error)
+        if error.code == 408 or 500 <= error.code < 600:  # noqa: PLR2004
+            return "retry", 0
+        if 400 <= error.code < 500:  # noqa: PLR2004
+            return "failed", 0
+        return "unsure", 0
+    if isinstance(error, TelegramNotConfiguredError):
+        return "release", 0
+    if isinstance(error, TelegramDeliveryUncertainError):
+        return "unsure", 0
+    if isinstance(error, TelegramRejectedError):
+        return "retry", 0
+    return "unsure", 0
+
+
+def _notice_backoff(attempts: int, wait: int = 0) -> int:
+    return max(
+        wait, min(NOTICE_RETRY_BASE * 2 ** max(attempts - 1, 0), NOTICE_RETRY_MAX)
+    )
+
+
+def _claim_notice(model, lookup: dict) -> str:
+    """Claim a due notice for posting (a conditional update, so of several
+    processes exactly one wins). Returns ``first``, ``followup`` or ``''``."""
+    from django.db.models import Q
+    from django.utils import timezone
+
+    now = timezone.now()
+    ready = Q(notice_retry_at__isnull=True) | Q(notice_retry_at__lte=now)
+    for due, sending, phase in (
+        ("due", "sending", "first"),
+        ("followup_due", "followup_sending", "followup"),
+    ):
+        if model.objects.filter(ready, notice=due, **lookup).update(
+            notice=sending, notice_at=now
+        ):
+            return phase
+    return ""
+
+
+def _settle_notice(model, lookup: dict, phase: str, outcome: str, wait: int = 0) -> str:
+    """Record a claimed notice's result; returns the new notice state.
+
+    Only a notice still claimed by this phase is changed (a sweep that already
+    recovered a stale claim wins)."""
+    from django.db import transaction
+    from django.utils import timezone
+
+    sending = "sending" if phase == "first" else "followup_sending"
+    prefix = "" if phase == "first" else "followup_"
+    try:
+        with transaction.atomic():
+            row = (
+                model.objects.select_for_update()
+                .filter(notice=sending, **lookup)
+                .first()
+            )
+            if row is None:
+                return ""
+            now = timezone.now()
+            if outcome == "release":
+                model.objects.filter(pk=row.pk).update(notice=f"{prefix}due")
+                return f"{prefix}due"
+            attempts = (row.notice_attempts or 0) + 1
+            if outcome == "sent":
+                row.notice = f"{prefix}sent"
+            elif outcome == "unsure":
+                row.notice = "unconfirmed" if phase == "first" else "followup_unsure"
+            elif outcome == "retry" and attempts < NOTICE_MAX_ATTEMPTS:
+                row.notice = f"{prefix}due"
+                row.notice_retry_at = now + timedelta(
+                    seconds=_notice_backoff(attempts, wait)
+                )
+            else:
+                row.notice = "failed"
+            row.notice_attempts = attempts
+            row.notice_at = now
+            row.save(
+                update_fields=[
+                    "notice",
+                    "notice_attempts",
+                    "notice_at",
+                    "notice_retry_at",
+                    "updated_at",
+                ]
+            )
+            if row.notice == "failed":
+                logger.error(
+                    "Telegram %s notice %s gave up after %s attempt(s) (%s)",
+                    model.__name__,
+                    row.pk,
+                    attempts,
+                    "refused permanently" if outcome == "failed" else outcome,
+                )
+            return row.notice
+    except Exception:
+        logger.exception("Recording a Telegram %s notice failed", model.__name__)
+        return ""
+
+
+def _recover_notices(model, bot_name: str) -> int:
+    """Stale claims (the process died mid-post) and unconfirmed posts get their
+    one follow-up; a stale follow-up claim is ``followup_unsure`` for good."""
+    from django.db.models import Q
+    from django.utils import timezone
+
+    stale = Q(notice_at__isnull=True) | Q(notice_at__lt=timezone.now() - NOTICE_STALE)
+    rows = model.objects.filter(stale, bot_name=bot_name)
+    changed = rows.filter(notice__in=["sending", "unconfirmed"]).update(
+        notice="followup_due", notice_attempts=None, notice_retry_at=None
+    )
+    changed += rows.filter(notice="followup_sending").update(notice="followup_unsure")
+    return changed
+
+
+def _delete_batch(queryset, limit: int | None = None) -> int:
+    """Delete at most ``limit`` rows of ``queryset`` (default ten sweep
+    batches), oldest first."""
+    limit = NOTICE_SWEEP_BATCH * 10 if limit is None else limit
+    pks = list(queryset.order_by("pk").values_list("pk", flat=True)[:limit])
+    if not pks:
+        return 0
+    return queryset.model.objects.filter(pk__in=pks).delete()[0]
+
+
+def _due_notices(model, bot_name: str, fields: tuple) -> list:
+    """The next bounded batch of notices ready to post, oldest first."""
+    from django.db.models import F
+    from django.db.models import Q
+    from django.utils import timezone
+
+    ready = Q(notice_retry_at__isnull=True) | Q(notice_retry_at__lte=timezone.now())
+    return list(
+        model.objects.filter(
+            ready, bot_name=bot_name, notice__in=["due", "followup_due"]
+        )
+        .order_by(F("notice_retry_at").asc(nulls_first=True), "pk")
+        .values_list(*fields)[:NOTICE_SWEEP_BATCH]
+    )
+
+
 def _media_entry(row) -> dict:
     return {
         "state": row.state,
@@ -239,8 +411,9 @@ class TelegramAPI:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:  # noqa: S310
             body = json.loads(response.read())
         if not body.get("ok"):
+            # Telegram answered and refused it (a RuntimeError, as before).
             msg = f"Telegram {method} failed: {body.get('description')}"
-            raise RuntimeError(msg)
+            raise TelegramRejectedError(msg)
         return body["result"]
 
     def _get_file(self, file_id: str) -> bytes:
@@ -782,7 +955,7 @@ class TelegramPlugin(BotPlugin):
             token = os.environ.get(env, "") if env else ""
             if not token:
                 msg = f"Telegram plugin needs a token in ${env or 'token_env'}"
-                raise RuntimeError(msg)
+                raise TelegramNotConfiguredError(msg)
             self._api = TelegramAPI(token, self.config.get("api_base", API_BASE))
         return self._api
 
@@ -2247,7 +2420,7 @@ class TelegramPlugin(BotPlugin):
                 if claim == "sending"
                 else "an earlier identical upload did not confirm",
                 told=told,
-                told_before=(entry or {}).get("notice") == "sent",
+                told_before=(entry or {}).get("notice") in ("sent", "followup_sent"),
             )
         try:
             sent = await self.api.upload(
@@ -2366,7 +2539,8 @@ class TelegramPlugin(BotPlugin):
         recorded state (``sent``, ``sending``, ``uncertain``, or
         ``interrupted`` for a claim whose process died) and its entry. One row
         per operation, never evicted: only a ``rejected`` operation may be
-        claimed again.
+        claimed again. An operation the conversation's pre-0069 ledger still
+        records is ``uncertain`` (``_legacy_media_entry``), never re-uploaded.
         """
         from django.db import IntegrityError
         from django.db import transaction
@@ -2378,6 +2552,8 @@ class TelegramPlugin(BotPlugin):
         rows = TelegramMediaDelivery.objects.select_for_update()
         with transaction.atomic():
             row = rows.filter(operation_key=key).first()
+            if row is None and (legacy := self._legacy_media_entry(session, key)):
+                return "uncertain", legacy
             if row is None:
                 try:
                     with transaction.atomic():
@@ -2403,6 +2579,38 @@ class TelegramPlugin(BotPlugin):
                 row.save()
                 return "interrupted", _media_entry(row)
             return row.state, _media_entry(row)
+
+    @staticmethod
+    def _legacy_media_entry(session, key: str) -> dict | None:
+        """The conversation's pre-0069 ledger entry for this upload, if any.
+
+        Unmerged PR heads before ``TelegramMediaDelivery`` kept upload claims
+        in ``ConversationSession.metadata["telegram_media_deliveries"]``. Read
+        only (session history is never rewritten): an entry other than
+        ``rejected`` means the upload may have happened, so it is uncertain.
+        """
+        from django_ergo.conversation.models import ConversationSession
+
+        pk = getattr(session, "pk", None)
+        if pk is None:
+            return None
+        # A failed read raises inside the claim: nothing is uploaded.
+        entry = (
+            ConversationSession.objects.filter(pk=pk)
+            .values_list(f"metadata__{LEGACY_MEDIA_LEDGER_KEY}__{key}", flat=True)
+            .first()
+        )
+        if not isinstance(entry, dict) or entry.get("state") == "rejected":
+            return None
+        return {
+            "state": "uncertain",
+            "reason": "legacy",
+            "chat_id": entry.get("chat_id"),
+            "filename": entry.get("filename") or "",
+            "message_id": entry.get("message_id"),
+            "receipt": {},
+            "notice": "legacy",
+        }
 
     def _settle_media(self, session, key: str, outcome: dict) -> None:
         """Record an upload's result; ``uncertain`` also makes its notice due
@@ -2454,67 +2662,73 @@ class TelegramPlugin(BotPlugin):
                 row.save()
 
     async def _post_media_notice(self, key: str, target: dict, filename: str) -> bool:
-        """Post the operation's due "may already be here" notice, at most once.
+        """Post the operation's due "may already be here" notice (or its one
+        follow-up). Returns whether this call posted it.
 
-        The notice is claimed (``due`` -> ``sending``) before posting. Not
-        posted for certain (nowhere to post, or Telegram refused it): ``due``
-        again, so a later retry or the periodic sweep posts it. Possibly posted
-        (a timeout, a lost answer): ``unconfirmed``, never posted again.
-        Returns whether this call posted it.
+        Claimed (``due`` -> ``sending``) before posting, so concurrent callers
+        post it once. See ``_post_notice`` for the outcomes.
+        """
+        from django_ergo.conversation.models import TelegramMediaDelivery
+
+        async def send(phase: str):
+            if phase == "followup":
+                return await self._tell_media_uncertain(target, filename, followup=True)
+            return await self._tell_media_uncertain(target, filename)
+
+        return await self._post_notice(
+            TelegramMediaDelivery, {"operation_key": key}, send
+        )
+
+    async def _post_notice(self, model, lookup: dict, send) -> bool:
+        """Claim, post and record one durable runtime notice.
+
+        ``send(phase)`` posts the first notice or its follow-up. Posted:
+        ``sent``. Refused for now (429, 5xx, ``ok: false``, or no configured
+        room/chat to post to): ``due`` again after a bounded backoff, then
+        ``failed``. Refused for good (another 4xx): ``failed``, logged. No
+        answer: ``unconfirmed`` (the sweep sends one honest follow-up later).
         """
         from asgiref.sync import sync_to_async
 
-        if not await sync_to_async(self._claim_media_notice, thread_sensitive=True)(
-            key
-        ):
+        phase = await sync_to_async(_claim_notice, thread_sensitive=True)(model, lookup)
+        if not phase:
             return False
         try:
-            told = bool(await self._tell_media_uncertain(target, filename))
-        except TelegramRejectedError:
-            told = False
-        except Exception:  # noqa: BLE001 — it may have arrived: never twice
-            logger.warning("Could not confirm a Telegram upload-uncertainty notice")
-            await sync_to_async(self._settle_media_notice, thread_sensitive=True)(
-                key, "unconfirmed"
+            told = bool(await send(phase))
+        except Exception as error:  # noqa: BLE001 — classified and recorded
+            outcome, wait = _notice_failure(error)
+            logger.warning(
+                "Telegram %s notice not confirmed (%s, %s)",
+                model.__name__,
+                type(error).__name__,
+                outcome,
+            )
+            await sync_to_async(_settle_notice, thread_sensitive=True)(
+                model, lookup, phase, outcome, wait
             )
             return False
-        await sync_to_async(self._settle_media_notice, thread_sensitive=True)(
-            key, "sent" if told else "due"
+        await sync_to_async(_settle_notice, thread_sensitive=True)(
+            model, lookup, phase, "sent" if told else "retry"
         )
         return told
 
     @staticmethod
     def _claim_media_notice(key: str) -> bool:
-        from django.utils import timezone
-
         from django_ergo.conversation.models import TelegramMediaDelivery
 
-        return bool(
-            TelegramMediaDelivery.objects.filter(
-                operation_key=key, notice="due"
-            ).update(notice="sending", notice_at=timezone.now())
-        )
-
-    @staticmethod
-    def _settle_media_notice(key: str, notice: str) -> None:
-        from django.utils import timezone
-
-        from django_ergo.conversation.models import TelegramMediaDelivery
-
-        try:
-            TelegramMediaDelivery.objects.filter(
-                operation_key=key, notice="sending"
-            ).update(notice=notice, notice_at=timezone.now())
-        except Exception:
-            logger.exception("Recording Telegram upload notice %s failed", key)
+        return bool(_claim_notice(TelegramMediaDelivery, {"operation_key": key}))
 
     async def sweep_media_deliveries(self) -> int:
-        """Settle this bot's interrupted uploads, post their due notices, and
-        forget old confirmed or refused ones. Returns notices posted.
+        """Settle this bot's interrupted uploads, post due notices, recover
+        notices whose post died or went unanswered, and forget old confirmed
+        or refused records. Returns notices posted.
 
-        Run with ``replay``, so a notice whose post failed, or whose process
-        died between recording the uncertainty and posting, still reaches the
-        room once. ``sending`` and ``uncertain`` rows are never deleted.
+        Bounded: each step handles at most one ordered batch, so a backlog is
+        worked off over several sweeps. Run by ``replay`` (startup, polling,
+        webhooks) and by Ergonaut's beat (``ergonaut.sweep_telegram_notices``)
+        on every bot, so a quiet webhook room is swept too. Safe to run in
+        several processes at once: every change is a conditional update or a
+        row-locked claim. ``sending`` and ``uncertain`` rows are never deleted.
         """
         from asgiref.sync import sync_to_async
         from django.utils import timezone
@@ -2525,24 +2739,118 @@ class TelegramPlugin(BotPlugin):
         if not name:
             return 0
         now = timezone.now()
-        await TelegramMediaDelivery.objects.filter(
-            bot_name=name,
-            state__in=["sent", "rejected"],
-            updated_at__lt=now - KEEP_MEDIA_RECORDS,
-        ).adelete()
-        stale = TelegramMediaDelivery.objects.filter(
-            bot_name=name, state="sending", claimed_at__lt=now - MEDIA_CLAIM_STALE
-        ).values_list("operation_key", flat=True)
+        await sync_to_async(_delete_batch, thread_sensitive=True)(
+            TelegramMediaDelivery.objects.filter(
+                bot_name=name,
+                state__in=["sent", "rejected"],
+                updated_at__lt=now - KEEP_MEDIA_RECORDS,
+            )
+        )
+        stale = (
+            TelegramMediaDelivery.objects.filter(
+                bot_name=name, state="sending", claimed_at__lt=now - MEDIA_CLAIM_STALE
+            )
+            .order_by("claimed_at", "pk")
+            .values_list("operation_key", flat=True)[:NOTICE_SWEEP_BATCH]
+        )
         for key in [key async for key in stale]:
             await sync_to_async(self._settle_interrupted, thread_sensitive=True)(key)
+        await sync_to_async(_recover_notices, thread_sensitive=True)(
+            TelegramMediaDelivery, name
+        )
+        due = await sync_to_async(_due_notices, thread_sensitive=True)(
+            TelegramMediaDelivery,
+            name,
+            ("operation_key", "notice_target", "filename"),
+        )
         posted = 0
-        due = TelegramMediaDelivery.objects.filter(
-            bot_name=name, notice="due"
-        ).values_list("operation_key", "notice_target", "filename")
-        for key, target, filename in [row async for row in due]:
+        for key, target, filename in due:
             if isinstance(target, dict) and target.get("chat_id") is not None:
                 posted += await self._post_media_notice(key, target, filename)
+            else:
+                # Nowhere it could ever go: give up visibly, never loop.
+                await sync_to_async(self._fail_notice, thread_sensitive=True)(key)
         return posted
+
+    @staticmethod
+    def _fail_notice(key: str) -> None:
+        from django_ergo.conversation.models import TelegramMediaDelivery
+
+        if TelegramMediaDelivery.objects.filter(
+            operation_key=key, notice__in=["due", "followup_due"]
+        ).update(notice="failed"):
+            logger.error("Telegram upload %s notice has no target; gave up", key)
+
+    async def sweep_notices(self) -> int:
+        """Sweep upload notices and durable refusal notices (``TelegramNotice``)
+        for this bot. Returns notices posted. Idempotent and replica-safe."""
+        from asgiref.sync import sync_to_async
+        from django.utils import timezone
+
+        from django_ergo.conversation.models import TelegramNotice
+
+        posted = await self.sweep_media_deliveries()
+        name = getattr(self.bot, "name", "") or ""
+        if not name:
+            return posted
+        await sync_to_async(_delete_batch, thread_sensitive=True)(
+            TelegramNotice.objects.filter(
+                bot_name=name,
+                notice__in=["sent", "followup_sent", "followup_unsure", "failed"],
+                updated_at__lt=timezone.now() - KEEP_MEDIA_RECORDS,
+            )
+        )
+        await sync_to_async(_recover_notices, thread_sensitive=True)(
+            TelegramNotice, name
+        )
+        due = await sync_to_async(_due_notices, thread_sensitive=True)(
+            TelegramNotice, name, ("notice_key", "notice_target", "text")
+        )
+        for key, target, text in due:
+            posted += await self.post_runtime_notice(key, target, text)
+        return posted
+
+    async def announce(
+        self, key: str, target: dict, text: str, *, kind: str = "refusal"
+    ) -> bool:
+        """Record a durable runtime notice for ``target`` and post it now.
+
+        One ``TelegramNotice`` per ``key`` (announcing the same key again posts
+        nothing new). Not posted now: the sweep retries it with backoff, and a
+        post that died or went unanswered gets one honest follow-up. Returns
+        whether this call posted it.
+        """
+        from asgiref.sync import sync_to_async
+
+        from django_ergo.conversation.models import TelegramNotice
+
+        def record() -> None:
+            TelegramNotice.objects.get_or_create(
+                notice_key=key,
+                defaults={
+                    "bot_name": getattr(self.bot, "name", "") or "",
+                    "kind": kind[:32],
+                    "text": text,
+                    "notice_target": _notice_target(target),
+                },
+            )
+
+        await sync_to_async(record, thread_sensitive=True)()
+        return await self.post_runtime_notice(key, _notice_target(target), text)
+
+    async def post_runtime_notice(self, key: str, target: dict, text: str) -> bool:
+        from django_ergo.conversation.models import TelegramNotice
+
+        async def send(phase: str):
+            if phase == "followup":
+                return await self.notify_reply_target(
+                    target,
+                    "Status update, repeated in case my earlier message didn't "
+                    f"arrive (it may have): {text}",
+                )
+            return await self.notify_reply_target(target, text)
+
+        return await self._post_notice(TelegramNotice, {"notice_key": key}, send)
 
     @staticmethod
     def _media_uncertain(  # noqa: PLR0913
@@ -2571,23 +2879,37 @@ class TelegramPlugin(BotPlugin):
             told=told,
         )
 
-    async def _tell_media_uncertain(self, target: dict, filename: str) -> bool:
+    async def _tell_media_uncertain(
+        self, target: dict, filename: str, *, followup: bool = False
+    ) -> bool:
         """Tell the origin room/topic, honestly, that the file may have arrived.
 
+        ``followup`` is the one status update sent when the first notice's
+        own post may not have arrived; it is worded to be true either way.
         Raises what the send raised; ``_post_media_notice`` records it."""
-        return await self.notify_reply_target(
-            target,
-            f"I couldn't confirm that “{filename}” reached this chat (Telegram's "
-            "answer was lost), so it may already be here. I won't send it "
-            "again automatically.",
-        )
+        if followup:
+            text = (
+                f"Status update: “{filename}” may or may not have been delivered "
+                "to this chat, and my earlier note about it may not have arrived "
+                "either. Please check the chat before asking for it again; I "
+                "won't send it again automatically."
+            )
+        else:
+            text = (
+                f"I couldn't confirm that “{filename}” reached this chat "
+                "(Telegram's answer was lost), so it may already be here. I "
+                "won't send it again automatically."
+            )
+        return await self.notify_reply_target(target, text)
 
     async def notify_reply_target(self, reply_target: dict, text: str) -> bool:
         """Post a runtime notice (no model turn) to a bound room/topic.
 
         Only to a chat that is still configured: a room-bound target must name
         a configured room and one of its chats; a private chat must belong to a
-        configured user. Returns whether it sent.
+        configured user; a group chat with no room must be a configured room's
+        chat or a passive group chat (``_group_chat_configured``). Returns
+        whether it sent.
         """
         if not isinstance(reply_target, dict):
             return False
@@ -2603,7 +2925,9 @@ class TelegramPlugin(BotPlugin):
                 *(str(c) for c in room.legacy_chat_ids),
             }:
                 return False
-        elif chat_id > 0 and self.user_entry_for(chat_id) is None:
+        elif (chat_id > 0 and self.user_entry_for(chat_id) is None) or (
+            chat_id <= 0 and not self._group_chat_configured(chat_id)
+        ):
             return False
         await self.send_text(
             chat_id,
@@ -2611,6 +2935,25 @@ class TelegramPlugin(BotPlugin):
             **self._delivery_extra(reply_target, include_reply_threading=True),
         )
         return True
+
+    def _group_chat_configured(self, chat_id: int) -> bool:
+        """Whether a group chat (no room on the target) may get a runtime notice.
+
+        A configured room's chat (current, active or legacy id) or a passive
+        group chat always may. Otherwise only an unpoliced bot that still
+        takes group messages without a room (no rooms, or a ``target_thread``)
+        may, as its intake does: with a role policy, the chat must be
+        configured.
+        """
+        key = str(chat_id)
+        if key in self._chat_to_room or key in self.passive_group_chats:
+            return True
+        for room in (getattr(self, "rooms", None) or {}).values():
+            if key == str(self.room_active_chat_id(room)):
+                return True
+        if self.policy is not None:
+            return False
+        return not self.rooms or bool(self.target_thread)
 
     def sent_note(self, session, link: dict, sent, kind: str) -> str:
         """Remember a message the bot sent, and say where it went (with its id)."""
@@ -4091,14 +4434,15 @@ class TelegramPlugin(BotPlugin):
         if not startup:
             pending = pending.filter(created_at__lt=now - REPLAY_AFTER)
         jobs = [job async for job in pending.order_by("created_at", "pk")]
+        waiting = sum(job.status == "pending" for job in jobs)
         for job in jobs:
             logger.info("Replaying Telegram %s", job.name)
             self._enqueue(job)
         try:
-            await self.sweep_media_deliveries()
+            await self.sweep_notices()
         except Exception:
-            logger.exception("Sweeping Telegram upload records failed")
-        return sum(job.status == "pending" for job in jobs)
+            logger.exception("Sweeping Telegram upload records and notices failed")
+        return waiting
 
     def _replay_soon(self) -> None:
         """Replay in the background, at most once a minute per process."""

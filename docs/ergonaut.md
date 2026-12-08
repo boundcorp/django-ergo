@@ -805,6 +805,14 @@ is free, recovery warns the chat that actions may already have completed and
 marks the jobs failed. Wait for idle before restarting to avoid uncertain
 tool outcomes; see [Telegram outages](bots.md#telegram).
 
+Telegram runtime notices (an upload that may already be in the chat, a
+refused delegated or resumed request) are database rows too. Beat's
+`sweep_telegram_notices` (every minute, each bot with a Telegram plugin)
+posts the ones still due with bounded backoff and sends one honest follow-up
+for a notice whose post died mid-way, so a webhook bot's quiet room is not
+left waiting for its next message; see
+[the room policy contract](telegram-room-policy-contract.md) §3.3.
+
 With Celery a restart is gentler on workers than that suggests: each worker
 is a database row plus one short Celery step at a time, a step in flight
 finishes during Celery's warm shutdown, and beat's `resume_workers`

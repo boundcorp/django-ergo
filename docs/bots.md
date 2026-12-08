@@ -2714,7 +2714,11 @@ as `session_id`. The shared reference remains in the destination message and the
 original stays in its source session; no file is moved. URL-only attachments
 cannot be uploaded; uploads are limited to 50,000,000 bytes and inbound downloads
 to 20,000,000 bytes. Telegram can impose stricter limits. Approval prompts and
-errors reach the chat either way.
+errors reach the chat either way. An upload is recorded before it is sent and
+never sent twice: if Telegram's answer is lost, the runtime tells the chat the
+file may already be there (a durable notice, retried and, after a crash, followed
+by one status update), and the tool tells the model not to retry; see
+[the room policy contract](telegram-room-policy-contract.md) §3.3.
 
 Both send tools report the Telegram message id, and the conversation remembers
 the last 50 messages they sent (`telegram_sent` in its metadata).
