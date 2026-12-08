@@ -1020,7 +1020,10 @@ async def test_a_chat_of_someone_else_is_refused(tmp_path, agy):
 @pytest.mark.django_db(transaction=True)
 async def test_a_bot_started_thread_for_the_owner_runs(tmp_path, agy, monkeypatch):
     public = SimpleNamespace(
-        definition=SimpleNamespace(private=False), private_pool=None
+        definition=SimpleNamespace(private=False, allowed_users=[OWNER], plugins=[]),
+        private_pool=None,
+        plugins=[],
+        providers=None,
     )
     monkeypatch.setattr(
         "django_ergo.bots.webhooks.get_registry", lambda: {"devbox": public}
@@ -1041,7 +1044,10 @@ async def test_a_bot_started_thread_with_another_human_is_refused(
     tmp_path, agy, monkeypatch
 ):
     public = SimpleNamespace(
-        definition=SimpleNamespace(private=False), private_pool=None
+        definition=SimpleNamespace(private=False, allowed_users=[OWNER], plugins=[]),
+        private_pool=None,
+        plugins=[],
+        providers=None,
     )
     monkeypatch.setattr(
         "django_ergo.bots.webhooks.get_registry", lambda: {"devbox": public}
@@ -1898,6 +1904,427 @@ async def test_fallback_engine_retains_owner_and_channel_refusals(tmp_path, agy)
     assert result.call.error_category == "policy"
     assert "another participant" in result.call.error
     assert agy.log() == []
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegate_auto_approve_decision_handles_deny_escalate_and_allow(
+    tmp_path, agy
+):
+    """AutoApproveDecision('deny') and ('escalate') are never treated as truthy allow."""
+    from django_ergo.conversation.toolkit import AutoApproveDecision
+
+    decisions_to_return = [
+        AutoApproveDecision("deny", reason="forbidden by policy"),
+        AutoApproveDecision("escalate", reason="needs owner"),
+    ]
+    ran = []
+
+    tools_code = textwrap.dedent(
+        """
+        from django_ergo.bots import bot_tool
+
+        @bot_tool(description="Dangerous write", requires_approval=True)
+        def gated_write(target: str) -> str:
+            return f"wrote {target}"
+        """
+    )
+    bot = load_bot(tmp_path, FICSIT_YAML, tools=tools_code)
+    await sync(quota)()
+    session = await owner_chat(bot)
+
+    orig_skillset = bot.skillset
+
+    def wrapped_skillset(sess, *, turn=None):
+        sk = orig_skillset(sess, turn=turn)
+        orig_exec = sk.execute_tool
+
+        def spy_exec(name, args):
+            if name == "gated_write":
+                ran.append(args)
+            return orig_exec(name, args)
+
+        async def fake_auto(name, args, tool_id):
+            if name == "gated_write":
+                return decisions_to_return.pop(0)
+            return False
+
+        sk.execute_tool = spy_exec
+        sk.auto_approve = fake_auto
+        return sk
+
+    bot.skillset = wrapped_skillset
+
+    agy.plan(
+        {"call": "gated_write", "arguments": {"target": "a"}},
+        reply("Policy denied write a."),
+    )
+    denied_res = await bot.ask(session, "Write a")
+    assert denied_res.call.status == StructuredCallStatus.COMPLETED
+    assert ran == []
+    denied_call = next(e for e in agy.log() if e.get("call") == "gated_write")
+    assert denied_call["result"]["isError"] is True
+    assert (
+        "denied by policy: forbidden by policy"
+        in denied_call["result"]["content"][0]["text"]
+    )
+
+    agy.plan({"call": "gated_write", "arguments": {"target": "b"}})
+    esc_res = await bot.ask(session, "Write b")
+    assert esc_res.call.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert ran == []
+    assert esc_res.call.metadata["pending_approvals"][0]["name"] == "gated_write"
+    assert esc_res.call.metadata["delegate_tool_revisions"][
+        esc_res.call.metadata["pending_approvals"][0]["id"]
+    ]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegate_tool_revision_change_blocks_resume_and_recovery(tmp_path, agy):
+    """Changing a tool's implementation/config across hot reload blocks approval execution."""
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    assert call.metadata["delegate_tool_revisions"][tool_id]
+
+    user = await sync(lambda: session.user)()
+    batch = {
+        "id": "batch-rev-1",
+        "actor_id": str(user.pk),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata = {**call.metadata, "authenticated_approval_decisions": [batch]}
+    await call.asave(update_fields=["metadata"])
+
+    # Simulate hot reload modifying add_to_list implementation.
+    mutated_tools = TOOLS.replace(
+        'return f"Added {qty} {item}"', 'return f"MUTATED {qty} {item}"'
+    )
+    reloaded = load_bot(tmp_path / "reloaded", FICSIT_YAML, tools=mutated_tools)
+    token = authenticated_approval_batch.set(batch)
+    try:
+        resumed = await reloaded.resume(session, {tool_id: True})
+    finally:
+        authenticated_approval_batch.reset(token)
+    assert resumed.call is None  # StructuredCallError caught by Bot.resume
+    fresh = await StructuredCall.objects.aget(pk=call.pk)
+    assert fresh.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert "tool_invocations" not in (fresh.metadata or {})
+
+    # Same revision binding check on crash recovery (approval_claimed -> recover).
+    fresh.status = StructuredCallStatus.IN_PROGRESS
+    fresh.metadata = {
+        **fresh.metadata,
+        "delegate_approval_recovery": {
+            "batch_id": batch["id"],
+            "pending": pending,
+            "decisions": {tool_id: True},
+            "tool_revisions": dict(fresh.metadata["delegate_tool_revisions"]),
+            "phase": "approval_claimed",
+        },
+    }
+    await fresh.asave(update_fields=["status", "metadata"])
+    recovered = await reloaded.recover_delegate_approval(session, fresh)
+    assert recovered.call.status == StructuredCallStatus.FAILED
+    assert recovered.call.error_category == "reconciliation"
+    assert "changed before recovery" in recovered.call.error
+    assert "tool_invocations" not in (recovered.call.metadata or {})
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_recover_delegate_approval_enforces_telegram_policy_boundary(
+    tmp_path, agy
+):
+    """Bot.recover_delegate_approval fails closed before _prepare if any envelope is present."""
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.conversation.models import StructuredCall
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    call = await StructuredCall.objects.acreate(
+        kind="chat",
+        session=session,
+        user=session.user,
+        request="Recover me",
+        engine_type="antigravity",
+        status=StructuredCallStatus.IN_PROGRESS,
+        metadata={
+            "telegram_actor": {
+                "kind": "telegram_user",
+                "user_id": 12345,
+                "role": "writer",
+                "bot_name": "storytime",
+            },
+            "delegate_approval_recovery": {"phase": "approval_claimed"},
+        },
+    )
+    prepared = []
+    orig_prepare = bot._prepare
+
+    async def spy_prepare(*args, **kwargs):
+        prepared.append(True)
+        return await orig_prepare(*args, **kwargs)
+
+    bot._prepare = spy_prepare
+    res = await bot.recover_delegate_approval(session, call)
+    assert prepared == []
+    assert res.call is not None
+    assert res.call.status == StructuredCallStatus.FAILED
+    assert res.call.error_category == POLICY_REFUSED_CATEGORY
+
+
+@pytest.mark.django_db
+def test_indirect_approval_bypass_refused_in_delegate_refusal(tmp_path, agy):
+    """Pairing kubectl (approve: true) with unapproved bash/orca fails closed."""
+    quota()
+    devbox_like_bash = f"""
+        name: devbox_bash
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        delegate: {{agent: antigravity, enabled: true, owner: {OWNER}, fallback: engine}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: kubectl
+            approve: true
+            clusters: {{octo: {{kubeconfig: /tmp/kube}}}}
+          - name: bash
+            approve: false
+    """
+    bot_bash = load_bot(tmp_path / "b1", devbox_like_bash, name="devbox_bash")
+    with pytest.raises(PolicyError, match="unapproved execution plugin.*bash.*kubectl"):
+        delegate_engine_spec(bot_bash)
+
+    devbox_like_orca = f"""
+        name: devbox_orca
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        delegate: {{agent: antigravity, enabled: true, owner: {OWNER}, fallback: engine}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: kubectl
+            approve: true
+            clusters: {{octo: {{kubeconfig: /tmp/kube}}}}
+          - name: orca
+            approve_changes: false
+    """
+    bot_orca = load_bot(tmp_path / "b2", devbox_like_orca, name="devbox_orca")
+    with pytest.raises(PolicyError, match="unapproved execution plugin.*orca.*kubectl"):
+        delegate_engine_spec(bot_orca)
+
+    # Design shape: bash approve: review (gated), no unapproved exec -> allowed.
+    design_like = f"""
+        name: design_like
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        delegate: {{agent: antigravity, enabled: true, owner: {OWNER}, fallback: engine}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: bash
+            approve: review
+    """
+    bot_design = load_bot(tmp_path / "b3", design_like, name="design_like")
+    assert delegate_engine_spec(bot_design) is not None
+
+    # Ficsit shape: orca approve_changes: false, zero approval-gated tools -> allowed.
+    ficsit_like = f"""
+        name: ficsit_like
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        delegate: {{agent: antigravity, enabled: true, owner: {OWNER}, fallback: engine}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: orca
+            approve_changes: false
+    """
+    bot_ficsit = load_bot(tmp_path / "b4", ficsit_like, name="ficsit_like")
+    assert delegate_engine_spec(bot_ficsit) is not None
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "legacy_case",
+    ["unattributed_text", "non_owner_bot", "historical_telegram", "privacy_origin"],
+)
+async def test_legacy_provenance_falls_back_safely_without_calling_agy(
+    tmp_path, agy, monkeypatch, legacy_case
+):
+    """Legacy/mixed sessions fall back to the bot's own engine instead of breaking or leaking to agy."""
+    from django_ergo.bots.registry import BotRegistry
+
+    await sync(quota)()
+    ficsit = load_bot(tmp_path / "ficsit", FICSIT_FALLBACK_YAML)
+    shared = load_bot(tmp_path / "boundcorp", ROOT_YAML, name="boundcorp")
+    registry = BotRegistry()
+    registry.bots = {"ficsit": ficsit, "boundcorp": shared}
+    ficsit.registry = registry
+    shared.registry = registry
+    monkeypatch.setattr("django_ergo.bots.webhooks.get_registry", lambda: registry)
+
+    chat = await owner_chat(ficsit)
+    if legacy_case == "unattributed_text":
+        await add_message(
+            chat, "user", [{"block_type": "text", "text": "legacy"}], author={}
+        )
+    elif legacy_case == "non_owner_bot":
+        await add_message(
+            chat,
+            "user",
+            [{"block_type": "text", "text": "from boundcorp"}],
+            author={"kind": "bot", "ref": "boundcorp"},
+        )
+    elif legacy_case == "historical_telegram":
+        await add_message(
+            chat,
+            "user",
+            [{"block_type": "text", "text": "tg msg"}],
+            author={"kind": "telegram_user", "ref": "123"},
+        )
+    elif legacy_case == "privacy_origin":
+        chat.metadata = {**(chat.metadata or {}), "privacy_origin": ["personal"]}
+        await chat.asave(update_fields=["metadata"])
+        with pytest.raises(PolicyError, match="privacy policy personal"):
+            await sync(ficsit._select_engine_spec)(chat)
+        assert agy.log() == []
+        return
+
+    spec, skipped = await sync(ficsit._select_engine_spec)(chat)
+    assert spec.engine_type == "claude"
+    assert skipped is not None
+    assert skipped["stage"] == "provenance"
+    assert agy.log() == []
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegated_turn_isolates_shared_hindsight_overview_and_history(
+    tmp_path, agy, monkeypatch, settings
+):
+    """Delegated turns suppress shared-bank Hindsight and filter Overview/history/thread_list."""
+    from django_ergo.bots.delegate import delegate_hindsight_bank_safe
+    from django_ergo.bots.orchestrator import ergo_thread_list
+    from django_ergo.bots.overview import overview
+    from django_ergo.bots.registry import BotRegistry
+
+    settings.HINDSIGHT_URL = "http://hindsight.invalid"
+    design_yaml = f"""
+        name: design
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        orchestration: true
+        delegate: {{agent: antigravity, enabled: true, owner: {OWNER}, fallback: engine}}
+        permissions: {{users: [{OWNER}], call_bots: [boundcorp]}}
+        plugins:
+          - name: hindsight_memory
+            bank: ergonaut
+            retain: after_turn
+            prefetch: every_turn
+    """
+    ficsit_yaml = f"""
+        name: ficsit
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        delegate: {{agent: antigravity, enabled: true, owner: {OWNER}, fallback: engine}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: hindsight_memory
+            bank: ficsit
+            retain: after_turn
+            prefetch: every_turn
+    """
+    shared_yaml = """
+        name: boundcorp
+        engine: {type: claude, config: {model: claude-test}}
+        plugins:
+          - name: hindsight_memory
+            bank: ergonaut
+            retain: after_turn
+            prefetch: every_turn
+    """
+    design = load_bot(tmp_path / "design", design_yaml, name="design")
+    ficsit = load_bot(tmp_path / "ficsit", ficsit_yaml, name="ficsit")
+    shared = load_bot(tmp_path / "boundcorp", shared_yaml, name="boundcorp")
+    registry = BotRegistry()
+    registry.bots = {"design": design, "ficsit": ficsit, "boundcorp": shared}
+    for b in (design, ficsit, shared):
+        b.registry = registry
+    monkeypatch.setattr("django_ergo.bots.webhooks.get_registry", lambda: registry)
+
+    assert delegate_hindsight_bank_safe(design, "ergonaut", OWNER) is False
+    assert delegate_hindsight_bank_safe(ficsit, "ficsit", OWNER) is True
+
+    user = await User.objects.acreate(username=OWNER, email=OWNER)
+    clean_chat = await design.create_session(user, title="Clean design chat")
+    dirty_chat = await design.create_session(user, title="Legacy unattributed chat")
+    await add_message(
+        dirty_chat, "user", [{"block_type": "text", "text": "legacy secret"}], author={}
+    )
+    shared_chat = await shared.create_session(user, title="Shared household chat")
+    await add_message(
+        shared_chat,
+        "user",
+        [{"block_type": "text", "text": "household note"}],
+        author={"kind": "django_user", "ref": str(user.pk)},
+    )
+
+    ctx = design.tool_context(clean_chat)
+    ctx.turn = {"delegate_owner": OWNER}
+
+    # Hindsight shared bank suppressed in prefetch and tools.
+    hm = design.plugin("hindsight_memory")
+    assert await sync(hm.always_context_sources)(ctx, "hello") == []
+    tk = hm.make_toolkit(ctx)
+    assert "shared or unverified Hindsight banks" in tk.execute_tool(
+        "memory_recall", {"query": "test"}
+    )
+    assert "shared or unverified Hindsight banks" in tk.execute_tool(
+        "memory_reflect", {"question": "test"}
+    )
+
+    # Dedicated owner-only ficsit bank still allowed.
+    ficsit_chat = await ficsit.create_session(user, title="Clean ficsit chat")
+    fctx = ficsit.tool_context(ficsit_chat)
+    fctx.turn = {"delegate_owner": OWNER}
+    assert (
+        len(
+            await sync(ficsit.plugin("hindsight_memory").always_context_sources)(
+                fctx, "hi"
+            )
+        )
+        == 1
+    )
+
+    # Overview, thread_list, history_sources, and linked_source exclude dirty and shared chats.
+    ov = await sync(overview)(ctx)
+    assert "Clean design chat" in ov
+    assert "Legacy unattributed chat" not in ov
+    assert "Shared household chat" not in ov
+
+    listed_self = await sync(ergo_thread_list)(ctx)
+    assert {row["id"] for row in listed_self} == {str(clean_chat.id)}
+    assert await sync(ergo_thread_list)(ctx, bot="boundcorp") == []
+
+    hist_ids = {
+        src.session.id
+        for src in await sync(design.history_sources)(clean_chat, ctx=ctx)
+    }
+    assert hist_ids == {clean_chat.id}
+    assert (
+        await sync(design.linked_source)(clean_chat, str(dirty_chat.id), ctx=ctx)
+        is None
+    )
+    assert (
+        await sync(design.linked_source)(clean_chat, str(shared_chat.id), ctx=ctx)
+        is None
+    )
+    assert (
+        await sync(design.linked_source)(clean_chat, str(ficsit_chat.id), ctx=ctx)
+    ) is not None
 
 
 def sync(fn):

@@ -206,11 +206,15 @@ def gh_open_prs(repos: list[str]) -> list[str]:
     return lines
 
 
-def collect(bots: list[Bot], current: ConversationSession) -> list[tuple]:
+def collect(
+    bots: list[Bot], current: ConversationSession, *, delegate_owner: str = ""
+) -> list[tuple]:
     """(bot index, session, one-line summary, last activity) for each bot's chats
     with the user, most recently active first. ``bots[0]`` is the viewing bot."""
     from django_ergo.bots.registry import privacy_readable
+    from django_ergo.conversation.delegate import owner_only_refusal
 
+    registry = getattr(bots[0], "registry", None) if bots else None
     chats = []
     for index, each in enumerate(bots):
         qs = each.sessions().filter(user_id=current.user_id)
@@ -221,6 +225,10 @@ def collect(bots: list[Bot], current: ConversationSession) -> list[tuple]:
             # A session under a privacy policy the viewing work isn't under
             # (bots.pools) is left out entirely: not named, not summarized.
             if not privacy_readable(bots[0], session):
+                continue
+            if delegate_owner and owner_only_refusal(
+                session, delegate_owner, registry=registry
+            ):
                 continue
             status = thread_status(session)
             resolvable = not status["ready_to_resolve"] or can_resolve(
@@ -266,16 +274,23 @@ class Block:
 
 def overview(ctx: ToolContext, max_chars: int = MAX_CHARS) -> str:
     """The block's text: bots, their chats with this user, snippets, PRs."""
+    from django_ergo.bots.delegate import delegate_bot_owner_only
+
     bot, current = ctx.bot, ctx.session
-    bots: list[Bot] = [
-        bot,
-        *(
-            [b for b in bot.registry.callable_bots(bot) if may_use(b, current.user)]
-            if bot.registry
-            else []
-        ),
-    ]
-    chats = collect(bots, current)
+    delegate_owner = str(
+        ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+    )
+    callable_bots = (
+        [b for b in bot.registry.callable_bots(bot) if may_use(b, current.user)]
+        if bot.registry
+        else []
+    )
+    if delegate_owner:
+        callable_bots = [
+            b for b in callable_bots if delegate_bot_owner_only(b, delegate_owner)
+        ]
+    bots: list[Bot] = [bot, *callable_bots]
+    chats = collect(bots, current, delegate_owner=delegate_owner)
     block = Block(bot, bots, chats, open_prs(bot))
     by_activity = list(chats)
     dropped = 0

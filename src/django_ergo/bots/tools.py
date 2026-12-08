@@ -642,6 +642,37 @@ class FunctionToolkit(Toolkit):
             and tool.revalidate_pending
         )
 
+    def tool_revision(self, tool_name: str) -> str:
+        from django_ergo.conversation.toolkit import callable_fingerprint
+
+        tool = self.tools.get(tool_name)
+        if tool is None:
+            return ""
+        plugin = getattr(self, "plugin", None)
+        payload = {
+            "toolkit": f"{type(self).__module__}.{type(self).__qualname__}",
+            "tool_name": tool.name,
+            "description": tool.description,
+            "schema": tool.json_schema(),
+            "requires_approval": bool(tool.requires_approval),
+            "repeat_safe": bool(tool.repeat_safe),
+            "revalidate_pending": bool(tool.revalidate_pending),
+            "takes_context": bool(tool.takes_context),
+            "fn": callable_fingerprint(tool.function),
+            "auto_approve": callable_fingerprint(tool.auto_approve),
+            "approval_preview": callable_fingerprint(tool.approval_preview),
+            "plugin": {
+                "name": getattr(plugin, "name", ""),
+                "config": getattr(plugin, "config", None),
+            }
+            if plugin is not None
+            else None,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
     async def auto_approve(
         self, tool_name: str, arguments: dict, tool_id: str
     ) -> bool | AutoApproveDecision:

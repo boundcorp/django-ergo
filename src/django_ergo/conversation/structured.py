@@ -1741,6 +1741,21 @@ def _current_pending_review(call_id, pending, *, claimed=False, tool_id=None):  
     return True
 
 
+def _delegate_tool_revision_matches(toolkits, item: dict, revisions) -> bool:
+    """Verify the live tool implementation/config matches the approved digest."""
+    import hmac
+
+    from django_ergo.conversation.toolkit import tool_revision_for
+
+    if not isinstance(revisions, dict):
+        return False
+    expected = revisions.get(item.get("id"))
+    if not isinstance(expected, str) or not expected:
+        return False
+    current = tool_revision_for(toolkits, str(item.get("name") or ""))
+    return bool(current) and hmac.compare_digest(current, expected)
+
+
 def _claim_pending_review(call, pending, claimed_at, *, delegate_batch=None):
     with transaction.atomic():
         row = StructuredCall.objects.select_for_update().get(pk=call.pk)
@@ -1748,8 +1763,16 @@ def _claim_pending_review(call, pending, claimed_at, *, delegate_batch=None):
             return False
         metadata = dict(row.metadata or {})
         if delegate_batch is not None:
+            from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+
+            revisions = metadata.get("delegate_tool_revisions")
+            approving_any = any(
+                value is True
+                for value in (delegate_batch.get("decisions") or {}).values()
+            )
             if (
-                delegate_batch
+                any(key in metadata for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS)
+                or delegate_batch
                 not in metadata.get("authenticated_approval_decisions", [])
                 or delegate_batch.get("call_id") != str(call.pk)
                 or delegate_batch.get("pending_sha256")
@@ -1759,12 +1782,29 @@ def _claim_pending_review(call, pending, claimed_at, *, delegate_batch=None):
                 or not row.session.user_id
                 or not row.session.user.is_active
                 or str(delegate_batch.get("actor_id")) != str(row.session.user_id)
+                or (
+                    approving_any
+                    and (
+                        not isinstance(revisions, dict)
+                        or any(
+                            delegate_batch["decisions"].get(item.get("id")) is True
+                            and not (
+                                isinstance(revisions.get(item.get("id")), str)
+                                and revisions.get(item.get("id"))
+                            )
+                            for item in pending
+                        )
+                    )
+                )
             ):
                 return False
             metadata["delegate_approval_recovery"] = {
                 "batch_id": delegate_batch["id"],
                 "pending": copy.deepcopy(pending),
                 "decisions": copy.deepcopy(delegate_batch["decisions"]),
+                "tool_revisions": copy.deepcopy(revisions)
+                if isinstance(revisions, dict)
+                else {},
                 "phase": "approval_claimed",
             }
         return bool(
@@ -1893,8 +1933,12 @@ def _delegated_recovery_evidence(call_id):  # noqa: C901, PLR0911, PLR0912
     import hashlib
     import json
 
+    from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+
     row = StructuredCall.objects.select_related("session").get(pk=call_id)
     meta = row.metadata or {}
+    if any(key in meta for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS):
+        return None
     journal = meta.get("delegate_approval_recovery") or {}
     pending = journal.get("pending")
     decisions = journal.get("decisions")
@@ -1989,9 +2033,23 @@ def _delegated_recovery_evidence(call_id):  # noqa: C901, PLR0911, PLR0912
         if type(is_error) is not bool:
             return None
     elif decisions[tool_id]:
-        if later or journal["phase"] != "approval_claimed":
+        revisions = journal.get("tool_revisions")
+        if not isinstance(revisions, dict):
+            revisions = meta.get("delegate_tool_revisions")
+        if (
+            later
+            or journal["phase"] != "approval_claimed"
+            or not isinstance(revisions, dict)
+            or not isinstance(revisions.get(tool_id), str)
+            or not revisions.get(tool_id)
+        ):
             return None
-        return {"state": "unstarted", "pending": pending, "batch": batch}
+        return {
+            "state": "unstarted",
+            "pending": pending,
+            "batch": batch,
+            "tool_revisions": dict(revisions),
+        }
     else:
         result, is_error = "The user declined this tool call.", True
     if later and (later[0][2] != str(result) or later[0][3] is not is_error):
@@ -2073,12 +2131,26 @@ async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
             )
             await call.asave()
             return StructuredCallResult(call=call, parsed=None)
+        if not _delegate_tool_revision_matches(
+            run.toolkits, item, evidence.get("tool_revisions")
+        ):
+            _fail(
+                call,
+                "The approved tool's implementation or configuration changed before recovery; it was not run.",
+                "reconciliation",
+            )
+            await call.asave()
+            return StructuredCallResult(call=call, parsed=None)
 
         def fence():
             return (
-                callable(getattr(control, "pending", None)) and control.pending()
-            ) or not _current_pending_review(
-                call.pk, evidence["pending"], claimed=True, tool_id=item["id"]
+                (callable(getattr(control, "pending", None)) and control.pending())
+                or not _delegate_tool_revision_matches(
+                    run.toolkits, item, evidence.get("tool_revisions")
+                )
+                or not _current_pending_review(
+                    call.pk, evidence["pending"], claimed=True, tool_id=item["id"]
+                )
             )
 
         token = approval_decision.set(
@@ -2193,11 +2265,16 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
     )
     delegated = call.engine_type == "antigravity"
     if delegated:
+        from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
         from django_ergo.conversation.delegate import owner_only_refusal
 
         batch = authenticated_approval_batch.get()
+        revisions = (call.metadata or {}).get("delegate_tool_revisions")
         if (
             revalidate_digest
+            or any(
+                key in (call.metadata or {}) for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+            )
             or not getattr(active, "delegates_turn", False)
             or call.session_id is None
             or not isinstance(pending, list)
@@ -2210,7 +2287,12 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 not isinstance(item, dict)
                 or (
                     decisions.get(item.get("id")) is True
-                    and not run.needs_approval(item.get("name", ""))
+                    and (
+                        not run.needs_approval(item.get("name", ""))
+                        or not _delegate_tool_revision_matches(
+                            run.toolkits, item, revisions
+                        )
+                    )
                 )
                 for item in pending
             )
@@ -2333,11 +2415,16 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
             try:
 
                 def delegate_fence(item=item):
+                    revs = (call.metadata or {}).get("delegate_tool_revisions")
                     return (
-                        callable(getattr(control, "pending", None))
-                        and control.pending()
-                    ) or not _current_pending_review(
-                        call.pk, pending, claimed=True, tool_id=item["id"]
+                        (
+                            callable(getattr(control, "pending", None))
+                            and control.pending()
+                        )
+                        or not _delegate_tool_revision_matches(run.toolkits, item, revs)
+                        or not _current_pending_review(
+                            call.pk, pending, claimed=True, tool_id=item["id"]
+                        )
                     )
 
                 result, is_error = await run.run_tool(

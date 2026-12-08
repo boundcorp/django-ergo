@@ -76,53 +76,100 @@ def owner_matches(user, owner: str) -> bool:
     return owner in names
 
 
-def owner_only_refusal(session: ConversationSession, owner: str) -> str:  # noqa: C901, PLR0911
-    """Why this chat may not run on the owner's agy subscription; "" when it may.
+def owner_only_decision(  # noqa: C901, PLR0911, PLR0912
+    session: ConversationSession, owner: str, *, registry=None
+) -> tuple[str, bool]:
+    """Return ``(refusal_reason, fallback_allowed)`` for running ``session`` on agy.
 
-    The owner must be the only human participant. User content with unknown
-    authorship, and messages from private or unverified bots, fail closed.
-    Unattributed tool results do not imply an unidentified human author."""
+    Hard owner/account violations (wrong chat owner, another Django user,
+    missing owner) return ``fallback_allowed=False``. Legacy/mixed provenance
+    (unattributed user content, privacy origin, historical Telegram messages,
+    or private/unknown/non-owner-only bot messages) returns
+    ``fallback_allowed=True`` so ``fallback: engine`` can preserve existing
+    sessions on their original engine without sending their history to Google."""
     if not owner:
-        return "the bot's delegate config names no owner"
+        return "the bot's delegate config names no owner", False
     if not owner_matches(session.user, owner):
-        return "this chat doesn't belong to the subscription holder"
+        return "this chat doesn't belong to the subscription holder", False
+    if (session.metadata or {}).get("privacy_origin"):
+        return "this chat has a private origin", True
     from django.db.models import Q
 
-    unattributed = session.messages.filter(role="user").filter(
-        Q(author={}) | Q(author__isnull=True) | Q(author__kind__isnull=True)
-    )
-    if (
-        unattributed.filter(content_blocks__block_type="text").exists()
-        or session.attachments.filter(
-            message_sequence__in=unattributed.values("sequence")
-        ).exists()
-    ):
-        return "this chat contains user content with unverified authorship"
+    from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+    from django_ergo.bots.delegate import delegate_bot_owner_only
+
+    envelope_q = Q()
+    for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS:
+        envelope_q |= Q(metadata__has_key=key)
+    if session.structured_calls.filter(envelope_q).exists():
+        return "this chat contains a Telegram or external-service turn", True
+
     own_ref = str(session.user_id)
     verified_bots = set()
+    legacy_fallback_reason = ""
     for author in session.messages.filter(role="user").values_list("author", flat=True):
         author = author or {}  # noqa: PLW2901
         kind = author.get("kind")
         if not author or kind == "system":
             continue
+        if kind == "django_user":
+            if str(author.get("ref")) == own_ref:
+                continue
+            return "this chat has another participant (django_user)", False
         if kind == "bot":
             name = author.get("ref") or ""
             if name == session.bot_name or name in verified_bots:
                 continue
-            from django_ergo.bots.webhooks import get_registry
+            if registry is None:
+                from django_ergo.bots.webhooks import get_registry
 
-            registry = get_registry()
+                registry = get_registry()
             if not name or registry is None or name not in registry:
-                return "this chat contains content from an unverified bot"
+                legacy_fallback_reason = (
+                    legacy_fallback_reason
+                    or "this chat contains content from an unverified bot"
+                )
+                continue
             source = registry.get(name)
-            if source.definition.private or source.private_pool:
-                return "this chat contains content from a private bot"
+            if not delegate_bot_owner_only(source, owner):
+                legacy_fallback_reason = (
+                    legacy_fallback_reason
+                    or "this chat contains content from a private or non-owner-only bot"
+                )
+                continue
             verified_bots.add(name)
             continue
-        if kind == "django_user" and str(author.get("ref")) == own_ref:
+        if kind == "telegram_user":
+            legacy_fallback_reason = (
+                legacy_fallback_reason
+                or "this chat has another participant (telegram_user)"
+            )
             continue
-        return f"this chat has another participant ({kind or 'unknown'})"
-    return ""
+        return f"this chat has another participant ({kind or 'unknown'})", False
+    if legacy_fallback_reason:
+        return legacy_fallback_reason, True
+
+    unattributed = session.messages.filter(role="user").filter(
+        Q(author={}) | Q(author__isnull=True) | Q(author__kind__isnull=True)
+    )
+    if (
+        unattributed.filter(content_blocks__isnull=False)
+        .exclude(content_blocks__block_type="tool_result")
+        .exists()
+        or session.attachments.filter(
+            message_sequence__in=unattributed.values("sequence")
+        ).exists()
+    ):
+        return "this chat contains user content with unverified authorship", True
+    return "", False
+
+
+def owner_only_refusal(
+    session: ConversationSession, owner: str, *, registry=None
+) -> str:
+    """Why this chat may not run on the owner's agy subscription; "" when it may."""
+    reason, _ = owner_only_decision(session, owner, registry=registry)
+    return reason
 
 
 def quota_refusal(targets: list[str], *, now: float | None = None) -> str:  # noqa: PLR0911
@@ -235,6 +282,7 @@ class DelegateToolBridge:
         self.steps: list[dict] = []
         self.token = secrets.token_urlsafe(32)
         self.pending = None
+        self.pending_revision = ""
         self.blocked = False
         self.steered = False
         self.lock = asyncio.Lock()
@@ -312,7 +360,7 @@ class DelegateToolBridge:
         )
         return _tool_result(result, is_error=is_error)
 
-    async def _dispatch(self, name: str, args: dict, tool_id: str):  # noqa: PLR0911
+    async def _dispatch(self, name: str, args: dict, tool_id: str):  # noqa: C901, PLR0911
         from django_ergo.conversation.structured import _REVOKED
 
         run = self.run
@@ -320,24 +368,40 @@ class DelegateToolBridge:
             return TOOL_LIMIT.format(limit=self.max_calls), True, "limit"
         self.calls += 1
         if run.needs_approval(name):
-            # Only the toolkit's own automatic review can let it through; a
-            # person can't be asked mid-turn, so anything else is refused.
-            if run.allow_approvals and await run.autoapprove(name, args, tool_id):
-                result, is_error = await run.run_tool(
-                    name,
-                    args,
-                    tool_id,
-                    fence=run.fence,
-                    automatically_approved=True,
-                    force_once=True,
-                )
-                if result is _REVOKED:
-                    self.blocked = True
-                    return "Not run: the request changed.", True, "revoked"
-                return result, is_error, "auto_approved"
+            # Only the toolkit's own automatic review can let it through without
+            # pausing; policy denials stop immediately; anything else pauses for
+            # the authenticated owner.
+            if run.allow_approvals:
+                verdict = await run.autoapprove(name, args, tool_id)
+                decision = getattr(verdict, "decision", None)
+                if verdict is True or decision == "allow":
+                    result, is_error = await run.run_tool(
+                        name,
+                        args,
+                        tool_id,
+                        fence=run.fence,
+                        automatically_approved=True,
+                        force_once=True,
+                    )
+                    if result is _REVOKED:
+                        self.blocked = True
+                        return "Not run: the request changed.", True, "revoked"
+                    return result, is_error, "auto_approved"
+                if decision == "deny":
+                    reason = getattr(verdict, "reason", "")
+                    detail = f": {reason}" if reason else ""
+                    return f"{name} denied by policy{detail}", True, "policy_denied"
             if run.allow_approvals and run.review_signal is None:
                 from django_ergo.conversation.runner import PendingApproval
+                from django_ergo.conversation.toolkit import tool_revision_for
 
+                revision = tool_revision_for(run.toolkits, name)
+                if not revision:
+                    return (
+                        "The tool revision could not be verified; the tool was not executed.",
+                        True,
+                        "revision_error",
+                    )
                 preview = await run.approval_preview(name, args)
                 if preview and preview.is_error:
                     return (
@@ -352,6 +416,7 @@ class DelegateToolBridge:
                     preview.text if preview else "",
                     preview.is_error if preview else False,
                 )
+                self.pending_revision = revision
                 return (
                     "The turn is paused for the user's approval.",
                     True,
@@ -446,9 +511,29 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
             "a budgeted turn can't be delegated: agy's requests aren't metered per call"
         )
     if not refusal:
-        refusal = await sync_to_async(owner_only_refusal, thread_sensitive=True)(
-            session, engine.owner
-        )
+        from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+
+        meta = call.metadata or {}
+        if any(key in meta for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS):
+            refusal = (
+                "delegated turns do not accept Telegram or external-service envelopes"
+            )
+    if not refusal:
+        refusal, fallback_safe = await sync_to_async(
+            owner_only_decision, thread_sensitive=True
+        )(session, engine.owner)
+        if (
+            refusal
+            and fallback_safe
+            and continuation is None
+            and getattr(engine, "fallback", "none") == "engine"
+            and getattr(engine, "fallback_spec", None)
+        ):
+            raise DelegatePreStartFallback(
+                reason=refusal,
+                stage="provenance",
+                fallback_spec=dict(engine.fallback_spec),
+            )
     if not refusal:
         refusal = await sync_to_async(quota_refusal, thread_sensitive=True)(
             engine.usage_targets
@@ -652,6 +737,7 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
         call.status = StructuredCallStatus.AWAITING_APPROVAL
         call.metadata = {
             **call.metadata,
+            "delegate_tool_revisions": {a.tool_use_id: bridge.pending_revision},
             "pending_approvals": [
                 {
                     "id": a.tool_use_id,

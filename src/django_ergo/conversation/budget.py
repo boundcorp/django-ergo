@@ -488,6 +488,13 @@ class AllowlistToolkit(Toolkit):
             and checker(tool_name) is True
         )
 
+    def tool_revision(self, tool_name: str) -> str:
+        if tool_name not in self.allowed:
+            return ""
+        toolkit = find_toolkit(self.toolkits, tool_name)
+        checker = getattr(toolkit, "tool_revision", None)
+        return str(checker(tool_name) or "") if callable(checker) else ""
+
     def render_overview(self) -> str:
         return ""
 

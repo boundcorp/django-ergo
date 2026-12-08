@@ -875,7 +875,12 @@ class Bot:
         return self.providers.check_public(picked, where=ref) if picked else ""
 
     def _select_engine_spec(
-        self, session: ConversationSession | None = None, model: str = ""
+        self,
+        session: ConversationSession | None = None,
+        model: str = "",
+        *,
+        turn: dict | None = None,
+        allow_fallback: bool = True,
     ) -> tuple[EngineSpec, dict | None]:
         """The engine for a chat plus optional ``delegate_skipped`` metadata."""
         if not model:
@@ -886,10 +891,16 @@ class Bot:
                 fallback_mode = self.definition.delegate.get("fallback") or "none"
                 fallback_spec = (
                     self._normal_engine_spec(session=session, model=model)
-                    if fallback_mode == "engine"
+                    if allow_fallback and fallback_mode == "engine"
                     else None
                 )
-                delegated, skipped = select_delegate(self, fallback_spec=fallback_spec)
+                delegated, skipped = select_delegate(
+                    self,
+                    session=session,
+                    turn=turn,
+                    fallback_spec=fallback_spec,
+                    allow_fallback=allow_fallback,
+                )
                 if delegated is not None:
                     return delegated, None
                 if skipped is not None and fallback_spec is not None:
@@ -1096,7 +1107,7 @@ class Bot:
             privacy_session=session,
         )
 
-    def make_engine(  # noqa: C901
+    def make_engine(  # noqa: C901, PLR0913
         self,
         session: ConversationSession | None = None,
         model: str = "",
@@ -1104,6 +1115,8 @@ class Bot:
         purpose: str = "chat",
         decision: pools.Decision | None = None,
         privacy_session: ConversationSession | None = None,
+        turn: dict | None = None,
+        allow_fallback: bool = True,
     ) -> Engine:
         """The engine for a call. With pools configured, a metered (API-billed)
         route gets the spend guard of ``decision`` (or of the chat's routed
@@ -1114,7 +1127,9 @@ class Bot:
                 msg = f"Privacy policy {privacy.label()} covers this chat"
                 raise PolicyError(msg)
         decision, model = self._pool_dispatch(session, model, decision, purpose)
-        spec, skipped = self._select_engine_spec(session, model)
+        spec, skipped = self._select_engine_spec(
+            session, model, turn=turn, allow_fallback=allow_fallback
+        )
         if decision is not None:
             self._check_dispatch(spec, decision)
         if self._engine_factory is not None:
@@ -1562,12 +1577,26 @@ class Bot:
     ) -> list[SessionSource]:
         """Sessions the history tools can read: all of this user's sessions
         with the bot, from any chat or thread (or current session only for
-        restricted actors)."""
+        restricted actors; verified owner-only sessions for delegated turns)."""
         from django_ergo.bots.policy_review import is_restricted_actor
         from django_ergo.bots.registry import privacy_readable
 
         if is_restricted_actor(ctx):
             return [SessionSource(session)]
+        delegate_owner = str(
+            ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+        )
+        if delegate_owner:
+            from django_ergo.conversation.delegate import owner_only_refusal
+
+            return [
+                SessionSource(s)
+                for s in self.sessions()
+                .filter(user_id=session.user_id)
+                .order_by("created_at")
+                if privacy_readable(self, s)
+                and not owner_only_refusal(s, delegate_owner, registry=self.registry)
+            ]
         return [
             SessionSource(s)
             for s in self.sessions()
@@ -1586,7 +1615,8 @@ class Bot:
         """A chat someone linked to (ergo_chat_history_open_link): any bot's chat
         of the same person, which is what they can open in the web app. A chat
         of a private bot opens only for that bot. Restricted actors may only
-        open their current session."""
+        open their current session; delegated turns only open verified
+        owner-only sessions of owner-only bots."""
         from django_ergo.bots.policy_review import is_restricted_actor
         from django_ergo.bots.registry import closed_to
 
@@ -1603,6 +1633,26 @@ class Bot:
         )
         if linked is None or closed_to(self, linked):
             return None
+        delegate_owner = str(
+            ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+        )
+        if delegate_owner:
+            from django_ergo.bots.delegate import delegate_bot_owner_only
+            from django_ergo.conversation.delegate import owner_only_refusal
+
+            target_bot = (
+                self
+                if linked.bot_name == self.name
+                else (
+                    self.registry.get(linked.bot_name)
+                    if self.registry is not None and linked.bot_name in self.registry
+                    else None
+                )
+            )
+            if not delegate_bot_owner_only(target_bot, delegate_owner):
+                return None
+            if owner_only_refusal(linked, delegate_owner, registry=self.registry):
+                return None
         return SessionSource(linked)
 
     def skillset(
@@ -1898,7 +1948,7 @@ class Bot:
                 turn_metadata=turn_metadata,
             )
 
-    async def _ask(  # noqa: C901, PLR0913
+    async def _ask(  # noqa: C901, PLR0912, PLR0913
         self,
         session: ConversationSession,
         message: str,
@@ -1954,7 +2004,28 @@ class Bot:
             metadata["message_author"] = author
         for plugin in self.plugins:
             await _maybe_await(plugin.before_turn(session, message))
-        toolkits, builder = await self._prepare(session, message, turn=metadata)
+        if budget is None or self._pooled():
+            # Routing may move the chat to another (priced) model. With pools
+            # it is also the turn's spend and route authority, so it always runs.
+            await sync_to_async(self.route, thread_sensitive=True)(session)
+        from django_ergo.bots.delegate import delegate_enabled
+
+        if delegate_enabled(self):
+            turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
+                session, turn=metadata
+            )
+        else:
+            turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
+                session
+            )
+        if skipped := getattr(turn_engine, "_delegate_skipped", None):
+            metadata["delegate_skipped"] = skipped
+        prepare_turn = (
+            {**metadata, "delegate_owner": getattr(turn_engine, "owner", "")}
+            if getattr(turn_engine, "delegates_turn", False)
+            else metadata
+        )
+        toolkits, builder = await self._prepare(session, message, turn=prepare_turn)
         if (
             budget is not None
             and thread_message is not None
@@ -1971,20 +2042,11 @@ class Bot:
                 if not isinstance(source, OverviewSource)
             ]
             metadata["context_policy"] = "current_chat_only"
-        if budget is None or self._pooled():
-            # Routing may move the chat to another (priced) model. With pools
-            # it is also the turn's spend and route authority, so it always runs.
-            await sync_to_async(self.route, thread_sensitive=True)(session)
         from django_ergo.bots.recurring_reply import apply_notification_policy
 
         spec = apply_notification_policy(
             self.reply_spec(toolkits, session, budget), metadata
         )
-        turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
-            session
-        )
-        if skipped := getattr(turn_engine, "_delegate_skipped", None):
-            metadata["delegate_skipped"] = skipped
         outcome = await run_structured_call(
             spec,
             message,
@@ -2018,7 +2080,7 @@ class Bot:
         )
 
     @async_execution
-    async def resume(  # noqa: PLR0913
+    async def resume(  # noqa: C901, PLR0912, PLR0913
         self,
         session: ConversationSession,
         decisions: dict[str, bool] | bool,
@@ -2071,10 +2133,24 @@ class Bot:
             # reads its delegated request messages).
             if thread_message := (call.metadata or {}).get("thread_message"):
                 resume_turn["thread_message"] = thread_message
-        toolkits, builder = await self._prepare(
-            session, "", incoming=False, turn=resume_turn or None
-        )
         await sync_to_async(self.route, thread_sensitive=True)(session)
+        is_delegated = call.engine_type == "antigravity"
+        if is_delegated:
+            turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
+                session,
+                turn=resume_turn or None,
+                allow_fallback=False,
+            )
+        else:
+            turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
+                session
+            )
+        prepare_turn = dict(resume_turn)
+        if getattr(turn_engine, "delegates_turn", False):
+            prepare_turn["delegate_owner"] = getattr(turn_engine, "owner", "")
+        toolkits, builder = await self._prepare(
+            session, "", incoming=False, turn=prepare_turn or None
+        )
         from django_ergo.bots.recurring_reply import apply_notification_policy
 
         spec = apply_notification_policy(
@@ -2085,7 +2161,7 @@ class Bot:
                 spec,
                 call,
                 decisions,
-                engine=self.make_engine(session),
+                engine=turn_engine,
                 context_builder=builder,
                 control=control,
                 revalidate_digest=revalidate_digest,
@@ -2105,27 +2181,92 @@ class Bot:
         self, session, call, *, control=None
     ) -> TurnResult:
         """Recover a dead delegated approval under the host's session lock."""
+        from django.utils import timezone
+
+        from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+        from django_ergo.bots.policy_review import announce_refusal
+        from django_ergo.bots.policy_review import envelope_from_metadata
+        from django_ergo.bots.policy_review import envelope_refusal
         from django_ergo.bots.recurring_reply import apply_notification_policy
+        from django_ergo.conversation.models import StructuredCallStatus
+        from django_ergo.conversation.models import ThreadMessage
+        from django_ergo.conversation.models import ThreadMessageStatus
         from django_ergo.conversation.structured import recover_delegated_approval
 
-        toolkits, builder = await self._prepare(session, "", incoming=False)
-        spec = apply_notification_policy(
-            self.reply_spec(toolkits, session), call.metadata or {}
-        )
-        outcome = await recover_delegated_approval(
-            spec,
-            call,
-            engine=self.make_engine(session),
-            context_builder=builder,
-            control=control,
-        )
-        result = TurnResult.from_call(session, outcome)
-        for plugin in self.plugins:
-            await _maybe_await(plugin.after_turn(session, call.request, result))
-        await sync_to_async(messaging.finish_turn, thread_sensitive=True)(
-            self, session, result
-        )
-        return result
+        resume_turn = envelope_from_metadata(call.metadata)
+        refusal = envelope_refusal(resume_turn, self)
+        if not refusal and resume_turn:
+            refusal = "Delegated approval recovery does not accept Telegram or external-service envelopes."
+        if refusal:
+
+            def _refuse_in_progress() -> bool:
+                if not StructuredCall.objects.filter(
+                    pk=call.pk, status=StructuredCallStatus.IN_PROGRESS
+                ).update(
+                    status=StructuredCallStatus.FAILED,
+                    error=refusal,
+                    error_category=POLICY_REFUSED_CATEGORY,
+                    updated_at=timezone.now(),
+                ):
+                    return False
+                call.refresh_from_db()
+                message_id = (call.metadata or {}).get("thread_message")
+                message = (
+                    ThreadMessage.objects.filter(id=message_id).first()
+                    if message_id
+                    else None
+                )
+                if message is not None and message.status not in (
+                    ThreadMessageStatus.ANSWERED,
+                    ThreadMessageStatus.FAILED,
+                ):
+                    messaging.fail(message, refusal, notify_sender=False)
+                announce_refusal(
+                    self,
+                    resume_turn,
+                    f"Approval not resumed: {refusal}",
+                    key=f"resume:{call.pk}",
+                )
+                messaging.redispatch_waiting(
+                    call.session_id, registry=getattr(self, "registry", None)
+                )
+                return True
+
+            refused = await sync_to_async(_refuse_in_progress, thread_sensitive=True)()
+            return TurnResult(session=session, call=call if refused else None)
+
+        with pools.origin_scope(
+            [*pools.bot_policy_names(self), *pools.session_origin(session)],
+            replace=True,
+        ):
+            turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
+                session, allow_fallback=False
+            )
+            prepare_turn: dict = {"resumed": True}
+            if thread_message := (call.metadata or {}).get("thread_message"):
+                prepare_turn["thread_message"] = thread_message
+            if getattr(turn_engine, "delegates_turn", False):
+                prepare_turn["delegate_owner"] = getattr(turn_engine, "owner", "")
+            toolkits, builder = await self._prepare(
+                session, "", incoming=False, turn=prepare_turn
+            )
+            spec = apply_notification_policy(
+                self.reply_spec(toolkits, session), call.metadata or {}
+            )
+            outcome = await recover_delegated_approval(
+                spec,
+                call,
+                engine=turn_engine,
+                context_builder=builder,
+                control=control,
+            )
+            result = TurnResult.from_call(session, outcome)
+            for plugin in self.plugins:
+                await _maybe_await(plugin.after_turn(session, call.request, result))
+            await sync_to_async(messaging.finish_turn, thread_sensitive=True)(
+                self, session, result
+            )
+            return result
 
     async def serve(self) -> None:
         """Run every plugin's long-running ``serve`` (e.g. chat channels)."""

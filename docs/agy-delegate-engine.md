@@ -90,11 +90,15 @@ request.
 
 ## Tool gates, approvals, budget, timeouts and attachments
 
-- **Approvals:** a toolkit's automatic review may approve a tool with the
-  normal fence. Otherwise the delegate stops and the exact call is persisted
-  as a pending approval. A shown, authenticated owner decision resumes it
-  with an at-most-once execution receipt, then starts a fresh delegate with
-  the outcome. A call whose outcome may already have changed state is not
+- **Approvals:** a toolkit's automatic review (`bool` or
+  `AutoApproveDecision`) may allow or cleanly deny a tool with the normal
+  fence. Otherwise the delegate stops and the exact call plus a cryptographic
+  `delegate_tool_revisions` digest (binding the tool schema, approval flags,
+  callable bytecode fingerprint, and plugin configuration) is persisted as a
+  pending approval. A shown, authenticated owner decision resumes it only if
+  the live tool revision still matches across any hot reload, runs with an
+  at-most-once execution receipt, then starts a fresh delegate with the
+  outcome. A call whose outcome may already have changed state is not
   replayed. Identical tool arguments are refused for the rest of the same
   structured call except for explicitly marked read-only tools, including
   `orca_read` and `ergo_portfolio_status`. Other repeated reads remain a
@@ -160,32 +164,56 @@ delegate continuation has been reserved, a crash fails rather than replaying
 that continuation. Rich results without a safely recoverable receipt also
 fail for reconciliation. This is not a general exactly-once guarantee.
 
-## Owner-only guard
+## Owner-only guard and whole-context provenance
 
 A delegated turn runs on Lee's personal Google AI subscription, and Google's
-terms forbid sharing an entitlement across users. The guard has two layers.
+terms forbid sharing an entitlement across users. The guard enforces bot,
+session, and whole-context boundaries:
 
 - **Per bot** (`bots.delegate.delegate_refusal`, checked when the engine is
-  picked). It refuses unless:
+  picked; always raises `PolicyError` and never falls back). It refuses unless:
   - `delegate.owner` is set;
   - `permissions.users` is exactly `[owner]` (empty means everyone);
-  - the bot has no `telegram` plugin.
+  - the bot is not private and has no privacy pool / privacy policy;
+  - the bot has no `telegram` plugin;
+  - the bot does not combine approval-gated tools (such as `kubectl` with
+    `approve: true`) with unapproved arbitrary host-execution plugins
+    (`bash: approve: false`, `local_shell: approve: false`, or
+    `orca: approve_changes: false`), which could bypass approval cards
+    indirectly.
 
-  This refuses kitchen (its Telegram thread is shared with the household) and
-  the root `boundcorp` bot (no `users`, routes for the household).
-- **Per turn** (`conversation.delegate.owner_only_refusal`). The owner must
-  be the chat's only human participant. It refuses unless:
-  - the chat's user is the owner (username or email);
-  - every human-authored user message is from that user (`kind: django_user`
-    and that user's id);
-  - unattributed user text or attachments are absent;
-  - other bot authors resolve to known bots without private inference or private
-    bot status.
-
-  Verified non-private bot and system messages from Ergo are allowed, so a
-  thread that devbox or the root bot started for Lee can run.
-  A Telegram user, another Django user, or any other human participant
-  still refuses the turn.
+  This refuses `kitchen` (shared Telegram), `boundcorp` (no `users`),
+  `personal` (private pool), and any bot whose unrestricted shell/Orca plugins
+  contradict its approval-gated tools (such as `devbox` while `bash: approve:
+  false` / `orca: approve_changes: false` coexist with `kubectl: approve: true`).
+- **Per turn / session** (`conversation.delegate.owner_only_decision` and
+  `bots.delegate.session_delegate_decision`). The owner must be the chat's only
+  human participant:
+  - Hard policy refusals (always fail closed, never fall back): wrong session
+    user, another `django_user` participant, or an active turn carrying a
+    Telegram/service/untrusted actor envelope (`telegram_actor`,
+    `service_actor`, `untrusted_envelope`, `telegram_reply_target`).
+  - Legacy/mixed provenance skips (fail closed when `fallback: none`, or fall
+    back safely before agy starts to the bot's existing subscription engine
+    when `fallback: engine`, preserving active sessions without sending their
+    history to Google): unattributed non-`tool_result` user content or
+    attachments, privacy-origin sessions, historical Telegram messages, or
+    messages from unknown, private, or non-owner-only bots (such as `personal`,
+    `boundcorp`, `storytime`, or `kitchen`).
+- **Whole-context isolation on delegated turns:**
+  - **Hindsight memory:** `HindsightMemoryPlugin` skips `always_context_sources`
+    prefetch and refuses `memory_recall`/`memory_reflect` whenever its bank is
+    shared with any private or non-owner-only bot (for example the shared
+    `ergonaut` bank). Dedicated owner-only banks (such as `ficsit`'s `ficsit`
+    bank) remain usable.
+  - **Orchestration overview, thread list, and chat history:** `OverviewSource`,
+    `ergo_thread_list`, `Bot.history_sources`, and `Bot.linked_source` omit
+    non-owner-only bots and sessions that fail `owner_only_refusal`.
+- **Telegram policy boundary (`#453`):** `Bot.resume` and
+  `Bot.recover_delegate_approval` both enforce `envelope_refusal` before
+  preparing or running any tool or continuation, never mint/copy a
+  `TrustedEnvelope`, and reject any Telegram/service/untrusted envelope on
+  delegated turns or recoveries.
 
 ## Metering and quota halt
 

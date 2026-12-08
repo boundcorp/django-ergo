@@ -672,13 +672,25 @@ def ergo_thread_list(
                 | Q(metadata__chat__icontains=word)
                 | Q(search_id__istartswith=word)
             )
+    from django_ergo.bots.delegate import delegate_bot_owner_only
     from django_ergo.bots.registry import privacy_readable
+    from django_ergo.conversation.delegate import owner_only_refusal
 
+    delegate_owner = str(
+        ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+    )
+    if delegate_owner and not delegate_bot_owner_only(target, delegate_owner):
+        return []
     # Sessions under a privacy policy this work isn't under aren't listed.
+    registry = getattr(ctx.bot, "registry", None)
     return [
         _row(s, ctx.session)
         for s in qs[: max(1, min(int(limit), 50))]
         if privacy_readable(ctx.bot, s)
+        and (
+            not delegate_owner
+            or not owner_only_refusal(s, delegate_owner, registry=registry)
+        )
     ]
 
 

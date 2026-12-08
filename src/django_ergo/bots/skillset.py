@@ -358,6 +358,39 @@ class SkillSet(Toolkit):
         found = self.owner_of(tool_name)
         return bool(found and found[1].supports_pending_revalidation(tool_name))
 
+    def tool_revision(self, tool_name: str) -> str:
+        import hashlib
+        import json
+
+        found = self.owner_of(tool_name)
+        if found is None:
+            return ""
+        skill_name, toolkit = found
+        inner = toolkit.tool_revision(tool_name)
+        if not inner:
+            return ""
+        bot = getattr(self.ctx, "bot", None)
+        plugin_configs = [
+            {
+                "name": getattr(plugin, "name", ""),
+                "type": f"{type(plugin).__module__}.{type(plugin).__qualname__}",
+                "config": getattr(plugin, "config", None),
+            }
+            for plugin in (getattr(bot, "plugins", ()) or () if bot is not None else ())
+            if getattr(plugin, "skill_name", "") == skill_name
+            or getattr(plugin, "name", "") == skill_name
+        ]
+        payload = {
+            "skill": skill_name,
+            "inner": inner,
+            "requires_approval": bool(self.requires_approval(tool_name)),
+            "plugins": plugin_configs,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
     async def auto_approve(
         self, tool_name: str, arguments: dict, tool_id: str
     ) -> bool | AutoApproveDecision:
