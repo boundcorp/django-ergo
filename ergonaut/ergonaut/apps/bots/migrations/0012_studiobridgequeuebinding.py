@@ -21,9 +21,7 @@ class Migration(migrations.Migration):
             ],
             options={
                 "constraints": [
-                    models.UniqueConstraint(
-                        fields=("storytime_project", "episode", "queue_intent_id"), name="unique_bridge_queue_binding"
-                    )
+                    models.UniqueConstraint(fields=("queue_intent_id",), name="unique_bridge_queue_binding")
                 ],
             },
         ),
