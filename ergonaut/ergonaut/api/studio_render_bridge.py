@@ -174,6 +174,8 @@ def _authenticate_bridge_request(
     if hasattr(registry, "_checked"):
         registry._checked = 0.0
     bot = registry.get(config.policy.bot_name)
+    if bot is None:
+        raise BridgeError(503, "bot_unavailable", f"Target bot {config.policy.bot_name!r} is not loaded")
     assert_registry_bot_fresh(registry, bot)
     return config, credential, studio_account_id, bot, replay_ctx
 

@@ -2296,10 +2296,19 @@ def test_runner_claims_once_and_sweep_never_reruns_started_turn(bridge_env):
     assert bridge_env.dispatched == []
     assert service_intake.run_service_request(str(row2.pk)) == ""
     assert bridge_env.adapter.enqueue_calls == 1
-    assert recovery.sweep_bridge_jobs() >= 1
+    # Nothing changed since sweep_service_requests already synced job2: no-op sweep writes nothing.
+    noop_synced, noop_writes = _capture_sql_writes(lambda: recovery.sweep_bridge_jobs())
+    assert noop_synced == 0
+    assert noop_writes == []
+    # Completing job's artifact causes sweep_bridge_jobs to transition it (within SWEEP_MAX_AGE).
+    bridge_env.adapter.complete_intent_with_synthetic_png(
+        project="title-e", episode="ep01", intent_id="title-e-ep01-s001"
+    )
+    assert recovery.sweep_bridge_jobs() == 1
+    job.refresh_from_db()
+    assert job.status == StudioBridgeJob.Status.COMPLETED
 
     # Unknown/open outcomes older than SWEEP_MAX_AGE are bounded and excluded from endless sweeps.
-    StudioBridgeJob.objects.filter(pk=job.pk).update(status=StudioBridgeJob.Status.COMPLETED)
     StudioBridgeJob.objects.filter(pk=job2.pk).update(
         status=StudioBridgeJob.Status.UNCERTAIN,
         created_at=timezone.now() - recovery.SWEEP_MAX_AGE - timedelta(days=1),
@@ -3092,3 +3101,532 @@ def test_sweep_bridge_jobs_loaded_bot_scope_fair_cursor_and_redis_reset(bridge_e
     healthy2.refresh_from_db()
     assert healthy2.status == StudioBridgeJob.Status.COMPLETED
     assert healthy2.artifacts.count() == 1
+
+
+@pytest.mark.django_db
+def test_sweep_bridge_jobs_immutable_cursor_zero_churn_and_bounded_reachability(bridge_env, monkeypatch):
+    """P1-1 revert-sensitive regression test:
+    - Paginates on immutable (created_at, pk) so >= limit open ENQUEUED jobs never chase their tail.
+    - Unchanged open jobs perform ZERO SQL writes (no updated_at churn).
+    - With >1 page of stuck rows, always-failing rows, other-bot rows, and Redis reset,
+      every eligible row is reached within a strict bounded number of sweeps."""
+    import math
+    from datetime import timedelta
+
+    from django.utils import timezone
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.apps.bots import tasks
+    from ergonaut.studio_bridge import intake as bridge_intake
+    from ergonaut.studio_bridge import recovery
+
+    class _FakeRedisWithLock:
+        def __init__(self):
+            self.store: dict[str, str] = {}
+
+        def get(self, key: str):
+            return self.store.get(key)
+
+        def set(self, key: str, value: str, ex: int | None = None, nx: bool = False):
+            if nx and key in self.store:
+                return False
+            self.store[key] = value
+            return True
+
+        def delete(self, key: str):
+            self.store.pop(key, None)
+
+    fake_redis = _FakeRedisWithLock()
+    monkeypatch.setattr(tasks, "redis_client", lambda: fake_redis)
+    tasks._RECOVERY_CURSORS.pop(recovery.SWEEP_CURSOR_KEY, None)
+
+    client = Client()
+    old_base = timezone.now() - timedelta(hours=4)
+    other_session = ConversationSession.objects.create(bot_name="other_unloaded_bot", user=bridge_env.lee)
+
+    def _seed_stuck(*, bot_name: str, session, idx: int, ts) -> StudioBridgeJob:
+        jid = uuid.uuid4()
+        body = bridge_intake.build_body(
+            issuer="storytime-studio",
+            job_id=jid,
+            intake_project="title-e",
+            human_id=LEE_TELEGRAM_ID,
+            script_revision=3,
+            script_sha256=TEST_SCRIPT_SHA,
+            text=f"p1-1 stuck {bot_name} {idx}",
+        )
+        j = StudioBridgeJob.objects.create(
+            id=jid,
+            service_id="storytime-studio",
+            credential_slot="primary",
+            credential_fingerprint=compute_token_sha256(TEST_TOKEN_PRIMARY)[:12],
+            idempotency_key=f"p1-1-stuck-{bot_name}-{idx}",
+            request_sha256="a" * 64,
+            studio_account_id="studio_user:lee",
+            mapped_telegram_user_id=LEE_TELEGRAM_ID,
+            mapped_role="super_admin",
+            policy_version=support.POLICY_VERSION,
+            policy_sha256="b" * 64,
+            owning_user=bridge_env.lee,
+            owning_session=session,
+            bot_name=bot_name,
+            studio_project_id="title-e",
+            storytime_project="title-e",
+            episode="ep01",
+            handoff_id=f"h-p1-1-{idx}",
+            script_revision=3,
+            script_content_sha256=TEST_SCRIPT_SHA,
+            source_job_label=f"studio-bridge:{jid}",
+            intake_request_id=f"studio-render-bridge:{jid}",
+            intake_body=body.decode("utf-8"),
+            intake_body_sha256=bridge_intake.body_sha256(body),
+            status=StudioBridgeJob.Status.UNCERTAIN,
+            last_error_code="admission_pending",
+            is_fixture=True,
+        )
+        StudioBridgeJob.objects.filter(pk=j.pk).update(created_at=ts, updated_at=ts)
+        j.refresh_from_db()
+        return j
+
+    def _submit_enqueued(key: str, intent_id: str, ts) -> StudioBridgeJob:
+        if ExternalServiceRequest.objects.exists():
+            ExternalServiceRequest.objects.first().session.messages.all().delete()
+        body = _sample_submit_body(intents=[{**_sample_submit_body()["intents"][0], "intent_id": intent_id}])
+        r = _submit(client, body=body, idempotency_key=key)
+        assert r.status_code == 201
+        j = StudioBridgeJob.objects.get(idempotency_key=key)
+        assert j.status == StudioBridgeJob.Status.ENQUEUED
+        StudioBridgeJob.objects.filter(pk=j.pk).update(created_at=ts, updated_at=ts)
+        j.refresh_from_db()
+        return j
+
+    # 1. Other-bot rows (5 rows) must never enter scan window or be mutated.
+    other_rows = [
+        _seed_stuck(bot_name="other_unloaded_bot", session=other_session, idx=i, ts=old_base + timedelta(seconds=i))
+        for i in range(5)
+    ]
+    other_ts = {j.pk: j.updated_at for j in other_rows}
+
+    # 2. Eligible older victim (transient 503 on tick 1), 4 stuck rows (> page limit=3),
+    #    2 always-failing rows, 4 healthy open ENQUEUED rows (> page limit=3), and 1 trailing eligible row.
+    victim = _submit_enqueued("p1-1-victim", "p1-1-victim-shot", old_base + timedelta(seconds=10))
+    for i in range(4):
+        _seed_stuck(
+            bot_name="storytime", session=bridge_env.session, idx=20 + i, ts=old_base + timedelta(seconds=20 + i)
+        )
+    always_fail = [
+        _submit_enqueued(f"p1-1-fail-{i}", f"p1-1-fail-shot-{i}", old_base + timedelta(seconds=30 + i))
+        for i in range(2)
+    ]
+    open_unchanged = [
+        _submit_enqueued(f"p1-1-open-{i}", f"p1-1-open-shot-{i}", old_base + timedelta(seconds=40 + i))
+        for i in range(4)
+    ]
+    open_unchanged_ts = {j.pk: j.updated_at for j in open_unchanged}
+    trailing = _submit_enqueued("p1-1-trailing", "p1-1-trailing-shot", old_base + timedelta(seconds=60))
+
+    always_fail_labels = {j.source_job_label for j in always_fail}
+    real_read_status = bridge_env.adapter.read_status
+    transient = {"armed": True}
+
+    def _adapter_read(bot, *, project, episode, intent_ids, job):
+        if job in always_fail_labels:
+            raise BridgeError(503, "queue_unavailable", "permanent per-row failure")
+        if transient["armed"] and job == victim.source_job_label:
+            transient["armed"] = False
+            raise BridgeError(503, "queue_unavailable", "one-time transient failure")
+        return real_read_status(bot, project=project, episode=episode, intent_ids=intent_ids, job=job)
+
+    monkeypatch.setattr(bridge_env.adapter, "read_status", _adapter_read)
+
+    # Tick 1 (limit=3): victim fails transiently, cursor advances past victim.
+    synced_t1, writes_t1 = _capture_sql_writes(
+        lambda: recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=3)
+    )
+    assert synced_t1 == 0
+    assert writes_t1 == []
+
+    # Now victim and trailing both finish on disk; open_unchanged stay open ENQUEUED.
+    bridge_env.adapter.complete_intent_with_synthetic_png(
+        project="title-e", episode="ep01", intent_id="p1-1-victim-shot"
+    )
+    bridge_env.adapter.complete_intent_with_synthetic_png(
+        project="title-e", episode="ep01", intent_id="p1-1-trailing-shot"
+    )
+
+    # Total loaded open rows = 1 (victim) + 4 (stuck) + 2 (always_fail) + 4 (open_unchanged) + 1 (trailing) = 12.
+    # Bounded sweeps needed to wrap and reach EVERY eligible row at limit=3: ceil(12 / 3) + 1 = 5 sweeps!
+    max_sweeps = math.ceil(12 / 3) + 1
+    total_synced = 0
+    for _ in range(max_sweeps):
+        synced_tick = recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=3)
+        total_synced += synced_tick
+    assert total_synced == 2
+
+    victim.refresh_from_db()
+    trailing.refresh_from_db()
+    assert victim.status == StudioBridgeJob.Status.COMPLETED
+    assert victim.artifacts.count() == 1
+    assert trailing.status == StudioBridgeJob.Status.COMPLETED
+    assert trailing.artifacts.count() == 1
+
+    # Unchanged open rows experienced ZERO updated_at churn across all sweeps, and a full extra
+    # cycle over remaining open rows executes ZERO SQL writes!
+    for j in open_unchanged:
+        j.refresh_from_db()
+        assert j.updated_at == open_unchanged_ts[j.pk]
+    for _ in range(math.ceil(10 / 3) + 1):
+        s_noop, w_noop = _capture_sql_writes(lambda: recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=3))
+        assert s_noop == 0
+        assert w_noop == []
+
+    # Other-bot rows completely untouched.
+    for u in other_rows:
+        u.refresh_from_db()
+        assert u.updated_at == other_ts[u.pk]
+        assert u.status == StudioBridgeJob.Status.UNCERTAIN
+
+    # Redis eviction/reset reaches a newly completed older row cleanly on the very next bounded cycle.
+    bridge_env.adapter.complete_intent_with_synthetic_png(
+        project="title-e", episode="ep01", intent_id="p1-1-open-shot-0"
+    )
+    fake_redis.store.clear()
+    reached = 0
+    for _ in range(math.ceil(10 / 3)):
+        reached += recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=3)
+    assert reached == 1
+    open_unchanged[0].refresh_from_db()
+    assert open_unchanged[0].status == StudioBridgeJob.Status.COMPLETED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_sweep_bridge_jobs_concurrent_workers_no_duplicate_processing_on_postgres(bridge_env, monkeypatch):
+    """P1-2 revert-sensitive regression test on real PostgreSQL:
+    1) Concurrent beat workers calling sweep_bridge_jobs (both WITH Redis and WITHOUT Redis)
+       never process one job twice (sum(results)==1, status_reads delta==1).
+    2) Concurrent direct sync_job(..., open_only=True, changed_only=True) calls on the same job
+       serialize under select_for_update() BEFORE adapter.read_status, re-check open status
+       under the lock, read queue once, and never overwrite StudioBridgeArtifact.verified_at."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import close_old_connections
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.apps.bots import tasks
+    from ergonaut.studio_bridge import recovery
+
+    class _ThreadSafeRedis:
+        def __init__(self):
+            self.store: dict[str, str] = {}
+            self._lock = threading.Lock()
+
+        def get(self, key: str):
+            with self._lock:
+                return self.store.get(key)
+
+        def set(self, key: str, value: str, ex: int | None = None, nx: bool = False):
+            with self._lock:
+                if nx and key in self.store:
+                    return False
+                self.store[key] = value
+                return True
+
+        def delete(self, key: str):
+            with self._lock:
+                self.store.pop(key, None)
+
+    def _create_ready_job(key: str, intent_id: str) -> StudioBridgeJob:
+        if ExternalServiceRequest.objects.exists():
+            ExternalServiceRequest.objects.first().session.messages.all().delete()
+        body = _sample_submit_body(intents=[{**_sample_submit_body()["intents"][0], "intent_id": intent_id}])
+        r = _submit(Client(), body=body, idempotency_key=key)
+        assert r.status_code == 201
+        bridge_env.adapter.complete_intent_with_synthetic_png(project="title-e", episode="ep01", intent_id=intent_id)
+        j = StudioBridgeJob.objects.get(idempotency_key=key)
+        assert j.status == StudioBridgeJob.Status.ENQUEUED
+        return j
+
+    # Case 1: Concurrent beat workers with Redis enabled.
+    fake_redis = _ThreadSafeRedis()
+    monkeypatch.setattr(tasks, "redis_client", lambda: fake_redis)
+    tasks._RECOVERY_CURSORS.clear()
+
+    job1 = _create_ready_job("p1-2-conc-redis", "p1-2-shot-1")
+    reads_before = bridge_env.adapter.status_reads
+    barrier1 = threading.Barrier(2)
+
+    def _worker_sweep(_i: int) -> int:
+        close_old_connections()
+        try:
+            barrier1.wait(timeout=10)
+            return recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=10)
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        res1 = list(pool.map(_worker_sweep, range(2)))
+    assert sum(res1) == 1
+    assert bridge_env.adapter.status_reads - reads_before == 1
+    job1.refresh_from_db()
+    assert job1.status == StudioBridgeJob.Status.COMPLETED
+    assert job1.artifacts.count() == 1
+
+    # Case 2: Concurrent beat workers WITHOUT Redis (PostgreSQL advisory lock + skip_locked).
+    monkeypatch.setattr(tasks, "redis_client", lambda: None)
+    tasks._RECOVERY_CURSORS.clear()
+
+    job2 = _create_ready_job("p1-2-conc-pg-only", "p1-2-shot-2")
+    reads_before_2 = bridge_env.adapter.status_reads
+    barrier2 = threading.Barrier(2)
+
+    def _worker_sweep_pg(_i: int) -> int:
+        close_old_connections()
+        try:
+            barrier2.wait(timeout=10)
+            return recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=10)
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        res2 = list(pool.map(_worker_sweep_pg, range(2)))
+    assert sum(res2) == 1
+    assert bridge_env.adapter.status_reads - reads_before_2 == 1
+    job2.refresh_from_db()
+    assert job2.status == StudioBridgeJob.Status.COMPLETED
+    assert job2.artifacts.count() == 1
+
+    # Case 3: Direct concurrent sync_job(..., open_only=True, changed_only=True) bypassing sweep lock
+    # proves select_for_update + open-status re-check BEFORE adapter.read_status!
+    job3 = _create_ready_job("p1-2-conc-row-lock", "p1-2-shot-3")
+    reads_before_3 = bridge_env.adapter.status_reads
+    barrier3 = threading.Barrier(2)
+
+    def _worker_direct_sync(_i: int) -> bool:
+        close_old_connections()
+        try:
+            fresh_ref = StudioBridgeJob.objects.get(pk=job3.pk)
+            barrier3.wait(timeout=10)
+            return (
+                recovery.sync_job(fresh_ref, registry=bridge_env.registry, open_only=True, changed_only=True)
+                is not None
+            )
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        res3 = list(pool.map(_worker_direct_sync, range(2)))
+    assert sum(1 for ok in res3 if ok) == 1
+    assert bridge_env.adapter.status_reads - reads_before_3 == 1
+    job3.refresh_from_db()
+    assert job3.status == StudioBridgeJob.Status.COMPLETED
+    art3 = job3.artifacts.get()
+    verified_at_before = art3.verified_at
+
+    # Re-calling sync_job on already-completed job performs ZERO SQL writes and preserves verified_at.
+    _, writes_resync = _capture_sql_writes(lambda: recovery.sync_job(job3, registry=bridge_env.registry))
+    assert writes_resync == []
+    art3.refresh_from_db()
+    assert art3.verified_at == verified_at_before
+
+
+@pytest.mark.django_db(transaction=True)
+def test_partial_production_dispatch_queue_unavailable_and_prewrite_failures_write_nothing(bridge_env, monkeypatch):
+    """P1-3 revert-sensitive regression test:
+    Partially configured production dispatch (503 queue_unavailable) and all sibling
+    pre-write failure modes must execute ZERO SQL writes (no StudioBridgeNonce, no job/intent/
+    binding/intake rows, no audit rows) and dispatch ZERO turns or Telegram messages."""
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.apps.bots.models import (
+        StudioBridgeIntent,
+        StudioBridgeNonce,
+        StudioBridgeQueueBinding,
+    )
+    from ergonaut.studio_bridge import intake as bridge_intake
+    from ergonaut.studio_bridge.config import BridgeError, VerifiedCredential
+
+    bridge_env.auto_drain = False
+    client = Client()
+    tg_api = bridge_env.bot.plugin("telegram").api
+
+    # Seed one completed job (with artifact) and one unadmitted uncertain job using the fixture adapter.
+    r_seed = _submit(client, idempotency_key="p1-3-seed-done")
+    assert r_seed.status_code == 201
+    seeded_job_id = r_seed.json()["job_id"]
+    assert bridge_env.drain() == ["completed"]
+    bridge_env.adapter.complete_intent_with_synthetic_png(
+        project="title-e", episode="ep01", intent_id="title-e-ep01-s001"
+    )
+    r_sync = client.get(f"/api/studio-render-bridge/v1/jobs/{seeded_job_id}", **_bridge_headers())
+    assert r_sync.status_code == 200
+    artifact_id = r_sync.json()["artifacts"][0]["artifact_id"]
+
+    # Seed an unadmitted uncertain job to verify GET on it also writes nothing on 503 queue_unavailable.
+    unadmitted_id = uuid.uuid4()
+    unadmitted_body = bridge_intake.build_body(
+        issuer="storytime-studio",
+        job_id=unadmitted_id,
+        intake_project="title-e",
+        human_id=LEE_TELEGRAM_ID,
+        script_revision=3,
+        script_sha256=TEST_SCRIPT_SHA,
+        text="unadmitted p1-3 job",
+    )
+    StudioBridgeJob.objects.create(
+        id=unadmitted_id,
+        service_id="storytime-studio",
+        credential_slot="primary",
+        credential_fingerprint=compute_token_sha256(TEST_TOKEN_PRIMARY)[:12],
+        idempotency_key="p1-3-unadmitted",
+        request_sha256="c" * 64,
+        studio_account_id="studio_user:lee",
+        mapped_telegram_user_id=LEE_TELEGRAM_ID,
+        mapped_role="super_admin",
+        policy_version=support.POLICY_VERSION,
+        policy_sha256="d" * 64,
+        owning_user=bridge_env.lee,
+        owning_session=bridge_env.session,
+        bot_name="storytime",
+        studio_project_id="title-e",
+        storytime_project="title-e",
+        episode="ep01",
+        handoff_id="h-unadmitted",
+        script_revision=3,
+        script_content_sha256=TEST_SCRIPT_SHA,
+        source_job_label=f"studio-bridge:{unadmitted_id}",
+        intake_request_id=f"studio-render-bridge:{unadmitted_id}",
+        intake_body=unadmitted_body.decode("utf-8"),
+        intake_body_sha256=bridge_intake.body_sha256(unadmitted_body),
+        status=StudioBridgeJob.Status.UNCERTAIN,
+        last_error_code="admission_pending",
+        is_fixture=False,
+    )
+
+    def _snapshot():
+        return {
+            "bindings": StudioBridgeQueueBinding.objects.count(),
+            "jobs": StudioBridgeJob.objects.count(),
+            "intents": StudioBridgeIntent.objects.count(),
+            "nonces": StudioBridgeNonce.objects.count(),
+            "audits": StudioBridgeAuditEvent.objects.count(),
+            "intake": ExternalServiceRequest.objects.count(),
+            "dispatched": len(bridge_env.dispatched),
+            "tg": len(tg_api.calls),
+        }
+
+    def _assert_zero_writes(fn, *, expected_status: int, expected_code: str, label: str):
+        before = _snapshot()
+        resp, writes = _capture_sql_writes(fn)
+        assert resp.status_code == expected_status, f"[{label}] got {resp.status_code}: {resp.content}"
+        assert resp.json()["error"]["code"] == expected_code, f"[{label}] got {resp.json()}"
+        assert writes == [], f"[{label}] leaked SQL writes: {writes}"
+        assert _snapshot() == before, f"[{label}] mutated durable state or sends"
+
+    # 1. Production StorytimeBotQueueAdapter with missing queue tables -> 503 queue_unavailable, 0 writes on ALL paths.
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_ALLOW_FIXTURE_ADAPTER = False
+    with override_queue_adapter(StorytimeBotQueueAdapter()):
+        _assert_zero_writes(
+            lambda: client.get(f"/api/studio-render-bridge/v1/jobs/{seeded_job_id}", **_bridge_headers()),
+            expected_status=503,
+            expected_code="queue_unavailable",
+            label="prod_missing_tables_get_job",
+        )
+        _assert_zero_writes(
+            lambda: client.get(
+                "/api/studio-render-bridge/v1/jobs/by-idempotency/p1-3-seed-done",
+                **_bridge_headers(),
+            ),
+            expected_status=503,
+            expected_code="queue_unavailable",
+            label="prod_missing_tables_get_by_idempotency",
+        )
+        _assert_zero_writes(
+            lambda: client.get(
+                f"/api/studio-render-bridge/v1/jobs/{seeded_job_id}/artifacts/{artifact_id}",
+                **_bridge_headers(),
+            ),
+            expected_status=503,
+            expected_code="queue_unavailable",
+            label="prod_missing_tables_get_artifact",
+        )
+        _assert_zero_writes(
+            lambda: client.get(f"/api/studio-render-bridge/v1/jobs/{unadmitted_id}", **_bridge_headers()),
+            expected_status=503,
+            expected_code="queue_unavailable",
+            label="prod_missing_tables_get_unadmitted",
+        )
+        _assert_zero_writes(
+            lambda: _submit(
+                client,
+                body=_sample_submit_body(
+                    intents=[{**_sample_submit_body()["intents"][0], "intent_id": "p1-3-prod-503-shot"}]
+                ),
+                idempotency_key="p1-3-prod-503-submit",
+            ),
+            expected_status=503,
+            expected_code="queue_unavailable",
+            label="prod_missing_tables_post_submit",
+        )
+
+        # 2. Bot WITH queue tables registered, WITHOUT required ryan_image_queue_enqueue tool -> 503, 0 writes!
+        dummy_table = SimpleNamespace(
+            objects=SimpleNamespace(filter=lambda **_kw: SimpleNamespace(order_by=lambda *a: [], first=lambda: None))
+        )
+        monkeypatch.setattr(bridge_env.bot, "table", lambda _name: dummy_table, raising=False)
+        monkeypatch.setattr(bridge_env.bot, "tool_modules", (), raising=False)
+        _assert_zero_writes(
+            lambda: _submit(
+                client,
+                body=_sample_submit_body(
+                    intents=[{**_sample_submit_body()["intents"][0], "intent_id": "p1-3-no-tools-shot"}]
+                ),
+                idempotency_key="p1-3-no-tools-submit",
+            ),
+            expected_status=503,
+            expected_code="queue_unavailable",
+            label="prod_missing_queue_tool_post_submit",
+        )
+    monkeypatch.undo()
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_ALLOW_FIXTURE_ADAPTER = True
+
+    # 3. Dynamic read_status 503 and artifact_root 503 on GET commit ZERO StudioBridgeNonce rows!
+    monkeypatch.setattr(
+        bridge_env.adapter,
+        "read_status",
+        lambda *_a, **_kw: (_ for _ in ()).throw(BridgeError(503, "queue_unavailable", "queue temporarily down")),
+    )
+    _assert_zero_writes(
+        lambda: client.get(f"/api/studio-render-bridge/v1/jobs/{seeded_job_id}", **_bridge_headers()),
+        expected_status=503,
+        expected_code="queue_unavailable",
+        label="dynamic_read_status_503_get",
+    )
+    monkeypatch.undo()
+
+    monkeypatch.setattr(
+        bridge_env.adapter,
+        "artifact_root",
+        lambda *_a, **_kw: (_ for _ in ()).throw(BridgeError(503, "artifact_root_unavailable", "root missing")),
+    )
+    _assert_zero_writes(
+        lambda: client.get(f"/api/studio-render-bridge/v1/jobs/{seeded_job_id}", **_bridge_headers()),
+        expected_status=503,
+        expected_code="artifact_root_unavailable",
+        label="dynamic_artifact_root_503_get",
+    )
+    monkeypatch.undo()
+
+    # 4. Non-ASCII fingerprint on VerifiedCredential fails closed with BridgeError(401) rather than TypeError.
+    primary_digest = compute_token_sha256(TEST_TOKEN_PRIMARY)
+    with pytest.raises(BridgeError) as exc_non_ascii:
+        bridge_intake.verified_key_id(
+            VerifiedCredential(
+                service_id="storytime-studio",
+                slot="primary",
+                fingerprint="🔥" * 6,
+                verified_digest=primary_digest,
+            )
+        )
+    assert exc_non_ascii.value.status_code == 401
+    assert exc_non_ascii.value.code == "unauthorized"

@@ -79,6 +79,7 @@ def verified_key_id(credential: VerifiedCredential) -> str:
         or not is_valid_sha256(credential.verified_digest)
         or not isinstance(credential.fingerprint, str)
         or not credential.fingerprint
+        or not credential.fingerprint.isascii()
         or not hmac.compare_digest(credential.fingerprint, credential.verified_digest[:12])
     ):
         raise BridgeError(401, "unauthorized", "No transport-verified credential")

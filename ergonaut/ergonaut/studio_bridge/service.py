@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -286,9 +287,33 @@ def _compute_request_sha256(
 # Intake outbox status -> bridge job status while the queue has nothing to say.
 _INTAKE_OPEN = {"admitted": "admitted", "running": "in_progress", "awaiting_approval": "awaiting_approval"}
 _KNOWN_INTAKE_STATUSES = frozenset({*_INTAKE_OPEN, "completed", "failed", "refused"})
+OPEN_STATUSES = (
+    StudioBridgeJob.Status.UNCERTAIN,
+    StudioBridgeJob.Status.ADMITTED,
+    StudioBridgeJob.Status.AWAITING_APPROVAL,
+    StudioBridgeJob.Status.IN_PROGRESS,
+    StudioBridgeJob.Status.ENQUEUED,
+    StudioBridgeJob.Status.AUTHORIZED_FREE,
+    StudioBridgeJob.Status.PAUSED,
+)
 
 
-def _derive_job_status(job: StudioBridgeJob, intents: list[StudioBridgeIntent]) -> str:  # noqa: PLR0911
+def _preflight_adapter(adapter: RenderQueueAdapter, bot: Any, *, required_tools: tuple[str, ...] = ()) -> None:
+    preflight = getattr(adapter, "preflight", None)
+    if not callable(preflight):
+        return
+    if required_tools:
+        preflight(bot, required_tools=required_tools)
+    else:
+        preflight(bot)
+
+
+def _derive_job_status(
+    job: StudioBridgeJob,
+    intents: list[StudioBridgeIntent],
+    *,
+    artifact_intent_ids: set[Any] | None = None,
+) -> str:  # noqa: PLR0911
     if job.last_error_code in {"admission_pending"} or job.intake_status not in _KNOWN_INTAKE_STATUSES:
         return StudioBridgeJob.Status.UNCERTAIN
     observed = [i for i in intents if i.state != "unknown"]
@@ -305,7 +330,13 @@ def _derive_job_status(job: StudioBridgeJob, intents: list[StudioBridgeIntent]) 
         return StudioBridgeJob.Status.UNCERTAIN
     if job.intake_status in {"completed", "failed"} and len(observed) != len(intents):
         return StudioBridgeJob.Status.UNCERTAIN
-    if intents and all(i.state == "done" and hasattr(i, "artifact") for i in intents):
+
+    def _has_artifact(intent: StudioBridgeIntent) -> bool:
+        if artifact_intent_ids is not None:
+            return intent.pk in artifact_intent_ids
+        return hasattr(intent, "artifact")
+
+    if intents and all(i.state == "done" and _has_artifact(i) for i in intents):
         return StudioBridgeJob.Status.COMPLETED
     if job.paused and (job.pause_reason or job.authorized_free):
         return StudioBridgeJob.Status.PAUSED
@@ -455,83 +486,107 @@ def sync_job_from_queue(
     bot: Any,
     adapter: RenderQueueAdapter,
     outbox: Any = None,
-) -> StudioBridgeJob:
+    open_only: bool = False,
+    skip_locked: bool = False,
+    changed_only: bool = False,
+    on_ready: Callable[[], None] | None = None,
+) -> StudioBridgeJob | None:
     """Refresh job/intent/artifact state from the intake outbox and a read-only queue projection.
 
-    ``outbox`` is an ``ExternalServiceRequest`` (or None to read it here). No
-    queue tool runs and no ``ToolContext`` is built. Tampered job or intake
-    rows fail closed with zero writes and zero sends.
+    Acquires ``select_for_update`` on the job row BEFORE reading the queue or
+    writing anything, re-checking open status and integrity under the lock so
+    concurrent beat workers never double-process a job. Skips all DB writes
+    (no ``updated_at`` churn) when nothing changed. Runs all read-only queue
+    and artifact checks before invoking ``on_ready`` or issuing any SQL write
+    so ``503`` / ``409`` failures write nothing.
     """
     _verify_job_intake_integrity(job, bot=bot)
-    row = outbox if outbox is not None else _intake_row(job)
-    if row is None:
-        if _is_unadmitted_uncertain(job):
-            return job
-        raise BridgeError(
-            409,
-            "intake_request_integrity_error",
-            "Bridge job references a missing service intake request",
-        )
-    _verify_intake_row_matches_job(row, job, bot=bot)
+    _preflight_adapter(adapter, bot)
+    if open_only and job.status not in OPEN_STATUSES:
+        return None
 
-    intents = list(job.intents.select_related("artifact").order_by("position"))
-    queue_status = adapter.read_status(
-        bot,
-        project=job.storytime_project,
-        episode=job.episode,
-        intent_ids=[queue_intent_id(i.intent_id) for i in intents],
-        job=job.source_job_label,
-    )
-
-    rows_by_id: dict[str, dict[str, Any]] = {}
-    for qrow in queue_status.get("jobs") or []:
-        if qrow.get("job") == job.source_job_label and isinstance(qrow.get("intent_id"), str):
-            rows_by_id[qrow["intent_id"]] = qrow
-    foreign = {
-        qrow.get("intent_id") for qrow in queue_status.get("jobs") or [] if qrow.get("job") != job.source_job_label
-    }
-
-    artifact_root: Path | None = None
     with transaction.atomic():
-        locked_job = StudioBridgeJob.objects.select_for_update().get(pk=job.pk)
+        locked_job = StudioBridgeJob.objects.select_for_update(skip_locked=skip_locked).filter(pk=job.pk).first()
+        if locked_job is None:
+            if skip_locked:
+                return None
+            raise BridgeError(404, "job_not_found", "Bridge job not found")
+        if open_only and locked_job.status not in OPEN_STATUSES:
+            return None
         _verify_job_intake_integrity(locked_job, bot=bot)
-        _verify_intake_row_matches_job(row, locked_job, bot=bot)
-        locked_job.intake_status = str(row.status or "")[:32]
-        locked_job.intake_response = dict(row.response or {})
-        if locked_job.last_error_code == "admission_pending":
-            locked_job.last_error_code = ""
-        if queue_status:
-            locked_job.paused = bool(queue_status.get("paused", False))
-            locked_job.pause_reason = str(queue_status.get("pause_reason") or "")[:500]
-            free = queue_status.get("free_authorization") or {}
-            if isinstance(free, dict) and free.get("authorized"):
-                locked_job.authorized_free = True
-                locked_job.free_authorization_id = str(free.get("authorization_id") or "")[:64]
-                locked_job.cost_basis = str(free.get("cost_basis") or FREE_COST_BASIS)[:128]
-            auto_info = queue_status.get("auto_drain") or {}
-            if isinstance(auto_info, dict) and "enabled" in auto_info:
-                locked_job.auto_drain_enabled = bool(auto_info["enabled"])
 
-        for intent in StudioBridgeIntent.objects.select_for_update().filter(job=locked_job).order_by("position"):
+        row = _intake_row(locked_job)
+        if row is None and outbox is not None and getattr(outbox, "pk", None) is None:
+            row = outbox
+        if row is None:
+            if _is_unadmitted_uncertain(locked_job):
+                if on_ready is not None:
+                    on_ready()
+                return None if (open_only or changed_only) else locked_job
+            raise BridgeError(
+                409,
+                "intake_request_integrity_error",
+                "Bridge job references a missing service intake request",
+            )
+        _verify_intake_row_matches_job(row, locked_job, bot=bot)
+
+        locked_intents = list(
+            StudioBridgeIntent.objects.select_for_update().filter(job=locked_job).order_by("position")
+        )
+        existing_artifacts = {art.intent_id: art for art in StudioBridgeArtifact.objects.filter(job=locked_job)}
+
+        queue_status = adapter.read_status(
+            bot,
+            project=locked_job.storytime_project,
+            episode=locked_job.episode,
+            intent_ids=[queue_intent_id(i.intent_id) for i in locked_intents],
+            job=locked_job.source_job_label,
+        )
+
+        rows_by_id: dict[str, dict[str, Any]] = {}
+        for qrow in queue_status.get("jobs") or []:
+            if qrow.get("job") == locked_job.source_job_label and isinstance(qrow.get("intent_id"), str):
+                rows_by_id[qrow["intent_id"]] = qrow
+        foreign = {
+            qrow.get("intent_id")
+            for qrow in queue_status.get("jobs") or []
+            if qrow.get("job") != locked_job.source_job_label
+        }
+
+        artifact_root: Path | None = None
+        artifact_intent_ids = set(existing_artifacts)
+        pending_artifact_upserts: list[tuple[StudioBridgeIntent, dict[str, Any]]] = []
+        pending_intent_saves: list[tuple[StudioBridgeIntent, list[str]]] = []
+
+        for intent in locked_intents:
+            orig_intent = (
+                intent.queue_fingerprint,
+                intent.state,
+                intent.provider_ref,
+                intent.closed_out,
+                intent.reconciliation_required,
+            )
             qid = queue_intent_id(intent.intent_id)
             qrow = rows_by_id.get(qid)
             if qrow is None:
-                if qid in foreign:
+                if qid in foreign and not intent.reconciliation_required:
                     # The globally bound id belongs to another source job: never adopt it.
                     intent.reconciliation_required = True
-                    intent.save(update_fields=["reconciliation_required", "updated_at"])
+                    pending_intent_saves.append((intent, ["reconciliation_required", "updated_at"]))
                 continue
             row_fp = str(qrow.get("fingerprint") or "").strip()
             if row_fp:
                 if not is_valid_sha256(row_fp):
-                    intent.reconciliation_required = True
-                    intent.save(update_fields=["reconciliation_required", "updated_at"])
+                    if not intent.reconciliation_required:
+                        intent.reconciliation_required = True
+                        pending_intent_saves.append((intent, ["reconciliation_required", "updated_at"]))
                     continue
                 if not intent.queue_fingerprint:
                     intent.queue_fingerprint = row_fp
                 elif intent.queue_fingerprint != row_fp:
-                    intent.reconciliation_required = True
-                    intent.save(update_fields=["reconciliation_required", "updated_at"])
+                    if not intent.reconciliation_required:
+                        intent.reconciliation_required = True
+                        pending_intent_saves.append((intent, ["reconciliation_required", "updated_at"]))
                     continue
 
             state = str(qrow.get("state") or intent.state)[:40]
@@ -560,57 +615,129 @@ def sync_job_from_queue(
                         artifact_kind = (
                             ARTIFACT_KIND_SYNTHETIC_FIXTURE if locked_job.is_fixture else ARTIFACT_KIND_VERIFIED_RENDER
                         )
-                        StudioBridgeArtifact.objects.update_or_create(
-                            intent=intent,
-                            defaults={
-                                "job": locked_job,
-                                "studio_project_id": locked_job.studio_project_id,
-                                "storytime_project": locked_job.storytime_project,
-                                "episode": locked_job.episode,
-                                "script_revision": locked_job.script_revision,
-                                "script_content_sha256": locked_job.script_content_sha256,
-                                "artifact_kind": artifact_kind,
-                                "is_fixture": locked_job.is_fixture,
-                                "content_type": verified.content_type,
-                                "sha256": verified.sha256,
-                                "size_bytes": verified.size_bytes,
-                                "width": verified.width,
-                                "height": verified.height,
-                                "storage_relpath": output_rel,
-                                "verified_at": timezone.now(),
-                            },
+                        artifact_fields = {
+                            "job_id": locked_job.pk,
+                            "studio_project_id": locked_job.studio_project_id,
+                            "storytime_project": locked_job.storytime_project,
+                            "episode": locked_job.episode,
+                            "script_revision": locked_job.script_revision,
+                            "script_content_sha256": locked_job.script_content_sha256,
+                            "artifact_kind": artifact_kind,
+                            "is_fixture": locked_job.is_fixture,
+                            "content_type": verified.content_type,
+                            "sha256": verified.sha256,
+                            "size_bytes": verified.size_bytes,
+                            "width": verified.width,
+                            "height": verified.height,
+                            "storage_relpath": output_rel,
+                        }
+                        existing_art = existing_artifacts.get(intent.pk)
+                        art_unchanged = existing_art is not None and all(
+                            getattr(existing_art, key) == val for key, val in artifact_fields.items()
                         )
+                        if not art_unchanged:
+                            pending_artifact_upserts.append((intent, artifact_fields))
+                        artifact_intent_ids.add(intent.pk)
                 else:
                     intent.reconciliation_required = True
 
-            intent.save(
+            new_intent = (
+                intent.queue_fingerprint,
+                intent.state,
+                intent.provider_ref,
+                intent.closed_out,
+                intent.reconciliation_required,
+            )
+            if new_intent != orig_intent:
+                pending_intent_saves.append(
+                    (
+                        intent,
+                        [
+                            "queue_fingerprint",
+                            "state",
+                            "provider_ref",
+                            "closed_out",
+                            "reconciliation_required",
+                            "updated_at",
+                        ],
+                    )
+                )
+
+        orig_job = (
+            locked_job.intake_status,
+            locked_job.intake_response,
+            locked_job.last_error_code,
+            locked_job.paused,
+            locked_job.pause_reason,
+            locked_job.authorized_free,
+            locked_job.free_authorization_id,
+            locked_job.cost_basis,
+            locked_job.auto_drain_enabled,
+            locked_job.status,
+        )
+        locked_job.intake_status = str(row.status or "")[:32]
+        locked_job.intake_response = dict(row.response or {})
+        if locked_job.last_error_code == "admission_pending":
+            locked_job.last_error_code = ""
+        if queue_status:
+            locked_job.paused = bool(queue_status.get("paused", False))
+            locked_job.pause_reason = str(queue_status.get("pause_reason") or "")[:500]
+            free = queue_status.get("free_authorization") or {}
+            if isinstance(free, dict) and free.get("authorized"):
+                locked_job.authorized_free = True
+                locked_job.free_authorization_id = str(free.get("authorization_id") or "")[:64]
+                locked_job.cost_basis = str(free.get("cost_basis") or FREE_COST_BASIS)[:128]
+            auto_info = queue_status.get("auto_drain") or {}
+            if isinstance(auto_info, dict) and "enabled" in auto_info:
+                locked_job.auto_drain_enabled = bool(auto_info["enabled"])
+        locked_job.status = _derive_job_status(locked_job, locked_intents, artifact_intent_ids=artifact_intent_ids)
+        new_job = (
+            locked_job.intake_status,
+            locked_job.intake_response,
+            locked_job.last_error_code,
+            locked_job.paused,
+            locked_job.pause_reason,
+            locked_job.authorized_free,
+            locked_job.free_authorization_id,
+            locked_job.cost_basis,
+            locked_job.auto_drain_enabled,
+            locked_job.status,
+        )
+        job_changed = new_job != orig_job
+
+        if on_ready is not None:
+            on_ready()
+
+        changed = False
+        for intent, defaults in pending_artifact_upserts:
+            StudioBridgeArtifact.objects.update_or_create(
+                intent=intent,
+                defaults={**defaults, "verified_at": timezone.now()},
+            )
+            changed = True
+        for intent, update_fields in pending_intent_saves:
+            intent.save(update_fields=update_fields)
+            changed = True
+        if job_changed:
+            locked_job.save(
                 update_fields=[
-                    "queue_fingerprint",
-                    "state",
-                    "provider_ref",
-                    "closed_out",
-                    "reconciliation_required",
+                    "intake_status",
+                    "intake_response",
+                    "last_error_code",
+                    "paused",
+                    "pause_reason",
+                    "authorized_free",
+                    "free_authorization_id",
+                    "cost_basis",
+                    "auto_drain_enabled",
+                    "status",
                     "updated_at",
                 ]
             )
+            changed = True
 
-        loaded_intents = list(locked_job.intents.select_related("artifact").order_by("position"))
-        locked_job.status = _derive_job_status(locked_job, loaded_intents)
-        locked_job.save(
-            update_fields=[
-                "intake_status",
-                "intake_response",
-                "last_error_code",
-                "paused",
-                "pause_reason",
-                "authorized_free",
-                "free_authorization_id",
-                "cost_basis",
-                "auto_drain_enabled",
-                "status",
-                "updated_at",
-            ]
-        )
+        if changed_only and not changed:
+            return None
         return locked_job
 
 
@@ -625,6 +752,7 @@ def _sync_with_outbox(
 ) -> StudioBridgeJob:
     """Status for an authenticated read: the intake re-checks the live issuer credential."""
     _verify_job_intake_integrity(job, bot=bot, credential=credential)
+    _preflight_adapter(adapter, bot)
     result = intake.outbox_status(credential, bot=bot, issuer=job.service_id, request_id=job.intake_request_id)
     if result.status == 404 and result.code == "unknown_request":
         if _is_unadmitted_uncertain(job):
@@ -638,8 +766,15 @@ def _sync_with_outbox(
     if result.status != 200:
         raise intake.admission_error(result)
     _verify_intake_row_matches_job(result.request, job, bot=bot)
-    _commit_replay_nonce(config=config, credential=credential, replay_nonce=replay_nonce)
-    return sync_job_from_queue(job=job, bot=bot, adapter=adapter, outbox=result.request)
+    refreshed = sync_job_from_queue(
+        job=job,
+        bot=bot,
+        adapter=adapter,
+        outbox=result.request,
+        on_ready=lambda: _commit_replay_nonce(config=config, credential=credential, replay_nonce=replay_nonce),
+    )
+    assert refreshed is not None
+    return refreshed
 
 
 def serialize_job(job: StudioBridgeJob) -> dict[str, Any]:
@@ -874,6 +1009,12 @@ def submit_bridge_job(
     )
 
     adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
+    required_tools = ["ryan_image_queue_enqueue"]
+    if authorize_free and proj.auto_authorize_free and proj.free_route_only:
+        required_tools.append("ryan_image_queue_authorize_free")
+        if enable_auto_drain and proj.auto_drain_enabled:
+            required_tools.append("ryan_image_queue_auto")
+    _preflight_adapter(adapter, bot, required_tools=tuple(required_tools))
 
     # Atomic idempotency check & durable creation (handles concurrent races cleanly).
     existing = StudioBridgeJob.objects.filter(
@@ -1114,6 +1255,7 @@ def submit_bridge_job(
     # same-key replay re-sends the same bytes and the intake answers duplicate.
     admit_job(job, credential=credential, bot=bot)
     refreshed = sync_job_from_queue(job=job, bot=bot, adapter=adapter)
+    assert refreshed is not None
     record_audit(
         operation="submit",
         outcome="allowed",
@@ -1341,6 +1483,7 @@ def read_bridge_artifact(
         raise BridgeError(409, "artifact_not_verified", "Artifact intent is not in a verified completed state")
 
     adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
+    _preflight_adapter(adapter, bot)
     root = adapter.artifact_root(bot)
 
     verified = read_and_verify_artifact_file(

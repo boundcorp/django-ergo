@@ -68,6 +68,8 @@ class RenderQueueAdapter(Protocol):
 
     def set_auto(self, ctx: Any, *, project: str, episode: str, enabled: bool, reason: str) -> dict[str, Any]: ...
 
+    def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = ()) -> None: ...
+
     def read_status(
         self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str
     ) -> dict[str, Any]: ...
@@ -123,17 +125,40 @@ class StorytimeBotQueueAdapter:
             reason=reason,
         )
 
-    def read_status(self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str) -> dict[str, Any]:
-        """Read-only projection of the bound intents' queue rows (no tool, no actor)."""
+    def _resolve_tables(self, bot: Any) -> tuple[Any, Any, Any, Any]:
         if bot is None or not callable(getattr(bot, "table", None)):
             raise BridgeError(503, "queue_unavailable", "Storytime bot is not loaded")
         try:
-            jobs_t = bot.table("ImageJob")
-            events_t = bot.table("ImageJobEvent")
-            approvals_t = bot.table("RyanImageApproval")
-            control_t = bot.table("ImageQueueControl")
+            return (
+                bot.table("ImageJob"),
+                bot.table("ImageJobEvent"),
+                bot.table("RyanImageApproval"),
+                bot.table("ImageQueueControl"),
+            )
         except LookupError as exc:
             raise BridgeError(503, "queue_unavailable", "Storytime queue tables are not available") from exc
+
+    def _has_tool(self, bot: Any, name: str) -> bool:
+        for module in getattr(bot, "tool_modules", ()) or ():
+            for tool in getattr(module, "tools", ()) or ():
+                if getattr(tool, "name", "") == name:
+                    return True
+        return False
+
+    def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = ()) -> None:
+        """Read-only check that the loaded Storytime bot exposes required queue tables and tools."""
+        self._resolve_tables(bot)
+        for name in required_tools:
+            if name not in ALLOWLISTED_BOT_TOOLS:
+                raise BridgeError(403, "tool_not_allowed", f"Tool {name!r} is not on the bridge allowlist")
+            if not self._has_tool(bot, name):
+                raise BridgeError(
+                    503, "queue_unavailable", f"Storytime queue tool {name!r} is not available on loaded bot"
+                )
+
+    def read_status(self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str) -> dict[str, Any]:
+        """Read-only projection of the bound intents' queue rows (no tool, no actor)."""
+        jobs_t, events_t, approvals_t, control_t = self._resolve_tables(bot)
         wanted = sorted(set(intent_ids))
         rows = []
         for row in jobs_t.objects.filter(project=project, episode=episode, intent_id__in=wanted).order_by("intent_id"):
@@ -349,6 +374,9 @@ class FixtureRenderQueueAdapter:
 
     def pause_scope(self, *, project: str, episode: str, reason: str) -> None:
         self.paused_scopes[(project, episode)] = (True, reason)
+
+    def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = ()) -> None:
+        return None
 
     def read_status(self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str) -> dict[str, Any]:
         self.status_reads += 1
