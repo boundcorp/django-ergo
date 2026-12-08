@@ -37,6 +37,7 @@ import logging
 import threading
 import traceback
 import uuid
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from typing import Any
@@ -226,13 +227,23 @@ def worker_envelope(worker: Worker) -> dict:
 _worker_envelope_metadata = worker_envelope
 
 
-def _require_trusted_envelope(env: dict) -> dict:
-    """A worker whose provenance failed its integrity check never runs."""
-    from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+# The worker whose step is running (its id), for runtime code that needs a
+# stable per-worker identity, e.g. the Telegram upload ledger.
+current_worker: ContextVar[str | None] = ContextVar("ergo_current_worker", default=None)
 
-    if UNTRUSTED_ENVELOPE_KEY in env:
-        msg = "worker provenance failed its integrity check; not running it"
-        raise PermissionError(msg)
+
+class ProvenanceRefusedError(PermissionError):
+    """A worker step refused because its actor's provenance no longer holds."""
+
+
+def _require_trusted_envelope(env: dict, bot: Bot | None = None) -> dict:
+    """A worker whose provenance failed its integrity check, or whose Telegram
+    actor no longer verifies against the live config (removed, demoted, room
+    changed, policy bumped), never runs. Checked before every step."""
+    from django_ergo.bots.policy_review import envelope_refusal
+
+    if refusal := envelope_refusal(env, bot):
+        raise ProvenanceRefusedError(refusal)
     return env
 
 
@@ -668,7 +679,7 @@ def run(worker_id: str, registry=None) -> str:
         return _run(worker_id, registry)
 
 
-def _run(worker_id: str, registry=None) -> str:
+def _run(worker_id: str, registry=None) -> str:  # noqa: PLR0915
     """Run one step of a worker (what a runner calls). Returns its status after."""
     from django_ergo.bots.background import find_bot
 
@@ -679,8 +690,17 @@ def _run(worker_id: str, registry=None) -> str:
     outcome: Any = None
     error = ""
     ctx = None
+    bot = None
+    refused_env: dict | None = None
     try:
         bot = find_bot(worker.bot_name, registry)
+        env_dict = worker_envelope(worker)
+        try:
+            # Before anything else, every step: revalidate the live actor.
+            _require_trusted_envelope(env_dict, bot)
+        except ProvenanceRefusedError:
+            refused_env = env_dict
+            raise
         function = resolve(bot, worker.function)
         ctx = WorkerContext(bot, worker)
         params = list(inspect.signature(function).parameters)
@@ -696,8 +716,9 @@ def _run(worker_id: str, registry=None) -> str:
         from django_ergo.bots import pools
         from django_ergo.bots.policy_review import current_envelope
 
-        env_dict = _require_trusted_envelope(worker_envelope(worker))
         env_token = current_envelope.set(env_dict or None)
+        worker_pk = getattr(worker, "pk", None)
+        worker_token = current_worker.set(str(worker_pk) if worker_pk else None)
         try:
             with (
                 pools.origin_scope(
@@ -720,6 +741,7 @@ def _run(worker_id: str, registry=None) -> str:
 
                     outcome = async_to_sync(wait)()
         finally:
+            current_worker.reset(worker_token)
             current_envelope.reset(env_token)
         worker.state = ctx.state
     except Exception as exc:  # noqa: BLE001 — recorded on the worker
@@ -732,7 +754,21 @@ def _run(worker_id: str, registry=None) -> str:
             worker_id,
             "".join(traceback.format_exception(exc))[-4000:],
         )
-    return _apply_step(worker, outcome, error)
+    status = _apply_step(worker, outcome, error)
+    if refused_env is not None and status == "failed" and worker.error == error[:4000]:
+        # The partner may only be on Telegram: say so in the origin room/topic
+        # directly, without waiting on a model turn.
+        from django_ergo.bots.policy_review import announce_refusal
+
+        announce_refusal(
+            bot, refused_env, f"Worker “{worker.title}”: {_error_text(error)}"
+        )
+    return status
+
+
+def _error_text(error: str) -> str:
+    """A recorded ``Type: message`` error without its exception type."""
+    return error.split(": ", 1)[1] if ": " in error else error
 
 
 def _apply_step(worker: Worker, outcome: Any, error: str) -> str:

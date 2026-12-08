@@ -623,6 +623,59 @@ def verify_envelope_signature(
     return hmac.compare_digest(expected, signature)
 
 
+INTEGRITY_REFUSAL = "worker provenance failed its integrity check; not running it"
+STALE_ACTOR_REFUSAL = (
+    "Stopped before running: the Telegram access this was started under has "
+    "changed since (a policy update, or the requester's role or room changed). "
+    "Nothing was run; ask again to start it under the current policy."
+)
+
+
+def envelope_refusal(env: dict | None, bot: Bot | None) -> str:
+    """Why work carrying persisted provenance ``env`` must not run now ('' if it may).
+
+    Runtime-internal gate run before every worker step and background task:
+    the integrity marker, a ``service_actor``, or a ``telegram_actor`` that no
+    longer verifies against the issuing bot's live config (the same check as
+    ``verified_actor``: user, role, room/chat, policy version and hash) all
+    refuse. Work with no envelope (Lee in Ergonaut, schedules) is unaffected.
+    """
+    if not isinstance(env, dict) or not env:
+        return ""
+    if UNTRUSTED_ENVELOPE_KEY in env:
+        return INTEGRITY_REFUSAL
+    if "service_actor" in env:
+        return "Service actors are not accepted; not running it."
+    if "telegram_actor" in env and (
+        _verified_telegram_actor(env.get("telegram_actor"), bot) is None
+    ):
+        return STALE_ACTOR_REFUSAL
+    return ""
+
+
+def announce_refusal(bot: Bot | None, env: dict | None, text: str) -> bool:
+    """Tell the envelope's origin room/topic that its work was refused (sync).
+
+    Deterministic and model-free, so a Telegram-only partner sees it even when
+    no turn follows. Best effort: returns whether a notice was sent.
+    """
+    target = (env or {}).get("telegram_reply_target")
+    if bot is None or not isinstance(target, dict) or target.get("chat_id") is None:
+        return False
+    plugin_fn = getattr(bot, "plugin", None)
+    plugin = plugin_fn("telegram") if callable(plugin_fn) else None
+    notify = getattr(plugin, "notify_reply_target", None)
+    if not callable(notify):
+        return False
+    from asgiref.sync import async_to_sync
+
+    try:
+        return bool(async_to_sync(notify)(target, text))
+    except Exception:  # noqa: BLE001 — the refusal itself stands; log only
+        log.warning("Could not announce a refused job to its Telegram origin")
+        return False
+
+
 def untrusted_envelope(reason: str, **detail: str) -> dict:
     """The fail-closed envelope for provenance that failed its integrity check."""
     return {UNTRUSTED_ENVELOPE_KEY: {"reason": reason, **detail}}

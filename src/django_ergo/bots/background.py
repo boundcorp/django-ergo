@@ -99,8 +99,10 @@ def execute(
 ) -> Any:
     """Run a bot's task here and now (what a worker calls)."""
     from django_ergo.bots import pools
+    from django_ergo.bots.policy_review import announce_refusal
     from django_ergo.bots.policy_review import current_envelope
     from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import envelope_refusal
     from django_ergo.bots.policy_review import verify_envelope_signature
 
     carried = kwargs.pop(PRIVACY_KWARG, None) or []
@@ -123,6 +125,11 @@ def execute(
             raise PermissionError(msg)
         envelope = envelope_from_metadata(raw_envelope)
     bot = find_bot(bot_name, registry)
+    if refusal := envelope_refusal(envelope, bot):
+        # The actor it was queued for was removed or demoted, or the policy
+        # changed: the task never runs, and its origin room is told.
+        announce_refusal(bot, envelope, f"Task “{task_name}”: {refusal}")
+        raise PermissionError(refusal)
     function = bot.tasks.get(task_name)
     if function is None:
         known = ", ".join(sorted(bot.tasks)) or "none"
