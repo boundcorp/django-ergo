@@ -284,3 +284,14 @@ After independent code/PR reviews for `django-ergo` (PR #453 + this receiver PR)
 2. Provision scoped internal TLS certificate/key for Ergonaut bridge listener (`:8443`) + CA trust bundle for `audiographic` backend web.
 3. Generate high-entropy bridge token in a protected non-logging environment, encrypt raw token into `infra-octo` `kubernetes/apps/audiographic/app/storytime-studio-render-bridge.sops.yaml` (web container ONLY) and SHA-256 digest into `kubernetes/apps/ergonaut/app/storytime-studio-render-bridge.sops.yaml` (web container ONLY, NEVER `ergonaut-runtime`).
 4. Announce quiet rollout window for load-bearing Ergonaut and coordinate `audiographic` `Recreate` rollout with rollback owner and non-purchase health checks (see `docs/studio-render-bridge-runbook.md`).
+
+### Receiver-owned queue identifiers
+
+The Studio wire protocol retains its original intent ID (including 64-hex IDs).
+For the internal Storytime queue only, the receiver maps each ID to `stb_` plus
+ the first 52 lowercase hex characters of SHA-256 over the UTF-8 bytes of
+ `studio-render-bridge/queue-intent-id/v1`, one NUL byte, and the original ID's
+ UTF-8 bytes. The result is 56 characters. A durable, scope-specific binding
+ of queue ID to original ID and request fingerprint must reject collisions or
+ changed fingerprints; the mapping alone is not collision detection. Queue
+ IDs are never the consumer's canonical IDs.
