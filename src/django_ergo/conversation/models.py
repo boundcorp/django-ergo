@@ -2148,3 +2148,47 @@ class RoutingDenial(models.Model):
 
     def __str__(self):
         return f"{self.kind} via {self.tool_name} from {self.source_bot}"
+
+
+class TelegramMediaDelivery(models.Model):
+    """One Telegram media upload operation, claimed before it is sent.
+
+    The at-most-once record behind ``TelegramPlugin.deliver_media``: one row
+    per ``operation_key`` (unique), never evicted while the operation could be
+    replayed. Only confirmed (``sent``) or refused (``rejected``) rows older
+    than ``KEEP_MEDIA_RECORDS`` are ever removed; ``sending`` and ``uncertain``
+    rows stay. ``notice`` is the "may already be here" notice's own state
+    (``due``, ``sending``, ``sent``, ``unconfirmed``), kept apart from the
+    upload's so a missed notice is posted later and at most once.
+    """
+
+    operation_key = models.CharField(max_length=64, unique=True)
+    bot_name = models.CharField(max_length=100, blank=True, default="")
+    session = models.ForeignKey(
+        ConversationSession,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="+",
+    )
+    chat_id = models.BigIntegerField()
+    filename = models.CharField(max_length=255, blank=True, default="")
+    state = models.CharField(max_length=16)
+    reason = models.CharField(max_length=64, blank=True, default="")
+    claimed_at = models.DateTimeField()
+    message_id = models.BigIntegerField(null=True, blank=True)
+    receipt = models.JSONField(default=dict, blank=True)
+    notice = models.CharField(max_length=16, blank=True, default="")
+    notice_target = models.JSONField(default=dict, blank=True)
+    notice_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["bot_name", "state", "claimed_at"]),
+            models.Index(fields=["bot_name", "notice"]),
+        ]
+
+    def __str__(self):
+        return f"{self.operation_key} {self.state}"

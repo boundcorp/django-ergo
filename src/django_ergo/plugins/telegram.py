@@ -76,14 +76,12 @@ import shutil
 import ssl
 import subprocess
 import tempfile
-import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -131,8 +129,10 @@ MAX_ATTEMPTS = 3  # tries for an update the database kept failing
 WEBHOOK_RETRY_MAX = 60  # seconds; retries continue until cleanup succeeds
 RETRY_AFTER_MAX = 300  # seconds; cap on a server-requested wait
 MIGRATIONS_KEY = "telegram_chat_migrations"  # old group id -> its supergroup id
-MEDIA_DELIVERIES_KEY = "telegram_media_deliveries"  # session metadata: upload ledger
-KEEP_MEDIA_DELIVERIES = 200  # upload ledger entries a conversation keeps
+# Confirmed or refused upload records (TelegramMediaDelivery) are forgotten
+# after this, far past any retry, resume or worker re-run of the operation.
+# Uncertain and in-flight records are never forgotten.
+KEEP_MEDIA_RECORDS = timedelta(days=365)
 # A claim still "sending" after this long was interrupted (process died between
 # claim and result): it becomes "uncertain", never an automatic resend.
 MEDIA_CLAIM_STALE = timedelta(minutes=15)
@@ -189,8 +189,38 @@ class TelegramDeliveryUncertainError(RuntimeError):
         self.told = told
 
 
-_MEDIA_FALLBACK_LEDGER: dict[str, dict] = {}  # sessionless callers, per process
-_MEDIA_FALLBACK_LOCK = threading.Lock()
+def _notice_target(target) -> dict:
+    """The JSON-safe routing fields of a reply target (for a later notice)."""
+    if not isinstance(target, dict):
+        return {}
+    keys = (
+        "chat_id",
+        "room_id",
+        "message_thread_id",
+        "is_topic_message",
+        "message_id",
+        "reply_threading",
+    )
+    return {k: target[k] for k in keys if isinstance(target.get(k), str | int | bool)}
+
+
+def _mark_uncertain(row, reason: str) -> None:
+    """An upload that may have arrived: uncertain, and its notice due once."""
+    row.state, row.reason = "uncertain", reason
+    if not row.notice:
+        row.notice = "due"
+
+
+def _media_entry(row) -> dict:
+    return {
+        "state": row.state,
+        "reason": row.reason,
+        "chat_id": row.chat_id,
+        "filename": row.filename,
+        "message_id": row.message_id,
+        "receipt": dict(row.receipt or {}),
+        "notice": row.notice,
+    }
 
 
 class TelegramAPI:
@@ -1179,7 +1209,16 @@ class TelegramPlugin(BotPlugin):
         self, chat_id, result: TurnResult, *, reply_target: dict | None = None
     ) -> None:
         """A Telegram message's turn, back to its chat: the answer when replies
-        are auto, else approval prompts, errors, and un-sent policy turn replies."""
+        are auto, else approval prompts, errors, and un-sent policy turn replies.
+
+        A turn refused on resume (its actor no longer verifies) is not sent:
+        ``Bot.resume`` already told its origin room once (``announce_refusal``).
+        """
+        from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+
+        call = result.call
+        if call is not None and call.error_category == POLICY_REFUSED_CATEGORY:
+            return
         if self.replies == "auto" or result.approvals:
             await self.send_result(chat_id, result, reply_target=reply_target)
         elif result.error:
@@ -2190,14 +2229,15 @@ class TelegramPlugin(BotPlugin):
         )
         session = getattr(ctx, "session", None)
         claim, entry = await sync_to_async(self._claim_media, thread_sensitive=True)(
-            session, op_key, chat_id, filename
+            session, op_key, chat_id, filename, target=target
         )
         if claim == "sent":
             return {**(entry or {}).get("receipt", {}), "repeated": True}
         if claim != "claimed":
-            # Told once: when the claim turns uncertain, never on a repeat.
-            told = claim == "interrupted" and await self._tell_media_uncertain(
-                target, filename
+            # A due notice (never posted, or its post failed) is posted now,
+            # at most once per operation; the file is never uploaded again.
+            told = claim != "sending" and await self._post_media_notice(
+                op_key, target, filename
             )
             raise self._media_uncertain(
                 op_key,
@@ -2207,6 +2247,7 @@ class TelegramPlugin(BotPlugin):
                 if claim == "sending"
                 else "an earlier identical upload did not confirm",
                 told=told,
+                told_before=(entry or {}).get("notice") == "sent",
             )
         try:
             sent = await self.api.upload(
@@ -2222,7 +2263,7 @@ class TelegramPlugin(BotPlugin):
             await sync_to_async(self._settle_media, thread_sensitive=True)(
                 session, op_key, {"state": "uncertain", "reason": type(exc).__name__}
             )
-            told = await self._tell_media_uncertain(target, filename)
+            told = await self._post_media_notice(op_key, target, filename)
             raise self._media_uncertain(
                 op_key, "uncertain", filename, f"the upload failed ({exc})", told=told
             ) from exc
@@ -2231,7 +2272,7 @@ class TelegramPlugin(BotPlugin):
             await sync_to_async(self._settle_media, thread_sensitive=True)(
                 session, op_key, {"state": "uncertain", "reason": "no_receipt"}
             )
-            told = await self._tell_media_uncertain(target, filename)
+            told = await self._post_media_notice(op_key, target, filename)
             raise self._media_uncertain(
                 op_key,
                 "uncertain",
@@ -2291,8 +2332,16 @@ class TelegramPlugin(BotPlugin):
             scope = f"call:{call.pk}"
         elif worker_id := current_worker.get():
             scope = f"worker:{worker_id}"
+        elif getattr(session, "pk", None) is not None:
+            scope = f"session:{session.pk}"
         else:
-            scope = f"session:{getattr(session, 'pk', None) or '-'}"
+            # No turn, worker or saved conversation: nothing to scope a durable
+            # at-most-once record by. Refuse before anything is sent.
+            msg = (
+                "Telegram media delivery needs a running turn, worker or saved "
+                "conversation to record it at most once; nothing was sent."
+            )
+            raise ValueError(msg)
         identity = json.dumps(
             {
                 "scope": scope,
@@ -2308,119 +2357,230 @@ class TelegramPlugin(BotPlugin):
         )
         return hashlib.sha256(identity.encode()).hexdigest()[:32]
 
-    @staticmethod
-    def _media_ledger(session, change):
-        """Apply ``change(ledger)`` atomically to the durable upload ledger.
-
-        The ledger is the conversation's ``metadata["telegram_media_deliveries"]``,
-        changed under a row lock. A caller with no conversation uses a
-        per-process ledger instead (no durable row to hold it).
-        """
-        from django.db import transaction
-
-        from django_ergo.conversation.models import ConversationSession
-
-        if session is None or getattr(session, "pk", None) is None:
-            with _MEDIA_FALLBACK_LOCK:
-                return change(_MEDIA_FALLBACK_LEDGER)
-        with transaction.atomic():
-            row = (
-                ConversationSession.objects.select_for_update()
-                .filter(pk=session.pk)
-                .values_list("metadata", flat=True)
-                .first()
-            )
-            metadata = dict(row or {})
-            ledger = dict(metadata.get(MEDIA_DELIVERIES_KEY) or {})
-            result = change(ledger)
-            while len(ledger) > KEEP_MEDIA_DELIVERIES:
-                ledger.pop(next(iter(ledger)))
-            metadata[MEDIA_DELIVERIES_KEY] = ledger
-            ConversationSession.objects.filter(pk=session.pk).update(metadata=metadata)
-        session.metadata = metadata
-        return result
-
     def _claim_media(
-        self, session, key: str, chat_id: int, filename: str
+        self, session, key: str, chat_id: int, filename: str, *, target=None
     ) -> tuple[str, dict | None]:
-        """Claim an upload. Returns ``("claimed", None)`` when this caller may
-        upload, else the recorded state (``sent``, ``sending``, ``uncertain``,
-        or ``interrupted`` for a claim whose process died) and its entry."""
+        """Claim an upload in its durable ``TelegramMediaDelivery`` row.
+
+        Returns ``("claimed", None)`` when this caller may upload, else the
+        recorded state (``sent``, ``sending``, ``uncertain``, or
+        ``interrupted`` for a claim whose process died) and its entry. One row
+        per operation, never evicted: only a ``rejected`` operation may be
+        claimed again.
+        """
+        from django.db import IntegrityError
+        from django.db import transaction
         from django.utils import timezone
 
-        def change(ledger: dict) -> tuple[str, dict | None]:
-            now = timezone.now()
-            entry = ledger.get(key)
-            state = (entry or {}).get("state")
-            if entry is None or state == "rejected":
-                ledger[key] = {
-                    "state": "sending",
-                    "at": now.isoformat(),
-                    "chat_id": chat_id,
-                    "filename": filename,
-                }
-                return "claimed", None
-            if state == "sending":
-                try:
-                    started = datetime.fromisoformat(entry.get("at") or "")
-                except ValueError:
-                    started = None
-                if started is None or now - started > MEDIA_CLAIM_STALE:
-                    ledger[key] = {
-                        **entry,
-                        "state": "uncertain",
-                        "reason": "interrupted",
-                        "at": now.isoformat(),
-                    }
-                    return "interrupted", dict(ledger[key])
-            return str(state), dict(entry)
+        from django_ergo.conversation.models import TelegramMediaDelivery
 
-        return self._media_ledger(session, change)
+        now = timezone.now()
+        rows = TelegramMediaDelivery.objects.select_for_update()
+        with transaction.atomic():
+            row = rows.filter(operation_key=key).first()
+            if row is None:
+                try:
+                    with transaction.atomic():
+                        TelegramMediaDelivery.objects.create(
+                            operation_key=key,
+                            bot_name=getattr(self.bot, "name", "") or "",
+                            session_id=getattr(session, "pk", None),
+                            chat_id=chat_id,
+                            filename=str(filename)[:255],
+                            state="sending",
+                            claimed_at=now,
+                            notice_target=_notice_target(target),
+                        )
+                    return "claimed", None
+                except IntegrityError:  # a concurrent duplicate claimed it
+                    row = rows.get(operation_key=key)
+            if row.state == "rejected":
+                row.state, row.reason, row.claimed_at = "sending", "", now
+                row.save(update_fields=["state", "reason", "claimed_at", "updated_at"])
+                return "claimed", None
+            if row.state == "sending" and now - row.claimed_at > MEDIA_CLAIM_STALE:
+                _mark_uncertain(row, "interrupted")
+                row.save()
+                return "interrupted", _media_entry(row)
+            return row.state, _media_entry(row)
 
     def _settle_media(self, session, key: str, outcome: dict) -> None:
-        from django.utils import timezone
+        """Record an upload's result; ``uncertain`` also makes its notice due
+        (in the same write, so a crash before posting still leaves it due)."""
+        from django.db import transaction
 
-        def change(ledger: dict) -> None:
-            ledger[key] = {
-                **(ledger.get(key) or {}),
-                **outcome,
-                "at": timezone.now().isoformat(),
-            }
+        from django_ergo.conversation.models import TelegramMediaDelivery
 
         try:
-            self._media_ledger(session, change)
+            with transaction.atomic():
+                row = (
+                    TelegramMediaDelivery.objects.select_for_update()
+                    .filter(operation_key=key)
+                    .first()
+                )
+                if row is None:
+                    logger.error("Telegram upload %s has no claim to settle", key)
+                    return
+                state = outcome["state"]
+                if state == "uncertain":
+                    _mark_uncertain(row, outcome.get("reason") or "")
+                else:
+                    row.state = state
+                    row.reason = outcome.get("reason") or ""
+                if "message_id" in outcome:
+                    row.message_id = outcome["message_id"]
+                if "receipt" in outcome:
+                    row.receipt = outcome["receipt"]
+                row.save()
         except Exception:
             logger.exception("Recording Telegram upload %s failed", key)
 
     @staticmethod
-    def _media_uncertain(
-        key: str, state: str, filename: str, why: str, *, told: bool = False
-    ) -> TelegramDeliveryUncertainError:
-        told_text = (
-            "The chat was told it may already be there."
-            if told
-            else "The chat has not been told; say it may already be there."
+    def _settle_interrupted(key: str) -> None:
+        """A ``sending`` claim older than ``MEDIA_CLAIM_STALE`` is uncertain."""
+        from django.db import transaction
+        from django.utils import timezone
+
+        from django_ergo.conversation.models import TelegramMediaDelivery
+
+        with transaction.atomic():
+            row = (
+                TelegramMediaDelivery.objects.select_for_update()
+                .filter(operation_key=key, state="sending")
+                .first()
+            )
+            if row is not None and timezone.now() - row.claimed_at > MEDIA_CLAIM_STALE:
+                _mark_uncertain(row, "interrupted")
+                row.save()
+
+    async def _post_media_notice(self, key: str, target: dict, filename: str) -> bool:
+        """Post the operation's due "may already be here" notice, at most once.
+
+        The notice is claimed (``due`` -> ``sending``) before posting. Not
+        posted for certain (nowhere to post, or Telegram refused it): ``due``
+        again, so a later retry or the periodic sweep posts it. Possibly posted
+        (a timeout, a lost answer): ``unconfirmed``, never posted again.
+        Returns whether this call posted it.
+        """
+        from asgiref.sync import sync_to_async
+
+        if not await sync_to_async(self._claim_media_notice, thread_sensitive=True)(
+            key
+        ):
+            return False
+        try:
+            told = bool(await self._tell_media_uncertain(target, filename))
+        except TelegramRejectedError:
+            told = False
+        except Exception:  # noqa: BLE001 — it may have arrived: never twice
+            logger.warning("Could not confirm a Telegram upload-uncertainty notice")
+            await sync_to_async(self._settle_media_notice, thread_sensitive=True)(
+                key, "unconfirmed"
+            )
+            return False
+        await sync_to_async(self._settle_media_notice, thread_sensitive=True)(
+            key, "sent" if told else "due"
         )
+        return told
+
+    @staticmethod
+    def _claim_media_notice(key: str) -> bool:
+        from django.utils import timezone
+
+        from django_ergo.conversation.models import TelegramMediaDelivery
+
+        return bool(
+            TelegramMediaDelivery.objects.filter(
+                operation_key=key, notice="due"
+            ).update(notice="sending", notice_at=timezone.now())
+        )
+
+    @staticmethod
+    def _settle_media_notice(key: str, notice: str) -> None:
+        from django.utils import timezone
+
+        from django_ergo.conversation.models import TelegramMediaDelivery
+
+        try:
+            TelegramMediaDelivery.objects.filter(
+                operation_key=key, notice="sending"
+            ).update(notice=notice, notice_at=timezone.now())
+        except Exception:
+            logger.exception("Recording Telegram upload notice %s failed", key)
+
+    async def sweep_media_deliveries(self) -> int:
+        """Settle this bot's interrupted uploads, post their due notices, and
+        forget old confirmed or refused ones. Returns notices posted.
+
+        Run with ``replay``, so a notice whose post failed, or whose process
+        died between recording the uncertainty and posting, still reaches the
+        room once. ``sending`` and ``uncertain`` rows are never deleted.
+        """
+        from asgiref.sync import sync_to_async
+        from django.utils import timezone
+
+        from django_ergo.conversation.models import TelegramMediaDelivery
+
+        name = getattr(self.bot, "name", "") or ""
+        if not name:
+            return 0
+        now = timezone.now()
+        await TelegramMediaDelivery.objects.filter(
+            bot_name=name,
+            state__in=["sent", "rejected"],
+            updated_at__lt=now - KEEP_MEDIA_RECORDS,
+        ).adelete()
+        stale = TelegramMediaDelivery.objects.filter(
+            bot_name=name, state="sending", claimed_at__lt=now - MEDIA_CLAIM_STALE
+        ).values_list("operation_key", flat=True)
+        for key in [key async for key in stale]:
+            await sync_to_async(self._settle_interrupted, thread_sensitive=True)(key)
+        posted = 0
+        due = TelegramMediaDelivery.objects.filter(
+            bot_name=name, notice="due"
+        ).values_list("operation_key", "notice_target", "filename")
+        for key, target, filename in [row async for row in due]:
+            if isinstance(target, dict) and target.get("chat_id") is not None:
+                posted += await self._post_media_notice(key, target, filename)
+        return posted
+
+    @staticmethod
+    def _media_uncertain(  # noqa: PLR0913
+        key: str,
+        state: str,
+        filename: str,
+        why: str,
+        *,
+        told: bool = False,
+        told_before: bool = False,
+    ) -> TelegramDeliveryUncertainError:
+        if told:
+            told_text = "The chat was told it may already be there."
+        elif told_before:
+            told_text = "The chat was already told it may be there."
+        else:
+            told_text = (
+                "The chat has not been told yet; the runtime tells it once if needed."
+            )
         return TelegramDeliveryUncertainError(
             f"Telegram may already have “{filename}”: {why}. It was not sent "
-            f"again. {told_text} Do not retry it; check with the chat first.",
+            f"again. {told_text} Do not retry it and do not post your own notice "
+            "about it.",
             state=state,
             operation_key=key,
             told=told,
         )
 
     async def _tell_media_uncertain(self, target: dict, filename: str) -> bool:
-        """Tell the origin room/topic, honestly, that the file may have arrived."""
-        try:
-            return await self.notify_reply_target(
-                target,
-                f"I couldn't confirm that “{filename}” reached this chat (Telegram's "
-                "answer was lost), so it may already be here. I won't send it "
-                "again automatically.",
-            )
-        except Exception:  # noqa: BLE001 — the ledger already holds the truth
-            logger.warning("Could not tell a Telegram chat an upload is uncertain")
-            return False
+        """Tell the origin room/topic, honestly, that the file may have arrived.
+
+        Raises what the send raised; ``_post_media_notice`` records it."""
+        return await self.notify_reply_target(
+            target,
+            f"I couldn't confirm that “{filename}” reached this chat (Telegram's "
+            "answer was lost), so it may already be here. I won't send it "
+            "again automatically.",
+        )
 
     async def notify_reply_target(self, reply_target: dict, text: str) -> bool:
         """Post a runtime notice (no model turn) to a bound room/topic.
@@ -3934,6 +4094,10 @@ class TelegramPlugin(BotPlugin):
         for job in jobs:
             logger.info("Replaying Telegram %s", job.name)
             self._enqueue(job)
+        try:
+            await self.sweep_media_deliveries()
+        except Exception:
+            logger.exception("Sweeping Telegram upload records failed")
         return sum(job.status == "pending" for job in jobs)
 
     def _replay_soon(self) -> None:

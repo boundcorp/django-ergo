@@ -1,12 +1,13 @@
 # Telegram room policy: runtime review closure (PR #453)
 
 This page records how the runtime side of PR #453 addresses the independent
-final runtime reviews of commits `263f8f4` and `43e3c2c`. The trust boundary itself is
+final runtime reviews of commits `263f8f4`, `43e3c2c` and `7c86f10`. The trust boundary itself is
 specified in
 [the Telegram room & policy contract](../telegram-room-policy-contract.md),
 section 3.4. Each finding has a regression test in
 `tests/test_telegram_policy_trust_boundary.py` (the `43e3c2c` findings in
-`tests/test_telegram_revocation_and_upload_ledger.py`). The test replays the
+`tests/test_telegram_revocation_and_upload_ledger.py`, the `7c86f10` findings
+in `tests/test_telegram_runtime_final_review.py`). The test replays the
 reviewer's held-out repro and checks the fixed behavior. The tests are
 synthetic: Telegram's API is faked and they make no network or model calls.
 
@@ -25,7 +26,10 @@ contract (see "For ergo-bots" below) and needs a separate review.
 | P1-RT-5: a partner message posted in between made the resumed call's authorization fail. `Bot.resume` dropped `thread_message`. A parked call could resume while another call's `tool_use` was still open. | Another verified participant's own message is skipped and never counts as authorization. `Bot.resume` keeps `thread_message`. While a different call in that chat is blocked on approval, the callback waits and sends a note. | `test_p1_rt5_intervening_partner_and_resumed_delegation_authorize`, `test_p1_rt5_callback_waits_for_a_blocking_call` |
 | P1-RT-6: an oversized source that was not on local disk reported the preview's hash as its own. Filenames containing `../` escaped the staging directory. Reads blocked the event loop. Short clips had a truncation floor of 0 s. | One streaming pass hashes the source and stages it in the temp directory under a sanitized name. All media I/O runs in a thread. The truncation floor is `max(0.95·d, d−2) − 0.1 s`. | `test_p1_rt6_media_hash_staging_and_truncation` |
 | P0 (review of `43e3c2c`): a queued worker still ran its task after its actor's policy went stale; the step only rejected the integrity marker. | `policy_review.envelope_refusal` re-validates the carried actor exactly as `verified_actor` does, before every worker step (each `Again` poll included) and every `background.execute`. A stale, removed or demoted actor (or a `service_actor`) never reaches the function: the worker fails with `ProvenanceRefusedError` and a clear reason, the task raises `PermissionError`, and the reason is posted to the origin room/topic directly (`notify_reply_target`, no model turn, configured chats only). Work with no envelope (Lee in Ergonaut) is unchanged. | `tests/test_telegram_revocation_and_upload_ledger.py`: `test_worker_never_runs_after_its_actor_is_revoked` (policy bump, removal, demotion), `test_worker_is_revalidated_before_every_step`, `test_background_task_never_runs_after_its_actor_is_revoked`, `test_lee_workers_are_unchanged`, `test_refusal_notice_only_goes_to_a_configured_room` |
-| P1 (review of `43e3c2c`): an upload whose response was lost could be uploaded again by a retry. | `deliver_media` claims each upload in a durable per-conversation ledger (`telegram_media_deliveries`) under a stable operation key before sending. Confirmed uploads repeat as the recorded receipt (`repeated: True`); a failure after the request went out is `uncertain`, the room is told once, and `TelegramDeliveryUncertainError` is raised; an interrupted claim is never re-uploaded. Only an outright Telegram refusal (`TelegramRejectedError`) may be retried. See contract section 3.3. | `test_upload_timeout_after_accept_is_uncertain_and_not_resent`, `test_upload_tool_caller_reports_uncertainty_and_does_not_resend`, `test_upload_interrupted_between_claim_and_result`, `test_concurrent_duplicate_uploads_send_once`, `test_rejected_upload_may_retry_and_a_new_request_is_a_new_operation`, `test_sessionless_upload_is_not_resent` |
+| P1 (review of `43e3c2c`): an upload whose response was lost could be uploaded again by a retry. | `deliver_media` claims each upload in a durable per-conversation ledger (`telegram_media_deliveries`) under a stable operation key before sending. Confirmed uploads repeat as the recorded receipt (`repeated: True`); a failure after the request went out is `uncertain`, the room is told once, and `TelegramDeliveryUncertainError` is raised; an interrupted claim is never re-uploaded. Only an outright Telegram refusal (`TelegramRejectedError`) may be retried. See contract section 3.3. | `test_upload_timeout_after_accept_is_uncertain_and_not_resent`, `test_upload_tool_caller_reports_uncertainty_and_does_not_resend`, `test_upload_interrupted_between_claim_and_result`, `test_concurrent_duplicate_uploads_send_once`, `test_rejected_upload_may_retry_and_a_new_request_is_a_new_operation`, `test_sessionless_upload_in_a_worker_is_durable_and_not_resent`, `test_sessionless_upload_without_scope_refuses_before_sending` |
+| P1 (review of `7c86f10`): the upload ledger was capped at 200 entries per conversation (JSONB order not even preserved), so an uncertain, in-flight or confirmed claim could be evicted and the operation uploaded again; with no saved conversation the ledger was process-local. | Each operation is its own `TelegramMediaDelivery` row (migration `0069`, a new table only) with a unique `operation_key`, claimed under a row lock; nothing is evicted. Only `sent`/`rejected` rows untouched for a year are deleted by the sweep; `sending` and `uncertain` rows never are. Rows outlive their conversation. A caller with no turn, worker or conversation to scope the record is refused before sending. | `tests/test_telegram_runtime_final_review.py`: `test_upload_claim_is_never_evicted_by_later_uploads` (uncertain, sending, sent), `test_upload_records_outlive_their_conversation`, `test_media_sweep_forgets_only_old_confirmed_or_refused_records` |
+| P1 (review of `7c86f10`): a delegated `ThreadMessage` and `Bot.resume` started a turn without the live-actor gate. | `messaging._run_turn` runs `envelope_refusal` before `Bot.ask`; `Bot.resume` runs it (`messaging.refuse_resume`) before preparing or routing. A refusal makes no model call, fails the message (no sender reply, which would be a model turn) or the paused call (`error_category = "policy_refused"`, once), and posts one notice to the origin room/topic through the issuing bot's plugin. `TelegramPlugin.deliver` skips `policy_refused` calls, so the approval callback does not post it twice. | `test_revoked_delegated_message_never_enters_a_bot_turn`, `test_live_or_unenveloped_delegated_message_still_runs` (Gabe live, Lee live, no envelope), `test_resume_refuses_a_revoked_actor_before_any_preparation`, `test_resume_of_a_live_actor_proceeds` |
+| P1 (review of `7c86f10`): a failed uncertainty notice, or one lost to a crash after `uncertain` was recorded, was never retried. | The notice has its own state on the row (`due` → `sending` → `sent`, or `unconfirmed` if the send timed out), set `due` in the same write as `uncertain`. A retry of the operation or the periodic `sweep_media_deliveries` (run with `replay`) posts a due notice; the claim makes it at most one delivered notice; the file is never uploaded again. | `test_failed_uncertainty_notice_is_retried_until_posted_once`, `test_crash_after_recording_uncertainty_still_posts_notice_once`, `test_notice_with_unknown_outcome_is_never_posted_again` |
 | P2-RT-7: `context_builder` ignored `turn` when called without `skillset=`. An error was hidden when the reply also had partial text. Repo hygiene. | `context_builder` passes `turn` to `skillset`. An error is appended to any partial text. This page replaces the earlier review artifact that was committed to the repo. Lint passes with the repo's ruff. | `test_p2_rt7_context_builder_restricts_without_skillset` |
 
 ## Not changed, by design
@@ -38,8 +42,8 @@ contract (see "For ergo-bots" below) and needs a separate review.
   escalations, workers, tasks). They fail closed, the origin room is told,
   and the person asks again. This includes Lee's own Telegram-started work;
   Lee's Ergonaut work carries no envelope and is unaffected.
-- A conversation-less caller of `deliver_media` has no row to hold the
-  upload ledger, so its claims last only for the process.
+- An upload notice whose send timed out is `unconfirmed` and is not posted
+  again: at most one notice can reach the room, so one may be missing.
 - The skill set hides the optional privileged plugins (`orca`, `kubectl`,
   `browser`, `dev`, `runpod`) from restricted actors. They have no
   additional guard at execution time. That would be a P2 defense-in-depth
@@ -62,5 +66,13 @@ uses the super_admin's DM.
 as already delivered, do not announce it twice). An uncertain upload raises
 `TelegramDeliveryUncertainError` (a `RuntimeError`, with `.state`,
 `.operation_key` and `.told`) instead of the raw timeout: do not retry it in
-the same turn or worker. Telegram's outright refusals raise
+the same turn or worker. Unchanged since `7c86f10`: the signature, receipt
+and error shape are the same. `deliver_media` now refuses (`ValueError`, nothing
+sent) only a caller with no turn, worker or saved conversation, which bot tools
+and workers always have. A repeat after the chat was already told says so in
+the error text. The runtime owns the uncertainty notice: exactly one per
+operation, durable and retried. On `TelegramDeliveryUncertainError` record the
+delivery as uncertain and post nothing; on `TelegramRejectedError` treat it as
+a definite failure (nothing arrived). The table in contract section 3.5 spells
+out each outcome. Telegram's outright refusals raise
 `TelegramRejectedError` (also a `RuntimeError`).

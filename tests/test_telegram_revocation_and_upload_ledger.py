@@ -31,9 +31,9 @@ from django_ergo.conversation.attachments import save_session_file
 from django_ergo.conversation.models import ConversationSession
 from django_ergo.conversation.models import StructuredCall
 from django_ergo.conversation.models import StructuredCallStatus
+from django_ergo.conversation.models import TelegramMediaDelivery
 from django_ergo.conversation.models import Worker
 from django_ergo.conversation.structured import current_call
-from django_ergo.plugins.telegram import MEDIA_DELIVERIES_KEY
 from django_ergo.plugins.telegram import TelegramDeliveryUncertainError
 from django_ergo.plugins.telegram import TelegramPlugin
 from django_ergo.plugins.telegram import TelegramRejectedError
@@ -300,8 +300,15 @@ def _deliver(tg, ctx, call, **kw):
 
 
 def _ledger(session) -> dict:
-    session.refresh_from_db()
-    return (session.metadata or {}).get(MEDIA_DELIVERIES_KEY) or {}
+    """The conversation's durable upload records, by operation key."""
+    return {
+        row.operation_key: {
+            "state": row.state,
+            "message_id": row.message_id,
+            "notice": row.notice,
+        }
+        for row in TelegramMediaDelivery.objects.filter(session=session)
+    }
 
 
 @pytest.mark.django_db
@@ -387,11 +394,8 @@ def test_upload_interrupted_between_claim_and_result(tmp_path, lee, monkeypatch)
     assert tg.api.messages == []
 
     # Later, the stale claim is settled as uncertain, and the room is told once.
-    old = (timezone.now() - timedelta(hours=1)).isoformat()
-    ledger = _ledger(qa)
-    ledger[key] = {**ledger[key], "at": old}
-    ConversationSession.objects.filter(pk=qa.pk).update(
-        metadata={**qa.metadata, MEDIA_DELIVERIES_KEY: ledger}
+    TelegramMediaDelivery.objects.filter(operation_key=key).update(
+        claimed_at=timezone.now() - timedelta(hours=1)
     )
     with pytest.raises(TelegramDeliveryUncertainError) as later:
         _deliver(tg, ctx, call)
@@ -482,8 +486,41 @@ def test_rejected_upload_may_retry_and_a_new_request_is_a_new_operation(
     assert len(tg.api.uploads) == 3
 
 
-def test_sessionless_upload_is_not_resent(monkeypatch, tmp_path):
-    """The review's held-out shape: no conversation row, lost response."""
+@pytest.mark.django_db
+def test_sessionless_upload_without_scope_refuses_before_sending(monkeypatch, tmp_path):
+    """No conversation row, turn or worker: nothing to hold an at-most-once
+    record by, so it fails closed before any upload (never process-local)."""
+    plugin = TelegramPlugin(bot=None)
+    attempts = []
+
+    async def upload(*args, **kwargs):
+        attempts.append(kwargs["chat_id"])
+        return {"message_id": 1}
+
+    plugin.api = SimpleNamespace(upload=upload)
+    monkeypatch.setattr(
+        plugin,
+        "_prepare_media",
+        lambda **kw: (b"video-sessionless", "x.mp4", "video/mp4", tmp_path.name, False),
+    )
+    with pytest.raises(ValueError, match="nothing was sent"):
+        async_to_sync(plugin.deliver_media)(
+            SimpleNamespace(session=None),
+            file_path=tmp_path / "x.mp4",
+            reply_target={"chat_id": -1005632426809, "room_id": "qa"},
+        )
+    assert attempts == []
+    assert not TelegramMediaDelivery.objects.exists()
+
+
+@pytest.mark.django_db
+def test_sessionless_upload_in_a_worker_is_durable_and_not_resent(
+    monkeypatch, tmp_path
+):
+    """The review's held-out shape: no conversation row, lost response. Scoped
+    by the running worker, the claim is a durable row, not process memory."""
+    from django_ergo.bots.workers import current_worker
+
     plugin = TelegramPlugin(bot=None)
     attempts = []
 
@@ -505,12 +542,19 @@ def test_sessionless_upload_is_not_resent(monkeypatch, tmp_path):
         "message_thread_id": 44,
         "is_topic_message": True,
     }
-    for _ in range(2):
-        with pytest.raises(TelegramDeliveryUncertainError) as exc:
-            async_to_sync(plugin.deliver_media)(
-                ctx, file_path=tmp_path / "x.mp4", reply_target=target
-            )
-        # No configured room to tell: the error must not claim it was told.
-        assert exc.value.told is False
-        assert "has not been told" in str(exc.value)
+    token = current_worker.set("worker-sessionless")
+    try:
+        for _ in range(2):
+            with pytest.raises(TelegramDeliveryUncertainError) as exc:
+                async_to_sync(plugin.deliver_media)(
+                    ctx, file_path=tmp_path / "x.mp4", reply_target=target
+                )
+            # No configured room to tell: the error must not claim it was told.
+            assert exc.value.told is False
+            assert "has not been told" in str(exc.value)
+    finally:
+        current_worker.reset(token)
     assert attempts == [-1005632426809]
+    row = TelegramMediaDelivery.objects.get()
+    assert (row.state, row.session_id) == ("uncertain", None)
+    assert row.notice == "due"  # nowhere to post it yet; never re-uploaded

@@ -2006,8 +2006,16 @@ class Bot:
             pending = (call.metadata or {}).get("pending_approvals", [])
             decisions = {item["id"]: decisions for item in pending}
         from django_ergo.bots.policy_review import envelope_from_metadata
+        from django_ergo.bots.policy_review import envelope_refusal
 
         resume_turn = envelope_from_metadata(call.metadata)
+        if refusal := envelope_refusal(resume_turn, self):
+            # The actor it paused for no longer verifies: fail it and tell its
+            # origin room, before any preparation, routing or model call.
+            refused = await sync_to_async(
+                messaging.refuse_resume, thread_sensitive=True
+            )(self, call, resume_turn, refusal)
+            return TurnResult(session=session, call=call if refused else None)
         if resume_turn:
             resume_turn["resumed"] = True
             # A delegated turn stays delegated when resumed (policy authorization

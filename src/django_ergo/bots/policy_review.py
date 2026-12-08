@@ -624,6 +624,9 @@ def verify_envelope_signature(
 
 
 INTEGRITY_REFUSAL = "worker provenance failed its integrity check; not running it"
+# StructuredCall.error_category of a paused turn refused on resume: its origin
+# was already told (``announce_refusal``), so nothing delivers it again.
+POLICY_REFUSED_CATEGORY = "policy_refused"
 STALE_ACTOR_REFUSAL = (
     "Stopped before running: the Telegram access this was started under has "
     "changed since (a policy update, or the requester's role or room changed). "
@@ -662,8 +665,14 @@ def announce_refusal(bot: Bot | None, env: dict | None, text: str) -> bool:
     target = (env or {}).get("telegram_reply_target")
     if bot is None or not isinstance(target, dict) or target.get("chat_id") is None:
         return False
-    plugin_fn = getattr(bot, "plugin", None)
-    plugin = plugin_fn("telegram") if callable(plugin_fn) else None
+    # The origin room belongs to the bot that issued the actor (a delegated
+    # message may be refused on another bot); else this bot's own plugin.
+    actor = (env or {}).get("telegram_actor")
+    issuer = actor.get("bot_name") if isinstance(actor, dict) else ""
+    plugin = _issuing_telegram_plugin(bot, str(issuer or ""))
+    if plugin is None:
+        plugin_fn = getattr(bot, "plugin", None)
+        plugin = plugin_fn("telegram") if callable(plugin_fn) else None
     notify = getattr(plugin, "notify_reply_target", None)
     if not callable(notify):
         return False
