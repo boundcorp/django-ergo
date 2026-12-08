@@ -9,6 +9,10 @@ its fix is reverted.
 2. P2: notice recovery changes at most ``NOTICE_SWEEP_BATCH`` rows per call,
    oldest first, and keeps its state predicate on the update.
 
+From the re-review of f1cd1d7 (P2): that batch is one fair selection across
+first-phase and follow-up claims, stalest ``notice_at`` first, so a sustained
+first-phase backlog cannot starve an older stale follow-up claim.
+
 Synthetic only: no network, no Telegram, no model calls.
 """
 
@@ -149,3 +153,65 @@ def test_media_notice_recovery_is_bounded_too():
     )
     assert _recover_notices(TelegramMediaDelivery, "media-batch") == NOTICE_SWEEP_BATCH
     assert _recover_notices(TelegramMediaDelivery, "media-batch") == 2
+
+
+@pytest.mark.django_db(transaction=True)
+def test_followup_recovery_is_not_starved_by_a_first_phase_backlog():
+    # Held-out repro from the f1cd1d7 re-review: an older stale follow-up
+    # claim, then a full batch of newer stale first-phase claims before every
+    # sweep. Recovery used to take the first phase's 50 rows first, so the
+    # follow-up stayed ``followup_sending`` forever.
+    old = timezone.now() - timedelta(days=2)
+    stuck = TelegramNotice.objects.create(
+        notice_key="stuck",
+        bot_name="fairness",
+        text="x",
+        notice="followup_sending",
+        notice_at=old,
+    )
+    for sweep in range(3):
+        TelegramNotice.objects.bulk_create(
+            TelegramNotice(
+                notice_key=f"{sweep}-{i}",
+                bot_name="fairness",
+                text="x",
+                notice="sending",
+                notice_at=old + timedelta(days=1),
+            )
+            for i in range(NOTICE_SWEEP_BATCH)
+        )
+        assert _recover_notices(TelegramNotice, "fairness") == NOTICE_SWEEP_BATCH
+        stuck.refresh_from_db()
+        assert stuck.notice == "followup_unsure"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_notice_recovery_takes_the_stalest_rows_first(monkeypatch):
+    # Ordered by stale time across both kinds, not by primary key per kind.
+    from django_ergo.plugins import telegram
+
+    monkeypatch.setattr(telegram, "NOTICE_SWEEP_BATCH", 2)
+    now = timezone.now()
+    for key, notice, age in (
+        ("newest", "sending", 1),
+        ("middle", "unconfirmed", 2),
+        ("oldest", "followup_sending", 3),
+    ):
+        TelegramNotice.objects.create(
+            notice_key=key,
+            bot_name="order",
+            text="x",
+            notice=notice,
+            notice_at=now - timedelta(days=age),
+        )
+    assert _recover_notices(TelegramNotice, "order") == 2
+    states = dict(
+        TelegramNotice.objects.filter(bot_name="order").values_list(
+            "notice_key", "notice"
+        )
+    )
+    assert states == {
+        "oldest": "followup_unsure",
+        "middle": "followup_due",
+        "newest": "sending",
+    }

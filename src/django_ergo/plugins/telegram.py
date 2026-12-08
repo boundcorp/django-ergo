@@ -347,33 +347,38 @@ def _recover_notices(model, bot_name: str) -> int:
     """Stale claims (the process died mid-post) and unconfirmed posts get their
     one follow-up; a stale follow-up claim is ``followup_unsure`` for good.
 
-    Bounded: one call changes at most ``NOTICE_SWEEP_BATCH`` rows, oldest
-    first; the update keeps the predicate, so a row claimed meanwhile is left.
+    Bounded and fair: one call selects at most ``NOTICE_SWEEP_BATCH`` rows
+    across both kinds, stalest first (``notice_at``, then primary key), so a
+    backlog of one kind cannot starve the other. Each kind's update keeps the
+    state and staleness predicates, so a row claimed meanwhile is left.
     """
+    from django.db.models import F
     from django.db.models import Q
     from django.utils import timezone
 
-    stale = Q(notice_at__isnull=True) | Q(notice_at__lt=timezone.now() - NOTICE_STALE)
-    rows = model.objects.filter(stale, bot_name=bot_name)
-    changed = 0
-    for states, values in (
+    groups = (
         (
-            ["sending", "unconfirmed"],
+            ("sending", "unconfirmed"),
             {
                 "notice": "followup_due",
                 "notice_attempts": None,
                 "notice_retry_at": None,
             },
         ),
-        (["followup_sending"], {"notice": "followup_unsure"}),
-    ):
-        left = NOTICE_SWEEP_BATCH - changed
-        if left <= 0:
-            break
-        batch = rows.filter(notice__in=states)
-        pks = list(batch.order_by("pk").values_list("pk", flat=True)[:left])
+        (("followup_sending",), {"notice": "followup_unsure"}),
+    )
+    stale = Q(notice_at__isnull=True) | Q(notice_at__lt=timezone.now() - NOTICE_STALE)
+    rows = model.objects.filter(stale, bot_name=bot_name)
+    batch = list(
+        rows.filter(notice__in=[state for states, _ in groups for state in states])
+        .order_by(F("notice_at").asc(nulls_first=True), "pk")
+        .values_list("pk", "notice")[:NOTICE_SWEEP_BATCH]
+    )
+    changed = 0
+    for states, values in groups:
+        pks = [pk for pk, notice in batch if notice in states]
         if pks:
-            changed += batch.filter(pk__in=pks).update(**values)
+            changed += rows.filter(notice__in=states, pk__in=pks).update(**values)
     return changed
 
 

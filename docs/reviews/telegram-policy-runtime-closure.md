@@ -1,7 +1,7 @@
 # Telegram room policy: runtime review closure (PR #453)
 
 This page records how the runtime side of PR #453 addresses the independent
-final runtime reviews of commits `263f8f4`, `43e3c2c`, `7c86f10`, `e5725ef` and `835a6be`. The trust boundary itself is
+final runtime reviews of commits `263f8f4`, `43e3c2c`, `7c86f10`, `e5725ef`, `835a6be` and `f1cd1d7`. The trust boundary itself is
 specified in
 [the Telegram room & policy contract](../telegram-room-policy-contract.md),
 section 3.4. Each finding has a regression test in
@@ -9,7 +9,7 @@ section 3.4. Each finding has a regression test in
 `tests/test_telegram_revocation_and_upload_ledger.py`, the `7c86f10` findings
 in `tests/test_telegram_runtime_final_review.py`, the `e5725ef` findings in
 `tests/test_telegram_notice_recovery.py` and Ergonaut's
-`apps/bots/tests/test_telegram_notice_sweep.py`, the `835a6be` findings in
+`apps/bots/tests/test_telegram_notice_sweep.py`, the `835a6be` and `f1cd1d7` findings in
 `tests/test_telegram_sweep_bounds.py`). The test replays the
 reviewer's held-out repro and checks the fixed behavior. The tests are
 synthetic: Telegram's API is faked and they make no network or model calls.
@@ -40,6 +40,7 @@ contract (see "For ergo-bots" below) and needs a separate review.
 | P1-2d (review of `e5725ef`): `announce_refusal` was best effort. | It records a `TelegramNotice` row first (keyed by the refused thread message, call, worker, or the task origin and text) and posts it through the same state machine, so a failed refusal notice is retried by the sweep and announced once. | `test_refusal_notice_that_fails_is_retried_by_the_sweep_once`, `test_refusal_notice_crashed_mid_post_gets_one_followup`, `test_refusal_with_a_permanent_rejection_gives_up` |
 | P1 (review of `835a6be`): the retention sweep selected old terminal row IDs and deleted by ID alone, so a `rejected` row reclaimed (now `sending`) in between was deleted and a second upload of the operation could start. | `_delete_batch` deletes with the sweep's own predicate (age and terminal state) plus the selected IDs, in one `DELETE ... WHERE` statement, so a reclaimed row no longer matches and is kept. | `tests/test_telegram_sweep_bounds.py`: `test_retention_sweep_never_deletes_a_reclaimed_upload`, `test_retention_delete_is_one_statement_carrying_the_predicate`, `test_retention_sweep_still_deletes_old_terminal_rows_in_bounded_batches` |
 | P2 (review of `835a6be`): notice recovery updated every stale `sending`/`unconfirmed` and `followup_sending` notice in two unbounded statements. | `_recover_notices` selects at most `NOTICE_SWEEP_BATCH` (50) IDs, oldest first, across both kinds, and updates them with the state predicate kept; a backlog is worked off over later sweeps. Contract 3.3/3.5 also no longer promise "at least once": notices may still be lost when every attempt fails, retries run out or Telegram refuses for good, and a legacy-only claim gets no notice. | `test_notice_recovery_changes_at_most_one_batch_per_call`, `test_media_notice_recovery_is_bounded_too` |
+| P2 (review of `f1cd1d7`): recovery always took up to 50 first-phase (`sending`/`unconfirmed`) rows before any `followup_sending` row, each group ordered by primary key, so a sustained first-phase backlog left an older stale follow-up claim stuck forever; contract 3.3 still said the room "is told once" after an uncertain upload. | `_recover_notices` selects one batch of at most 50 rows across both kinds, ordered by `notice_at` (missing first) then primary key, and updates each kind within that batch with its state and staleness predicates kept. The contract now says a durable notice is scheduled and attempted, subject to the limits that follow. | `test_followup_recovery_is_not_starved_by_a_first_phase_backlog`, `test_notice_recovery_takes_the_stalest_rows_first` |
 | P2 (review of `e5725ef`): unbounded sweep; contract overstated retention and notice certainty; a group notice target with no room had no configured-chat check. | Each sweep step works one ordered, limited batch (no whole querysets). Contract 3.3/3.5 now state the 365-day retention of `sent`/`rejected` rows, at-least-once (never exactly-once) notices, and what `.told` and the two errors mean. With a role policy, a group target with no room must be a configured room chat or passive group. | `test_sweep_handles_one_bounded_batch_per_run`, `test_group_notice_target_without_room_must_be_configured`, `test_unpoliced_legacy_group_bot_keeps_group_notices` |
 | P2-RT-7: `context_builder` ignored `turn` when called without `skillset=`. An error was hidden when the reply also had partial text. Repo hygiene. | `context_builder` passes `turn` to `skillset`. An error is appended to any partial text. This page replaces the earlier review artifact that was committed to the repo. Lint passes with the repo's ruff. | `test_p2_rt7_context_builder_restricts_without_skillset` |
 
