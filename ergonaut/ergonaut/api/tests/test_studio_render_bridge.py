@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import hashlib
 import io
@@ -10,6 +11,7 @@ import json
 import logging
 import secrets
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -1410,3 +1412,97 @@ def test_queue_binding_rejects_collision_and_preserves_wire_id(bridge_env, monke
     assert collision.status_code == 409
     assert collision.json()["error"]["code"] == "intent_conflict"
     assert bridge_env.adapter.enqueue_calls == 1
+
+
+def test_tls_launcher_subprocess_rejects_plaintext_and_forwarding(tmp_path):
+    ca_path, cert_path, key_path = _generate_ephemeral_test_pki(tmp_path, ca_name="Subprocess Test CA")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "DJANGO_SETTINGS_MODULE": "ergonaut.settings.test_settings",
+        "TEST_USE_ENV": "1",
+        "DATABASE_URL": "postgresql://test@127.0.0.1:1/test",
+        "STORYTIME_RENDER_BRIDGE_ENABLED": "true",
+        "STORYTIME_RENDER_BRIDGE_TLS_HOST": "127.0.0.1",
+        "STORYTIME_RENDER_BRIDGE_TLS_PORT": str(port),
+        "STORYTIME_RENDER_BRIDGE_TLS_CERTFILE": str(cert_path),
+        "STORYTIME_RENDER_BRIDGE_TLS_KEYFILE": str(key_path),
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "ergonaut.studio_bridge.launcher"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        url = f"https://127.0.0.1:{port}/api/studio-render-bridge/v1/jobs/missing"
+        deadline = time.monotonic() + 20
+        while True:
+            try:
+                response = requests.get(url, headers={"X-Forwarded-Proto": "https"}, verify=str(ca_path), timeout=2)
+                break
+            except (requests.exceptions.ConnectionError, requests.exceptions.ReadTimeout):
+                assert proc.poll() is None, "TLS launcher exited before serving"
+                assert time.monotonic() < deadline, "TLS launcher startup timed out"
+                time.sleep(0.1)
+        # Forwarded headers are checked only after socket TLS admission.
+        assert response.status_code == 403
+        with pytest.raises(requests.exceptions.RequestException):
+            requests.get(url.replace("https://", "http://"), headers={"X-Forwarded-Proto": "https"}, timeout=2)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def test_bridge_wrapper_rejects_spoofed_https_scope():
+    from ergonaut.studio_bridge.transport import DirectTLSBridgeASGI
+
+    async def inner(scope, receive, send):
+        raise AssertionError("unverified socket reached the application")
+
+    messages = []
+
+    async def send(message):
+        messages.append(message)
+
+    async def receive():
+        return {"type": "http.request", "body": b""}
+
+    asyncio.run(
+        DirectTLSBridgeASGI(inner)(
+            {"type": "http", "path": "/api/studio-render-bridge/v1/jobs/x", "scheme": "https", "headers": []},
+            receive,
+            send,
+        )
+    )
+    assert messages[0]["status"] == 426
+    with pytest.raises(TypeError):
+        DirectTLSBridgeASGI(inner, tls_verified=True)
+
+
+def test_job_reads_recheck_script_approval(bridge_env):
+    client = Client()
+    submitted = client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(_sample_submit_body()),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="script-demotion"),
+    )
+    assert submitted.status_code == 201
+    policy = json.loads(bridge_env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON)
+    project = policy["account_bindings"]["studio_user:lee"]["approved_projects"]["title-e"]
+    project["approved_script_sha256s"] = []
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON = json.dumps(policy)
+    response = client.get(
+        f"/api/studio-render-bridge/v1/jobs/{submitted.json()['job_id']}",
+        **_bridge_headers(),
+    )
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "script_not_approved"

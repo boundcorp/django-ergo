@@ -705,6 +705,21 @@ def submit_bridge_job(
         )
         return serialize_job(refreshed), True
 
+    # Commit the collision guard before any separate queue database can change.
+    # durable=True rejects ordinary enclosing transactions that could roll it back.
+    with transaction.atomic(durable=True):
+        for item in intents:
+            binding, _ = StudioBridgeQueueBinding.objects.get_or_create(
+                storytime_project=proj.storytime_project,
+                episode=episode,
+                queue_intent_id=queue_intent_id(item.intent_id),
+                defaults={"original_intent_id": item.intent_id, "fingerprint": item.fingerprint},
+            )
+            if binding.original_intent_id != item.intent_id or binding.fingerprint != item.fingerprint:
+                raise BridgeError(
+                    409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding"
+                )
+
     source_job_label = f"studio-bridge:{handoff_id}:{script_revision}:{idempotency_key[:24]}"[:120]
     try:
         with transaction.atomic():
@@ -765,17 +780,6 @@ def submit_bridge_job(
                     for item in intents
                 ]
             )
-            for item in intents:
-                binding, _ = StudioBridgeQueueBinding.objects.get_or_create(
-                    storytime_project=proj.storytime_project,
-                    episode=episode,
-                    queue_intent_id=queue_intent_id(item.intent_id),
-                    defaults={"original_intent_id": item.intent_id, "fingerprint": item.fingerprint},
-                )
-                if binding.original_intent_id != item.intent_id or binding.fingerprint != item.fingerprint:
-                    raise BridgeError(
-                        409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding"
-                    )
             ctx = _build_ctx_for_job(actor, job, intent_count=len(intents))
             queue_items = [
                 item.queue_item(storytime_project=proj.storytime_project, episode=episode) for item in intents
@@ -915,6 +919,12 @@ def _load_owned_job(
 
     if expected_project_id is not None and job.studio_project_id != expected_project_id:
         raise BridgeError(404, "job_not_found", "Bridge job not found for requested project")
+
+    project = actor.account_binding.approved_projects[job.studio_project_id]
+    if job.storytime_project != project.storytime_project or job.episode not in project.allowed_episodes:
+        raise BridgeError(403, "project_not_approved", "Job scope is no longer approved")
+    if job.script_content_sha256 not in project.approved_script_sha256s:
+        raise BridgeError(403, "script_not_approved", "Job script hash is no longer approved")
 
     return actor, job
 

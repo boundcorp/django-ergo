@@ -23,12 +23,15 @@ from typing import Any
 
 from django.db import IntegrityError, transaction
 from django.utils import timezone
+from uvicorn.protocols.http.h11_impl import H11Protocol
 
 from ergonaut.studio_bridge.config import PROTOCOL_VERSION, BridgeError, BridgeRuntimeConfig
 
 BRIDGE_PATH_PREFIX = "/api/studio-render-bridge/v1/"
 DIRECT_TLS_SCOPE_KEY = "ergonaut.studio_bridge.direct_tls"
 _DIRECT_TLS_SENTINEL = object()
+_SOCKET_TLS_SCOPE_KEY = "ergonaut.studio_bridge.socket_tls"
+_SOCKET_TLS_SENTINEL = object()
 
 NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 FORBIDDEN_PROXY_META_KEYS = (
@@ -143,12 +146,10 @@ class DirectTLSBridgeASGI:
 
     Mounts ONLY ``/api/studio-render-bridge/v1/*`` (all other paths get 404),
     refuses non-HTTPS ASGI scopes and proxy forwarding headers, and injects
-    ``_DIRECT_TLS_SENTINEL`` only when constructed with ``tls_verified=True``.
+    ``_DIRECT_TLS_SENTINEL`` only after the listener protocol verifies the TLS socket.
     """
 
-    def __init__(self, inner_app: Any, *, tls_verified: bool = False):
-        if not tls_verified:
-            raise ValueError("DirectTLSBridgeASGI must only be mounted on a TLS-enabled server")
+    def __init__(self, inner_app: Any):
         self._inner = inner_app
 
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
@@ -164,7 +165,7 @@ class DirectTLSBridgeASGI:
             )
             return
 
-        if scope.get("scheme") != "https":
+        if scope.get("scheme") != "https" or scope.get(_SOCKET_TLS_SCOPE_KEY) is not _SOCKET_TLS_SENTINEL:
             await _send_json_error(
                 send, 426, "direct_tls_required", "Bridge TLS listener refuses non-HTTPS connections"
             )
@@ -202,11 +203,32 @@ async def _send_json_error(send: Any, status: int, code: str, message: str) -> N
     await send({"type": "http.response.body", "body": body})
 
 
+class BridgeTLSProtocol(H11Protocol):
+    """Stamp only requests received over this connection's actual TLS transport."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        inner = self.app
+
+        async def socket_checked_app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+            if (
+                self.config.is_ssl
+                and not self.config.proxy_headers
+                and self.transport is not None
+                and isinstance(self.transport.get_extra_info("ssl_object"), ssl.SSLObject)
+            ):
+                scope = dict(scope)
+                scope[_SOCKET_TLS_SCOPE_KEY] = _SOCKET_TLS_SENTINEL
+            await inner(scope, receive, send)
+
+        self.app = socket_checked_app
+
+
 def build_bridge_tls_asgi_app() -> DirectTLSBridgeASGI:
     """Return the dedicated bridge-only ASGI app for Uvicorn TLS serving."""
     from ergonaut.asgi import application
 
-    return DirectTLSBridgeASGI(application, tls_verified=True)
+    return DirectTLSBridgeASGI(application)
 
 
 def build_uvicorn_tls_config(
@@ -229,6 +251,7 @@ def build_uvicorn_tls_config(
     ssl_cert_reqs = ssl.CERT_REQUIRED if require_client_cert else ssl.CERT_NONE
     return uvicorn.Config(
         app=build_bridge_tls_asgi_app(),
+        http=BridgeTLSProtocol,
         host=host,
         port=port,
         ssl_certfile=certfile,
@@ -240,3 +263,25 @@ def build_uvicorn_tls_config(
         server_header=False,
         access_log=True,
     )
+
+
+def main() -> None:
+    """Run the sole supported dedicated listener using the checked protocol."""
+    import os
+
+    import uvicorn
+
+    if os.environ.get("STORYTIME_RENDER_BRIDGE_ENABLED", "").lower() not in {"true", "1"}:
+        raise SystemExit("Bridge listener is disabled")
+    require_client_cert = os.environ.get("STORYTIME_RENDER_BRIDGE_TLS_REQUIRE_CLIENT_CERT", "false").lower()
+    if require_client_cert not in {"true", "1", "false", "0"}:
+        raise SystemExit("Invalid client certificate requirement")
+    config = build_uvicorn_tls_config(
+        host=os.environ.get("STORYTIME_RENDER_BRIDGE_TLS_HOST", "0.0.0.0"),
+        port=int(os.environ.get("STORYTIME_RENDER_BRIDGE_TLS_PORT", "8443")),
+        certfile=os.environ.get("STORYTIME_RENDER_BRIDGE_TLS_CERTFILE", ""),
+        keyfile=os.environ.get("STORYTIME_RENDER_BRIDGE_TLS_KEYFILE", ""),
+        ca_certs=os.environ.get("STORYTIME_RENDER_BRIDGE_TLS_CA_CERTS") or None,
+        require_client_cert=require_client_cert in {"true", "1"},
+    )
+    uvicorn.Server(config).run()

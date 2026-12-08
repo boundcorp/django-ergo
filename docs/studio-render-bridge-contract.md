@@ -23,9 +23,9 @@
 | **Dedicated Direct-TLS Listener (`DirectTLSBridgeASGI`, port `8443`) + Digest-Only SHA-256 Bearer + Durable Replay Protection** | **YES** — Ergonaut holds ONLY `STORYTIME_RENDER_BRIDGE_TOKEN_SHA256` (+ optional `_NEXT`); zero raw token on Ergonaut | **YES** — full end-to-end TLS >= 1.2/1.3 across headers, JSON, and binary artifact streams; optional mTLS supported | Standard OpenSSL/Uvicorn TLS with cluster-internal scoped cert/CA | **Selected & Implemented** |
 
 ### 1.3 Direct-TLS Fail-Closed Enforcement
-1. **Dedicated ASGI entry (`ergonaut.studio_bridge.transport:build_bridge_tls_asgi_app`)** started by `ergonaut/infra/prod/start-uvicorn-bridge-tls.sh` on a separate internal port (default `8443`) with `--ssl-certfile`, `--ssl-keyfile`, `--no-proxy-headers`, `--no-server-header`.
+1. **Dedicated listener** started by `ergonaut/infra/prod/start-uvicorn-bridge-tls.sh` on a separate internal port (default `8443`), using the socket-checking Uvicorn protocol with a configured certificate and key and proxy headers disabled.
 2. **Bridge-only surface on `:8443`:** Any path outside `/api/studio-render-bridge/v1/*` returns `404`.
-3. **Unforgeable in-process direct-TLS marker:** `DirectTLSBridgeASGI` requires `tls_verified=True` at construction, checks `scope["scheme"] == "https"`, rejects any proxy header (`X-Forwarded-Proto`, `X-Forwarded-For`, `X-Forwarded-Host`, `Forwarded`) with `403 proxy_hop_forbidden`, and stamps a process-private `object()` sentinel onto the ASGI scope.
+3. **Unforgeable in-process direct-TLS marker:** The listener protocol verifies the actual TLS transport before providing a process-private socket marker; `DirectTLSBridgeASGI` requires that marker and `scope["scheme"] == "https"`, rejects any proxy header (`X-Forwarded-Proto`, `X-Forwarded-For`, `X-Forwarded-Host`, `Forwarded`) with `403 proxy_hop_forbidden`, and stamps a process-private `object()` sentinel onto the ASGI scope.
 4. **Plaintext `:8000` refuses bridge calls fail-closed:** Requests arriving on `:8000` (even with spoofed `X-Forwarded-Proto: https` and `ERGONAUT_BEHIND_TLS_PROXY=1`) lack the process-private sentinel and fail with `426 direct_tls_required`.
 5. **Host allowlist & no redirects:** `Host` must match explicit non-wildcard `STORYTIME_RENDER_BRIDGE_ALLOWED_HOSTS` (e.g. `ergonaut-bridge.ergonaut.svc.cluster.local:8443`). No `3xx` redirects are issued; the reference client refuses all redirects and rejects `http://` or `verify=False`.
 6. **Token redaction:** Credentials in URL query parameters (`?token=...`) are rejected (`400 token_in_query_forbidden`) and stripped from Uvicorn access logs (`ergonaut/access_logging.py`). Raw tokens are never stored, logged, or echoed in error responses.
@@ -289,9 +289,9 @@ After independent code/PR reviews for `django-ergo` (PR #453 + this receiver PR)
 
 The Studio wire protocol retains its original intent ID (including 64-hex IDs).
 For the internal Storytime queue only, the receiver maps each ID to `stb_` plus
- the first 52 lowercase hex characters of SHA-256 over the UTF-8 bytes of
- `studio-render-bridge/queue-intent-id/v1`, one NUL byte, and the original ID's
- UTF-8 bytes. The result is 56 characters. A durable, scope-specific binding
- of queue ID to original ID and request fingerprint must reject collisions or
- changed fingerprints; the mapping alone is not collision detection. Queue
- IDs are never the consumer's canonical IDs.
+the first 52 lowercase hex characters of SHA-256 over the UTF-8 bytes of
+`studio-render-bridge/queue-intent-id/v1`, one NUL byte, and the original ID's
+UTF-8 bytes. The result is 56 characters. A durable, scope-specific binding
+of queue ID to original ID and request fingerprint must reject collisions or
+changed fingerprints; the mapping alone is not collision detection. Queue
+IDs are never the consumer's canonical IDs.
