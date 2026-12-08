@@ -1,7 +1,7 @@
 # Telegram room policy: runtime review closure (PR #453)
 
 This page records how the runtime side of PR #453 addresses the independent
-final runtime reviews of commits `263f8f4`, `43e3c2c`, `7c86f10` and `e5725ef`. The trust boundary itself is
+final runtime reviews of commits `263f8f4`, `43e3c2c`, `7c86f10`, `e5725ef` and `835a6be`. The trust boundary itself is
 specified in
 [the Telegram room & policy contract](../telegram-room-policy-contract.md),
 section 3.4. Each finding has a regression test in
@@ -9,7 +9,8 @@ section 3.4. Each finding has a regression test in
 `tests/test_telegram_revocation_and_upload_ledger.py`, the `7c86f10` findings
 in `tests/test_telegram_runtime_final_review.py`, the `e5725ef` findings in
 `tests/test_telegram_notice_recovery.py` and Ergonaut's
-`apps/bots/tests/test_telegram_notice_sweep.py`). The test replays the
+`apps/bots/tests/test_telegram_notice_sweep.py`, the `835a6be` findings in
+`tests/test_telegram_sweep_bounds.py`). The test replays the
 reviewer's held-out repro and checks the fixed behavior. The tests are
 synthetic: Telegram's API is faked and they make no network or model calls.
 
@@ -37,6 +38,8 @@ contract (see "For ergo-bots" below) and needs a separate review.
 | P1-2b (review of `e5725ef`): in webhook mode the sweep only ran when traffic arrived. | Beat runs `ergonaut.sweep_telegram_notices` every 60 s for every bot with a Telegram plugin (existing beat; no new deployment). Claims are conditional updates, so it is safe beside the bots process's own sweep and several replicas. | `test_telegram_notice_sweep_runs_on_beat`, `test_sweep_task_sweeps_every_telegram_bot`, `test_concurrent_sweeps_post_a_due_notice_once` |
 | P1-2c (review of `e5725ef`): an HTTP 4xx or `ok: false` on the notice was recorded `unconfirmed`. | `_notice_failure` classifies: 429 (honoring `Retry-After`), 408, 5xx and `ok: false` are retried with exponential backoff (60 s doubling, 6 h cap, 8 attempts); any other 4xx is `failed` at once; both failures are logged at error level. The text API's `ok: false` now raises `TelegramRejectedError` (still a `RuntimeError`). Only no answer is `unconfirmed`. | `test_permanent_4xx_notice_rejection_fails_visibly_not_unconfirmed`, `test_rate_limited_notice_waits_retry_after_then_posts`, `test_transient_notice_rejection_retries_with_bounded_backoff`, `test_text_api_ok_false_is_a_rejection`, `test_notice_with_no_token_in_this_process_stays_due_uncounted` |
 | P1-2d (review of `e5725ef`): `announce_refusal` was best effort. | It records a `TelegramNotice` row first (keyed by the refused thread message, call, worker, or the task origin and text) and posts it through the same state machine, so a failed refusal notice is retried by the sweep and announced once. | `test_refusal_notice_that_fails_is_retried_by_the_sweep_once`, `test_refusal_notice_crashed_mid_post_gets_one_followup`, `test_refusal_with_a_permanent_rejection_gives_up` |
+| P1 (review of `835a6be`): the retention sweep selected old terminal row IDs and deleted by ID alone, so a `rejected` row reclaimed (now `sending`) in between was deleted and a second upload of the operation could start. | `_delete_batch` deletes with the sweep's own predicate (age and terminal state) plus the selected IDs, in one `DELETE ... WHERE` statement, so a reclaimed row no longer matches and is kept. | `tests/test_telegram_sweep_bounds.py`: `test_retention_sweep_never_deletes_a_reclaimed_upload`, `test_retention_delete_is_one_statement_carrying_the_predicate`, `test_retention_sweep_still_deletes_old_terminal_rows_in_bounded_batches` |
+| P2 (review of `835a6be`): notice recovery updated every stale `sending`/`unconfirmed` and `followup_sending` notice in two unbounded statements. | `_recover_notices` selects at most `NOTICE_SWEEP_BATCH` (50) IDs, oldest first, across both kinds, and updates them with the state predicate kept; a backlog is worked off over later sweeps. Contract 3.3/3.5 also no longer promise "at least once": notices may still be lost when every attempt fails, retries run out or Telegram refuses for good, and a legacy-only claim gets no notice. | `test_notice_recovery_changes_at_most_one_batch_per_call`, `test_media_notice_recovery_is_bounded_too` |
 | P2 (review of `e5725ef`): unbounded sweep; contract overstated retention and notice certainty; a group notice target with no room had no configured-chat check. | Each sweep step works one ordered, limited batch (no whole querysets). Contract 3.3/3.5 now state the 365-day retention of `sent`/`rejected` rows, at-least-once (never exactly-once) notices, and what `.told` and the two errors mean. With a role policy, a group target with no room must be a configured room chat or passive group. | `test_sweep_handles_one_bounded_batch_per_run`, `test_group_notice_target_without_room_must_be_configured`, `test_unpoliced_legacy_group_bot_keeps_group_notices` |
 | P2-RT-7: `context_builder` ignored `turn` when called without `skillset=`. An error was hidden when the reply also had partial text. Repo hygiene. | `context_builder` passes `turn` to `skillset`. An error is appended to any partial text. This page replaces the earlier review artifact that was committed to the repo. Lint passes with the repo's ruff. | `test_p2_rt7_context_builder_restricts_without_skillset` |
 
@@ -50,10 +53,12 @@ contract (see "For ergo-bots" below) and needs a separate review.
   escalations, workers, tasks). They fail closed, the origin room is told,
   and the person asks again. This includes Lee's own Telegram-started work;
   Lee's Ergonaut work carries no envelope and is unaffected.
-- Runtime notices are at least once where Telegram accepts them, never
-  exactly once: after a crash or timeout the room may get the first notice
-  and its one follow-up. A notice Telegram refuses for good is given up on
-  (`failed`, logged), not retried forever.
+- Runtime notices are never exactly once and not guaranteed: after a crash
+  or timeout the room may get the first notice and its one follow-up, and a
+  notice may still never arrive if every attempt is lost, the bounded
+  retries run out, or Telegram refuses it for good (`failed`, logged, not
+  retried forever). A legacy-only claim (pre-0069 session ledger, no row)
+  gets no notice.
 - The skill set hides the optional privileged plugins (`orca`, `kubectl`,
   `browser`, `dev`, `runpod`) from restricted actors. They have no
   additional guard at execution time. That would be a P2 defense-in-depth
@@ -82,8 +87,8 @@ sent) only a caller with no turn, worker or saved conversation, which bot tools
 and workers always have. A repeat after the chat was already told says so in
 the error text. The runtime owns the uncertainty notice: durable, retried
 with bounded backoff, and followed by at most one status update after a crash
-(at least once, not exactly once; `.told` only says whether this attempt
-posted the first notice). On `TelegramDeliveryUncertainError` record the
+(bounded retries, not exactly once and not guaranteed; `.told` only says
+whether this attempt posted the first notice). On `TelegramDeliveryUncertainError` record the
 delivery as uncertain and post nothing; on `TelegramRejectedError` treat it as
 a definite failure (nothing arrived). The table in contract section 3.5 spells
 out each outcome. Telegram's outright refusals raise

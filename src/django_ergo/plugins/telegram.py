@@ -142,8 +142,9 @@ MEDIA_CLAIM_STALE = timedelta(minutes=15)
 # post may have arrived. A post still "sending" after NOTICE_STALE died
 # mid-post; it, and an unconfirmed one, get exactly one honest follow-up
 # (followup_due -> followup_sending -> followup_sent / followup_unsure). The
-# follow-up never leads to another, so nothing loops; a notice is therefore
-# at least once in crash cases, never "exactly once".
+# follow-up never leads to another, so nothing loops; a notice may therefore
+# arrive twice in crash cases (never "exactly once"), and may still be lost if
+# every attempt is lost, retries run out or Telegram refuses it for good.
 NOTICE_STALE = timedelta(minutes=10)
 NOTICE_RETRY_BASE = 60  # seconds before the first retry of a refused notice
 NOTICE_RETRY_MAX = 6 * 3600  # cap on one notice's backoff
@@ -344,27 +345,57 @@ def _settle_notice(model, lookup: dict, phase: str, outcome: str, wait: int = 0)
 
 def _recover_notices(model, bot_name: str) -> int:
     """Stale claims (the process died mid-post) and unconfirmed posts get their
-    one follow-up; a stale follow-up claim is ``followup_unsure`` for good."""
+    one follow-up; a stale follow-up claim is ``followup_unsure`` for good.
+
+    Bounded: one call changes at most ``NOTICE_SWEEP_BATCH`` rows, oldest
+    first; the update keeps the predicate, so a row claimed meanwhile is left.
+    """
     from django.db.models import Q
     from django.utils import timezone
 
     stale = Q(notice_at__isnull=True) | Q(notice_at__lt=timezone.now() - NOTICE_STALE)
     rows = model.objects.filter(stale, bot_name=bot_name)
-    changed = rows.filter(notice__in=["sending", "unconfirmed"]).update(
-        notice="followup_due", notice_attempts=None, notice_retry_at=None
-    )
-    changed += rows.filter(notice="followup_sending").update(notice="followup_unsure")
+    changed = 0
+    for states, values in (
+        (
+            ["sending", "unconfirmed"],
+            {
+                "notice": "followup_due",
+                "notice_attempts": None,
+                "notice_retry_at": None,
+            },
+        ),
+        (["followup_sending"], {"notice": "followup_unsure"}),
+    ):
+        left = NOTICE_SWEEP_BATCH - changed
+        if left <= 0:
+            break
+        batch = rows.filter(notice__in=states)
+        pks = list(batch.order_by("pk").values_list("pk", flat=True)[:left])
+        if pks:
+            changed += batch.filter(pk__in=pks).update(**values)
     return changed
 
 
 def _delete_batch(queryset, limit: int | None = None) -> int:
     """Delete at most ``limit`` rows of ``queryset`` (default ten sweep
-    batches), oldest first."""
+    batches), oldest first.
+
+    The DELETE keeps ``queryset``'s own predicate (age, terminal state), not
+    the selected IDs alone: a row reclaimed between the two statements (a
+    ``rejected`` upload claimed again, now ``sending``) no longer matches and
+    is never deleted. It is one raw ``DELETE ... WHERE`` statement on purpose:
+    ``QuerySet.delete()`` collects rows with a SELECT and deletes them by ID
+    whenever any ``post_delete`` receiver is connected (``bots.tables``
+    connects one for every model), which reopens that race. These models have
+    no reverse relations and no delete signal of their own.
+    """
     limit = NOTICE_SWEEP_BATCH * 10 if limit is None else limit
     pks = list(queryset.order_by("pk").values_list("pk", flat=True)[:limit])
     if not pks:
         return 0
-    return queryset.model.objects.filter(pk__in=pks).delete()[0]
+    rows = queryset.filter(pk__in=pks).order_by()
+    return rows._raw_delete(rows.db)  # noqa: SLF001 (one statement, see above)
 
 
 def _due_notices(model, bot_name: str, fields: tuple) -> list:
