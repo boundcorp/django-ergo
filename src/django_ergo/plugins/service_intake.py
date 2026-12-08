@@ -81,44 +81,78 @@ class ServiceIntakePlugin(BotPlugin):
         """Record a service turn's outcome (first run or a resumed approval)."""
         call = result.call
         meta = (call.metadata or {}) if call is not None else {}
-        actor = meta.get("service_actor")
-        if not isinstance(actor, dict):
-            return
-        request_pk = str((actor.get("handoff") or {}).get("service_request") or "")
-        if not request_pk:
+        if "service_actor" not in meta:
             return
         try:
-            await self._record(request_pk, result)
+            await self._record(result)
         except Exception:
+            actor = meta.get("service_actor")
+            request_pk = (
+                str((actor.get("handoff") or {}).get("service_request") or "")
+                if isinstance(actor, dict)
+                else ""
+            )
             logger.exception("Recording service request %s outcome failed", request_pk)
 
-    async def _record(self, request_pk: str, result: TurnResult) -> None:
+    async def _record(self, result: TurnResult) -> None:
         from asgiref.sync import sync_to_async
 
         from django_ergo.bots import service_intake
+        from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
 
         call = result.call
-        if result.error:
-            await sync_to_async(service_intake.settle, thread_sensitive=True)(
-                request_pk,
-                "failed",
-                {"status": "failed", "call_id": str(call.pk), "error": result.error},
-                bot=self.bot,
-                call=call,
-                error=result.error,
-            )
+        # Verify the call's service_actor seal, exact request/bot/session/body
+        # bindings, and stored ExternalServiceRequest integrity BEFORE any
+        # success, error, refusal, or approval mutation.
+        row = await sync_to_async(
+            service_intake.verified_call_request, thread_sensitive=True
+        )(self.bot, call)
+        if row is None:
             return
-        # Re-check live before escalating an approval or recording/delivering
-        # anything: a revocation while the turn ran (issuer, credential,
-        # project, human, role, policy) settles a durable refusal immediately.
-        refusal = await sync_to_async(self._live_refusal, thread_sensitive=True)(
-            request_pk
-        )
+        if result.session is not None and str(result.session.pk) != str(row.session_id):
+            return
+        request_pk = str(row.pk)
+        if result.error:
+            if getattr(call, "error_category", "") == POLICY_REFUSED_CATEGORY:
+                await sync_to_async(service_intake.settle, thread_sensitive=True)(
+                    request_pk,
+                    "refused",
+                    {
+                        "status": "refused",
+                        "call_id": str(call.pk),
+                        "reason": result.error,
+                    },
+                    bot=self.bot,
+                    call=call,
+                    error=result.error,
+                )
+            else:
+                await sync_to_async(service_intake.settle, thread_sensitive=True)(
+                    request_pk,
+                    "failed",
+                    {
+                        "status": "failed",
+                        "call_id": str(call.pk),
+                        "error": result.error,
+                    },
+                    bot=self.bot,
+                    call=call,
+                    error=result.error,
+                )
+            return
+        # Re-check row integrity and live authorization before escalating an
+        # approval or recording/delivering anything: integrity failures abort
+        # with zero writes/sends; config revocations settle a durable refusal.
+        integrity_ok, refusal = await sync_to_async(
+            service_intake.check_live_request, thread_sensitive=True
+        )(request_pk, self.bot)
+        if not integrity_ok:
+            return
         if refusal:
             if result.approvals and call is not None:
-                await sync_to_async(self._fail_parked_call, thread_sensitive=True)(
-                    call, refusal
-                )
+                await sync_to_async(
+                    service_intake.fail_parked_call, thread_sensitive=True
+                )(call, refusal)
             await sync_to_async(service_intake.settle, thread_sensitive=True)(
                 request_pk,
                 "refused",
@@ -129,13 +163,14 @@ class ServiceIntakePlugin(BotPlugin):
             )
             return
         if result.approvals:
-            await sync_to_async(service_intake.settle, thread_sensitive=True)(
+            settled = await sync_to_async(service_intake.settle, thread_sensitive=True)(
                 request_pk,
                 "awaiting_approval",
                 {"status": "awaiting_approval", "call_id": str(call.pk)},
                 call=call,
             )
-            await self._escalate(request_pk, result)
+            if settled:
+                await self._escalate(request_pk, result)
             return
         await sync_to_async(service_intake.settle, thread_sensitive=True)(
             request_pk,
@@ -145,51 +180,28 @@ class ServiceIntakePlugin(BotPlugin):
             call=call,
         )
 
-    @staticmethod
-    def _fail_parked_call(call, refusal: str) -> None:
-        from django.utils import timezone
-
-        from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
-        from django_ergo.conversation.models import StructuredCall
-        from django_ergo.conversation.models import StructuredCallStatus
-
-        StructuredCall.objects.filter(
-            pk=call.pk, status=StructuredCallStatus.AWAITING_APPROVAL
-        ).update(
-            status=StructuredCallStatus.FAILED,
-            error=refusal,
-            error_category=POLICY_REFUSED_CATEGORY,
-            updated_at=timezone.now(),
-        )
-
-    def _live_refusal(self, request_pk: str) -> str:
-        from django_ergo.bots import service_intake
-        from django_ergo.conversation.models import ExternalServiceRequest
-
-        row = (
-            ExternalServiceRequest.objects.select_related("session")
-            .filter(pk=request_pk)
-            .first()
-        )
-        if row is None:
-            return "service request not found"
-        return service_intake.live_refusal(row, self.bot)
-
     async def _escalate(self, request_pk: str, result: TurnResult) -> None:
         """Send the approval to a verified super_admin-only Telegram destination
         (the same route and buttons as a restricted Telegram actor's), never to
         the service and never to a partner room. Only that click can approve."""
         from asgiref.sync import sync_to_async
 
-        from django_ergo.conversation.models import ExternalServiceRequest
+        from django_ergo.bots import service_intake
         from django_ergo.plugins.telegram import approvals_stamp
 
         telegram = self.bot.plugin("telegram")
         call = result.call
         if telegram is None or call is None:
             return
-        row = await ExternalServiceRequest.objects.filter(pk=request_pk).afirst()
-        if row is None:
+        row = await sync_to_async(
+            service_intake.verified_call_request, thread_sensitive=True
+        )(self.bot, call)
+        if row is None or str(row.pk) != request_pk:
+            return
+        integrity_ok, refusal = await sync_to_async(
+            service_intake.check_live_request, thread_sensitive=True
+        )(request_pk, self.bot)
+        if not integrity_ok or refusal:
             return
         ids = [a.tool_use_id for a in result.approvals]
         stamp = approvals_stamp(ids)
@@ -255,19 +267,8 @@ class ServiceIntakePlugin(BotPlugin):
             await telegram._settle_delivery(call, key, "uncertain")  # noqa: SLF001
             raise
         await telegram._settle_delivery(call, key, "sent")  # noqa: SLF001
-        from django.utils import timezone
-
-        # Only while still parked: a concurrent approval or settlement wins.
+        # Only while still parked and integrity-verified: a concurrent approval
+        # or settlement wins.
         await sync_to_async(
-            ExternalServiceRequest.objects.filter(
-                pk=request_pk, status="awaiting_approval", call_id=call.pk
-            ).update,
-            thread_sensitive=True,
-        )(
-            response={
-                "status": "awaiting_approval",
-                "call_id": str(call.pk),
-                "approval": "sent" if sent is not None else "queued",
-                "at": timezone.now().isoformat(),
-            }
-        )
+            service_intake.record_escalation_status, thread_sensitive=True
+        )(request_pk, call.pk, "sent" if sent is not None else "queued")

@@ -1700,7 +1700,7 @@ class TelegramPlugin(BotPlugin):
 
         self._spawn(run())
 
-    async def retry_undelivered_escalations(self, *, force: bool = False) -> int:
+    async def retry_undelivered_escalations(self, *, force: bool = False) -> int:  # noqa: C901, PLR0915
         """Deliver parked escalations no super_admin destination accepted yet.
 
         Backs off per escalation (doubling, capped) and never re-notifies the
@@ -1729,7 +1729,9 @@ class TelegramPlugin(BotPlugin):
                     found.append(call)
             return found
 
-        def update(call, prompt: dict | None, failure: str) -> None:
+        def update(
+            call, prompt: dict | None, failure: str, *, force_stale: bool = False
+        ) -> None:
             with transaction.atomic():
                 saved = StructuredCall.objects.select_for_update().get(pk=call.pk)
                 meta = dict(saved.metadata or {})
@@ -1737,7 +1739,8 @@ class TelegramPlugin(BotPlugin):
                 now = timezone.now()
                 waiting = [a["id"] for a in meta.get("pending_approvals", [])]
                 if (
-                    saved.status != StructuredCallStatus.AWAITING_APPROVAL
+                    force_stale
+                    or saved.status != StructuredCallStatus.AWAITING_APPROVAL
                     or approvals_stamp(waiting) != record.get("stamp")
                 ):
                     record["status"] = "stale"
@@ -1762,8 +1765,40 @@ class TelegramPlugin(BotPlugin):
                 saved.metadata = meta
                 saved.save(update_fields=["metadata"])
 
+        from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+        from django_ergo.bots.policy_review import envelope_from_metadata
+        from django_ergo.bots.policy_review import envelope_refusal
+
         delivered = 0
         for call in await sync_to_async(due, thread_sensitive=True)():
+            env = envelope_from_metadata(call.metadata)
+            if "service_actor" in env or UNTRUSTED_ENVELOPE_KEY in env:
+                from django_ergo.bots import messaging
+                from django_ergo.bots import service_intake
+
+                row = (
+                    None
+                    if UNTRUSTED_ENVELOPE_KEY in env
+                    else await sync_to_async(
+                        service_intake.verified_envelope_request, thread_sensitive=True
+                    )(env)
+                )
+                if row is None:
+                    await sync_to_async(update, thread_sensitive=True)(
+                        call, None, "service_integrity_failed", force_stale=True
+                    )
+                    continue
+                if refusal := envelope_refusal(env, self.bot):
+                    await sync_to_async(messaging.refuse_resume, thread_sensitive=True)(
+                        self.bot, call, env, refusal
+                    )
+                    await sync_to_async(
+                        service_intake.settle_call, thread_sensitive=True
+                    )(self.bot, call)
+                    await sync_to_async(update, thread_sensitive=True)(
+                        call, None, refusal, force_stale=True
+                    )
+                    continue
             record = (call.metadata or {}).get(ESCALATION_DELIVERY_KEY) or {}
             stamp = str(record.get("stamp") or "")
             markup = {
@@ -2738,20 +2773,14 @@ class TelegramPlugin(BotPlugin):
             TelegramMediaDelivery, {"operation_key": key}, send
         )
 
-    async def _post_notice(self, model, lookup: dict, send) -> bool:
-        """Claim, post and record one durable runtime notice.
-
-        ``send(phase)`` posts the first notice or its follow-up. Posted:
-        ``sent``. Refused for now (429, 5xx, ``ok: false``, or no configured
-        room/chat to post to): ``due`` again after a bounded backoff, then
-        ``failed``. Refused for good (another 4xx): ``failed``, logged. No
-        answer: ``unconfirmed`` (the sweep sends one honest follow-up later).
-        """
+    async def _post_notice_state(self, model, lookup: dict, send) -> tuple[bool, str]:
+        """Claim, post and record one durable runtime notice, returning
+        ``(posted, final_notice_state)``."""
         from asgiref.sync import sync_to_async
 
         phase = await sync_to_async(_claim_notice, thread_sensitive=True)(model, lookup)
         if not phase:
-            return False
+            return False, ""
         try:
             told = bool(await send(phase))
         except Exception as error:  # noqa: BLE001 — classified and recorded
@@ -2762,13 +2791,25 @@ class TelegramPlugin(BotPlugin):
                 type(error).__name__,
                 outcome,
             )
-            await sync_to_async(_settle_notice, thread_sensitive=True)(
+            final = await sync_to_async(_settle_notice, thread_sensitive=True)(
                 model, lookup, phase, outcome, wait
             )
-            return False
-        await sync_to_async(_settle_notice, thread_sensitive=True)(
+            return False, final
+        final = await sync_to_async(_settle_notice, thread_sensitive=True)(
             model, lookup, phase, "sent" if told else "retry"
         )
+        return told, final
+
+    async def _post_notice(self, model, lookup: dict, send) -> bool:
+        """Claim, post and record one durable runtime notice.
+
+        ``send(phase)`` posts the first notice or its follow-up. Posted:
+        ``sent``. Refused for now (429, 5xx, ``ok: false``, or no configured
+        room/chat to post to): ``due`` again after a bounded backoff, then
+        ``failed``. Refused for good (another 4xx): ``failed``, logged. No
+        answer: ``unconfirmed`` (the sweep sends one honest follow-up later).
+        """
+        told, _final = await self._post_notice_state(model, lookup, send)
         return told
 
     @staticmethod
@@ -2846,12 +2887,16 @@ class TelegramPlugin(BotPlugin):
         from asgiref.sync import sync_to_async
         from django.utils import timezone
 
+        from django_ergo.bots.service_intake import sync_terminal_service_notices
         from django_ergo.conversation.models import TelegramNotice
 
         posted = await self.sweep_media_deliveries()
         name = getattr(self.bot, "name", "") or ""
         if not name:
             return posted
+        # Persist terminal service notice outcomes (posted/failed/uncertain)
+        # onto ExternalServiceRequest BEFORE retention pruning removes rows.
+        await sync_to_async(sync_terminal_service_notices, thread_sensitive=True)(name)
         await sync_to_async(_delete_batch, thread_sensitive=True)(
             TelegramNotice.objects.filter(
                 bot_name=name,
@@ -2862,6 +2907,7 @@ class TelegramPlugin(BotPlugin):
         await sync_to_async(_recover_notices, thread_sensitive=True)(
             TelegramNotice, name
         )
+        await sync_to_async(sync_terminal_service_notices, thread_sensitive=True)(name)
         due = await sync_to_async(_due_notices, thread_sensitive=True)(
             TelegramNotice, name, ("notice_key", "notice_target", "text")
         )
@@ -2908,7 +2954,7 @@ class TelegramPlugin(BotPlugin):
     async def post_runtime_notice(self, key: str, target: dict, text: str) -> bool:
         from asgiref.sync import sync_to_async
 
-        from django_ergo.bots.service_intake import mark_service_notice_posted
+        from django_ergo.bots.service_intake import sync_service_notice_state
         from django_ergo.bots.service_intake import verify_service_notice_delivery
         from django_ergo.conversation.models import TelegramNotice
 
@@ -2929,10 +2975,12 @@ class TelegramPlugin(BotPlugin):
                 )
             return await self.notify_reply_target(target, text)
 
-        posted = await self._post_notice(TelegramNotice, {"notice_key": key}, send)
-        if posted and service_row_pk[0] is not None:
-            await sync_to_async(mark_service_notice_posted, thread_sensitive=True)(
-                service_row_pk[0], key
+        posted, final_state = await self._post_notice_state(
+            TelegramNotice, {"notice_key": key}, send
+        )
+        if service_row_pk[0] is not None and final_state:
+            await sync_to_async(sync_service_notice_state, thread_sensitive=True)(
+                service_row_pk[0], key, final_state
             )
         return posted
 

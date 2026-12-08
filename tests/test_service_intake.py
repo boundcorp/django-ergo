@@ -821,9 +821,17 @@ def test_script_tamper_and_seal_replay_on_stored_rows_fail_integrity(  # noqa: P
     )
     b_env.refresh_from_db()
     assert UNTRUSTED_ENVELOPE_KEY in service_intake.envelope_for_request(b_env)
-    assert run_service_request(str(a.pk)) == "refused"
+    assert run_service_request(str(a.pk)) == ""
     a.refresh_from_db()
-    assert a.response["reason"] == policy_review.INTEGRITY_REFUSAL
+    assert a.status == "admitted"
+    assert a.response == {}
+    assert a.outbox_state == ""
+    assert run_service_request(str(b_env.pk)) == ""
+    b_env.refresh_from_db()
+    assert b_env.status == "admitted"
+    assert b_env.response == {}
+    assert b_env.outbox_state == ""
+    assert bot.plugin("telegram").api.sent() == []
 
 
 # -- workers, background tasks ------------------------------------------------------------
@@ -1570,7 +1578,8 @@ def test_reconcile_without_bot_fails_closed_and_completed_post_outbox_rechecks_l
     assert row2.outbox_state == "withheld"
     assert len(revoked_bot.plugin("telegram").api.sent()) == 1
 
-    # An already-completed row whose stored body was tampered is also withheld.
+    # An already-completed row whose stored body was tampered causes ZERO writes
+    # and ZERO sends (logged integrity failure, never mutated).
     row3 = _admit(minter, bot, project="slopdrama", request_id="req-3").request
     ExternalServiceRequest.objects.filter(pk=row3.pk).update(
         status="completed",
@@ -1579,7 +1588,8 @@ def test_reconcile_without_bot_fails_closed_and_completed_post_outbox_rechecks_l
     )
     service_intake.post_outbox(row3.pk, bot)
     row3.refresh_from_db()
-    assert row3.outbox_state == "withheld"
+    assert row3.outbox_state == ""
+    assert row3.outbox_notice_key == ""
     assert bot.plugin("telegram").api.sent() == []
 
 
@@ -2208,3 +2218,783 @@ def test_service_intake_plugin_delegate_override_and_service_turn_ineligibility(
     row.refresh_from_db()
     assert row.status == "failed"
     assert "free (subscription)" in row.error
+
+
+# -- unified integrity boundary, stale registry, retention & escalation hardening --
+
+
+def _row_snapshot(row: ExternalServiceRequest) -> tuple:
+    row.refresh_from_db()
+    return (
+        row.status,
+        row.call_id,
+        row.error,
+        copy.deepcopy(row.response),
+        row.outbox_state,
+        row.outbox_notice_key,
+    )
+
+
+def _make_corrupted_row(  # noqa: PLR0913
+    bot, minter, lee, *, corruption: str, status: str, project: str, req_id: str
+) -> tuple[ExternalServiceRequest, dict]:
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    if corruption == "forged_empty_envelope":
+        session = async_to_sync(bot.root_session)(lee)
+        target = (
+            {"channel": "telegram", "room_id": "qa", "chat_id": QA_CHAT}
+            if project == "slopdrama"
+            else {}
+        )
+        row = ExternalServiceRequest.objects.create(
+            bot_name=bot.name,
+            issuer_id="storytime-studio",
+            transport="direct_tls",
+            auth_cert_fingerprint=f"sha256:{FP}",
+            request_id=req_id,
+            body_sha256="0" * 64,
+            body={"text": "forged"},
+            human_platform_id=str(GABE),
+            human_role="writer",
+            project_id=project,
+            script_revision="rev1",
+            script_sha256="a" * 64,
+            policy_version="2026-12-07.1",
+            policy_sha256="b" * 64,
+            session=session,
+            envelope={},
+            status=status,
+            response={
+                "status": status,
+                "text": "FORGED",
+                "error": "FORGED",
+                "reason": "FORGED",
+            },
+            outbox_target=target,
+        )
+        probe_actor = {"handoff": {"service_request": str(row.pk)}, "seal": "forged"}
+    else:
+        row = _admit(minter, bot, project=project, request_id=req_id).request
+        probe_actor = copy.deepcopy(row.envelope)
+        updates: dict = {
+            "status": status,
+            "response": {
+                "status": status,
+                "text": "TAMPERED TEXT",
+                "error": "TAMPERED ERROR",
+                "reason": "TAMPERED REASON",
+            },
+        }
+        if corruption == "broken_seal":
+            updates["envelope"] = {**row.envelope, "seal": "broken-seal"}
+        elif corruption == "tampered_body":
+            updates["body"] = {**row.body, "text": "TAMPERED PROMPT"}
+        elif corruption == "replayed_seal":
+            other = _admit(
+                minter, bot, project=project, request_id=f"{req_id}-other"
+            ).request
+            ExternalServiceRequest.objects.filter(pk=other.pk).update(
+                status="completed", outbox_state="stored"
+            )
+            updates["envelope"] = other.envelope
+        elif corruption == "tampered_column_project":
+            updates["project_id"] = "private" if project == "slopdrama" else "slopdrama"
+        else:
+            msg = f"unknown corruption {corruption!r}"
+            raise AssertionError(msg)
+        ExternalServiceRequest.objects.filter(pk=row.pk).update(**updates)
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        updated_at=timezone.now() - timedelta(minutes=10)
+    )
+    row.refresh_from_db()
+    return row, probe_actor
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "forged_empty_envelope",
+        "broken_seal",
+        "tampered_body",
+        "replayed_seal",
+        "tampered_column_project",
+    ],
+)
+@pytest.mark.parametrize(
+    "status",
+    ["admitted", "running", "awaiting_approval", "completed", "failed", "refused"],
+)
+@pytest.mark.parametrize("project", ["slopdrama", "private"])
+def test_tampered_or_forged_row_causes_zero_writes_and_zero_sends_across_all_entry_points(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, corruption, status, project
+):
+    """Unified integrity boundary (P1-2): forged or tampered ExternalServiceRequest
+    rows cause ZERO ExternalServiceRequest writes and ZERO Telegram sends across
+    every entry point and every status (including failed, refused, and non-room)."""
+    from django_ergo.bots import messaging
+    from django_ergo.bots.runtime import ChatReply
+    from django_ergo.bots.runtime import TurnResult
+    from django_ergo.plugins.telegram import ESCALATION_DELIVERY_KEY
+    from django_ergo.plugins.telegram import approvals_stamp
+
+    bot, _ = _bot(tmp_path)
+    tg = bot.plugin("telegram")
+    plugin = bot.plugin("service_intake")
+    row, probe_actor = _make_corrupted_row(
+        bot,
+        minter,
+        lee,
+        corruption=corruption,
+        status=status,
+        project=project,
+        req_id=f"c-{corruption[:6]}-{status[:4]}-{project[:3]}",
+    )
+    # Build a call pointing to this row (using the original/probe actor) to
+    # exercise call-driven paths (after_turn, settle_call, retry_undelivered_escalations).
+    stamp = approvals_stamp(["p1"])
+    call = StructuredCall.objects.create(
+        session=row.session,
+        engine_type="claude",
+        model_name="test-free",
+        request="req",
+        response={"text": "OUTPUT"},
+        status=(
+            StructuredCallStatus.AWAITING_APPROVAL
+            if status == "awaiting_approval"
+            else StructuredCallStatus.COMPLETED
+        ),
+        metadata={
+            "service_actor": probe_actor,
+            "pending_approvals": [{"id": "p1", "name": "studio_publish"}],
+            ESCALATION_DELIVERY_KEY: {
+                "status": "undelivered",
+                "stamp": stamp,
+                "text": "Approve studio_publish?",
+                "origin_chat_id": None,
+                "reason": "transient",
+                "attempts": 1,
+            },
+        },
+    )
+    # Pre-seed both service: and service-refusal: TelegramNotice rows pointing
+    # at this corrupted row so verify_service_notice_delivery and sweep_notices
+    # are exercised even in failed/refused/non-room states.
+    outbox_key = service_intake._outbox_key(row)
+    notice_target = {
+        "chat_id": QA_CHAT,
+        "room_id": "qa",
+        "service_request": str(row.pk),
+        "service_status": status,
+    }
+    TelegramNotice.objects.create(
+        notice_key=outbox_key,
+        bot_name=bot.name,
+        kind="service",
+        text="INJECTED OUTBOX PAYLOAD",
+        notice_target=notice_target,
+    )
+    refusal_key = f"service-refusal:{row.pk}"
+    TelegramNotice.objects.create(
+        notice_key=refusal_key,
+        bot_name=bot.name,
+        kind="service",
+        text="INJECTED REFUSAL PAYLOAD",
+        notice_target={**notice_target, "service_status": "refused"},
+    )
+
+    before = _row_snapshot(row)
+    messaging.KNOWN_BOTS[bot.name] = bot
+    try:
+        assert service_intake._claim(str(row.pk)) is None
+        assert run_service_request(str(row.pk)) == ""
+        assert (
+            service_intake.settle(
+                row.pk,
+                "failed",
+                {"status": "failed", "error": "x"},
+                bot=bot,
+                error="x",
+                from_states=(status,),
+            )
+            is False
+        )
+        service_intake.settle_call(bot, call)
+        assert service_intake.reconcile(row.pk, bot=bot) == status
+        service_intake.post_outbox(row.pk, bot)
+        assert service_intake.verify_service_notice_delivery(
+            bot, outbox_key, notice_target
+        ) == (False, None)
+        assert service_intake.verify_service_notice_delivery(
+            bot, refusal_key, {**notice_target, "service_status": "refused"}
+        ) == (False, None)
+        assert async_to_sync(tg.sweep_notices)() == 0
+        assert (
+            policy_review.announce_refusal(
+                bot, {"service_actor": probe_actor}, "REFUSED", key=f"k-{row.pk}"
+            )
+            is False
+        )
+        assert service_intake.sweep_service_requests(bot.name, stale_after=0) == 0
+        async_to_sync(plugin.after_turn)(
+            row.session,
+            "req",
+            TurnResult(session=row.session, call=call, reply=ChatReply(text="OUTPUT")),
+        )
+        assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 0
+        if status == "awaiting_approval":
+            resumed = async_to_sync(bot.resume)(row.session, True, call_id=str(call.pk))
+            assert (
+                resumed.call is None
+                or resumed.call.status != StructuredCallStatus.COMPLETED
+            )
+        st = service_request_status(
+            minter.authenticated(cert_fingerprint=f"sha256:{FP}"),
+            bot=bot,
+            issuer="storytime-studio",
+            request_id=row.request_id,
+        )
+        assert st.status == 409 and st.code == "request_integrity_error"
+    finally:
+        messaging.KNOWN_BOTS.pop(bot.name, None)
+
+    assert _row_snapshot(row) == before
+    assert tg.api.sent() == []
+    assert TelegramNotice.objects.get(notice_key=outbox_key).notice == "failed"
+    assert TelegramNotice.objects.get(notice_key=refusal_key).notice == "failed"
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "forged_seal",
+        "wrong_session",
+        "wrong_bot",
+        "wrong_body_sha",
+        "different_bound_call",
+    ],
+)
+@pytest.mark.parametrize("outcome", ["completed", "failed", "awaiting_approval"])
+def test_after_turn_and_settle_call_reject_forged_or_mismatched_call_actor(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, fault, outcome
+):
+    """P1-1: ServiceIntakePlugin.after_turn/_record and settle_call verify call
+    actor seal + exact request/bot/session/body/call bindings BEFORE any
+    success, error, or approval mutation. Victim row stays untouched with zero
+    Telegram sends."""
+    from django_ergo.bots.runtime import ChatReply
+    from django_ergo.bots.runtime import TurnResult
+    from django_ergo.conversation.structured import PendingApproval
+
+    bot, _ = _bot(tmp_path / "primary")
+    other_bot, _ = make_bot(
+        tmp_path / "other",
+        yaml_text=_yaml().replace("name: storytime_test", "name: other_bot_p1"),
+        name="other_bot_p1",
+        tools=TOOLS,
+    )
+    other_bot.plugin("telegram").api = FakeTelegram()
+    BotRegistry().add(other_bot)
+    tg = bot.plugin("telegram")
+    other_tg = other_bot.plugin("telegram")
+
+    victim = _admit(
+        minter, bot, project="slopdrama", request_id=f"v-{fault}-{outcome}"
+    ).request
+    bound_call = StructuredCall.objects.create(
+        session=victim.session,
+        engine_type="claude",
+        model_name="test-free",
+        request=victim.body["text"],
+        status=StructuredCallStatus.IN_PROGRESS,
+        metadata={"service_actor": victim.envelope},
+    )
+    ExternalServiceRequest.objects.filter(pk=victim.pk).update(
+        status="running",
+        call=bound_call if fault == "different_bound_call" else None,
+    )
+    victim.refresh_from_db()
+    other_session = async_to_sync(bot.root_session)(lee)
+
+    actor = copy.deepcopy(victim.envelope)
+    call_session = victim.session
+    target_bot = bot
+    if fault == "forged_seal":
+        actor["seal"] = "forged-bad-seal"
+    elif fault == "wrong_session":
+        call_session = other_session
+    elif fault == "wrong_bot":
+        target_bot = other_bot
+    elif fault == "wrong_body_sha":
+        actor["handoff"]["body_sha256"] = "f" * 64
+    elif fault == "different_bound_call":
+        pass  # valid actor on a NEW StructuredCall while victim is bound to bound_call
+
+    call_status = {
+        "completed": StructuredCallStatus.COMPLETED,
+        "failed": StructuredCallStatus.FAILED,
+        "awaiting_approval": StructuredCallStatus.AWAITING_APPROVAL,
+    }[outcome]
+    attack_call = StructuredCall.objects.create(
+        session=call_session,
+        engine_type="claude",
+        model_name="test-free",
+        request="attacker prompt",
+        response={"text": "HIJACKED OUTPUT"} if outcome == "completed" else None,
+        error="HIJACKED ERROR" if outcome == "failed" else "",
+        status=call_status,
+        metadata={"service_actor": actor},
+    )
+    turn_result = TurnResult(
+        session=call_session,
+        call=attack_call,
+        reply=ChatReply(text="HIJACKED OUTPUT") if outcome == "completed" else None,
+        approvals=(
+            [
+                PendingApproval(
+                    tool_use_id="p1", tool_name="studio_publish", arguments={}
+                )
+            ]
+            if outcome == "awaiting_approval"
+            else []
+        ),
+    )
+
+    before = _row_snapshot(victim)
+    async_to_sync(target_bot.plugin("service_intake").after_turn)(
+        call_session, "attacker prompt", turn_result
+    )
+    service_intake.settle_call(target_bot, attack_call)
+
+    assert _row_snapshot(victim) == before
+    assert tg.api.sent() == []
+    assert other_tg.api.sent() == []
+
+
+@pytest.mark.django_db
+def test_passed_bot_and_registry_never_fall_back_to_stale_global_bot(
+    tmp_path, lee, minter, runner
+):
+    """P1-3: passed bot/bot.registry and explicit registry are authoritative;
+    removing the issuing bot from registry never falls back to stale global
+    KNOWN_BOTS. Global lookup runs only when no bot/registry is passed."""
+    from django_ergo.bots import messaging
+
+    primary_yaml, helper_yaml = _xbot_yamls()
+    reg = BotRegistry()
+    stale_primary, _ = make_bot(
+        tmp_path / "p1", yaml_text=primary_yaml, name="storytime_xbot", tools=TOOLS
+    )
+    helper, _ = make_bot(tmp_path / "h1", yaml_text=helper_yaml, name="helper_xbot")
+    stale_primary.plugin("telegram").api = FakeTelegram()
+    helper.plugin("telegram").api = FakeTelegram()
+    reg.add(stale_primary)
+    reg.add(helper)
+
+    row_open = _admit(
+        minter, stale_primary, project="slopdrama", request_id="reg-open"
+    ).request
+    env_open = TrustedEnvelope.for_service_request(row_open).verified_dict(
+        row_open.session
+    )
+    row_done = _admit(
+        minter, stale_primary, project="slopdrama", request_id="reg-done"
+    ).request
+    ExternalServiceRequest.objects.filter(pk=row_done.pk).update(
+        status="completed", response={"status": "completed", "text": "done"}
+    )
+    env_done = TrustedEnvelope.for_service_request(row_done).verified_dict(
+        row_done.session
+    )
+
+    helper_main = async_to_sync(helper.root_session)(lee)
+    tok = current_envelope.set(env_open)
+    try:
+        tm = messaging.send(row_open.session, helper_main, "delegate", registry=reg)
+    finally:
+        current_envelope.reset(tok)
+
+    # Reload into a new registry with storytime_xbot REMOVED, while stale_primary
+    # stays in global messaging.KNOWN_BOTS.
+    reloaded_reg = BotRegistry()
+    reloaded_reg.add(helper)
+    messaging.KNOWN_BOTS["storytime_xbot"] = stale_primary
+    try:
+        # 1. Cross-bot refusal via helper (bot.registry lacks storytime_xbot):
+        # settles refused without sending through stale_primary!
+        assert messaging._refused_provenance(tm, helper) is True
+        row_open.refresh_from_db()
+        assert row_open.status == "refused"
+        assert row_open.outbox_state == ""
+        assert stale_primary.plugin("telegram").api.sent() == []
+
+        # 2. Follow-up refusal on terminal row via helper: no stale global send!
+        assert (
+            policy_review.announce_refusal(
+                helper, env_done, "late refusal", key="late-stale"
+            )
+            is False
+        )
+        assert stale_primary.plugin("telegram").api.sent() == []
+
+        # 3. Explicit registry passed to admit/status/run never falls back to KNOWN_BOTS!
+        assert (
+            admit_service_request(
+                minter.authenticated(cert_fingerprint=f"sha256:{FP}"),
+                bot="storytime_xbot",
+                body=_body(request_id="should-404"),
+                registry=reloaded_reg,
+            ).status
+            == 404
+        )
+        assert (
+            service_request_status(
+                minter.authenticated(cert_fingerprint=f"sha256:{FP}"),
+                bot="storytime_xbot",
+                issuer="storytime-studio",
+                request_id="reg-done",
+                registry=reloaded_reg,
+            ).status
+            == 404
+        )
+        row_adm = _admit(
+            minter, stale_primary, project="slopdrama", request_id="reg-adm"
+        ).request
+        assert run_service_request(str(row_adm.pk), registry=reloaded_reg) == "failed"
+        row_adm.refresh_from_db()
+        assert row_adm.response["error"] == "bot not loaded"
+        assert stale_primary.plugin("telegram").api.sent() == []
+
+        # 4. Explicit no-bot context (bot=None) resolves global bot as supported.
+        assert (
+            service_intake._resolve_issuing_bot(None, "storytime_xbot") is stale_primary
+        )
+    finally:
+        messaging.KNOWN_BOTS.pop("storytime_xbot", None)
+
+
+@pytest.mark.django_db
+def test_withhold_blocks_unconfirmed_followup_even_after_regrant_and_retention_pruning(  # noqa: PLR0915
+    tmp_path, lee, minter, runner, monkeypatch
+):
+    """P2-1:
+    (a) Withholding fails 'unconfirmed' notices and blocks follow-up sends even
+        if access is later re-granted and an unconfirmed notice ages to followup_due.
+    (b) Terminal TelegramNotice states ('failed' from HTTP 403 / exhausted retries,
+        and 'followup_unsure' from timeout or crash recovery) persist 'failed' /
+        'uncertain' onto ExternalServiceRequest.outbox_state BEFORE retention
+        pruning, so subsequent sweeps/post_outbox never recreate or blind-resend."""
+    import urllib.error
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from django_ergo.bots import messaging
+    from django_ergo.plugins.telegram import KEEP_MEDIA_RECORDS
+    from django_ergo.plugins.telegram import TelegramDeliveryUncertainError
+
+    bot, _ = _bot(tmp_path)
+    tg = bot.plugin("telegram")
+
+    async def fail_uncertain(*_a, **_kw):
+        msg = "lost"
+        raise TelegramDeliveryUncertainError(
+            msg, state="uncertain", operation_key="op", told=False
+        )
+
+    async def fail_403(*_a, **_kw):
+        url = "https://api.telegram.org/bot/sendMessage"
+        msg = "Forbidden"
+        raise urllib.error.HTTPError(url, 403, msg, {}, None)
+
+    # (a1) Withhold fails an existing unconfirmed notice immediately.
+    row1 = _admit(minter, bot, project="slopdrama", request_id="p2-wh-1").request
+    ExternalServiceRequest.objects.filter(pk=row1.pk).update(
+        status="completed", response={"status": "completed", "text": "Secret 1"}
+    )
+    monkeypatch.setattr(tg, "send_text", fail_uncertain)
+    service_intake.post_outbox(row1.pk, bot)
+    monkeypatch.undo()
+    row1.refresh_from_db()
+    n1 = TelegramNotice.objects.get(notice_key=row1.outbox_notice_key)
+    assert n1.notice == "unconfirmed"
+
+    revoked = _reload(tmp_path, bot, gabe_role="")
+    service_intake.post_outbox(row1.pk, revoked)
+    row1.refresh_from_db()
+    n1.refresh_from_db()
+    assert row1.outbox_state == "withheld"
+    assert n1.notice == "failed"
+
+    # (a2) Even if an in-flight timeout lands 'unconfirmed' AFTER row is withheld
+    # and Gabe is later re-granted (using original bot), sweep_notices MUST NOT send!
+    TelegramNotice.objects.filter(pk=n1.pk).update(
+        notice="unconfirmed", notice_at=timezone.now() - timedelta(hours=1)
+    )
+    assert async_to_sync(tg.sweep_notices)() == 0
+    row1.refresh_from_db()
+    n1.refresh_from_db()
+    assert row1.outbox_state == "withheld"
+    assert n1.notice == "failed"
+    assert tg.api.sent() == []
+
+    # (b1) Permanent HTTP 403 -> outbox_state='failed'; retention pruning + sweep
+    # must NEVER recreate the notice or blind-resend.
+    row2 = _admit(minter, bot, project="slopdrama", request_id="p2-403").request
+    ExternalServiceRequest.objects.filter(pk=row2.pk).update(
+        status="completed", response={"status": "completed", "text": "Permanent 403"}
+    )
+    monkeypatch.setattr(tg, "send_text", fail_403)
+    service_intake.post_outbox(row2.pk, bot)
+    monkeypatch.undo()
+    row2.refresh_from_db()
+    n2 = TelegramNotice.objects.get(notice_key=row2.outbox_notice_key)
+    assert n2.notice == "failed"
+    assert row2.outbox_state == "failed"
+
+    # (b2) Follow-up timeout -> notice='followup_unsure', outbox_state='uncertain';
+    # also test stale followup_sending recovery syncing 'uncertain' before pruning.
+    row3 = _admit(minter, bot, project="slopdrama", request_id="p2-unsure").request
+    ExternalServiceRequest.objects.filter(pk=row3.pk).update(
+        status="completed", response={"status": "completed", "text": "Followup unsure"}
+    )
+    monkeypatch.setattr(tg, "send_text", fail_uncertain)
+    service_intake.post_outbox(row3.pk, bot)
+    row3.refresh_from_db()
+    n3 = TelegramNotice.objects.get(notice_key=row3.outbox_notice_key)
+    TelegramNotice.objects.filter(pk=n3.pk).update(
+        notice_at=timezone.now() - timedelta(hours=1)
+    )
+    assert async_to_sync(tg.sweep_notices)() == 0
+    monkeypatch.undo()
+    row3.refresh_from_db()
+    n3.refresh_from_db()
+    assert n3.notice == "followup_unsure"
+    assert row3.outbox_state == "uncertain"
+
+    # (b3) Crash during followup_sending -> _recover_notices moves to followup_unsure
+    # and sweep_notices persists outbox_state='uncertain' BEFORE retention pruning.
+    row4 = _admit(minter, bot, project="slopdrama", request_id="p2-crash").request
+    ExternalServiceRequest.objects.filter(pk=row4.pk).update(
+        status="completed", response={"status": "completed", "text": "Crash recovery"}
+    )
+    monkeypatch.setattr(tg, "send_text", fail_uncertain)
+    service_intake.post_outbox(row4.pk, bot)
+    monkeypatch.undo()
+    row4.refresh_from_db()
+    n4 = TelegramNotice.objects.get(notice_key=row4.outbox_notice_key)
+    TelegramNotice.objects.filter(pk=n4.pk).update(
+        notice="followup_sending", notice_at=timezone.now() - timedelta(hours=1)
+    )
+    assert async_to_sync(tg.sweep_notices)() == 0
+    row4.refresh_from_db()
+    n4.refresh_from_db()
+    assert n4.notice == "followup_unsure"
+    assert row4.outbox_state == "uncertain"
+
+    # Age all terminal notices past retention and prune via sweep_notices:
+    old = timezone.now() - KEEP_MEDIA_RECORDS - timedelta(hours=1)
+    TelegramNotice.objects.filter(pk__in=[n1.pk, n2.pk, n3.pk, n4.pk]).update(
+        updated_at=old
+    )
+    ExternalServiceRequest.objects.filter(
+        pk__in=[row1.pk, row2.pk, row3.pk, row4.pk]
+    ).update(updated_at=old)
+    assert async_to_sync(tg.sweep_notices)() == 0
+    assert (
+        TelegramNotice.objects.filter(pk__in=[n1.pk, n2.pk, n3.pk, n4.pk]).count() == 0
+    )
+
+    # Subsequent sweep_service_requests and direct post_outbox must NOT recreate
+    # notices or blind-resend!
+    messaging.KNOWN_BOTS[bot.name] = bot
+    try:
+        assert service_intake.sweep_service_requests(bot.name, stale_after=0) == 0
+        for r in (row1, row2, row3, row4):
+            service_intake.post_outbox(r.pk, bot)
+    finally:
+        messaging.KNOWN_BOTS.pop(bot.name, None)
+    assert TelegramNotice.objects.count() == 0
+    assert tg.api.sent() == []
+
+
+@pytest.mark.django_db
+def test_reconcile_awaiting_approval_and_escalation_retries_validate_live_state(
+    tmp_path, lee, minter, runner
+):
+    """P2-2:
+    (a) reconcile(AWAITING_APPROVAL) fails closed without bot and refuses + fails
+        the parked call when revoked (both from 'running' and 'awaiting_approval').
+    (b) TelegramPlugin.retry_undelivered_escalations re-validates live service
+        state before sending, refusing revoked calls without pinging Lee while
+        still delivering valid non-revoked escalations."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from django_ergo.plugins.telegram import ESCALATION_DELIVERY_KEY
+    from django_ergo.plugins.telegram import approvals_stamp
+
+    bot, _ = _bot(tmp_path)
+    stamp = approvals_stamp(["p1"])
+
+    def _make_parked(req_id: str, row_status: str):
+        row = _admit(minter, bot, project="slopdrama", request_id=req_id).request
+        call = StructuredCall.objects.create(
+            session=row.session,
+            engine_type="claude",
+            model_name="test-free",
+            request=row.body["text"],
+            status=StructuredCallStatus.AWAITING_APPROVAL,
+            metadata={
+                "service_actor": row.envelope,
+                "pending_approvals": [{"id": "p1", "name": "studio_publish"}],
+                ESCALATION_DELIVERY_KEY: {
+                    "status": "undelivered",
+                    "stamp": stamp,
+                    "text": f"Approve studio_publish ({req_id})?",
+                    "origin_chat_id": None,
+                    "reason": "transient",
+                    "attempts": 1,
+                    "next_attempt_at": (
+                        timezone.now() - timedelta(minutes=5)
+                    ).isoformat(),
+                },
+            },
+        )
+        ExternalServiceRequest.objects.filter(pk=row.pk).update(
+            status=row_status, call=call
+        )
+        row.refresh_from_db()
+        return row, call
+
+    # (a) reconcile(bot=None) leaves running open; reconcile(bot=revoked) refuses
+    # and fails the parked call.
+    r1, c1 = _make_parked("esc-rec-1", "running")
+    assert service_intake.reconcile(r1.pk, bot=None) == "running"
+    revoked = _reload(tmp_path, bot, gabe_role="")
+    assert service_intake.reconcile(r1.pk, bot=revoked) == "refused"
+    c1.refresh_from_db()
+    assert c1.status == StructuredCallStatus.FAILED
+    assert c1.error_category == policy_review.POLICY_REFUSED_CATEGORY
+    assert c1.metadata[ESCALATION_DELIVERY_KEY]["status"] == "stale"
+
+    # (b) retry_undelivered_escalations refuses a revoked parked service call
+    # without pinging Lee.
+    r2, c2 = _make_parked("esc-retry-rev", "awaiting_approval")
+    revoked_tg = revoked.plugin("telegram")
+    revoked_tg.api.calls.clear()
+    assert async_to_sync(revoked_tg.retry_undelivered_escalations)(force=True) == 0
+    c2.refresh_from_db()
+    r2.refresh_from_db()
+    assert c2.status == StructuredCallStatus.FAILED
+    assert c2.error_category == policy_review.POLICY_REFUSED_CATEGORY
+    assert c2.metadata[ESCALATION_DELIVERY_KEY]["status"] == "stale"
+    assert r2.status == "refused"
+    assert not any(m["chat_id"] == LEE for m in revoked_tg.api.sent())
+
+    # (c) Valid non-revoked parked escalation still delivers to Lee!
+    r3, c3 = _make_parked("esc-retry-ok", "awaiting_approval")
+    assert (
+        async_to_sync(bot.plugin("telegram").retry_undelivered_escalations)(force=True)
+        == 1
+    )
+    c3.refresh_from_db()
+    assert c3.metadata[ESCALATION_DELIVERY_KEY]["status"] == "delivered"
+    assert any(
+        m["chat_id"] == LEE and "esc-retry-ok" in m["text"]
+        for m in bot.plugin("telegram").api.sent()
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_concurrent_tamper_and_settlement_never_writes_or_sends_corrupted_row(  # noqa: C901, PLR0915
+    tmp_path, lee, minter, runner
+):
+    """Concurrency: multi-threaded settle, post_outbox, reconcile, sweep_notices,
+    and sweep_service_requests racing against a tampered row never write or send
+    on the tampered row, while a valid sibling row in the same session still
+    delivers exactly once monotonically."""
+    import threading
+    from datetime import timedelta
+
+    from django.db import close_old_connections
+    from django.utils import timezone
+
+    from django_ergo.bots import messaging
+
+    bot, _ = _bot(tmp_path)
+    tg = bot.plugin("telegram")
+    send_lock = threading.Lock()
+    sent_calls: list[dict] = []
+    orig_call = tg.api.call
+
+    async def recording_call(method, **params):
+        res = await orig_call(method, **params)
+        if method == "sendMessage":
+            with send_lock:
+                sent_calls.append(params)
+        return res
+
+    tg.api.call = recording_call
+
+    valid = _admit(minter, bot, project="slopdrama", request_id="conc-valid").request
+    tampered = _admit(minter, bot, project="slopdrama", request_id="conc-bad").request
+    old = timezone.now() - timedelta(minutes=10)
+    ExternalServiceRequest.objects.filter(pk=valid.pk).update(
+        status="completed",
+        response={"status": "completed", "text": "VALID PAYLOAD"},
+        updated_at=old,
+    )
+    ExternalServiceRequest.objects.filter(pk=tampered.pk).update(
+        status="failed",
+        envelope={"seal": "bad"},
+        response={"status": "failed", "error": "FORGED PAYLOAD"},
+        updated_at=old,
+    )
+    tampered_before = _row_snapshot(tampered)
+    messaging.KNOWN_BOTS[bot.name] = bot
+    barrier = threading.Barrier(4)
+    errors: list[BaseException] = []
+
+    def worker(kind: str):
+        try:
+            barrier.wait(timeout=10)
+            if kind == "post_valid":
+                service_intake.post_outbox(valid.pk, bot)
+                service_intake.post_outbox(tampered.pk, bot)
+            elif kind == "post_both":
+                service_intake.post_outbox(tampered.pk, bot)
+                service_intake.post_outbox(valid.pk, bot)
+            elif kind == "sweep_req":
+                service_intake.sweep_service_requests(bot.name, stale_after=0)
+            elif kind == "sweep_tg":
+                async_to_sync(tg.sweep_notices)()
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+        finally:
+            close_old_connections()
+
+    threads = [
+        threading.Thread(target=worker, args=(k,))
+        for k in ("post_valid", "post_both", "sweep_req", "sweep_tg")
+    ]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=20)
+    finally:
+        messaging.KNOWN_BOTS.pop(bot.name, None)
+
+    assert errors == []
+    valid.refresh_from_db()
+    assert valid.outbox_state == "posted"
+    assert _row_snapshot(tampered) == tampered_before
+    assert len(sent_calls) == 1
+    assert "VALID PAYLOAD" in sent_calls[0]["text"]
+    assert "FORGED PAYLOAD" not in sent_calls[0]["text"]

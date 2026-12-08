@@ -2025,7 +2025,7 @@ class Bot:
         )
 
     @async_execution
-    async def resume(  # noqa: C901, PLR0913
+    async def resume(  # noqa: C901, PLR0911, PLR0912, PLR0913
         self,
         session: ConversationSession,
         decisions: dict[str, bool] | bool,
@@ -2073,6 +2073,18 @@ class Bot:
             )(self, call, resume_turn, refusal)
             await self._settle_service_call(call, resume_turn)
             return TurnResult(session=session, call=call if refused else None)
+        if "service_actor" in resume_turn:
+            from django_ergo.bots.service_intake import verified_envelope_request
+
+            if (
+                await sync_to_async(verified_envelope_request, thread_sensitive=True)(
+                    resume_turn
+                )
+                is None
+            ):
+                # Stored ExternalServiceRequest row failed integrity check:
+                # abort without mutating the row or executing resumed tools.
+                return TurnResult(session=session)
         if resume_turn:
             resume_turn["resumed"] = True
             # A delegated turn stays delegated when resumed (policy authorization

@@ -116,8 +116,22 @@ outbox (`detail` is its JSON: `status` of `admitted`, `running`,
    fields never change (`save` refuses, rows are never deleted).
 2. The envelope is `ctx.turn["service_actor"]`, sealed with the runtime seal
    (`salted_hmac`, purpose `service-intake`) bound to bot, request, session
-   and body hash. `TrustedEnvelope.for_service_request(row)` re-reads and
-   re-verifies it; a broken seal yields the integrity marker.
+   and body hash. A shared row-integrity boundary validates the stored row's
+   original seal, canonical body rehash, and exact column-to-envelope
+   bindings (on a fresh locked row before writes) across every mutation and
+   delivery path (`_claim`, `run_service_request`, `settle`, `settle_call`,
+   `_record_service_refusal`, `reconcile` in all states, `post_outbox` in all
+   states including `failed`/`refused`/non-room, `verify_service_notice_delivery`,
+   `sweep_service_requests`, `ServiceIntakePlugin.after_turn`/`_escalate`,
+   `TelegramPlugin.retry_undelivered_escalations`, and `Bot.resume`).
+   `after_turn` and `settle_call` also verify the call metadata's actor seal
+   and exact request/bot/session/body/call binding before any success, error
+   or approval write. Invalid or tampered rows cause zero
+   `ExternalServiceRequest` writes and zero Telegram sends (logging an
+   integrity failure outside the row); legitimate live-config revocations
+   continue to settle durable refusals under valid integrity.
+   `TrustedEnvelope.for_service_request(row)` re-reads and re-verifies it; a
+   broken seal yields the integrity marker.
 3. `run_service_request` (via `DJANGO_ERGO["SERVICE_REQUEST_RUNNER"]`, else a
    thread) runs one turn at a time per dedicated session: a request admitted
    while another is running or parked for approval waits until that one
@@ -142,17 +156,22 @@ outbox (`detail` is its JSON: `status` of `admitted`, `running`,
    service request: it always goes to the super_admin approval route.
 6. `envelope_refusal` re-checks the service actor before the turn, before
    every worker step and background task, before a delegated turn and before
-   a resume, before escalating an approval, and again before a finished
-   turn's result is recorded or delivered: a revocation while the turn ran
-   settles it `refused`, without its text and without escalating approvals.
-   `reconcile(..., bot=None)` never completes a turn without a live recheck.
-   Refused follow-up work (a worker, task, delegated message or delegate
-   approval) goes through the common `announce_refusal`, which verifies the
-   HMAC seal and exact bot/session/request/body bindings before any mutation,
-   resolves the issuing bot (passed bot or its registry before global
-   registry), appends to `response.refusals`, settles a still-open request
-   `refused`, and posts one notice per refusal to the still-bound room
-   (including when a concurrent settle race completes the request first).
+   a resume, before escalating an approval, before retrying an undelivered
+   escalation (`TelegramPlugin.retry_undelivered_escalations`), before
+   settling `AWAITING_APPROVAL` or `COMPLETED` in `reconcile`, and again
+   before a finished turn's result is recorded or delivered: a revocation
+   while the turn ran or sat parked fails any parked call and settles the
+   request `refused`, without its text and without pinging the approver.
+   `reconcile(..., bot=None)` never completes or parks a turn without a live
+   recheck. Refused follow-up work (a worker, task, delegated message or
+   delegate approval) goes through the common `announce_refusal`, which
+   verifies the HMAC seal, stored row integrity, and exact
+   bot/session/request/body bindings before any mutation, treats a passed
+   `bot`/`bot.registry` (or explicit `registry`) as authoritative (never
+   falling back to a stale global bot), appends to `response.refusals`,
+   settles a still-open request `refused`, and posts one notice per refusal
+   to the still-bound room (including when a concurrent settle race completes
+   the request first).
 7. Free only: before the model is called (and again on resume), the route
    of the engine the turn actually built (`Bot.make_engine` records it; no
    second selection) must be a providers.yaml provider billed as a subscription, with no
@@ -173,15 +192,21 @@ outbox (`detail` is its JSON: `status` of `admitted`, `running`,
    (recorded in the same transaction that claims the post, then posted;
    retries, sweep, honest follow-up). Both initial posting (`post_outbox`)
    and every retry (`TelegramPlugin.post_runtime_notice` / `sweep_notices`)
-   re-verify the originating request and live room binding before sending;
-   completed results also re-check live human, role, policy, seal and body
-   integrity, failing closed to `outbox_state="withheld"` (and failing the
-   queued notice) if revoked. Refusal/failure notices may still reach an
-   unchanged bound room after a human/role/policy change, never an unbound
-   or revoked destination. `outbox_state="posted"` is monotonic under
-   concurrent writers and retries. No other Telegram delivery: a service
-   turn has no Telegram link (`link_for_context` is empty) and the generic
-   delegation notice never falls back to a user's chat.
+   re-verify stored row integrity, deliverable `outbox_state` (`""` or
+   `"due"`), and live room binding before sending; completed results also
+   re-check live human, role and policy, failing closed to
+   `outbox_state="withheld"` and failing any queued or `unconfirmed` notice
+   (blocking follow-up sends even if access is later re-granted). Terminal
+   `TelegramNotice` outcomes (`sent`/`followup_sent` -> `posted`, `failed`
+   -> `failed`, `followup_unsure` -> `uncertain`) are persisted onto
+   `ExternalServiceRequest.outbox_state` before notice retention pruning so
+   pruned notices are never recreated or blind-resent. Refusal/failure
+   notices may still reach an unchanged bound room after a human/role/policy
+   change, never an unbound or revoked destination. Terminal `outbox_state`
+   values are monotonic under concurrent writers and retries. No other
+   Telegram delivery: a service turn has no Telegram link (`link_for_context`
+   is empty) and the generic delegation notice never falls back to a user's
+   chat.
 
 `sweep_service_requests()` re-dispatches admitted requests nobody ran,
 settles open ones whose turn ended without the hook (for example a refused
