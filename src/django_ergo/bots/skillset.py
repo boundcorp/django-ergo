@@ -70,6 +70,38 @@ class SkillDef:
     source: str = ""
 
 
+def _bot_dir_security_digest(bot) -> str:
+    """SHA-256 over the bot's config, instructions, skill files, and Python modules."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    definition = getattr(bot, "definition", None)
+    root = getattr(definition, "root_dir", None)
+    if root is None:
+        return ""
+    root_path = Path(root)
+    if not root_path.is_dir():
+        return ""
+    skip_dirs = {"__pycache__", ".git", ".venv", "node_modules"}
+    extensions = {".py", ".yaml", ".yml", ".md"}
+    entries: list[tuple[str, str]] = []
+    for path in sorted(root_path.rglob("*")):
+        if not path.is_file() or path.suffix.lower() not in extensions:
+            continue
+        rel = path.relative_to(root_path)
+        if any(part in skip_dirs or part.startswith(".") for part in rel.parts):
+            continue
+        try:
+            entries.append(
+                (rel.as_posix(), hashlib.sha256(path.read_bytes()).hexdigest())
+            )
+        except OSError:
+            entries.append((rel.as_posix(), "unreadable"))
+    encoded = json.dumps(entries, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
 class SkillSet(Toolkit):
     """A chat's skills for one turn: the loader tools, plus the tools of loaded skills."""
 
@@ -380,11 +412,25 @@ class SkillSet(Toolkit):
             if getattr(plugin, "skill_name", "") == skill_name
             or getattr(plugin, "name", "") == skill_name
         ]
+        definition = getattr(bot, "definition", None)
+        bot_config = (
+            {
+                "allowed_users": getattr(definition, "allowed_users", None),
+                "delegate": getattr(definition, "delegate", None),
+                "chats": getattr(definition, "chats", None),
+                "skill_includes": getattr(definition, "skill_includes", None),
+                "skill_requires": getattr(definition, "skill_requires", None),
+            }
+            if definition is not None
+            else None
+        )
         payload = {
             "skill": skill_name,
             "inner": inner,
             "requires_approval": bool(self.requires_approval(tool_name)),
             "plugins": plugin_configs,
+            "bot_config": bot_config,
+            "bot_dir_digest": _bot_dir_security_digest(bot),
         }
         encoded = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), default=str

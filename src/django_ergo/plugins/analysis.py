@@ -13,6 +13,9 @@ class AnalysisPlugin(BotPlugin):
         "Isolated Python calculations, data analysis and attachment import/export"
     )
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     @property
     def skill_instructions(self):
         return (

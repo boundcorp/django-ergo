@@ -579,6 +579,9 @@ class OrcaPlugin(BotPlugin):
     name = "orca"
     description = "Manage Orca worktrees, terminals and workers"
 
+    def delegate_unapproved_exec(self) -> bool:
+        return not getattr(self, "approve_changes", True)
+
     def on_load(self) -> None:
         self.environment = str(self.config.get("environment") or "")
         self.executable = str(

@@ -1756,6 +1756,29 @@ def _delegate_tool_revision_matches(toolkits, item: dict, revisions) -> bool:
     return bool(current) and hmac.compare_digest(current, expected)
 
 
+def _delegate_approval_expired(metadata: dict | None, *, now=None) -> bool:
+    """Whether a delegated approval card is missing or past its expiry timestamp."""
+    from datetime import UTC
+    from datetime import datetime
+
+    meta = metadata or {}
+    raw = meta.get("delegate_approval_expires_at") or (
+        (meta.get("delegate_approval_recovery") or {}).get("expires_at")
+    )
+    if not raw or not isinstance(raw, str):
+        return True
+    try:
+        expires = datetime.fromisoformat(raw)
+    except ValueError:
+        return True
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=UTC)
+    current = timezone.now() if now is None else now
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=UTC)
+    return expires <= current
+
+
 def _claim_pending_review(call, pending, claimed_at, *, delegate_batch=None):
     with transaction.atomic():
         row = StructuredCall.objects.select_for_update().get(pk=call.pk)
@@ -1763,7 +1786,9 @@ def _claim_pending_review(call, pending, claimed_at, *, delegate_batch=None):
             return False
         metadata = dict(row.metadata or {})
         if delegate_batch is not None:
-            from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+            from django_ergo.conversation.delegate import (
+                DELEGATE_FORBIDDEN_ENVELOPE_KEYS,
+            )
 
             revisions = metadata.get("delegate_tool_revisions")
             approving_any = any(
@@ -1772,6 +1797,10 @@ def _claim_pending_review(call, pending, claimed_at, *, delegate_batch=None):
             )
             if (
                 any(key in metadata for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS)
+                or (
+                    approving_any
+                    and _delegate_approval_expired(metadata, now=claimed_at)
+                )
                 or delegate_batch
                 not in metadata.get("authenticated_approval_decisions", [])
                 or delegate_batch.get("call_id") != str(call.pk)
@@ -1805,6 +1834,7 @@ def _claim_pending_review(call, pending, claimed_at, *, delegate_batch=None):
                 "tool_revisions": copy.deepcopy(revisions)
                 if isinstance(revisions, dict)
                 else {},
+                "expires_at": metadata.get("delegate_approval_expires_at", ""),
                 "phase": "approval_claimed",
             }
         return bool(
@@ -1933,7 +1963,7 @@ def _delegated_recovery_evidence(call_id):  # noqa: C901, PLR0911, PLR0912
     import hashlib
     import json
 
-    from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+    from django_ergo.conversation.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
 
     row = StructuredCall.objects.select_related("session").get(pk=call_id)
     meta = row.metadata or {}
@@ -2093,7 +2123,9 @@ async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
     elif evidence["state"] == "unknown":
         reason = "The approved tool may have started; its outcome is unknown. Reconcile the external action before retrying."
     elif await sync_to_async(owner_only_refusal, thread_sensitive=True)(
-        session, engine.owner
+        session,
+        engine.owner,
+        bot_owner_only=getattr(engine, "bot_owner_only", None),
     ):
         reason = "Delegated approval recovery no longer has owner-only scope."
     elif (
@@ -2123,6 +2155,14 @@ async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
     item = evidence["pending"][0]
     batch = evidence["batch"]
     if evidence["state"] == "unstarted":
+        if _delegate_approval_expired(call.metadata):
+            _fail(
+                call,
+                "The delegated approval expired before recovery; the tool was not run.",
+                "reconciliation",
+            )
+            await call.asave()
+            return StructuredCallResult(call=call, parsed=None)
         if not run.needs_approval(item["name"]):
             _fail(
                 call,
@@ -2145,6 +2185,7 @@ async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
         def fence():
             return (
                 (callable(getattr(control, "pending", None)) and control.pending())
+                or _delegate_approval_expired(call.metadata)
                 or not _delegate_tool_revision_matches(
                     run.toolkits, item, evidence.get("tool_revisions")
                 )
@@ -2264,17 +2305,22 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         control=control,
     )
     delegated = call.engine_type == "antigravity"
+    if not delegated and getattr(active, "delegates_turn", False):
+        msg = "Cannot resume a non-delegated call on a delegate engine"
+        raise StructuredCallError(msg)
     if delegated:
-        from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+        from django_ergo.conversation.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
         from django_ergo.conversation.delegate import owner_only_refusal
 
         batch = authenticated_approval_batch.get()
         revisions = (call.metadata or {}).get("delegate_tool_revisions")
+        approving_any = any(value is True for value in decisions.values())
         if (
             revalidate_digest
             or any(
                 key in (call.metadata or {}) for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS
             )
+            or (approving_any and _delegate_approval_expired(call.metadata))
             or not getattr(active, "delegates_turn", False)
             or call.session_id is None
             or not isinstance(pending, list)
@@ -2297,7 +2343,9 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 for item in pending
             )
             or await sync_to_async(owner_only_refusal, thread_sensitive=True)(
-                session, active.owner
+                session,
+                active.owner,
+                bot_owner_only=getattr(active, "bot_owner_only", None),
             )
             or not await sync_to_async(_current_pending_review, thread_sensitive=True)(
                 call.pk, pending
@@ -2421,6 +2469,7 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                             callable(getattr(control, "pending", None))
                             and control.pending()
                         )
+                        or _delegate_approval_expired(call.metadata)
                         or not _delegate_tool_revision_matches(run.toolkits, item, revs)
                         or not _current_pending_review(
                             call.pk, pending, claimed=True, tool_id=item["id"]
@@ -2435,6 +2484,14 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     force_once=delegated,
                 )
                 if result is _REVOKED:
+                    if delegated:
+                        _fail(
+                            call,
+                            "Delegated approval was revoked before execution; the tool was not run.",
+                            "reconciliation",
+                        )
+                        await call.asave()
+                        return StructuredCallResult(call=call, parsed=None)
                     result, is_error = _NOT_RUN, True
             finally:
                 approval_decision.reset(token)

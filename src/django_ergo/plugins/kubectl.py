@@ -310,6 +310,9 @@ class KubectlPlugin(BotPlugin):
         "Inspect configured Kubernetes clusters and run approved kubectl changes"
     )
 
+    def delegate_unapproved_exec(self) -> bool:
+        return not getattr(self, "approve", True)
+
     def on_load(self) -> None:
         configured = self.config.get("clusters")
         if not isinstance(configured, dict) or not configured:

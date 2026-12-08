@@ -52,6 +52,13 @@ APPROVAL_REFUSED = (
 TOOL_LIMIT = "Not run: this turn reached its limit of {limit} tool calls."
 HISTORY_MAX_CHARS = 120_000
 RULES_MAX_CHARS = 160_000
+# Turn/call metadata keys that carry external or untrusted actor envelopes.
+DELEGATE_FORBIDDEN_ENVELOPE_KEYS = (
+    "telegram_actor",
+    "telegram_reply_target",
+    "service_actor",
+    "untrusted_envelope",
+)
 
 
 class DelegatePreStartFallback(Exception):  # noqa: N818
@@ -77,67 +84,69 @@ def owner_matches(user, owner: str) -> bool:
 
 
 def owner_only_decision(  # noqa: C901, PLR0911, PLR0912
-    session: ConversationSession, owner: str, *, registry=None
+    session: ConversationSession, owner: str, *, bot_owner_only=None
 ) -> tuple[str, bool]:
     """Return ``(refusal_reason, fallback_allowed)`` for running ``session`` on agy.
 
     Hard owner/account violations (wrong chat owner, another Django user,
-    missing owner) return ``fallback_allowed=False``. Legacy/mixed provenance
-    (unattributed user content, privacy origin, historical Telegram messages,
-    or private/unknown/non-owner-only bot messages) returns
+    missing owner, unknown participant kind) are checked FIRST and always return
+    ``fallback_allowed=False`` so they can never silently fall back via
+    ``privacy_origin``, legacy content, or quota checks. Legacy/mixed provenance
+    (unattributed user content/attachments, privacy origin, historical Telegram
+    messages, or private/unknown/non-owner-only bot messages) returns
     ``fallback_allowed=True`` so ``fallback: engine`` can preserve existing
-    sessions on their original engine without sending their history to Google."""
+    sessions on their original engine without sending their history to Google.
+
+    ``bot_owner_only`` is an optional ``(bot_name, owner) -> bool`` predicate
+    injected by the bots layer so ``conversation`` never imports upward. When
+    omitted, messages authored by other bots fail closed as unverified.
+    """
     if not owner:
         return "the bot's delegate config names no owner", False
     if not owner_matches(session.user, owner):
         return "this chat doesn't belong to the subscription holder", False
-    if (session.metadata or {}).get("privacy_origin"):
-        return "this chat has a private origin", True
     from django.db.models import Q
 
-    from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
-    from django_ergo.bots.delegate import delegate_bot_owner_only
-
-    envelope_q = Q()
-    for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS:
-        envelope_q |= Q(metadata__has_key=key)
-    if session.structured_calls.filter(envelope_q).exists():
-        return "this chat contains a Telegram or external-service turn", True
-
+    # Phase 1: check EVERY user message for hard participant violations FIRST,
+    # before returning any fallback-eligible legacy/privacy reason.
     own_ref = str(session.user_id)
     verified_bots = set()
     legacy_fallback_reason = ""
-    for author in session.messages.filter(role="user").values_list("author", flat=True):
+    attributed_user_sequences: list[int] = []
+    for sequence, author in session.messages.filter(role="user").values_list(
+        "sequence", "author"
+    ):
         author = author or {}  # noqa: PLW2901
         kind = author.get("kind")
-        if not author or kind == "system":
+        if not author or kind is None:
+            continue
+        if kind == "system":
+            attributed_user_sequences.append(sequence)
             continue
         if kind == "django_user":
             if str(author.get("ref")) == own_ref:
+                attributed_user_sequences.append(sequence)
                 continue
             return "this chat has another participant (django_user)", False
         if kind == "bot":
-            name = author.get("ref") or ""
-            if name == session.bot_name or name in verified_bots:
+            name = str(author.get("ref") or "")
+            if name and (name == session.bot_name or name in verified_bots):
+                attributed_user_sequences.append(sequence)
                 continue
-            if registry is None:
-                from django_ergo.bots.webhooks import get_registry
-
-                registry = get_registry()
-            if not name or registry is None or name not in registry:
+            if not name or not callable(bot_owner_only):
                 legacy_fallback_reason = (
                     legacy_fallback_reason
                     or "this chat contains content from an unverified bot"
                 )
                 continue
-            source = registry.get(name)
-            if not delegate_bot_owner_only(source, owner):
+            if not bot_owner_only(name, owner):
                 legacy_fallback_reason = (
                     legacy_fallback_reason
                     or "this chat contains content from a private or non-owner-only bot"
                 )
                 continue
             verified_bots.add(name)
+            attributed_user_sequences.append(sequence)
             continue
         if kind == "telegram_user":
             legacy_fallback_reason = (
@@ -146,6 +155,19 @@ def owner_only_decision(  # noqa: C901, PLR0911, PLR0912
             )
             continue
         return f"this chat has another participant ({kind or 'unknown'})", False
+
+    # Phase 2: fallback-eligible legacy/privacy provenance checks.
+    if (session.metadata or {}).get("privacy_origin"):
+        return "this chat has a private origin", True
+    if session.attachments.filter(private_export__isnull=False).exists():
+        return "this chat has a private origin", True
+
+    envelope_q = Q()
+    for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS:
+        envelope_q |= Q(metadata__has_key=key)
+    if session.structured_calls.filter(envelope_q).exists():
+        return "this chat contains a Telegram or external-service turn", True
+
     if legacy_fallback_reason:
         return legacy_fallback_reason, True
 
@@ -156,19 +178,26 @@ def owner_only_decision(  # noqa: C901, PLR0911, PLR0912
         unattributed.filter(content_blocks__isnull=False)
         .exclude(content_blocks__block_type="tool_result")
         .exists()
-        or session.attachments.filter(
-            message_sequence__in=unattributed.values("sequence")
-        ).exists()
     ):
+        return "this chat contains user content with unverified authorship", True
+
+    # Positive attachment attribution: every non-bot attachment must be bound
+    # to a verified user message sequence (message_sequence=None uploads or
+    # orphaned/unattributed sequences fail closed to provenance fallback).
+    non_bot_attachments = session.attachments.exclude(source="bot")
+    if non_bot_attachments.filter(
+        Q(message_sequence__isnull=True)
+        | ~Q(message_sequence__in=attributed_user_sequences)
+    ).exists():
         return "this chat contains user content with unverified authorship", True
     return "", False
 
 
 def owner_only_refusal(
-    session: ConversationSession, owner: str, *, registry=None
+    session: ConversationSession, owner: str, *, bot_owner_only=None
 ) -> str:
     """Why this chat may not run on the owner's agy subscription; "" when it may."""
-    reason, _ = owner_only_decision(session, owner, registry=registry)
+    reason, _ = owner_only_decision(session, owner, bot_owner_only=bot_owner_only)
     return reason
 
 
@@ -503,16 +532,14 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     call, spec, transcript, engine = run.call, run.spec, run.transcript, run.engine
     session = getattr(transcript, "session", None)
     parsed = None
-    refusal = ""
-    if session is None:
+    refusal = str(getattr(engine, "hard_refusal", "") or "")
+    if not refusal and session is None:
         refusal = "a delegate engine runs chat turns only"
-    elif run.meter is not None:
+    elif not refusal and run.meter is not None:
         refusal = (
             "a budgeted turn can't be delegated: agy's requests aren't metered per call"
         )
     if not refusal:
-        from django_ergo.bots.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
-
         meta = call.metadata or {}
         if any(key in meta for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS):
             refusal = (
@@ -521,7 +548,11 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     if not refusal:
         refusal, fallback_safe = await sync_to_async(
             owner_only_decision, thread_sensitive=True
-        )(session, engine.owner)
+        )(
+            session,
+            engine.owner,
+            bot_owner_only=getattr(engine, "bot_owner_only", None),
+        )
         if (
             refusal
             and fallback_safe
@@ -723,11 +754,20 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
         )
 
     if bridge.pending is not None:
+        from datetime import timedelta
+
+        from django.utils import timezone
+
         from django_ergo.conversation.messages import add_message
         from django_ergo.conversation.messages import tool_use_block
         from django_ergo.conversation.structured import _lifecycle_approvals
+        from django_ergo.settings import api_settings
 
         a = bridge.pending
+        ttl_seconds = float(
+            getattr(api_settings, "AGY_DELEGATE_APPROVAL_TTL_SECONDS", 3600) or 3600
+        )
+        expires_at = (timezone.now() + timedelta(seconds=ttl_seconds)).isoformat()
         await add_message(
             session,
             "assistant",
@@ -738,6 +778,7 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
         call.metadata = {
             **call.metadata,
             "delegate_tool_revisions": {a.tool_use_id: bridge.pending_revision},
+            "delegate_approval_expires_at": expires_at,
             "pending_approvals": [
                 {
                     "id": a.tool_use_id,

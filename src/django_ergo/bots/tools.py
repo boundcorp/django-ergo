@@ -643,12 +643,37 @@ class FunctionToolkit(Toolkit):
         )
 
     def tool_revision(self, tool_name: str) -> str:
+        from django_ergo.conversation.toolkit import _module_source_sha256
         from django_ergo.conversation.toolkit import callable_fingerprint
 
         tool = self.tools.get(tool_name)
         if tool is None:
             return ""
         plugin = getattr(self, "plugin", None)
+        plugin_payload = None
+        if plugin is not None:
+            plugin_cls = type(plugin)
+            plugin_methods = {}
+            plugin_sources = []
+            for cls in plugin_cls.__mro__:
+                if cls is object:
+                    continue
+                if src := _module_source_sha256(cls.__module__, cls):
+                    plugin_sources.append([f"{cls.__module__}.{cls.__qualname__}", src])
+                if cls.__module__ == "django_ergo.bots.plugins":
+                    continue
+                for attr_name, attr_val in sorted(vars(cls).items()):
+                    if attr_name.startswith("__"):
+                        continue
+                    if callable(attr_val) and attr_name not in plugin_methods:
+                        plugin_methods[attr_name] = callable_fingerprint(attr_val)
+            plugin_payload = {
+                "name": getattr(plugin, "name", ""),
+                "type": f"{plugin_cls.__module__}.{plugin_cls.__qualname__}",
+                "config": getattr(plugin, "config", None),
+                "sources": plugin_sources,
+                "methods": plugin_methods,
+            }
         payload = {
             "toolkit": f"{type(self).__module__}.{type(self).__qualname__}",
             "tool_name": tool.name,
@@ -661,12 +686,7 @@ class FunctionToolkit(Toolkit):
             "fn": callable_fingerprint(tool.function),
             "auto_approve": callable_fingerprint(tool.auto_approve),
             "approval_preview": callable_fingerprint(tool.approval_preview),
-            "plugin": {
-                "name": getattr(plugin, "name", ""),
-                "config": getattr(plugin, "config", None),
-            }
-            if plugin is not None
-            else None,
+            "plugin": plugin_payload,
         }
         encoded = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), default=str

@@ -502,16 +502,21 @@ def _row(session: ConversationSession, current: ConversationSession) -> dict:
 @bot_tool(takes_context=True)
 def ergo_bot_list(ctx: ToolContext) -> str:
     """List the bots this bot can message, with their descriptions."""
+    from django_ergo.bots.delegate import delegate_bot_owner_only
     from django_ergo.bots.policy_review import allowed_call_bots_for_actor
 
     registry = ctx.bot.registry
     allowed_bots = allowed_call_bots_for_actor(ctx)
+    delegate_owner = str(
+        ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+    )
     bots = (
         [
             b
             for b in registry.callable_bots(ctx.bot)
             if may_use(b, ctx.session.user)
             and (allowed_bots is None or b.name in allowed_bots)
+            and (not delegate_owner or delegate_bot_owner_only(b, delegate_owner))
         ]
         if registry
         else []
@@ -673,8 +678,8 @@ def ergo_thread_list(
                 | Q(search_id__istartswith=word)
             )
     from django_ergo.bots.delegate import delegate_bot_owner_only
+    from django_ergo.bots.delegate import session_owner_only_refusal
     from django_ergo.bots.registry import privacy_readable
-    from django_ergo.conversation.delegate import owner_only_refusal
 
     delegate_owner = str(
         ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
@@ -689,7 +694,7 @@ def ergo_thread_list(
         if privacy_readable(ctx.bot, s)
         and (
             not delegate_owner
-            or not owner_only_refusal(s, delegate_owner, registry=registry)
+            or not session_owner_only_refusal(s, delegate_owner, registry=registry)
         )
     ]
 

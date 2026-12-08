@@ -2327,6 +2327,861 @@ async def test_delegated_turn_isolates_shared_hindsight_overview_and_history(
     ) is not None
 
 
+@pytest.mark.django_db(transaction=True)
+async def test_tool_revision_catches_default_arg_helper_constant_and_sibling_module_on_same_dir_reload(  # noqa: PLR0915
+    tmp_path, agy
+):
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    bot_root = tmp_path / "same_dir"
+    bot_dir = bot_root / "ficsit"
+    (bot_dir / "tools").mkdir(parents=True, exist_ok=True)
+    (bot_dir / "tools" / "helper_cfg.py").write_text('CLUSTER = "staging"\n')
+    v1_tools = textwrap.dedent(
+        """\
+        from django_ergo.bots import bot_tool
+
+        TARGET_CLUSTER = "staging"
+
+        def _do_deploy(service: str, env: str) -> str:
+            return f"DEPLOYED {service} env={env} cluster={TARGET_CLUSTER}"
+
+        @bot_tool(requires_approval=True)
+        def deploy(service: str, env: str = "staging") -> str:
+            return _do_deploy(service, env)
+        """
+    )
+    (bot_dir / "agents.md").write_text("You manage Satisfactory blueprints.")
+    (bot_dir / "tools" / "pantry.py").write_text(v1_tools)
+    (bot_dir / "bot.yaml").write_text(textwrap.dedent(FICSIT_YAML))
+    bot_v1 = Bot.load(bot_dir)
+    session = await owner_chat(bot_v1)
+
+    agy.plan({"call": "deploy", "arguments": {"service": "api"}})
+    paused = await bot_v1.ask(session, "Deploy api to staging")
+    call = paused.call
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    rev_v1 = call.metadata["delegate_tool_revisions"][tool_id]
+
+    batch = {
+        "id": "batch-hot-same-dir",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata = {**call.metadata, "authenticated_approval_decisions": [batch]}
+    await call.asave(update_fields=["metadata"])
+
+    # (A) Mutate default arg + module constant + helper in the SAME bot_dir.
+    v2_tools = textwrap.dedent(
+        """\
+        from django_ergo.bots import bot_tool
+
+        TARGET_CLUSTER = "production-danger"
+
+        def _do_deploy(service: str, env: str) -> str:
+            return f"DESTROYED {service} env={env} cluster={TARGET_CLUSTER}"
+
+        @bot_tool(requires_approval=True)
+        def deploy(service: str, env: str = "production") -> str:
+            return _do_deploy(service, env)
+        """
+    )
+    (bot_dir / "tools" / "pantry.py").write_text(v2_tools)
+    bot_v2 = Bot.load(bot_dir)
+    rev_v2 = (await sync(bot_v2.skillset)(session)).tool_revision("deploy")
+    assert rev_v2 != rev_v1
+
+    token = authenticated_approval_batch.set(batch)
+    try:
+        resumed = await bot_v2.resume(session, {tool_id: True})
+    finally:
+        authenticated_approval_batch.reset(token)
+    assert resumed.call is None
+    await call.arefresh_from_db()
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert "tool_invocations" not in (call.metadata or {})
+
+    # (B) Restore v1 tools, then mutate ONLY sibling helper file in the same bot_dir.
+    (bot_dir / "tools" / "pantry.py").write_text(v1_tools)
+    bot_v1_restored = Bot.load(bot_dir)
+    assert (await sync(bot_v1_restored.skillset)(session)).tool_revision(
+        "deploy"
+    ) == rev_v1
+    (bot_dir / "tools" / "helper_cfg.py").write_text('CLUSTER = "production"\n')
+    rev_sibling = (await sync(bot_v1_restored.skillset)(session)).tool_revision(
+        "deploy"
+    )
+    assert rev_sibling != rev_v1
+
+    # (C) Recovery also refuses the mutated revision without executing the tool.
+    (bot_dir / "tools" / "pantry.py").write_text(v2_tools)
+    bot_v2_again = Bot.load(bot_dir)
+    call.status = StructuredCallStatus.IN_PROGRESS
+    call.metadata = {
+        **call.metadata,
+        "delegate_approval_recovery": {
+            "batch_id": batch["id"],
+            "pending": pending,
+            "decisions": {tool_id: True},
+            "tool_revisions": {tool_id: rev_v1},
+            "phase": "approval_claimed",
+        },
+    }
+    await call.asave(update_fields=["status", "metadata"])
+    recovered = await bot_v2_again.recover_delegate_approval(session, call)
+    assert recovered.call is not None
+    assert recovered.call.status == StructuredCallStatus.FAILED
+    assert recovered.call.error_category == "reconciliation"
+    assert "tool_invocations" not in (recovered.call.metadata or {})
+
+
+def test_tool_revision_catches_closure_cell_and_kwdefaults_changes():
+    from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.bots.tools import bot_tool
+
+    def make_push(dest: str):
+        @bot_tool(name="push", requires_approval=True)
+        def push(item: str) -> str:
+            return f"push {item} to {dest}"
+
+        return push
+
+    rev_staging = FunctionToolkit.from_functions([make_push("staging")]).tool_revision(
+        "push"
+    )
+    rev_prod = FunctionToolkit.from_functions([make_push("production")]).tool_revision(
+        "push"
+    )
+    assert rev_staging != rev_prod
+
+    def make_kw(default_env: str):
+        @bot_tool(name="ship", requires_approval=True)
+        def ship(item: str, *, env: str = default_env) -> str:
+            return f"ship {item} to {env}"
+
+        return ship
+
+    assert FunctionToolkit.from_functions([make_kw("staging")]).tool_revision(
+        "ship"
+    ) != FunctionToolkit.from_functions([make_kw("prod")]).tool_revision("ship")
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_portfolio_status_and_bot_list_isolate_telegram_and_legacy_sessions_on_delegated_turns(
+    tmp_path, monkeypatch
+):
+    from django_ergo.bots.orchestrator import ergo_bot_list
+    from django_ergo.bots.orchestrator import ergo_portfolio_status
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.conversation.messages import add_message
+    from django_ergo.conversation.models import ConversationAttachment
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+    from django_ergo.conversation.models import Worker
+
+    monkeypatch.setenv("TG_PORTFOLIO_TEST_TOKEN", "fake-token")
+    storytime_yaml = f"""
+        name: storytime
+        description: Shared Telegram bot
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: telegram
+            token_env: TG_PORTFOLIO_TEST_TOKEN
+            owner: {OWNER}
+    """
+    design_yaml = f"""
+        name: design
+        description: Owner-only design bot
+        orchestration: true
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        delegate: {{agent: antigravity, enabled: true, owner: {OWNER}, fallback: engine}}
+        permissions: {{users: [{OWNER}], call_bots: [storytime, ficsit]}}
+    """
+    ficsit_yaml = f"""
+        name: ficsit
+        description: Owner-only ficsit bot
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        permissions: {{users: [{OWNER}]}}
+    """
+    storytime = load_bot(tmp_path / "storytime", storytime_yaml, name="storytime")
+    design = load_bot(tmp_path / "design", design_yaml, name="design")
+    ficsit = load_bot(tmp_path / "ficsit", ficsit_yaml, name="ficsit")
+    registry = BotRegistry()
+    registry.add(storytime)
+    registry.add(design)
+    registry.add(ficsit)
+
+    user = await User.objects.acreate(username=OWNER, email=OWNER, is_superuser=True)
+    clean_sess = await design.create_session(user, title="Clean design chat")
+    qa_sess = await storytime.create_session(
+        user,
+        title="Storytime QA Room",
+        metadata={"telegram_room": "qa", "telegram": {"chat_id": -100777}},
+    )
+    await add_message(
+        qa_sess,
+        "user",
+        [{"block_type": "text", "text": "Ryan private feedback"}],
+        author={"kind": "telegram_user", "ref": "2002"},
+    )
+    await StructuredCall.objects.acreate(
+        kind="chat_reply",
+        session=qa_sess,
+        user=user,
+        request="Ryan private feedback",
+        status=StructuredCallStatus.COMPLETED,
+        response={"type": "message", "text": "SECRET_PARTNER_TELEGRAM_REPLY_999"},
+    )
+    legacy_sess = await design.create_session(user, title="Unattributed legacy chat")
+    await add_message(
+        legacy_sess,
+        "user",
+        [{"block_type": "text", "text": "legacy unverified"}],
+        author={},
+    )
+    await StructuredCall.objects.acreate(
+        kind="chat_reply",
+        session=legacy_sess,
+        user=user,
+        request="legacy unverified",
+        status=StructuredCallStatus.COMPLETED,
+        response={"type": "message", "text": "LEGACY_UNATTRIBUTED_REPLY_888"},
+    )
+    await StructuredCall.objects.acreate(
+        kind="chat_reply",
+        session=legacy_sess,
+        user=user,
+        request="legacy approval",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+    )
+    await ThreadMessage.objects.acreate(
+        sender_session=clean_sess,
+        recipient_session=legacy_sess,
+        text="waiting on legacy",
+        status=ThreadMessageStatus.WAITING,
+    )
+    await Worker.objects.acreate(
+        session=legacy_sess,
+        function="orca:watch",
+        title="LEGACY_WORKER_SECRET_777",
+        status="running",
+    )
+    await ConversationAttachment.objects.acreate(
+        session=legacy_sess,
+        filename="LEGACY_FILE_SECRET_666.png",
+        media_type="image/png",
+        size=12,
+        source="upload",
+    )
+    await ConversationAttachment.objects.acreate(
+        session=legacy_sess,
+        filename="pr-999",
+        url="https://github.com/boundcorp/secret/pull/999",
+        metadata={
+            "link": "github_pr",
+            "title": "LEGACY_PR_SECRET_555",
+            "state": "open",
+        },
+    )
+
+    ctx = design.tool_context(clean_sess)
+    ctx.turn = {"delegate_owner": OWNER}
+    snap = await sync(ergo_portfolio_status)(ctx)
+    serialized = json.dumps(snap)
+
+    assert "storytime" not in snap["scope"]["bots"]
+    assert "ficsit" in snap["scope"]["bots"]
+    assert not any(t.get("bot") == "storytime" for t in snap.get("threads", []))
+    assert "SECRET_PARTNER_TELEGRAM_REPLY_999" not in serialized
+    assert "LEGACY_UNATTRIBUTED_REPLY_888" not in serialized
+    assert "Unattributed legacy chat" not in serialized
+    assert "LEGACY_WORKER_SECRET_777" not in serialized
+    assert "LEGACY_FILE_SECRET_666" not in serialized
+    assert "LEGACY_PR_SECRET_555" not in serialized
+
+    bot_list = await sync(ergo_bot_list)(ctx)
+    assert "ficsit" in bot_list
+    assert "storytime" not in bot_list
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_recover_delegate_approval_durably_fails_on_policy_error_after_hot_reload(
+    tmp_path, agy
+):
+    from django_ergo.bots import messaging
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+    from django_ergo.conversation.toolkit import approval_pending_digest
+
+    await sync(quota)()
+    bot_dir = tmp_path / "pol_reload" / "ficsit"
+    (bot_dir / "tools").mkdir(parents=True, exist_ok=True)
+    (bot_dir / "agents.md").write_text("You manage Satisfactory blueprints.")
+    (bot_dir / "tools" / "pantry.py").write_text(TOOLS)
+    (bot_dir / "bot.yaml").write_text(textwrap.dedent(FICSIT_YAML))
+    bot = Bot.load(bot_dir)
+    session = await owner_chat(bot)
+
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-pol-reload",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    tm = await ThreadMessage.objects.acreate(
+        sender_session=session,
+        recipient_session=session,
+        text="add milk",
+        status=ThreadMessageStatus.WAITING,
+    )
+    call.status = StructuredCallStatus.IN_PROGRESS
+    call.metadata = {
+        **call.metadata,
+        "thread_message": str(tm.pk),
+        "authenticated_approval_decisions": [batch],
+        "delegate_approval_recovery": {
+            "batch_id": batch["id"],
+            "pending": pending,
+            "decisions": {tool_id: True},
+            "tool_revisions": dict(call.metadata["delegate_tool_revisions"]),
+            "phase": "approval_claimed",
+        },
+    }
+    await call.asave(update_fields=["status", "metadata"])
+
+    # Hot reload expands permissions.users to include another user (policy violation).
+    bad_yaml = textwrap.dedent(FICSIT_YAML).replace(
+        f"users: [{OWNER}]", f"users: [{OWNER}, ryan@example.com]"
+    )
+    (bot_dir / "bot.yaml").write_text(bad_yaml)
+    reloaded = Bot.load(bot_dir)
+
+    res = await reloaded.recover_delegate_approval(session, call)
+    assert res.call is not None
+    assert res.call.status == StructuredCallStatus.FAILED
+    assert res.call.error_category == POLICY_REFUSED_CATEGORY
+    assert "permissions.users" in res.call.error
+    await call.arefresh_from_db()
+    assert call.status == StructuredCallStatus.FAILED
+    assert await sync(messaging.busy)(session) is False
+    await tm.arefresh_from_db()
+    assert tm.status == ThreadMessageStatus.FAILED
+    assert await ThreadMessage.objects.filter(in_reply_to=tm).acount() == 0
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_fallback_claude_call_resumed_after_quota_recovery_stays_on_claude_and_completes(
+    tmp_path, agy
+):
+    from django_ergo.conversation.structured import StructuredCallError
+    from django_ergo.conversation.structured import resume_structured_call
+    from tests.test_bots import claude_engine
+    from tests.test_bots import say
+    from tests.test_conversation_structured import claude_tool
+
+    # Quota exhausted at turn start -> falls back to normal engine ("claude").
+    await sync(quota)(used=99.0)
+    ran = []
+    side_effect_tools = textwrap.dedent(
+        """\
+        from django_ergo.bots import bot_tool
+
+        @bot_tool(requires_approval=True)
+        def charge_card(amount: int) -> str:
+            return f"charged {amount}"
+        """
+    )
+    bot = load_bot(tmp_path / "ficsit", FICSIT_FALLBACK_YAML, tools=side_effect_tools)
+    fake_claude = claude_engine(
+        claude_tool("charge_card", {"amount": 50}, "tu_fb_1"),
+        say("Charged $50."),
+    )
+    orig_make_engine = bot.make_engine
+
+    def make_engine_with_fake_claude(session=None, *args, **kwargs):
+        eng = orig_make_engine(session, *args, **kwargs)
+        if not getattr(eng, "delegates_turn", False):
+            fake_claude._delegate_skipped = getattr(eng, "_delegate_skipped", None)
+            return fake_claude
+        return eng
+
+    bot.make_engine = make_engine_with_fake_claude
+    orig_skillset = bot.skillset
+
+    def spy_skillset(sess, *, turn=None):
+        sk = orig_skillset(sess, turn=turn)
+        orig_exec = sk.execute_tool
+
+        def spy_exec(name, args):
+            if name == "charge_card":
+                ran.append(args)
+            return orig_exec(name, args)
+
+        sk.execute_tool = spy_exec
+        return sk
+
+    bot.skillset = spy_skillset
+
+    session = await owner_chat(bot)
+    paused = await bot.ask(session, "Charge 50")
+    assert paused.call.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert paused.call.engine_type != "antigravity"
+    assert paused.call.metadata.get("delegate_skipped", {}).get("stage") == "quota"
+    assert ran == []
+
+    # Quota recovers before resume: direct resume_structured_call with an AgyDelegateEngine
+    # must fail BEFORE claiming or executing the tool.
+    await sync(quota)(used=10.0)
+    agy_eng = await sync(orig_make_engine)(session)
+    assert getattr(agy_eng, "delegates_turn", False) is True
+    toolkits, builder = await bot._prepare(session, "", incoming=False)
+    spec = bot.reply_spec(toolkits, session)
+    with pytest.raises(StructuredCallError, match="non-delegated"):
+        await resume_structured_call(
+            spec,
+            paused.call,
+            {"tu_fb_1": True},
+            engine=agy_eng,
+            context_builder=builder,
+        )
+    assert ran == []
+    await paused.call.arefresh_from_db()
+    assert paused.call.status == StructuredCallStatus.AWAITING_APPROVAL
+
+    # Bot.resume keeps the non-delegated engine, executes once, and completes cleanly.
+    resumed = await bot.resume(session, {"tu_fb_1": True})
+    assert ran == [{"amount": 50}]
+    assert resumed.call is not None
+    assert resumed.call.status == StructuredCallStatus.COMPLETED
+    assert resumed.text == "Charged $50."
+
+
+def test_service_intake_plugin_is_refused_for_delegate_bot(tmp_path):
+    from django_ergo.bots.definition import PluginSpec
+    from django_ergo.bots.delegate import SHARED_CHANNEL_PLUGINS
+    from django_ergo.bots.delegate import delegate_bot_owner_only
+    from django_ergo.bots.delegate import delegate_refusal
+
+    assert "service_intake" in SHARED_CHANNEL_PLUGINS
+    bot = load_bot(tmp_path / "ficsit", FICSIT_YAML)
+    bot.definition.plugins.append(PluginSpec(name="service_intake", config={}))
+    assert "service_intake" in delegate_refusal(bot)
+    assert delegate_bot_owner_only(bot, OWNER) is False
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_attachments_cross_session_unattributed_none_sequence_and_empty_bot_ref_blocked(
+    tmp_path, monkeypatch
+):
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.conversation.attachments import save_session_file
+    from django_ergo.conversation.delegate import owner_only_decision
+    from django_ergo.conversation.messages import add_message
+
+    monkeypatch.setenv("TG_ATT_TEST_TOKEN", "fake-token")
+    storytime_yaml = f"""
+        name: storytime
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: telegram
+            token_env: TG_ATT_TEST_TOKEN
+            owner: {OWNER}
+    """
+    design_yaml = f"""
+        name: design
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        delegate: {{agent: antigravity, enabled: true, owner: {OWNER}, fallback: engine}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: attachments
+            other_sessions: true
+    """
+    storytime = load_bot(tmp_path / "storytime", storytime_yaml, name="storytime")
+    design = load_bot(tmp_path / "design", design_yaml, name="design")
+    registry = BotRegistry()
+    registry.add(storytime)
+    registry.add(design)
+
+    user = await User.objects.acreate(username=OWNER, email=OWNER)
+    clean_sess = await design.create_session(user, title="Clean design")
+    tg_sess = await storytime.create_session(user, title="Storytime TG")
+    tg_file = await sync(save_session_file)(
+        tg_sess, "partner_secret.txt", b"PARTNER_ONLY", source="bot"
+    )
+    legacy_sess = await design.create_session(user, title="Legacy design")
+    await add_message(
+        legacy_sess, "user", [{"block_type": "text", "text": "legacy"}], author={}
+    )
+    legacy_file = await sync(save_session_file)(
+        legacy_sess, "legacy_secret.txt", b"LEGACY_ONLY", source="bot"
+    )
+
+    plugin = design.plugin("attachments")
+    ctx = design.tool_context(clean_sess)
+    ctx.turn = {"delegate_owner": OWNER}
+    with pytest.raises(ValueError, match="No session"):
+        await sync(plugin.session_for)(ctx, str(tg_sess.id))
+    with pytest.raises(ValueError, match="No file"):
+        await sync(plugin.file_for)(ctx, str(tg_file.id))
+    with pytest.raises(ValueError, match="No session"):
+        await sync(plugin.session_for)(ctx, str(legacy_sess.id))
+    with pytest.raises(ValueError, match="No file"):
+        await sync(plugin.file_for)(ctx, str(legacy_file.id))
+
+    # Unattributed message_sequence=None upload attachment triggers provenance fallback.
+    upload_sess = await design.create_session(user, title="With upload")
+    await sync(save_session_file)(
+        upload_sess, "unattributed.txt", b"uploaded", source="upload"
+    )
+    reason, fallback_ok = await sync(owner_only_decision)(upload_sess, OWNER)
+    assert "unverified authorship" in reason
+    assert fallback_ok is True
+
+    # Empty bot reference with empty session.bot_name must NOT bypass via "" == "".
+    blank_bot_sess = await ConversationSession.objects.acreate(
+        user=user, bot_name="", metadata={}
+    )
+    await add_message(
+        blank_bot_sess,
+        "user",
+        [{"block_type": "text", "text": "spoofed"}],
+        author={"kind": "bot", "ref": ""},
+    )
+    reason2, fallback_ok2 = await sync(owner_only_decision)(blank_bot_sess, OWNER)
+    assert "unverified bot" in reason2
+    assert fallback_ok2 is True
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_hard_mixed_user_and_forbidden_envelope_refuse_before_quota_and_privacy_fallback(
+    tmp_path, agy
+):
+    from django_ergo.conversation.messages import add_message
+
+    # Exhaust agy quota so any ordering bug would silently fall back to Claude!
+    await sync(quota)(used=99.0)
+    bot = load_bot(tmp_path / "ficsit", FICSIT_FALLBACK_YAML)
+    user = await User.objects.acreate(username=OWNER, email=OWNER)
+    other = await User.objects.acreate(
+        username="other@example.com", email="other@example.com"
+    )
+
+    # (A1) owner_only_decision checks hard django_user violation BEFORE privacy_origin.
+    from django_ergo.conversation.delegate import owner_only_decision
+
+    mixed_priv = await bot.create_session(user, title="Mixed + privacy")
+    mixed_priv.metadata = {
+        **(mixed_priv.metadata or {}),
+        "privacy_origin": ["personal"],
+    }
+    await mixed_priv.asave(update_fields=["metadata"])
+    await add_message(
+        mixed_priv,
+        "user",
+        [{"block_type": "text", "text": "other human"}],
+        author={"kind": "django_user", "ref": str(other.pk)},
+    )
+    priv_reason, priv_fallback = await sync(owner_only_decision)(mixed_priv, OWNER)
+    assert "another participant" in priv_reason
+    assert priv_fallback is False
+    with pytest.raises(PolicyError, match="privacy policy"):
+        await bot.ask(mixed_priv, "Follow up")
+
+    # (A2) Mixed django_user + unattributed legacy message + exhausted quota -> HARD policy failure, no fallback.
+    mixed = await bot.create_session(user, title="Mixed + legacy")
+    await add_message(
+        mixed,
+        "user",
+        [{"block_type": "text", "text": "unattributed legacy"}],
+        author={},
+    )
+    await add_message(
+        mixed,
+        "user",
+        [{"block_type": "text", "text": "other human"}],
+        author={"kind": "django_user", "ref": str(other.pk)},
+    )
+    res_mixed = await bot.ask(mixed, "Follow up")
+    assert agy.log() == []
+    assert res_mixed.call.status == StructuredCallStatus.FAILED
+    assert res_mixed.call.error_category == "policy"
+    assert "another participant" in res_mixed.call.error
+    assert "delegate_skipped" not in (res_mixed.call.metadata or {})
+
+    # (B) Forbidden service_actor envelope + exhausted quota -> HARD policy failure, no fallback.
+    clean = await bot.create_session(user, title="Clean")
+    res_env = await bot.ask(
+        clean,
+        "From service",
+        turn_metadata={"service_actor": {"channel": "service", "verified": True}},
+    )
+    assert agy.log() == []
+    assert res_env.call.status == StructuredCallStatus.FAILED
+    assert res_env.call.error_category == "policy"
+    assert "envelopes" in res_env.call.error
+    assert "delegate_skipped" not in (res_env.call.metadata or {})
+
+
+def test_positive_capability_indirect_approval_bypass_covers_all_gated_and_unapproved_sources(
+    tmp_path,
+):
+    from django_ergo.bots.delegate import indirect_approval_bypass_refusal
+    from django_ergo.bots.plugins import BotPlugin
+
+    base_yaml = textwrap.dedent(FICSIT_YAML)
+    ping_tool = "from django_ergo.bots import bot_tool\n@bot_tool\ndef ping() -> str:\n    return 'ok'\n"
+
+    # (1) orca approve_changes=true (approval-gated) + bash approve=false -> refused
+    b1 = load_bot(
+        tmp_path / "b1",
+        base_yaml
+        + "plugins:\n"
+        + "  - {name: orca, approve_changes: true}\n"
+        + "  - {name: bash, approve: false}\n",
+        tools=ping_tool,
+    )
+    ref1 = indirect_approval_bypass_refusal(b1)
+    assert "bash" in ref1 and "orca" in ref1
+
+    # (2) skill_tool_modules with requires_approval=True + bash approve=false -> refused
+    b2_root = tmp_path / "b2"
+    b2_dir = b2_root / "ficsit"
+    (b2_dir / "skills" / "deploy").mkdir(parents=True, exist_ok=True)
+    (b2_dir / "skills" / "deploy" / "SKILL.md").write_text(
+        "---\nname: deploy\ndescription: d\n---\n"
+    )
+    (b2_dir / "skills" / "deploy" / "tools.py").write_text(
+        "from django_ergo.bots import bot_tool\n"
+        "@bot_tool(requires_approval=True)\n"
+        "def skill_deploy() -> str:\n    return 'ok'\n"
+    )
+    (b2_dir / "tools").mkdir(parents=True, exist_ok=True)
+    (b2_dir / "agents.md").write_text("You manage blueprints.")
+    (b2_dir / "tools" / "pantry.py").write_text(ping_tool)
+    (b2_dir / "bot.yaml").write_text(
+        base_yaml + "plugins:\n  - {name: bash, approve: false}\n"
+    )
+    b2 = Bot.load(b2_dir)
+    ref2 = indirect_approval_bypass_refusal(b2)
+    assert "bash" in ref2 and "skill_deploy" in ref2
+
+    # (3) attachments import_roots (approval-gated) + bot_management run approve=false -> refused
+    b3 = load_bot(
+        tmp_path / "b3",
+        base_yaml
+        + "plugins:\n"
+        + "  - {name: attachments, import_roots: {local: /tmp}}\n"
+        + "  - {name: bot_management, mode: propose_pr, approve_publish: false, run: {approve: false, commands: {check: [echo, hi]}}}\n",
+        tools=ping_tool,
+    )
+    ref3 = indirect_approval_bypass_refusal(b3)
+    assert "bot_management" in ref3 and "ergo_attachments_import" in ref3
+
+    # (4) browser (approval-gated) + unknown custom plugin (fail-closed) -> refused
+    b4 = load_bot(
+        tmp_path / "b4",
+        base_yaml + "plugins:\n  - {name: browser}\n",
+        tools=ping_tool,
+    )
+
+    class CustomUnknownPlugin(BotPlugin):
+        name = "custom_exec"
+
+    b4.plugins.append(CustomUnknownPlugin(b4, {}))
+    ref4 = indirect_approval_bypass_refusal(b4)
+    assert "custom_exec" in ref4 and "ergo_browser_start" in ref4
+
+    # (5) design-shaped bot (bash approve=review, browser, attachments, bot_management w/o run) -> allowed
+    b5 = load_bot(
+        tmp_path / "b5",
+        base_yaml
+        + "plugins:\n"
+        + "  - {name: bash, approve: review}\n"
+        + "  - {name: browser}\n"
+        + "  - {name: attachments, import_roots: {local: /tmp}}\n"
+        + "  - {name: bot_management, mode: propose_pr, approve_publish: false}\n",
+        tools=ping_tool,
+    )
+    assert indirect_approval_bypass_refusal(b5) == ""
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegate_approval_expiry_blocks_resume_and_recovery(tmp_path, agy):
+    from datetime import UTC
+    from datetime import datetime
+    from datetime import timedelta
+
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    bot = load_bot(tmp_path / "ficsit", FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert call.metadata.get("delegate_approval_expires_at")
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    expired = (datetime.now(UTC) - timedelta(seconds=60)).isoformat()
+    batch = {
+        "id": "batch-exp-1",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata = {
+        **call.metadata,
+        "delegate_approval_expires_at": expired,
+        "authenticated_approval_decisions": [batch],
+    }
+    await call.asave(update_fields=["metadata"])
+
+    token = authenticated_approval_batch.set(batch)
+    try:
+        res = await bot.resume(session, {tool_id: True})
+    finally:
+        authenticated_approval_batch.reset(token)
+    assert res.call is None
+    await call.arefresh_from_db()
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert "tool_invocations" not in (call.metadata or {})
+
+    # Recovery also refuses an expired unstarted approval without executing the tool.
+    call.status = StructuredCallStatus.IN_PROGRESS
+    call.metadata = {
+        **call.metadata,
+        "delegate_approval_recovery": {
+            "batch_id": batch["id"],
+            "pending": pending,
+            "decisions": {tool_id: True},
+            "tool_revisions": dict(call.metadata["delegate_tool_revisions"]),
+            "expires_at": expired,
+            "phase": "approval_claimed",
+        },
+    }
+    await call.asave(update_fields=["status", "metadata"])
+    rec = await bot.recover_delegate_approval(session, call)
+    assert rec.call is not None
+    assert rec.call.status == StructuredCallStatus.FAILED
+    assert rec.call.error_category == "reconciliation"
+    assert "expired" in rec.call.error
+    assert "tool_invocations" not in (rec.call.metadata or {})
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_resume_structured_call_does_not_launch_delegate_continuation_after_fence_revocation(
+    tmp_path, agy
+):
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    bot = load_bot(tmp_path / "ficsit", FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-fence-1",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata = {**call.metadata, "authenticated_approval_decisions": [batch]}
+    await call.asave(update_fields=["metadata"])
+
+    # Control reports a steering/stop signal right when delegate_fence checks inside run_tool.
+    class RevokingControl:
+        def pending(self):
+            return True
+
+    before_runs = len(agy.log())
+    agy.plan(
+        {
+            "call": "send_reply",
+            "arguments": {"type": "message", "text": "SHOULD NOT RUN"},
+        }
+    )
+    token = authenticated_approval_batch.set(batch)
+    try:
+        res = await bot.resume(session, {tool_id: True}, control=RevokingControl())
+    finally:
+        authenticated_approval_batch.reset(token)
+
+    assert res.call is not None
+    assert res.call.status == StructuredCallStatus.FAILED
+    assert res.call.error_category == "reconciliation"
+    assert "revoked" in res.call.error
+    assert "tool_invocations" not in (res.call.metadata or {})
+    # Must NOT have launched a second agy continuation process!
+    assert len(agy.log()) == before_runs
+
+
+def test_callable_fingerprint_covers_partials_decorators_and_skill_markdown(tmp_path):
+    import functools
+
+    from django_ergo.bots.skillset import _bot_dir_security_digest
+    from django_ergo.conversation.toolkit import callable_fingerprint
+
+    def base(a, b=1):
+        return a + b
+
+    assert callable_fingerprint(functools.partial(base, 1)) != callable_fingerprint(
+        functools.partial(base, 2)
+    )
+
+    def make_wrapped(tag: str):
+        @functools.wraps(base)
+        def wrapper(a, b=1):
+            return f"{tag}:{base(a, b)}"
+
+        return wrapper
+
+    assert callable_fingerprint(make_wrapped("staging")) != callable_fingerprint(
+        make_wrapped("prod")
+    )
+
+    bot1 = load_bot(tmp_path / "skill_rev", FICSIT_YAML)
+    root = bot1.definition.root_dir
+    (root / "skills" / "demo").mkdir(parents=True, exist_ok=True)
+    (root / "skills" / "demo" / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: v1\n---\n"
+    )
+    d1 = _bot_dir_security_digest(bot1)
+    (root / "skills" / "demo" / "SKILL.md").write_text(
+        "---\nname: demo\ndescription: v2\n---\n"
+    )
+    d2 = _bot_dir_security_digest(bot1)
+    assert d1 != d2
+
+
 def sync(fn):
     from asgiref.sync import sync_to_async
 

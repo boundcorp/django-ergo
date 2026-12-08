@@ -53,6 +53,9 @@ class ErgoKBPlugin(BotPlugin):
     name = "ergo_kb"
     description = "Search, read (and, if allowed, write) the knowledge base"
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     @property
     def skill_name(self) -> str:
         return "kb"

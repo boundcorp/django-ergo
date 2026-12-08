@@ -83,6 +83,9 @@ class ObservabilityPlugin(BotPlugin):
         "Read-only Grafana dashboards, bounded PromQL, target health and data charts."
     )
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     # Injectable for tests.
     clock = staticmethod(lambda: datetime.now(UTC))
     limits = None

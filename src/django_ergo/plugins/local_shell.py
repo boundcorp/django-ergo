@@ -468,6 +468,9 @@ class LocalShellPlugin(BotPlugin):
         "Run agent CLIs (Claude Code, Codex) on tasks in job folders on this host"
     )
 
+    def delegate_unapproved_exec(self) -> bool:
+        return not getattr(self, "approve", True)
+
     def on_load(self) -> None:
         config = self.config
         self.root = Path(str(config.get("root") or "~/agent-jobs")).expanduser()

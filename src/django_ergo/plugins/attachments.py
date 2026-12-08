@@ -244,6 +244,38 @@ class AttachmentsPlugin(BotPlugin):
 
     # -- access --------------------------------------------------------------
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
+    def _delegate_session_allowed(
+        self, ctx: ToolContext, session: ConversationSession
+    ) -> bool:
+        if session.id == ctx.session.id:
+            return True
+        delegate_owner = str(
+            ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+        )
+        if not delegate_owner:
+            return True
+        from django_ergo.bots.delegate import delegate_bot_owner_only
+        from django_ergo.bots.delegate import session_owner_only_refusal
+
+        registry = getattr(ctx.bot, "registry", None)
+        target_bot = (
+            ctx.bot
+            if session.bot_name == ctx.bot.name
+            else (
+                registry.get(session.bot_name)
+                if registry is not None and session.bot_name in registry
+                else None
+            )
+        )
+        if not delegate_bot_owner_only(target_bot, delegate_owner):
+            return False
+        return not session_owner_only_refusal(
+            session, delegate_owner, registry=registry
+        )
+
     def session_for(
         self, ctx: ToolContext, session_id: str = ""
     ) -> ConversationSession:
@@ -261,7 +293,11 @@ class AttachmentsPlugin(BotPlugin):
         found = ConversationSession.objects.filter(
             id=session_id, user_id=ctx.session.user_id
         ).first()
-        if found is None or closed_to(ctx.bot, found):
+        if (
+            found is None
+            or closed_to(ctx.bot, found)
+            or not self._delegate_session_allowed(ctx, found)
+        ):
             msg = f"No session {session_id} of yours"
             raise ValueError(msg)
         return found
@@ -288,6 +324,7 @@ class AttachmentsPlugin(BotPlugin):
         if (
             row is None
             or closed_to(ctx.bot, row.session)
+            or not self._delegate_session_allowed(ctx, row.session)
             or (row.private_export_id and row.session_id != ctx.session.id)
             or (row.session_id != ctx.session.id and is_restricted_actor(ctx))
         ):

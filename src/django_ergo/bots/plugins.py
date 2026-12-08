@@ -79,6 +79,16 @@ class BotPlugin:
         """False in a thread when ``root_only`` is on."""
         return not (self.root_only and ctx.bot and not ctx.bot.is_root(ctx.session))
 
+    def delegate_unapproved_exec(self) -> bool:
+        """Whether this plugin exposes unapproved execution that could bypass approvals.
+
+        Fail-closed by default: unknown or custom plugins are treated as
+        capable of unapproved execution unless they explicitly declare
+        otherwise, so pairing them with approval-gated tools is refused on
+        delegated turns.
+        """
+        return True
+
     def on_load(self) -> None:
         """Called once, after the bot and all its plugins are constructed."""
 

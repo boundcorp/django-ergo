@@ -712,6 +712,9 @@ class HindsightMemoryPlugin(BotPlugin):
     name = "hindsight_memory"
     description = "Recall or save long-term Hindsight memory; reflect is slower"
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     @property
     def skill_name(self) -> str:
         return "hindsight_memory"

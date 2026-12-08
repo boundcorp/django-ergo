@@ -1277,6 +1277,10 @@ def fail_dead_calls(calls) -> int:
             continue
         journal = (call.metadata or {}).get("delegate_approval_recovery") or {}
         if call.engine_type == "antigravity" and journal.get("phase") in {"approval_claimed", "result_persisted"}:
+            from django_ergo.bots.admission_drain import is_draining
+
+            if is_draining():
+                continue
             recover_delegate_approval.delay(str(call.session_id), str(call.pk))
             recovered += 1
             continue
@@ -1302,35 +1306,53 @@ def fail_dead_calls(calls) -> int:
 )
 def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
     """Recover a durable approval under the same admission and turn lock as live turns."""
+    from django_ergo.bots.admission_drain import execution
+    from django_ergo.bots.policy_review import envelope_from_metadata, envelope_refusal
+    from django_ergo.bots.runtime import refuse_delegate_recovery
     from django_ergo.conversation.models import ConversationSession, StructuredCall
 
-    with session_lock(session_id, wait=False) as locked:
-        if not locked:
+    with execution(scope=str(session_id)) as admitted:
+        if not admitted:
             raise self.retry(countdown=3)
-        session = ConversationSession.objects.select_related("user").get(pk=session_id)
-        call = StructuredCall.objects.filter(pk=call_id, session=session, status="in_progress").first()
-        if call is None:
-            return
-        bot = loaded_bot(session)
-        decisions = ((call.metadata or {}).get("delegate_approval_recovery") or {}).get("decisions") or {}
-        if isinstance(decisions, dict) and any(value is True for value in decisions.values()):
-            from ergonaut.api.bots import require_admin_for_risky_tools
-
-            try:
-                require_admin_for_risky_tools(bot, session.user)
-            except Exception:  # noqa: BLE001 — changed or unknown authority fails closed
-                StructuredCall.objects.filter(pk=call.pk, status="in_progress").update(
-                    status="failed", error="Approval authority changed before recovery; the action was not retried."
-                )
+        with session_lock(session_id, wait=False) as locked:
+            if not locked:
+                raise self.retry(countdown=3)
+            session = ConversationSession.objects.select_related("user").get(pk=session_id)
+            call = StructuredCall.objects.filter(pk=call_id, session=session, status="in_progress").first()
+            if call is None:
+                return
+            bot = loaded_bot(session)
+            resume_turn = envelope_from_metadata(call.metadata)
+            refusal = envelope_refusal(resume_turn, bot)
+            if not refusal and resume_turn:
+                refusal = "Delegated approval recovery does not accept Telegram or external-service envelopes."
+            if refusal:
+                refuse_delegate_recovery(bot, call, resume_turn, refusal)
                 notify(session_id)
                 queue_waiting(session_id)
                 return
-        control = InboxControl(session)
-        try:
-            async_to_sync(bot.recover_delegate_approval)(session, call, control=control)
-        finally:
-            remove_uploads(control.uploads)
-            notify(session_id)
+            decisions = ((call.metadata or {}).get("delegate_approval_recovery") or {}).get("decisions") or {}
+            if isinstance(decisions, dict) and any(value is True for value in decisions.values()):
+                from ergonaut.api.bots import require_admin_for_risky_tools
+
+                try:
+                    require_admin_for_risky_tools(bot, session.user)
+                except Exception:  # noqa: BLE001 — changed or unknown authority fails closed
+                    refuse_delegate_recovery(
+                        bot,
+                        call,
+                        resume_turn,
+                        "Approval authority changed before recovery; the action was not retried.",
+                    )
+                    notify(session_id)
+                    queue_waiting(session_id)
+                    return
+            control = InboxControl(session)
+            try:
+                async_to_sync(bot.recover_delegate_approval)(session, call, control=control)
+            finally:
+                remove_uploads(control.uploads)
+                notify(session_id)
     queue_waiting(session_id)
 
 
@@ -1382,14 +1404,18 @@ def recover_dead_turns() -> int:
     queued messages go out. Beat runs this; it needs Redis, where every turn's lock
     lives (and expires a minute after its holder dies)."""
     from django.utils import timezone
+    from django_ergo.bots.admission_drain import execution
     from django_ergo.conversation.models import StructuredCall
 
-    old = timezone.now() - timezone.timedelta(minutes=DEAD_TURN_MINUTES)
-    recovered = fail_dead_calls(
-        StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session__isnull=False)
-    )
-    recover_dead_deliveries()
-    return recovered
+    with execution() as admitted:
+        if not admitted:
+            return 0
+        old = timezone.now() - timezone.timedelta(minutes=DEAD_TURN_MINUTES)
+        recovered = fail_dead_calls(
+            StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session__isnull=False)
+        )
+        recover_dead_deliveries()
+        return recovered
 
 
 def recover_stopped_session(session_id) -> int:

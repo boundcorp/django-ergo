@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from django_ergo.conversation.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
 from django_ergo.conversation.inference_policy import PolicyError
 from django_ergo.conversation.runtime import EngineSpec
 
@@ -33,15 +34,35 @@ if TYPE_CHECKING:
     from django_ergo.bots.runtime import Bot
     from django_ergo.conversation.models import ConversationSession
 
-# Plugins that let people other than the owner talk to a bot.
-SHARED_CHANNEL_PLUGINS = {"telegram"}
-# Turn/call metadata keys that carry external or untrusted actor envelopes.
-DELEGATE_FORBIDDEN_ENVELOPE_KEYS = (
-    "telegram_actor",
-    "telegram_reply_target",
-    "service_actor",
-    "untrusted_envelope",
-)
+# Plugins that let people or external services other than the owner talk to a bot.
+SHARED_CHANNEL_PLUGINS = frozenset({"telegram", "service_intake"})
+
+
+def make_bot_owner_only_checker(registry=None):
+    """Return a ``(bot_name, owner) -> bool`` predicate backed by ``registry``."""
+
+    def _check(bot_name: str, owner: str) -> bool:
+        reg = registry
+        if reg is None:
+            from django_ergo.bots.webhooks import get_registry
+
+            reg = get_registry()
+        if not bot_name or reg is None or bot_name not in reg:
+            return False
+        return delegate_bot_owner_only(reg.get(bot_name), owner)
+
+    return _check
+
+
+def session_owner_only_refusal(
+    session: ConversationSession, owner: str, *, registry=None
+) -> str:
+    """Bot-layer wrapper around ``conversation.delegate.owner_only_refusal``."""
+    from django_ergo.conversation.delegate import owner_only_refusal
+
+    return owner_only_refusal(
+        session, owner, bot_owner_only=make_bot_owner_only_checker(registry)
+    )
 
 
 def delegate_bot_owner_only(bot: Bot | None, owner: str) -> bool:
@@ -79,37 +100,102 @@ def _plugin_specs_and_instances(bot: Bot) -> list[tuple[str, dict]]:
     return seen
 
 
-def _classify_plugin_approval(name: str, cfg: dict) -> tuple[str, str]:
-    """Return ``(unapproved_exec_name, approval_gated_name)`` for one plugin."""
-    if name in ("bash", "local_shell"):
-        return (name, "") if cfg.get("approve", True) is False else ("", name)
-    if name == "orca":
-        return ("orca", "") if cfg.get("approve_changes", True) is False else ("", "")
-    if name == "kubectl":
-        return ("", "kubectl") if cfg.get("approve", True) is not False else ("", "")
-    if name == "bot_management" and (
-        cfg.get("approve_publish", True) is not False or cfg.get("run")
-    ):
-        return ("", "bot_management")
-    return ("", "")
+def _plugin_approval_gated_tools(bot: Bot, plugin) -> list[str]:
+    """Positively inspect ``plugin`` for any tool or agent manager requiring approval."""
+    from types import SimpleNamespace
+
+    from django_ergo.bots.tools import FunctionToolkit
+    from django_ergo.bots.tools import ToolContext
+    from django_ergo.conversation.adapters import OpenAIToolAdapter
+
+    gated: list[str] = []
+    probe_session = SimpleNamespace(
+        id=None,
+        pk=None,
+        user=None,
+        user_id=None,
+        bot_name=getattr(bot, "name", ""),
+        metadata={"bot_role": "main"},
+        parent_id=None,
+        is_permanent=False,
+    )
+    probe_ctx = ToolContext(bot=bot, session=probe_session)
+    plugin_name = getattr(plugin, "name", "") or type(plugin).__name__
+    try:
+        toolkits = plugin.toolkits(probe_ctx) or []
+    except Exception:  # noqa: BLE001 — uninspectable plugin fails closed as gated
+        gated.append(f"{plugin_name}:uninspectable")
+        toolkits = []
+    for tk in toolkits:
+        if isinstance(tk, FunctionToolkit):
+            gated.extend(
+                tool.name for tool in tk.tools.values() if tool.requires_approval
+            )
+            continue
+        try:
+            schemas = tk.get_tools_schema(OpenAIToolAdapter()) or []
+        except Exception:  # noqa: BLE001 — uninspectable toolkit fails closed
+            gated.append(f"{plugin_name}:toolkit")
+            continue
+        for entry in schemas:
+            fn = entry.get("function") if isinstance(entry, dict) else None
+            name = fn.get("name") if isinstance(fn, dict) else entry.get("name")
+            if name and tk.requires_approval(name):
+                gated.append(name)
+    try:
+        managers = plugin.agent_managers() or {}
+    except Exception:  # noqa: BLE001
+        managers = {}
+    for manager_name, manager in managers.items():
+        if getattr(manager, "requires_approval", True):
+            gated.append(f"agent:{manager_name}")
+    return gated
 
 
 def indirect_approval_bypass_refusal(bot: Bot) -> str:
-    """Refuse pairing approval-gated tools with unapproved host/shell execution."""
+    """Refuse pairing ANY approval-gated tool with ANY unapproved execution capability.
+
+    Uses positive capability inspection across loaded plugins, tool modules,
+    skill tool modules, tables, and agent managers; unknown/unloaded plugins
+    fail closed rather than relying on a hardcoded plugin-name blocklist.
+    """
     unapproved_exec: list[str] = []
     approval_gated: list[str] = []
-    for name, cfg in _plugin_specs_and_instances(bot):
-        unapproved, gated = _classify_plugin_approval(name, cfg)
-        if unapproved:
-            unapproved_exec.append(unapproved)
-        if gated:
-            approval_gated.append(gated)
-    for module in getattr(bot, "tool_modules", ()) or ():
+    loaded_names: set[str] = set()
+
+    for plugin in getattr(bot, "plugins", ()) or ():
+        pname = getattr(plugin, "name", "") or type(plugin).__name__
+        loaded_names.add(pname)
+        checker = getattr(plugin, "delegate_unapproved_exec", None)
+        try:
+            is_unapproved = True if not callable(checker) else bool(checker())
+        except Exception:  # noqa: BLE001 — fail closed on capability inspection error
+            is_unapproved = True
+        if is_unapproved:
+            unapproved_exec.append(pname)
+        approval_gated.extend(_plugin_approval_gated_tools(bot, plugin))
+
+    # Any PluginSpec present in bot.definition.plugins but not instantiated in
+    # bot.plugins cannot be positively verified -> fail closed as unapproved exec.
+    unapproved_exec.extend(
+        spec.name
+        for spec in getattr(getattr(bot, "definition", None), "plugins", ()) or ()
+        if spec.name not in loaded_names
+    )
+
+    for module in (
+        *(getattr(bot, "tool_modules", ()) or ()),
+        *(getattr(bot, "skill_tool_modules", {}) or {}).values(),
+    ):
         approval_gated.extend(
             tool.name
             for tool in getattr(module, "tools", ()) or ()
             if getattr(tool, "requires_approval", False)
         )
+
+    if getattr(bot, "tables", None):
+        approval_gated.append("ergo_table_delete")
+
     unapproved_exec = sorted(set(unapproved_exec))
     approval_gated = sorted(set(approval_gated))
     if unapproved_exec and approval_gated:
@@ -226,23 +312,35 @@ def session_delegate_decision(
 ) -> tuple[str, bool]:
     """Return ``(refusal_reason, fallback_allowed)`` for ``session``/``turn``.
 
-    Hard owner/channel/envelope violations return ``fallback_allowed=False`` so
-    the turn fails closed with ``error_category="policy"`` rather than silently
-    falling back. Legacy unattributed history, private/non-owner-only bot
-    handoffs, privacy-origin chats, and historical Telegram messages on an
-    owner's session return ``fallback_allowed=True`` so ``fallback: engine``
-    preserves those sessions on their existing engine without sending their
-    content to Google.
+    Hard owner/channel/envelope violations are ALWAYS checked first and return
+    ``fallback_allowed=False`` so the turn fails closed with
+    ``error_category="policy"`` rather than silently falling back via
+    ``privacy_origin``, legacy history, or quota checks. Legacy unattributed
+    history, private/non-owner-only bot handoffs, privacy-origin chats, and
+    historical Telegram messages on an owner's session return
+    ``fallback_allowed=True`` so ``fallback: engine`` preserves those sessions
+    on their existing engine without sending their content to Google.
     """
     from django_ergo.bots import pools
     from django_ergo.conversation.delegate import owner_only_decision
 
+    turn_fallback_reason = ""
     if refusal := turn_delegate_refusal(bot, session, owner, turn):
-        fallback_safe = "bot" in refusal
-        return refusal, fallback_safe
+        if "bot" not in refusal:
+            return refusal, False
+        turn_fallback_reason = refusal
+    reason, fallback_safe = owner_only_decision(
+        session,
+        owner,
+        bot_owner_only=make_bot_owner_only_checker(bot.registry),
+    )
+    if reason and not fallback_safe:
+        return reason, False
+    if turn_fallback_reason:
+        return turn_fallback_reason, True
     if pools.privacy_for(bot, session).restricted or pools.session_origin(session):
         return "this chat has a privacy policy or private origin", True
-    return owner_only_decision(session, owner, registry=bot.registry)
+    return reason, fallback_safe
 
 
 def session_delegate_refusal(
@@ -266,7 +364,7 @@ def delegate_enabled(bot: Bot) -> bool:
     )
 
 
-def select_delegate(
+def select_delegate(  # noqa: C901, PLR0911
     bot: Bot,
     *,
     session: ConversationSession | None = None,
@@ -295,12 +393,39 @@ def select_delegate(
     config = dict(bot.definition.delegate)
     owner = str(config.get("owner") or "")
     can_fallback = allow_fallback and config.get("fallback") == "engine"
-    if session is not None and can_fallback:
+    if session is not None:
         reason, fallback_safe = session_delegate_decision(
             bot, session, owner=owner, turn=turn
         )
-        if reason and fallback_safe:
-            return None, {"reason": reason, "stage": "provenance"}
+        if reason:
+            if can_fallback and fallback_safe:
+                return None, {"reason": reason, "stage": "provenance"}
+            # Hard refusal (or fallback disabled): never fall through to quota
+            # fallback; return a delegate spec carrying the exact policy refusal
+            # so run_delegated fails the StructuredCall with error_category="policy".
+            if not fallback_safe:
+                config["hard_refusal"] = reason
+            config["usage_targets"] = targets_for(bot.providers, AGY_ACCOUNT)
+            return (
+                EngineSpec(
+                    engine_type="antigravity",
+                    transport_type="delegate",
+                    config=config,
+                ),
+                None,
+            )
+    elif turn_refusal := turn_delegate_refusal(bot, None, owner, turn):
+        if can_fallback and "bot" in turn_refusal:
+            return None, {"reason": turn_refusal, "stage": "provenance"}
+        if "bot" not in turn_refusal:
+            config["hard_refusal"] = turn_refusal
+        config["usage_targets"] = targets_for(bot.providers, AGY_ACCOUNT)
+        return (
+            EngineSpec(
+                engine_type="antigravity", transport_type="delegate", config=config
+            ),
+            None,
+        )
     targets = targets_for(bot.providers, AGY_ACCOUNT)
     config["usage_targets"] = targets
     if can_fallback:

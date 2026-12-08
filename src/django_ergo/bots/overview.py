@@ -211,8 +211,8 @@ def collect(
 ) -> list[tuple]:
     """(bot index, session, one-line summary, last activity) for each bot's chats
     with the user, most recently active first. ``bots[0]`` is the viewing bot."""
+    from django_ergo.bots.delegate import session_owner_only_refusal
     from django_ergo.bots.registry import privacy_readable
-    from django_ergo.conversation.delegate import owner_only_refusal
 
     registry = getattr(bots[0], "registry", None) if bots else None
     chats = []
@@ -226,7 +226,7 @@ def collect(
             # (bots.pools) is left out entirely: not named, not summarized.
             if not privacy_readable(bots[0], session):
                 continue
-            if delegate_owner and owner_only_refusal(
+            if delegate_owner and session_owner_only_refusal(
                 session, delegate_owner, registry=registry
             ):
                 continue

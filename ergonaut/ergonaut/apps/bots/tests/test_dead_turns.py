@@ -282,3 +282,129 @@ def test_stop_recovers_only_its_own_orphaned_delivery(cook, recovery):  # noqa: 
     other.refresh_from_db()
     assert message.status == "failed"
     assert other.status == "delivered"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recover_delegate_approval_task_runs_envelope_refusal_before_admin_gate(cook, recovery, monkeypatch):  # noqa: F811
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    from ergonaut.api import bots as api_bots
+
+    cook.is_superuser = False
+    cook.save(update_fields=["is_superuser"])
+    message, row = delivery(cook, status=ThreadMessageStatus.WAITING)
+    row.engine_type = "antigravity"
+    row.status = "in_progress"
+    row.metadata = {
+        **(row.metadata or {}),
+        "thread_message": str(message.pk),
+        "service_actor": {"channel": "service", "verified": True, "role": "super_admin"},
+        "delegate_approval_recovery": {
+            "phase": "approval_claimed",
+            "decisions": {"tu_1": True},
+        },
+    }
+    row.save(update_fields=["engine_type", "status", "metadata"])
+
+    admin_gate_called = []
+
+    def fail_admin(_bot, _user):
+        admin_gate_called.append(True)
+        raise PermissionError("admin required")
+
+    bot = SimpleNamespace(
+        plugin=lambda _name: None,
+        registry=None,
+        recover_delegate_approval=lambda *_a, **_kw: pytest.fail("must not execute"),
+    )
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _session_id: None)
+    monkeypatch.setattr(api_bots, "require_admin_for_risky_tools", fail_admin)
+    tasks.recover_delegate_approval.run(str(message.recipient_session_id), str(row.pk))
+
+    row.refresh_from_db()
+    message.refresh_from_db()
+    assert row.status == "failed"
+    assert row.error_category == POLICY_REFUSED_CATEGORY
+    assert message.status == ThreadMessageStatus.FAILED
+    # Envelope refusal ran before admin gate.
+    assert admin_gate_called == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recover_delegate_approval_task_admin_gate_uses_shared_durable_refusal(cook, recovery, monkeypatch):  # noqa: F811
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    from ergonaut.api import bots as api_bots
+
+    cook.is_superuser = False
+    cook.save(update_fields=["is_superuser"])
+    message, row = delivery(cook, status=ThreadMessageStatus.WAITING)
+    row.engine_type = "antigravity"
+    row.status = "in_progress"
+    row.metadata = {
+        **(row.metadata or {}),
+        "thread_message": str(message.pk),
+        "delegate_approval_recovery": {
+            "phase": "approval_claimed",
+            "decisions": {"tu_1": True},
+        },
+    }
+    row.save(update_fields=["engine_type", "status", "metadata"])
+
+    def fail_admin(_bot, _user):
+        raise PermissionError("admin required")
+
+    bot = SimpleNamespace(
+        plugin=lambda _name: True,
+        registry=None,
+        recover_delegate_approval=lambda *_a, **_kw: pytest.fail("must not execute"),
+    )
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _session_id: None)
+    monkeypatch.setattr(api_bots, "require_admin_for_risky_tools", fail_admin)
+    tasks.recover_delegate_approval.run(str(message.recipient_session_id), str(row.pk))
+
+    row.refresh_from_db()
+    message.refresh_from_db()
+    assert row.status == "failed"
+    assert row.error_category == POLICY_REFUSED_CATEGORY
+    assert "Approval authority changed" in row.error
+    assert message.status == ThreadMessageStatus.FAILED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_delegate_recovery_and_dead_turn_sweep_respect_admission_drain(cook, recovery, settings, monkeypatch):  # noqa: F811
+    from datetime import timedelta
+
+    from celery.exceptions import Retry
+    from django_ergo.bots import admission_drain
+    from django_ergo.conversation.models import AdmissionDrain
+
+    AdmissionDrain.objects.get_or_create(pk=1)
+    settings.DJANGO_ERGO = {**getattr(settings, "DJANGO_ERGO", {}), "ADMISSION_DRAIN_ENABLED": True}
+    token = admission_drain.acquire(timedelta(seconds=30), timedelta(seconds=60))
+    assert token is not None
+    try:
+        session = ConversationSession.objects.create(user=cook, bot_name="ficsit")
+        row = call(session, 30)
+        StructuredCall.objects.filter(pk=row.pk).update(
+            engine_type="antigravity",
+            metadata={"delegate_approval_recovery": {"phase": "approval_claimed", "decisions": {"tool": True}}},
+        )
+        queued = []
+        monkeypatch.setattr(tasks.recover_delegate_approval, "delay", lambda *args: queued.append(args))
+        assert tasks.recover_dead_turns() == 0
+        assert tasks.fail_dead_calls(StructuredCall.objects.filter(pk=row.pk)) == 0
+        assert queued == []
+
+        bot = SimpleNamespace(recover_delegate_approval=lambda *_a, **_kw: pytest.fail("must not run while draining"))
+        monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+        with pytest.raises(Retry):
+            tasks.recover_delegate_approval.apply(args=[str(session.pk), str(row.pk)], throw=True)
+        row.refresh_from_db()
+        assert row.status == "in_progress"
+    finally:
+        admission_drain.release(token)
