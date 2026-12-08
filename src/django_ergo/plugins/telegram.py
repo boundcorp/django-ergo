@@ -208,6 +208,10 @@ class TelegramDeliveryUncertainError(RuntimeError):
         self.told = told
 
 
+class _ServiceNoticeRevokedError(RuntimeError):
+    """Raised when a queued service notice fails its live recheck before send."""
+
+
 def _notice_target(target) -> dict:
     """The JSON-safe routing fields of a reply target (for a later notice)."""
     if not isinstance(target, dict):
@@ -219,6 +223,8 @@ def _notice_target(target) -> dict:
         "is_topic_message",
         "message_id",
         "reply_threading",
+        "service_request",
+        "service_status",
     )
     return {k: target[k] for k in keys if isinstance(target.get(k), str | int | bool)}
 
@@ -249,6 +255,8 @@ def _notice_failure(error: BaseException) -> tuple[str, int]:  # noqa: PLR0911
         if 400 <= error.code < 500:  # noqa: PLR2004
             return "failed", 0
         return "unsure", 0
+    if isinstance(error, _ServiceNoticeRevokedError):
+        return "failed", 0
     if isinstance(error, TelegramNotConfiguredError):
         return "release", 0
     if isinstance(error, TelegramDeliveryUncertainError):
@@ -2898,9 +2906,21 @@ class TelegramPlugin(BotPlugin):
         return created
 
     async def post_runtime_notice(self, key: str, target: dict, text: str) -> bool:
+        from asgiref.sync import sync_to_async
+
+        from django_ergo.bots.service_intake import mark_service_notice_posted
+        from django_ergo.bots.service_intake import verify_service_notice_delivery
         from django_ergo.conversation.models import TelegramNotice
 
+        service_row_pk: list[str | None] = [None]
+
         async def send(phase: str):
+            allowed, row_pk = await sync_to_async(
+                verify_service_notice_delivery, thread_sensitive=True
+            )(self.bot, key, target)
+            service_row_pk[0] = row_pk
+            if not allowed:
+                raise _ServiceNoticeRevokedError(key)
             if phase == "followup":
                 return await self.notify_reply_target(
                     target,
@@ -2909,7 +2929,12 @@ class TelegramPlugin(BotPlugin):
                 )
             return await self.notify_reply_target(target, text)
 
-        return await self._post_notice(TelegramNotice, {"notice_key": key}, send)
+        posted = await self._post_notice(TelegramNotice, {"notice_key": key}, send)
+        if posted and service_row_pk[0] is not None:
+            await sync_to_async(mark_service_notice_posted, thread_sensitive=True)(
+                service_row_pk[0], key
+            )
+        return posted
 
     @staticmethod
     def _media_uncertain(  # noqa: PLR0913

@@ -46,6 +46,16 @@ class ServiceIntakePlugin(BotPlugin):
     name = "service_intake"
     description = ""
 
+    def delegate_unapproved_exec(self) -> bool:
+        """ServiceIntakePlugin exposes no tools or unapproved execution.
+
+        Allows normal owner turns on bots loading ``service_intake`` to use
+        approval-gated delegated turns under #454. Service turns themselves
+        remain ineligible for delegate engines and paid fallbacks via
+        ``service_spend_problem`` and ``is_restricted_actor``.
+        """
+        return False
+
     def __init__(self, bot, config=None):
         super().__init__(bot, config)
         unknown = set(self.config) - {"name", "issuers"}
@@ -88,15 +98,6 @@ class ServiceIntakePlugin(BotPlugin):
         from django_ergo.bots import service_intake
 
         call = result.call
-        if result.approvals:
-            await sync_to_async(service_intake.settle, thread_sensitive=True)(
-                request_pk,
-                "awaiting_approval",
-                {"status": "awaiting_approval", "call_id": str(call.pk)},
-                call=call,
-            )
-            await self._escalate(request_pk, result)
-            return
         if result.error:
             await sync_to_async(service_intake.settle, thread_sensitive=True)(
                 request_pk,
@@ -107,13 +108,17 @@ class ServiceIntakePlugin(BotPlugin):
                 error=result.error,
             )
             return
-        # Re-check live before recording or delivering anything: a revocation
-        # while the turn ran (issuer, credential, project, human, role, policy)
-        # makes it a durable refusal, not a completed result.
+        # Re-check live before escalating an approval or recording/delivering
+        # anything: a revocation while the turn ran (issuer, credential,
+        # project, human, role, policy) settles a durable refusal immediately.
         refusal = await sync_to_async(self._live_refusal, thread_sensitive=True)(
             request_pk
         )
         if refusal:
+            if result.approvals and call is not None:
+                await sync_to_async(self._fail_parked_call, thread_sensitive=True)(
+                    call, refusal
+                )
             await sync_to_async(service_intake.settle, thread_sensitive=True)(
                 request_pk,
                 "refused",
@@ -123,12 +128,38 @@ class ServiceIntakePlugin(BotPlugin):
                 error=refusal,
             )
             return
+        if result.approvals:
+            await sync_to_async(service_intake.settle, thread_sensitive=True)(
+                request_pk,
+                "awaiting_approval",
+                {"status": "awaiting_approval", "call_id": str(call.pk)},
+                call=call,
+            )
+            await self._escalate(request_pk, result)
+            return
         await sync_to_async(service_intake.settle, thread_sensitive=True)(
             request_pk,
             "completed",
             {"status": "completed", "call_id": str(call.pk), "text": result.text},
             bot=self.bot,
             call=call,
+        )
+
+    @staticmethod
+    def _fail_parked_call(call, refusal: str) -> None:
+        from django.utils import timezone
+
+        from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+        from django_ergo.conversation.models import StructuredCall
+        from django_ergo.conversation.models import StructuredCallStatus
+
+        StructuredCall.objects.filter(
+            pk=call.pk, status=StructuredCallStatus.AWAITING_APPROVAL
+        ).update(
+            status=StructuredCallStatus.FAILED,
+            error=refusal,
+            error_category=POLICY_REFUSED_CATEGORY,
+            updated_at=timezone.now(),
         )
 
     def _live_refusal(self, request_pk: str) -> str:

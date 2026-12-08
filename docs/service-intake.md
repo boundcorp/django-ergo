@@ -1,6 +1,6 @@
 # External service intake
 
-Status: runtime library only (stacked on PR #453). No endpoint, credential,
+Status: runtime library only (based on #453 on `main`). No endpoint, credential,
 certificate or deployment is part of this change. A receiver (for example
 the Studio render bridge, PR #456) integrates through the hook contract
 below and is reviewed separately.
@@ -82,7 +82,7 @@ Body (JSON, at most 64 KiB, unknown keys refused, including `role`,
 
 | Key | |
 |---|---|
-| `schema_version` | `1` |
+| `schema_version` | exact integer `1` (booleans and floats rejected) |
 | `issuer` | configured issuer id; must own the authenticated credential |
 | `request_id` | unique per issuer; the idempotency key |
 | `project` | bound project key |
@@ -142,18 +142,26 @@ outbox (`detail` is its JSON: `status` of `admitted`, `running`,
    service request: it always goes to the super_admin approval route.
 6. `envelope_refusal` re-checks the service actor before the turn, before
    every worker step and background task, before a delegated turn and before
-   a resume, and once more before a finished turn's result is recorded: a
-   revocation while the turn ran settles it `refused`, without its text.
+   a resume, before escalating an approval, and again before a finished
+   turn's result is recorded or delivered: a revocation while the turn ran
+   settles it `refused`, without its text and without escalating approvals.
+   `reconcile(..., bot=None)` never completes a turn without a live recheck.
    Refused follow-up work (a worker, task, delegated message or delegate
-   approval) goes through the common `announce_refusal`: it is appended to
-   the request's `response.refusals`, settles a still-open request
-   `refused`, and posts one notice per refusal to the bound room.
+   approval) goes through the common `announce_refusal`, which verifies the
+   HMAC seal and exact bot/session/request/body bindings before any mutation,
+   resolves the issuing bot (passed bot or its registry before global
+   registry), appends to `response.refusals`, settles a still-open request
+   `refused`, and posts one notice per refusal to the still-bound room
+   (including when a concurrent settle race completes the request first).
 7. Free only: before the model is called (and again on resume), the route
    of the engine the turn actually built (`Bot.make_engine` records it; no
    second selection) must be a providers.yaml provider billed as a subscription, with no
    spend guard. Metered routes, private pools, unknown providers and the
    legacy default engine are refused; the request fails with the reason.
-   Delegate routes are refused too.
+   Delegate routes are refused too. (`ServiceIntakePlugin` exposes no tools
+   and returns `False` from `delegate_unapproved_exec()` so normal owner
+   turns on bots loading it are not blocked under #454; service turns
+   themselves remain ineligible for delegate engines and paid fallbacks.)
 8. Approvals: an `escalate` goes to the bot's verified super_admin-only
    Telegram destination (approval chat, approval room, or a super_admin's
    DM) with the usual buttons, and is parked. Only that click resumes it. A
@@ -163,11 +171,17 @@ outbox (`detail` is its JSON: `status` of `admitted`, `running`,
 9. Results: the outbox row (`status`, `response`). With `outbox_room`, the
    result is also posted to that room as a durable `TelegramNotice`
    (recorded in the same transaction that claims the post, then posted;
-   retries, sweep, honest follow-up). The binding is re-checked live first:
-   if the issuer, credential, project or room no longer match, the post is
-   withheld (`outbox_state="withheld"`). No other Telegram delivery: a
-   service turn has no Telegram link (`link_for_context` is empty) and the
-   generic delegation notice never falls back to a user's chat.
+   retries, sweep, honest follow-up). Both initial posting (`post_outbox`)
+   and every retry (`TelegramPlugin.post_runtime_notice` / `sweep_notices`)
+   re-verify the originating request and live room binding before sending;
+   completed results also re-check live human, role, policy, seal and body
+   integrity, failing closed to `outbox_state="withheld"` (and failing the
+   queued notice) if revoked. Refusal/failure notices may still reach an
+   unchanged bound room after a human/role/policy change, never an unbound
+   or revoked destination. `outbox_state="posted"` is monotonic under
+   concurrent writers and retries. No other Telegram delivery: a service
+   turn has no Telegram link (`link_for_context` is empty) and the generic
+   delegation notice never falls back to a user's chat.
 
 `sweep_service_requests()` re-dispatches admitted requests nobody ran,
 settles open ones whose turn ended without the hook (for example a refused

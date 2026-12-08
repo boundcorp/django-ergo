@@ -476,7 +476,8 @@ def verified_service_actor(  # noqa: C901, PLR0911
     if not isinstance(raw, dict):
         return None
     if (
-        raw.get("schema_version") != SCHEMA_VERSION
+        type(raw.get("schema_version")) is not int
+        or raw.get("schema_version") != SCHEMA_VERSION
         or raw.get("verified") is not True
         or raw.get("basis") != "service"
     ):
@@ -644,7 +645,7 @@ def _parse_body(body: Any) -> tuple[dict | None, AdmissionResult | None]:  # noq
         # e.g. role, approve, decisions, telegram_actor: never accepted
         return None, _deny(400, "unknown_fields", ", ".join(sorted(unknown)))
     if (
-        isinstance(data["schema_version"], bool)
+        type(data["schema_version"]) is not int
         or data["schema_version"] != SCHEMA_VERSION
     ):
         return None, _deny(400, "unsupported_schema_version")
@@ -1122,10 +1123,16 @@ def settle(  # noqa: PLR0913
 def live_refusal(row, bot) -> str:
     """Why a stored request may no longer act now ('' if it may): the live
     issuer, credential, project, human, role and policy, re-read (sync)."""
+    from django_ergo.bots.policy_review import INTEGRITY_REFUSAL
     from django_ergo.bots.policy_review import TrustedEnvelope
     from django_ergo.bots.policy_review import envelope_refusal
 
-    env = TrustedEnvelope.for_service_request(row).verified_dict(row.session)
+    if row is None or bot is None:
+        return SERVICE_REFUSAL
+    try:
+        env = TrustedEnvelope.for_service_request(row).verified_dict(row.session)
+    except ValueError:
+        return INTEGRITY_REFUSAL
     return envelope_refusal(env, bot) or ""
 
 
@@ -1142,6 +1149,8 @@ def outbox_text(row) -> str:
 def _live_room_target(bot, row) -> dict | None:
     """The bound room, only if the live config still binds this exact room to
     the request's issuer (same transport and credential) and project."""
+    if bot is None or getattr(bot, "name", None) != row.bot_name:
+        return None
     issuer = live_issuers(bot).get(row.issuer_id)
     if issuer is None or issuer.transport != row.transport:
         return None
@@ -1169,23 +1178,144 @@ def _outbox_key(row) -> str:
     )
 
 
+def mark_service_notice_posted(request_pk: str, notice_key: str) -> None:
+    """Monotonically advance a request's outbox to ``posted`` for its notice."""
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    ExternalServiceRequest.objects.filter(
+        pk=request_pk,
+        outbox_notice_key=notice_key,
+        outbox_state__in=("", "due"),
+    ).update(outbox_state="posted")
+
+
+def _withhold_service_notice(request_pk: str, notice_key: str) -> None:
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    ExternalServiceRequest.objects.filter(
+        pk=request_pk,
+        outbox_notice_key=notice_key,
+        outbox_state__in=("", "due"),
+    ).update(outbox_state="withheld")
+
+
+def verify_service_notice_delivery(  # noqa: C901, PLR0911, PLR0912
+    bot, notice_key: str, target: dict | None
+) -> tuple[bool, str | None]:
+    """Re-verify a ``TelegramNotice`` before sending if it is a service notice.
+
+    Returns ``(allowed, request_pk_or_none)``. Non-service notices return
+    ``(True, None)``. Service notices fail closed whenever the originating
+    ``ExternalServiceRequest`` cannot be verified, the live issuer/credential/
+    project/room binding no longer matches the target, or (for completed
+    results) ``live_refusal`` fails; revoked outbox rows are marked
+    ``withheld`` (never downgrading ``posted``).
+    """
+    from django.core.exceptions import ValidationError
+
+    from django_ergo.conversation.models import ExternalServiceRequest
+    from django_ergo.conversation.models import TelegramNotice
+
+    notice = TelegramNotice.objects.filter(notice_key=notice_key).first()
+    stored_target = (
+        notice.notice_target
+        if notice is not None and isinstance(notice.notice_target, dict)
+        else {}
+    )
+    passed_target = target if isinstance(target, dict) else {}
+    is_service = (
+        (notice is not None and notice.kind == "service")
+        or notice_key.startswith(("service:", "service-refusal:"))
+        or "service_request" in stored_target
+        or "service_request" in passed_target
+    )
+    if not is_service:
+        return True, None
+
+    def _reject(row_pk: str | None = None) -> tuple[bool, str | None]:
+        if row_pk is not None:
+            _withhold_service_notice(row_pk, notice_key)
+        return False, row_pk
+
+    req_id = str(
+        stored_target.get("service_request")
+        or passed_target.get("service_request")
+        or ""
+    )
+    row = None
+    if req_id:
+        try:
+            row = (
+                ExternalServiceRequest.objects.select_related("session")
+                .filter(pk=req_id)
+                .first()
+            )
+        except (ValueError, ValidationError):
+            return _reject()
+    elif notice_key.startswith("service:"):
+        row = (
+            ExternalServiceRequest.objects.select_related("session")
+            .filter(outbox_notice_key=notice_key)
+            .first()
+        )
+    if row is None:
+        return _reject()
+    row_pk = str(row.pk)
+    if bot is None or getattr(bot, "name", None) != row.bot_name:
+        return False, None
+    is_followup_refusal = notice_key.startswith("service-refusal:")
+    if notice_key.startswith("service:"):
+        if (
+            row.status not in _TERMINAL
+            or row.outbox_notice_key != notice_key
+            or notice_key != _outbox_key(row)
+        ):
+            return _reject(row_pk)
+    elif not is_followup_refusal:
+        return _reject(row_pk)
+    room_target = _live_room_target(bot, row)
+    if room_target is None or not passed_target:
+        return _reject(row_pk)
+    for candidate in (t for t in (stored_target, passed_target) if t):
+        if str(candidate.get("chat_id")) != str(room_target["chat_id"]) or (
+            candidate.get("room_id") != room_target.get("room_id")
+        ):
+            return _reject(row_pk)
+    service_status = str(
+        stored_target.get("service_status") or passed_target.get("service_status") or ""
+    )
+    if not is_followup_refusal and (
+        row.status == "completed" or service_status == "completed"
+    ):
+        if live_refusal(row, bot):
+            return _reject(row_pk)
+    return True, row_pk
+
+
 def post_outbox(request_pk, bot) -> None:
     """Post a settled result to the project's explicitly bound Telegram room.
 
     The binding is re-checked live first: a removed issuer, rotated
     credential, unbound project or changed room withholds the post (the
-    outbox row stays the record). The durable ``TelegramNotice`` row is
-    created in the same transaction that claims the post, so a crash or a
-    failed send leaves a notice the Telegram sweep retries; a request with no
-    notice yet is recovered by ``sweep_service_requests``. Posting twice
-    sends once."""
+    outbox row stays the record). Completed results also re-check live human,
+    role, policy, seal and body integrity before recording or posting;
+    refusal/failure notices may still reach an unchanged bound room. The
+    durable ``TelegramNotice`` row is created in the same transaction that
+    claims the post, so a crash or a failed send leaves a notice the Telegram
+    sweep retries (with live verification before every send); a request with
+    no notice yet is recovered by ``sweep_service_requests``. Posting twice
+    sends once, and ``outbox_state`` never downgrades from ``posted``."""
     from asgiref.sync import async_to_sync
     from django.db import transaction
 
     from django_ergo.conversation.models import ExternalServiceRequest
     from django_ergo.conversation.models import TelegramNotice
 
-    row = ExternalServiceRequest.objects.filter(pk=request_pk).first()
+    row = (
+        ExternalServiceRequest.objects.select_related("session")
+        .filter(pk=request_pk)
+        .first()
+    )
     if row is None or row.status not in _TERMINAL:
         return
     target = row.outbox_target or {}
@@ -1197,16 +1327,29 @@ def post_outbox(request_pk, bot) -> None:
     telegram = _telegram(bot)
     record = getattr(telegram, "record_notice", None)
     post = getattr(telegram, "post_runtime_notice", None)
-    if not callable(record) or not callable(post):
+    if (
+        not callable(record)
+        or not callable(post)
+        or getattr(bot, "name", None) != row.bot_name
+    ):
         return  # not loaded here; the sweep retries with the bot loaded
     room_target = _live_room_target(bot, row)
-    if room_target is None:
+    if room_target is None or (row.status == "completed" and live_refusal(row, bot)):
         ExternalServiceRequest.objects.filter(
             pk=row.pk, outbox_state__in=("", "due")
         ).update(outbox_state="withheld")
+        if row.outbox_notice_key:
+            TelegramNotice.objects.filter(
+                notice_key=row.outbox_notice_key, notice__in=("due", "followup_due")
+            ).update(notice="failed")
         return
     key = _outbox_key(row)
     text = outbox_text(row)
+    notice_target = {
+        **room_target,
+        "service_request": str(row.pk),
+        "service_status": row.status,
+    }
     with transaction.atomic():
         claimed = (
             ExternalServiceRequest.objects.filter(
@@ -1217,16 +1360,15 @@ def post_outbox(request_pk, bot) -> None:
         )
         if not claimed:
             return
-        record(key, room_target, text, kind="service")
+        record(key, notice_target, text, kind="service")
     try:
         notice = TelegramNotice.objects.get(notice_key=key)
         posted = async_to_sync(post)(key, notice.notice_target, text)
     except Exception:  # noqa: BLE001 — the TelegramNotice row is retried by the sweep
         log.warning("Could not post service request %s to its bound room", row.pk)
         posted = False
-    ExternalServiceRequest.objects.filter(pk=row.pk).update(
-        outbox_state="posted" if posted else "due"
-    )
+    if posted:
+        mark_service_notice_posted(str(row.pk), key)
 
 
 def _find_call(row):
@@ -1246,21 +1388,27 @@ def reconcile(request_pk, *, bot=None) -> str:
     """Settle an open request from its turn's call when no hook did.
 
     A call still in progress is left alone. A completed turn is re-checked
-    live first: a revocation while it ran settles it ``refused``."""
+    live first and never completes when ``bot`` is not loaded: a revocation
+    while it ran settles it ``refused``."""
     from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
     from django_ergo.conversation.models import ExternalServiceRequest
     from django_ergo.conversation.models import StructuredCallStatus as C
 
-    row = ExternalServiceRequest.objects.filter(pk=request_pk).first()
+    row = (
+        ExternalServiceRequest.objects.select_related("session")
+        .filter(pk=request_pk)
+        .first()
+    )
     if row is None or row.status not in _OPEN:
         return row.status if row is not None else ""
+    owner = _issuing_bot(bot, row.bot_name) if bot is not None else None
     call = _find_call(row)
     if call is None:
         settle(
             row.pk,
             "failed",
             {"status": "failed", "error": "turn did not start"},
-            bot=bot,
+            bot=owner,
             error="turn did not start",
         )
     elif call.status == C.IN_PROGRESS:
@@ -1279,18 +1427,20 @@ def reconcile(request_pk, *, bot=None) -> str:
             row.pk,
             "refused",
             {"status": "refused", "call_id": str(call.pk), "reason": why},
-            bot=bot,
+            bot=owner,
             call=call,
             error=why,
         )
     elif call.status == C.COMPLETED:
-        refusal = live_refusal(row, bot) if bot is not None else ""
+        if owner is None:
+            return row.status  # never complete without a live recheck
+        refusal = live_refusal(row, owner)
         if refusal:
             settle(
                 row.pk,
                 "refused",
                 {"status": "refused", "call_id": str(call.pk), "reason": refusal},
-                bot=bot,
+                bot=owner,
                 call=call,
                 error=refusal,
             )
@@ -1303,7 +1453,7 @@ def reconcile(request_pk, *, bot=None) -> str:
                     "call_id": str(call.pk),
                     "text": _call_text(call),
                 },
-                bot=bot,
+                bot=owner,
                 call=call,
             )
     else:
@@ -1312,7 +1462,7 @@ def reconcile(request_pk, *, bot=None) -> str:
             row.pk,
             "failed",
             {"status": "failed", "call_id": str(call.pk), "error": why},
-            bot=bot,
+            bot=owner,
             call=call,
             error=why,
         )
@@ -1322,15 +1472,30 @@ def reconcile(request_pk, *, bot=None) -> str:
 
 def settle_call(bot, call) -> None:
     """Settle the request a (refused or finished) service call belongs to."""
-    actor = (getattr(call, "metadata", None) or {}).get("service_actor")
-    handoff = (actor or {}).get("handoff") if isinstance(actor, dict) else None
-    request_pk = (
-        (handoff or {}).get("service_request") if isinstance(handoff, dict) else None
-    )
-    if not request_pk:
-        return
+    from django.core.exceptions import ValidationError
+
     from django_ergo.conversation.models import ExternalServiceRequest
 
+    actor = (getattr(call, "metadata", None) or {}).get("service_actor")
+    if not isinstance(actor, dict) or not _seal_ok(actor):
+        return
+    handoff = actor.get("handoff")
+    if not isinstance(handoff, dict):
+        return
+    request_pk = str(handoff.get("service_request") or "")
+    if not request_pk:
+        return
+    try:
+        row = ExternalServiceRequest.objects.filter(pk=request_pk).first()
+    except (ValueError, ValidationError):
+        return
+    if (
+        row is None
+        or actor.get("bot_name") != row.bot_name
+        or str(handoff.get("session_id") or "") != str(row.session_id)
+        or handoff.get("body_sha256") != row.body_sha256
+    ):
+        return
     ExternalServiceRequest.objects.filter(
         pk=request_pk, status__in=_OPEN, call__isnull=True
     ).update(call=call)
@@ -1342,52 +1507,117 @@ def _call_text(call) -> str:
     return str(response.get("text") or "")
 
 
-def announce_service_refusal(bot, env: dict, text: str, *, key: str = "") -> bool:  # noqa: PLR0911
-    """Durably record that work under a service envelope was refused (sync).
+def _verified_refusal_actor(env: dict) -> tuple[str, str, str, str] | None:
+    actor = (env or {}).get("service_actor")
+    if (
+        not isinstance(actor, dict)
+        or type(actor.get("schema_version")) is not int
+        or actor.get("schema_version") != SCHEMA_VERSION
+        or actor.get("verified") is not True
+        or actor.get("basis") != "service"
+        or not _seal_ok(actor)
+    ):
+        return None
+    handoff = actor.get("handoff")
+    if not isinstance(handoff, dict):
+        return None
+    fields = (
+        str(handoff.get("service_request") or ""),
+        str(actor.get("bot_name") or ""),
+        str(handoff.get("session_id") or ""),
+        str(handoff.get("body_sha256") or ""),
+    )
+    return fields if all(fields) else None
 
-    The refusal is appended to the request's outbox; a request still open is
-    settled ``refused``. A bound room still bound to the project gets one
-    notice per refused piece of work (``key``). Returns whether one was posted.
-    """
-    from asgiref.sync import async_to_sync
+
+def _resolve_issuing_bot(bot: Bot | None, bot_name: str) -> Bot | None:
+    owner = _issuing_bot(bot, bot_name)
+    if owner is not None:
+        return owner
+    found = _find_bot(bot_name)
+    return found if getattr(found, "name", None) == bot_name else None
+
+
+def _record_service_refusal(
+    fields: tuple[str, str, str, str], ident: str, text: str
+) -> tuple[Any, list[dict]]:
     from django.db import transaction
     from django.utils import timezone
 
     from django_ergo.conversation.models import ExternalServiceRequest
 
-    actor = (env or {}).get("service_actor")
-    handoff = actor.get("handoff") if isinstance(actor, dict) else None
-    request_pk = str((handoff or {}).get("service_request") or "")
-    if not request_pk:
-        return False
-    owner = _find_bot(str(actor.get("bot_name") or "")) or bot
-    ident = key or hashlib.sha256(text.encode()).hexdigest()[:16]
+    request_pk, actor_bot_name, actor_session_id, actor_body_sha256 = fields
     with transaction.atomic():
-        row = (
+        current = (
             ExternalServiceRequest.objects.select_for_update()
             .filter(pk=request_pk)
             .first()
         )
-        if row is None:
-            return False
-        response = dict(row.response or {})
+        if (
+            current is None
+            or actor_bot_name != current.bot_name
+            or actor_session_id != str(current.session_id)
+            or actor_body_sha256 != current.body_sha256
+            or not isinstance(current.body, dict)
+            or body_sha256(current.body) != current.body_sha256
+        ):
+            return None, []
+        response = dict(current.response or {})
         refusals = list(response.get("refusals") or [])
         if not any(r.get("key") == ident for r in refusals if isinstance(r, dict)):
             refusals.append(
-                {"key": ident, "reason": text[:500], "at": timezone.now().isoformat()}
+                {
+                    "key": ident,
+                    "reason": text[:500],
+                    "at": timezone.now().isoformat(),
+                }
             )
             response["refusals"] = refusals[-20:]
-            ExternalServiceRequest.objects.filter(pk=row.pk).update(response=response)
+            ExternalServiceRequest.objects.filter(pk=current.pk).update(
+                response=response
+            )
+        return current, refusals[-20:]
+
+
+def announce_service_refusal(bot, env: dict, text: str, *, key: str = "") -> bool:  # noqa: PLR0911
+    """Durably record that work under a service envelope was refused (sync).
+
+    Verifies the HMAC seal and exact bot/session/request/body bindings before
+    any mutation or notice. The refusal is appended to the request's outbox;
+    a request still open is settled ``refused``. A bound room still bound to
+    the project gets one notice per refused piece of work (``key``). Returns
+    whether one was posted (or an open request was settled).
+    """
+    from asgiref.sync import async_to_sync
+    from django.core.exceptions import ValidationError
+
+    fields = _verified_refusal_actor(env)
+    if fields is None:
+        return False
+    ident = key or hashlib.sha256(text.encode()).hexdigest()[:16]
+    try:
+        row, refusals = _record_service_refusal(fields, ident, text)
+    except (ValueError, ValidationError):
+        return False
+    if row is None:
+        return False
+    owner = _resolve_issuing_bot(bot, row.bot_name)
     if row.status in ("admitted", *_OPEN):
-        settle(
+        if settle(
             row.pk,
             "refused",
-            {"status": "refused", "reason": text[:500], "refusals": refusals[-20:]},
+            {"status": "refused", "reason": text[:500], "refusals": refusals},
             bot=owner,
             error=text,
             from_states=("admitted", *_OPEN),
-        )
-        return True
+        ):
+            return True
+        # Lost a concurrent settle race (row became terminal meanwhile):
+        # preserve the refusal entry in response and fall through to post
+        # the follow-up refusal notice so it is not lost.
+        row, refusals = _record_service_refusal(fields, ident, text)
+        if row is None:
+            return False
     telegram = _telegram(owner)
     record = getattr(telegram, "record_notice", None)
     post = getattr(telegram, "post_runtime_notice", None)
@@ -1402,20 +1632,26 @@ def announce_service_refusal(bot, env: dict, text: str, *, key: str = "") -> boo
         f"[{row.issuer_id} / {row.project_id} · request {row.request_id}] "
         f"follow-up refused: {text[:500]}"
     )
-    if not record(notice_key, room_target, message, kind="service"):
+    notice_target = {
+        **room_target,
+        "service_request": str(row.pk),
+        "service_status": "refused",
+    }
+    if not record(notice_key, notice_target, message, kind="service"):
         return False
     try:
-        return bool(async_to_sync(post)(notice_key, room_target, message))
+        return bool(async_to_sync(post)(notice_key, notice_target, message))
     except Exception:  # noqa: BLE001 — the notice row is retried by the sweep
         log.warning("Could not post a service refusal for request %s", row.pk)
         return False
 
 
-def sweep_service_requests(bot_name: str = "", *, stale_after: int = 120) -> int:
+def sweep_service_requests(bot_name: str = "", *, stale_after: int = 120) -> int:  # noqa: C901
     """Recover: re-dispatch admitted requests nobody ran, settle open ones
     whose turn ended without a hook (crash, refusal on resume), and post
     settled results whose bound-room notice was never recorded. Never re-runs
-    a request that started a turn, and never settles a call in progress."""
+    a request that started a turn, never settles a call in progress, and never
+    completes a call without the issuing bot loaded for live rechecks."""
     from datetime import timedelta
 
     from django.utils import timezone
@@ -1438,8 +1674,12 @@ def sweep_service_requests(bot_name: str = "", *, stale_after: int = 120) -> int
             continue  # may still be starting; never re-run it
         if call is not None and call.status in (C.IN_PROGRESS, C.AWAITING_APPROVAL):
             continue
-        reconcile(row.pk, bot=_find_bot(row.bot_name))
-        handled += 1
+        bot = _find_bot(row.bot_name)
+        if call is not None and call.status == C.COMPLETED and bot is None:
+            continue
+        before = row.status
+        if reconcile(row.pk, bot=bot) != before:
+            handled += 1
     pending = rows.filter(
         status__in=_TERMINAL,
         outbox_target__channel="telegram",
