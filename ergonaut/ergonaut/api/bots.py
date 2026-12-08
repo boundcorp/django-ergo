@@ -1602,12 +1602,16 @@ async def dismiss_call(request, call_id: str):
     return call_out(call)
 
 
-def record_authenticated_approval(call_id, user, approve, approval_ids, expected_pending, request_payload):
+def record_authenticated_approval(call_id, user, approve, approval_ids, expected_pending, request_payload, *, bot=None):
     """Persist the authenticated answer before handing it to a worker."""
+    from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.toolkit import approval_pending_digest
 
     with transaction.atomic():
         call = StructuredCall.objects.select_for_update().get(pk=call_id)
+        integrity_ok, _service_row = verify_call_service_envelope(bot, call, lock_row=True)
+        if not integrity_ok:
+            raise HttpError(409, "Call provenance failed integrity verification")
         pending = (call.metadata or {}).get("pending_approvals", [])
         waiting = sorted(item["id"] for item in pending)
         latest = (
@@ -1655,11 +1659,16 @@ def record_authenticated_approval(call_id, user, approve, approval_ids, expected
 
 @router.post("/sessions/{session_id}/approvals", response=TurnOut)
 async def answer_approval(request, session_id: str, data: ApprovalIn):
+    from django_ergo.bots.service_intake import verify_call_service_envelope
+
     session = await get_session(request, session_id)
     bot = get_bot(session.bot_name, request.auth)
     pending = await bot.pending_call(session)
     if pending is None:
         raise HttpError(409, "Nothing is waiting for approval")
+    integrity_ok, _service_row = await sync_to_async(verify_call_service_envelope, thread_sensitive=True)(bot, pending)
+    if not integrity_ok:
+        raise HttpError(409, "Call provenance failed integrity verification")
     approve, approval_ids = data.approve, data.approval_ids
     if data.decisions is not None:
         approve, approval_ids = data.decisions, list(data.decisions)
@@ -1677,6 +1686,7 @@ async def answer_approval(request, session_id: str, data: ApprovalIn):
         approval_ids,
         approval_pending_digest((pending.metadata or {}).get("pending_approvals", [])),
         data.model_dump(exclude_unset=True),
+        bot=bot,
     )
     return await sync_to_async(queue_and_report)(
         session, approve=approve, approval_ids=waiting, authenticated_approval_id=entry["id"]
@@ -1686,6 +1696,7 @@ async def answer_approval(request, session_id: str, data: ApprovalIn):
 @router.post("/sessions/{session_id}/approvals/revalidate", response=TurnOut)
 async def revalidate_approval(request, session_id: str, data: RevalidatePendingIn):
     """Ask the current automatic policy to revalidate this exact pending batch."""
+    from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.toolkit import approval_pending_digest
 
     session = await get_session(request, session_id)
@@ -1701,6 +1712,9 @@ async def revalidate_approval(request, session_id: str, data: RevalidatePendingI
         != approval_pending_digest(data.shown_approvals)
     ):
         raise HttpError(409, "The displayed pending call is no longer current")
+    integrity_ok, _service_row = await sync_to_async(verify_call_service_envelope, thread_sensitive=True)(bot, pending)
+    if not integrity_ok:
+        raise HttpError(409, "Call provenance failed integrity verification")
     digest = approval_pending_digest(data.shown_approvals)
     await sync_to_async(revalidate_pending.delay)(str(session.pk), data.call_id, digest)
     return await sync_to_async(latest_turn)(session, queued=True)

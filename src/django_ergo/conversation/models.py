@@ -2356,3 +2356,74 @@ class ExternalServiceRequest(models.Model):
     def delete(self, *args, **kwargs):
         msg = "ExternalServiceRequest rows are append-only and never deleted"
         raise ValueError(msg)
+
+
+class NoticeDeliveryReceiptQuerySet(models.QuerySet):
+    """Authoritative delivery receipts are append-only and never mutated or pruned."""
+
+    def update(self, **kwargs):
+        msg = "NoticeDeliveryReceipt records are append-only and immutable"
+        raise TypeError(msg)
+
+    def bulk_update(self, objs, fields, batch_size=None):
+        msg = "NoticeDeliveryReceipt records are append-only and immutable"
+        raise TypeError(msg)
+
+    def bulk_create(self, objs, **kwargs):
+        if kwargs.get("update_conflicts"):
+            msg = "NoticeDeliveryReceipt records are append-only and immutable"
+            raise TypeError(msg)
+        return super().bulk_create(objs, **kwargs)
+
+    def delete(self):
+        msg = "NoticeDeliveryReceipt records are append-only and never deleted"
+        raise TypeError(msg)
+
+
+class NoticeDeliveryReceipt(models.Model):
+    """Append-only authenticated delivery receipt anchoring durable notice
+    deduplication across 365-day ``TelegramNotice`` retention pruning.
+
+    Unlike mutable JSON metadata fields on ``StructuredCall`` or
+    ``ExternalServiceRequest``, rows here are never pruned, never evicted by a
+    list cap, and refuse ORM updates/deletes. Each row carries a domain-
+    separated HMAC ``seal`` bound to ``(bot_name, kind, notice_key, event_key,
+    call_id, service_request_id)`` so forged, replayed, or cross-bound rows
+    fail verification, and deleting metadata tombstones cannot cause blind
+    resends or suppress genuine notices.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    notice_key = models.CharField(max_length=64, unique=True)
+    bot_name = models.CharField(max_length=100, db_index=True)
+    kind = models.CharField(max_length=32)
+    event_key = models.CharField(max_length=255, blank=True, default="")
+    call_id = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    service_request_id = models.CharField(
+        max_length=64, blank=True, default="", db_index=True
+    )
+    seal = models.CharField(max_length=128)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    objects = NoticeDeliveryReceiptQuerySet.as_manager()
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["bot_name", "kind", "event_key"]),
+            models.Index(fields=["service_request_id", "event_key"]),
+            models.Index(fields=["call_id", "kind"]),
+        ]
+
+    def __str__(self):
+        return f"{self.kind} {self.notice_key}"
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            msg = "NoticeDeliveryReceipt records are append-only and immutable"
+            raise TypeError(msg)
+        kwargs["force_insert"] = True
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        msg = "NoticeDeliveryReceipt records are append-only and never deleted"
+        raise TypeError(msg)

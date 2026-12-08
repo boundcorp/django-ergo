@@ -2168,7 +2168,8 @@ class Bot:
                     resume_turn,
                     call.error or "Delegated approval refused.",
                 )
-                await self._settle_service_call(call, resume_turn)
+                if refused:
+                    await self._settle_service_call(call, resume_turn)
                 return TurnResult(session=session, call=call if refused else None)
             settled = await sync_to_async(
                 settle_failed_service_call, thread_sensitive=True
@@ -2313,7 +2314,7 @@ class Bot:
             return result
 
     @async_execution
-    async def recover_delegate_approval(  # noqa: C901, PLR0911
+    async def recover_delegate_approval(  # noqa: C901, PLR0911, PLR0912
         self, session, call, *, control=None
     ) -> TurnResult:
         """Recover a dead delegated approval under the host's session lock."""
@@ -2342,7 +2343,8 @@ class Bot:
                     resume_turn,
                     call.error or "Delegated approval refused.",
                 )
-                await self._settle_service_call(call, resume_turn)
+                if refused:
+                    await self._settle_service_call(call, resume_turn)
                 return TurnResult(session=session, call=call if refused else None)
             settled = await sync_to_async(
                 settle_failed_service_call, thread_sensitive=True
@@ -2433,10 +2435,21 @@ class Bot:
 
     async def _settle_service_call(self, call, envelope: dict) -> None:
         """A refused resume of a service turn settles its request's outbox."""
-        if "service_actor" not in envelope:
+        if (
+            not isinstance(envelope, dict)
+            or "service_actor" not in envelope
+            or "telegram_actor" in envelope
+            or "telegram_reply_target" in envelope
+        ):
             return
         from django_ergo.bots.service_intake import settle_call
+        from django_ergo.bots.service_intake import verify_call_service_envelope
 
+        integrity_ok, _service_row = await sync_to_async(
+            verify_call_service_envelope, thread_sensitive=True
+        )(self, call)
+        if not integrity_ok:
+            return
         await sync_to_async(settle_call, thread_sensitive=True)(self, call)
 
     async def _service_spend_problem(self, session, engine) -> str:
@@ -2519,15 +2532,61 @@ def _refusal_notice_outbox_spec(  # noqa: PLR0911
     return notice_key, bot_name, _notice_target_fields(target)
 
 
-def delegate_refusal_needs_settlement(call, *, bot=None) -> bool:  # noqa: C901, PLR0911
+def _refusal_side_effects_settled(
+    call, bot, resume_turn: dict, reason: str, service_row
+) -> bool:
+    """Whether every durable refusal side effect (linked ``ThreadMessage``,
+    ``ExternalServiceRequest`` / outbox or follow-up notice, and ``#454``
+    Telegram refusal notice/receipt) has actually settled."""
+    from django_ergo.bots.policy_review import has_verified_notice_receipt
+    from django_ergo.bots.service_intake import service_refusal_delivery_settled
+    from django_ergo.conversation.models import ExternalServiceRequest
+    from django_ergo.conversation.models import TelegramNotice
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    meta = call.metadata or {}
+    message_id = meta.get("thread_message")
+    if message_id:
+        tm_status = (
+            ThreadMessage.objects.filter(id=message_id)
+            .values_list("status", flat=True)
+            .first()
+        )
+        if tm_status is not None and tm_status not in (
+            ThreadMessageStatus.ANSWERED,
+            ThreadMessageStatus.FAILED,
+        ):
+            return False
+    event_key = f"resume:{call.pk}"
+    if service_row is not None:
+        fresh_row = ExternalServiceRequest.objects.filter(pk=service_row.pk).first()
+        return service_refusal_delivery_settled(fresh_row, bot, event_key)
+    if reason:
+        spec = _refusal_notice_outbox_spec(
+            bot, resume_turn, f"Approval not resumed: {reason}", key=event_key
+        )
+        if spec is not None:
+            notice_key, bot_name, _target = spec
+            if TelegramNotice.objects.filter(notice_key=notice_key).exists():
+                return True
+            return has_verified_notice_receipt(
+                bot_name=bot_name,
+                kind="refusal",
+                notice_key=notice_key,
+                event_key=event_key,
+                call_id=str(call.pk),
+                service_request_id="",
+            )
+    return True
+
+
+def delegate_refusal_needs_settlement(call, *, bot=None) -> bool:
     """Whether a FAILED policy_refused delegated call still has unfinished settlement."""
     from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
     from django_ergo.bots.policy_review import envelope_from_metadata
     from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.models import StructuredCallStatus
-    from django_ergo.conversation.models import TelegramNotice
-    from django_ergo.conversation.models import ThreadMessage
-    from django_ergo.conversation.models import ThreadMessageStatus
 
     if (
         call.engine_type != "antigravity"
@@ -2540,61 +2599,28 @@ def delegate_refusal_needs_settlement(call, *, bot=None) -> bool:  # noqa: C901,
         return False
     meta = call.metadata or {}
     settlement = meta.get("delegate_refusal_settlement")
-    if isinstance(settlement, dict):
-        state = settlement.get("state")
-        if state == "settled":
-            return False
-        if state == "pending":
-            return True
-    message_id = meta.get("thread_message")
-    if message_id:
-        tm_status = (
-            ThreadMessage.objects.filter(id=message_id)
-            .values_list("status", flat=True)
-            .first()
-        )
-        if tm_status is not None and tm_status not in (
-            ThreadMessageStatus.ANSWERED,
-            ThreadMessageStatus.FAILED,
-        ):
-            return True
-    if service_row is not None:
-        if service_row.status in ("admitted", "running", "awaiting_approval"):
-            return True
-        target = service_row.outbox_target or {}
-        return (
-            service_row.status == "refused"
-            and target.get("channel") == "telegram"
-            and target.get("chat_id") is not None
-            and service_row.outbox_state == ""
-        )
     resume_turn = envelope_from_metadata(meta)
     reason = str(
         (settlement.get("reason") if isinstance(settlement, dict) else "")
         or call.error
         or ""
     )
-    if reason:
-        spec = _refusal_notice_outbox_spec(
-            bot, resume_turn, f"Approval not resumed: {reason}", key=f"resume:{call.pk}"
-        )
-        if (
-            spec is not None
-            and not TelegramNotice.objects.filter(notice_key=spec[0]).exists()
-        ):
-            return True
-    return False
+    # Check authoritative linked state and delivery receipts BEFORE honoring
+    # metadata["delegate_refusal_settlement"]["state"] == "settled", so forged
+    # tombstones or swallowed Phase 2 exceptions can never strand settlement.
+    if not _refusal_side_effects_settled(call, bot, resume_turn, reason, service_row):
+        return True
+    return isinstance(settlement, dict) and settlement.get("state") == "pending"
 
 
 def service_refusal_needs_settlement(call, *, bot=None) -> bool:
     """Whether a FAILED policy_refused non-delegated service call still has an
-    unsettled ``ExternalServiceRequest``, unposted outbox, or unsettled
-    ``ThreadMessage``."""
+    unsettled ``ExternalServiceRequest``, unposted outbox, missing follow-up
+    notice/receipt, or unsettled ``ThreadMessage``."""
     from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.bots.policy_review import envelope_from_metadata
     from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.models import StructuredCallStatus
-    from django_ergo.conversation.models import ThreadMessage
-    from django_ergo.conversation.models import ThreadMessageStatus
 
     if (
         call.engine_type == "antigravity"
@@ -2605,35 +2631,24 @@ def service_refusal_needs_settlement(call, *, bot=None) -> bool:
     integrity_ok, service_row = verify_call_service_envelope(bot, call)
     if not integrity_ok or service_row is None:
         return False
-    meta = call.metadata or {}
-    message_id = meta.get("thread_message")
-    if message_id:
-        tm_status = (
-            ThreadMessage.objects.filter(id=message_id)
-            .values_list("status", flat=True)
-            .first()
-        )
-        if tm_status is not None and tm_status not in (
-            ThreadMessageStatus.ANSWERED,
-            ThreadMessageStatus.FAILED,
-        ):
-            return True
-    if service_row.status in ("admitted", "running", "awaiting_approval"):
-        return True
-    target = service_row.outbox_target or {}
-    return (
-        service_row.status == "refused"
-        and target.get("channel") == "telegram"
-        and target.get("chat_id") is not None
-        and service_row.outbox_state == ""
+    resume_turn = envelope_from_metadata(call.metadata)
+    return not _refusal_side_effects_settled(
+        call, bot, resume_turn, str(call.error or ""), service_row
     )
 
 
 def settle_failed_service_call(bot, call) -> bool:
     """Finish settlement for a verified pre-failed ``policy_refused`` non-delegated
-    service call without running any engine or tool."""
+    service call without running any engine or tool.
+
+    Same-bot/same-session calls settle via ``settle_call``; cross-bot or
+    cross-session verified service calls settle/notify via ``announce_refusal``
+    using the issuing bot and bound origin without attaching another session's
+    call to ``ExternalServiceRequest.call``."""
     from django.db import transaction
 
+    from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.bots.policy_review import envelope_from_metadata
     from django_ergo.bots.service_intake import settle_call
     from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.models import ThreadMessage
@@ -2656,7 +2671,21 @@ def settle_failed_service_call(bot, call) -> bool:
                 ThreadMessageStatus.FAILED,
             ):
                 messaging.fail(message, reason, notify_sender=False)
-    settle_call(bot, call)
+    same_origin = (
+        bot is not None
+        and getattr(bot, "name", None) == service_row.bot_name
+        and str(call.session_id) == str(service_row.session_id)
+    )
+    if same_origin:
+        settle_call(bot, call)
+    else:
+        resume_turn = envelope_from_metadata(call.metadata)
+        announce_refusal(
+            bot,
+            resume_turn,
+            f"Approval not resumed: {reason}",
+            key=f"resume:{call.pk}",
+        )
     messaging.redispatch_waiting(
         call.session_id, registry=getattr(bot, "registry", None)
     )
@@ -2728,19 +2757,25 @@ def refuse_delegate_call(  # noqa: C901, PLR0915
 
     from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
     from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.bots.policy_review import record_notice_receipt
+    from django_ergo.bots.service_intake import _envelope_integrity_error
     from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.models import StructuredCallStatus
     from django_ergo.conversation.models import TelegramNotice
     from django_ergo.conversation.models import ThreadMessage
     from django_ergo.conversation.models import ThreadMessageStatus
 
+    if _envelope_integrity_error(resume_turn):
+        return False
     effective_reason = reason
     should_finalize = False
     with transaction.atomic():
         locked = StructuredCall.objects.select_for_update().filter(pk=call.pk).first()
         if locked is None:
             return False
-        integrity_ok, _service_row = verify_call_service_envelope(bot, locked)
+        integrity_ok, _service_row = verify_call_service_envelope(
+            bot, locked, lock_row=True
+        )
         if not integrity_ok:
             return False
         meta = dict(locked.metadata or {})
@@ -2804,19 +2839,33 @@ def refuse_delegate_call(  # noqa: C901, PLR0915
             messaging.fail(message, effective_reason, notify_sender=False)
 
         notice_text = f"Approval not resumed: {effective_reason}"
+        event_key = f"resume:{call.pk}"
         outbox = _refusal_notice_outbox_spec(
-            bot, resume_turn, notice_text, key=f"resume:{call.pk}"
+            bot, resume_turn, notice_text, key=event_key
         )
         if outbox is not None:
             notice_key, bot_name, notice_target = outbox
+            notice_target_meta = {
+                **notice_target,
+                "event_key": event_key,
+                "call_id": str(call.pk),
+            }
             TelegramNotice.objects.get_or_create(
                 notice_key=notice_key,
                 defaults={
                     "bot_name": bot_name,
                     "kind": "refusal",
                     "text": notice_text,
-                    "notice_target": notice_target,
+                    "notice_target": notice_target_meta,
                 },
+            )
+            record_notice_receipt(
+                bot_name=bot_name,
+                kind="refusal",
+                notice_key=notice_key,
+                event_key=event_key,
+                call_id=str(call.pk),
+                service_request_id="",
             )
 
     call.refresh_from_db()
@@ -2832,14 +2881,20 @@ def refuse_delegate_call(  # noqa: C901, PLR0915
     with transaction.atomic():
         locked = StructuredCall.objects.select_for_update().filter(pk=call.pk).first()
         if locked is not None:
-            meta = dict(locked.metadata or {})
-            meta["delegate_refusal_settlement"] = {
-                "state": "settled",
-                "reason": effective_reason,
-            }
-            locked.metadata = meta
-            locked.updated_at = timezone.now()
-            locked.save(update_fields=["metadata", "updated_at"])
+            integrity_ok, fresh_service_row = verify_call_service_envelope(
+                bot, locked, lock_row=True
+            )
+            if integrity_ok and _refusal_side_effects_settled(
+                locked, bot, resume_turn, effective_reason, fresh_service_row
+            ):
+                meta = dict(locked.metadata or {})
+                meta["delegate_refusal_settlement"] = {
+                    "state": "settled",
+                    "reason": effective_reason,
+                }
+                locked.metadata = meta
+                locked.updated_at = timezone.now()
+                locked.save(update_fields=["metadata", "updated_at"])
     call.refresh_from_db()
     return True
 

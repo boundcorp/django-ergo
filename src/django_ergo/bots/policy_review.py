@@ -704,7 +704,7 @@ def envelope_refusal(env: dict | None, bot: Bot | None) -> str:  # noqa: PLR0911
     return ""
 
 
-def announce_refusal(  # noqa: C901, PLR0911
+def announce_refusal(  # noqa: C901, PLR0911, PLR0912, PLR0915
     bot: Bot | None, env: dict | None, text: str, *, key: str = ""
 ) -> bool:
     """Tell the envelope's origin room/topic that its work was refused (sync).
@@ -760,14 +760,265 @@ def announce_refusal(  # noqa: C901, PLR0911
         return False
     from asgiref.sync import async_to_sync
 
-    notice_key = _refusal_notice_key(
-        getattr(getattr(plugin, "bot", None), "name", "") or "", target, text, key
-    )
+    bot_name = getattr(getattr(plugin, "bot", None), "name", "") or ""
+    notice_key = _refusal_notice_key(bot_name, target, text, key)
+    event_key = key or ""
+    call_id = key.removeprefix("resume:") if key.startswith("resume:") else ""
+    target_with_meta = dict(target)
+    if event_key:
+        target_with_meta["event_key"] = event_key
+    if call_id:
+        target_with_meta["call_id"] = call_id
+    record = getattr(plugin, "record_notice", None)
+    post = getattr(plugin, "post_runtime_notice", None)
     try:
-        return bool(async_to_sync(announce)(notice_key, target, text))
+        if callable(record) and callable(post):
+            from django.db import transaction
+
+            from django_ergo.conversation.models import TelegramNotice
+
+            should_post = False
+            post_target = target_with_meta
+            post_text = text
+            with transaction.atomic():
+                live = TelegramNotice.objects.filter(notice_key=notice_key).first()
+                if live is None:
+                    if has_verified_notice_receipt(
+                        bot_name=bot_name,
+                        kind="refusal",
+                        notice_key=notice_key,
+                        event_key=event_key,
+                        call_id=call_id,
+                        service_request_id="",
+                    ):
+                        return False
+                    record(notice_key, target_with_meta, text, kind="refusal")
+                    record_notice_receipt(
+                        bot_name=bot_name,
+                        kind="refusal",
+                        notice_key=notice_key,
+                        event_key=event_key,
+                        call_id=call_id,
+                        service_request_id="",
+                    )
+                    should_post = True
+                else:
+                    record_notice_receipt(
+                        bot_name=bot_name,
+                        kind="refusal",
+                        notice_key=notice_key,
+                        event_key=event_key,
+                        call_id=call_id,
+                        service_request_id="",
+                    )
+                    if live.notice in ("due", "followup_due"):
+                        post_target = dict(live.notice_target or target_with_meta)
+                        post_text = live.text
+                        should_post = True
+            if not should_post:
+                return False
+            return bool(async_to_sync(post)(notice_key, post_target, post_text))
+        if has_verified_notice_receipt(
+            bot_name=bot_name,
+            kind="refusal",
+            notice_key=notice_key,
+            event_key=event_key,
+            call_id=call_id,
+            service_request_id="",
+        ):
+            return False
+        posted = bool(async_to_sync(announce)(notice_key, target_with_meta, text))
+        record_notice_receipt(
+            bot_name=bot_name,
+            kind="refusal",
+            notice_key=notice_key,
+            event_key=event_key,
+            call_id=call_id,
+            service_request_id="",
+        )
+        return posted
     except Exception:  # noqa: BLE001 — the refusal itself stands; log only
         log.warning("Could not record a refused job's Telegram notice")
         return False
+
+
+NOTICE_RECEIPT_SEAL_VERSION = "v1"
+
+
+def seal_notice_receipt(  # noqa: PLR0913
+    *,
+    bot_name: str,
+    kind: str,
+    notice_key: str,
+    event_key: str = "",
+    call_id: str = "",
+    service_request_id: str = "",
+) -> str:
+    """Domain-separated HMAC seal for an append-only ``NoticeDeliveryReceipt``."""
+    from django.utils.crypto import salted_hmac
+
+    payload = json.dumps(
+        {
+            "v": NOTICE_RECEIPT_SEAL_VERSION,
+            "bot_name": bot_name,
+            "kind": kind,
+            "notice_key": notice_key,
+            "event_key": event_key,
+            "call_id": call_id,
+            "service_request_id": service_request_id,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    mac = salted_hmac(
+        f"django_ergo.bots.policy_review.notice_receipt.{NOTICE_RECEIPT_SEAL_VERSION}",
+        payload,
+        algorithm="sha256",
+    ).hexdigest()
+    return f"{NOTICE_RECEIPT_SEAL_VERSION}:{mac}"
+
+
+def verify_notice_receipt_row(  # noqa: PLR0911, PLR0913
+    receipt: Any,
+    *,
+    bot_name: str,
+    kind: str,
+    notice_key: str,
+    event_key: str = "",
+    call_id: str = "",
+    service_request_id: str = "",
+) -> bool:
+    """Verify a ``NoticeDeliveryReceipt`` row's HMAC seal and exact bindings."""
+    if receipt is None or not isinstance(receipt.seal, str) or not receipt.seal:
+        return False
+    expected_seal = seal_notice_receipt(
+        bot_name=receipt.bot_name,
+        kind=receipt.kind,
+        notice_key=receipt.notice_key,
+        event_key=receipt.event_key,
+        call_id=receipt.call_id,
+        service_request_id=receipt.service_request_id,
+    )
+    if not hmac.compare_digest(expected_seal, receipt.seal):
+        return False
+    if (
+        receipt.bot_name != bot_name
+        or receipt.kind != kind
+        or receipt.notice_key != notice_key
+        or receipt.service_request_id != service_request_id
+    ):
+        return False
+    if kind == "service_primary_claim":
+        if receipt.event_key != event_key:
+            return False
+        return not (call_id and receipt.call_id and receipt.call_id != call_id)
+    if event_key and receipt.event_key and receipt.event_key != event_key:
+        return False
+    return not (call_id and receipt.call_id and receipt.call_id != call_id)
+
+
+def record_notice_receipt(  # noqa: PLR0913
+    *,
+    bot_name: str,
+    kind: str,
+    notice_key: str,
+    event_key: str = "",
+    call_id: str = "",
+    service_request_id: str = "",
+) -> bool:
+    """Idempotently persist and verify an append-only ``NoticeDeliveryReceipt``."""
+    from django_ergo.conversation.models import NoticeDeliveryReceipt
+
+    if not notice_key or not kind or not bot_name:
+        return False
+    event_str = str(event_key or "")[:255]
+    call_str = str(call_id or "")[:64]
+    req_str = str(service_request_id or "")[:64]
+    kind_str = str(kind)[:32]
+    bot_str = str(bot_name)[:100]
+    key_str = str(notice_key)[:64]
+    seal = seal_notice_receipt(
+        bot_name=bot_str,
+        kind=kind_str,
+        notice_key=key_str,
+        event_key=event_str,
+        call_id=call_str,
+        service_request_id=req_str,
+    )
+    receipt, _created = NoticeDeliveryReceipt.objects.get_or_create(
+        notice_key=key_str,
+        defaults={
+            "bot_name": bot_str,
+            "kind": kind_str,
+            "event_key": event_str,
+            "call_id": call_str,
+            "service_request_id": req_str,
+            "seal": seal,
+        },
+    )
+    return verify_notice_receipt_row(
+        receipt,
+        bot_name=bot_str,
+        kind=kind_str,
+        notice_key=key_str,
+        event_key=event_str,
+        call_id=call_str,
+        service_request_id=req_str,
+    )
+
+
+def verified_notice_receipt(  # noqa: PLR0913
+    *,
+    bot_name: str,
+    kind: str,
+    notice_key: str,
+    event_key: str = "",
+    call_id: str = "",
+    service_request_id: str = "",
+):
+    """Return the ``NoticeDeliveryReceipt`` for ``notice_key`` only if its seal
+    and bindings verify."""
+    from django_ergo.conversation.models import NoticeDeliveryReceipt
+
+    if not notice_key or not kind or not bot_name:
+        return None
+    receipt = NoticeDeliveryReceipt.objects.filter(notice_key=notice_key).first()
+    if receipt is None:
+        return None
+    if not verify_notice_receipt_row(
+        receipt,
+        bot_name=bot_name,
+        kind=kind,
+        notice_key=notice_key,
+        event_key=event_key,
+        call_id=call_id,
+        service_request_id=service_request_id,
+    ):
+        return None
+    return receipt
+
+
+def has_verified_notice_receipt(  # noqa: PLR0913
+    *,
+    bot_name: str,
+    kind: str,
+    notice_key: str,
+    event_key: str = "",
+    call_id: str = "",
+    service_request_id: str = "",
+) -> bool:
+    """Whether an authenticated append-only receipt exists for these exact bindings."""
+    return (
+        verified_notice_receipt(
+            bot_name=bot_name,
+            kind=kind,
+            notice_key=notice_key,
+            event_key=event_key,
+            call_id=call_id,
+            service_request_id=service_request_id,
+        )
+        is not None
+    )
 
 
 def _refusal_notice_key(bot_name: str, target: dict, text: str, key: str) -> str:

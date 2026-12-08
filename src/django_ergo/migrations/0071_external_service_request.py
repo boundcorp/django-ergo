@@ -113,4 +113,52 @@ class Migration(migrations.Migration):
                 ],
             },
         ),
+        migrations.CreateModel(
+            name="NoticeDeliveryReceipt",
+            fields=[
+                (
+                    "id",
+                    models.UUIDField(
+                        default=uuid.uuid4,
+                        editable=False,
+                        primary_key=True,
+                        serialize=False,
+                    ),
+                ),
+                ("notice_key", models.CharField(max_length=64, unique=True)),
+                ("bot_name", models.CharField(db_index=True, max_length=100)),
+                ("kind", models.CharField(max_length=32)),
+                ("event_key", models.CharField(blank=True, default="", max_length=255)),
+                (
+                    "call_id",
+                    models.CharField(
+                        blank=True, db_index=True, default="", max_length=64
+                    ),
+                ),
+                (
+                    "service_request_id",
+                    models.CharField(
+                        blank=True, db_index=True, default="", max_length=64
+                    ),
+                ),
+                ("seal", models.CharField(max_length=128)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+            ],
+            options={
+                "indexes": [
+                    models.Index(
+                        fields=["bot_name", "kind", "event_key"],
+                        name="django_ergo_bot_nam_543453_idx",
+                    ),
+                    models.Index(
+                        fields=["service_request_id", "event_key"],
+                        name="django_ergo_service_aaa284_idx",
+                    ),
+                    models.Index(
+                        fields=["call_id", "kind"],
+                        name="django_ergo_call_id_0aec24_idx",
+                    ),
+                ],
+            },
+        ),
     ]

@@ -544,20 +544,39 @@ def _actor_matches_row(binding: _ActorBinding, row) -> bool:
     )
 
 
+def _envelope_integrity_error(meta: Any) -> str:
+    """Return a detail string if raw metadata has malformed or mixed envelope keys."""
+    from django_ergo.bots.policy_review import ENVELOPE_KEYS
+
+    if not isinstance(meta, dict):
+        return ""
+    for key in ENVELOPE_KEYS:
+        if key in meta and not isinstance(meta[key], dict):
+            return f"malformed non-dict {key}"
+    if "service_actor" in meta and (
+        "telegram_actor" in meta or "telegram_reply_target" in meta
+    ):
+        return "mixed service and telegram envelope"
+    return ""
+
+
 def _call_matches_row(call, row) -> bool:
     """Whether a ``StructuredCall`` carries a valid sealed actor bound to ``row``."""
     if call is None or row is None:
         return False
     if str(getattr(call, "session_id", "") or "") != str(row.session_id):
         return False
-    actor = (getattr(call, "metadata", None) or {}).get("service_actor")
+    meta = getattr(call, "metadata", None) or {}
+    if _envelope_integrity_error(meta):
+        return False
+    actor = meta.get("service_actor")
     binding = _verified_actor_binding(actor)
     if binding is None or not _actor_matches_row(binding, row):
         return False
     return row.call_id is None or str(row.call_id) == str(call.pk)
 
 
-def verified_call_request(bot: Bot | None, call):  # noqa: PLR0911
+def verified_call_request(bot: Bot | None, call):  # noqa: C901, PLR0911
     """Verify a direct turn call's ``service_actor`` seal, exact bindings
     (bot, session, request, body, call), and stored ``ExternalServiceRequest``
     integrity. Returns the row if valid, else ``None`` (zero writes/sends)."""
@@ -569,6 +588,9 @@ def verified_call_request(bot: Bot | None, call):  # noqa: PLR0911
         return None
     meta = getattr(call, "metadata", None)
     if not isinstance(meta, dict) or "service_actor" not in meta:
+        return None
+    if err := _envelope_integrity_error(meta):
+        _log_integrity_failure("verified_call_request", getattr(call, "pk", ""), err)
         return None
     actor = meta.get("service_actor")
     binding = _verified_actor_binding(actor)
@@ -609,21 +631,26 @@ def verified_call_request(bot: Bot | None, call):  # noqa: PLR0911
     return row
 
 
-def verify_call_service_envelope(bot: Bot | None, call) -> tuple[bool, Any]:  # noqa: C901, PLR0911
+def verify_call_service_envelope(  # noqa: C901, PLR0911, PLR0912
+    bot: Bot | None, call, *, lock_row: bool = False
+) -> tuple[bool, Any]:
     """Verify a ``StructuredCall``'s raw envelope and ``service_actor`` integrity
     BEFORE any DB write, notice, or tool execution.
 
     Returns ``(integrity_ok, service_row_or_none)``:
     - Any present key in ``ENVELOPE_KEYS`` whose raw value is not a dict fails
       integrity immediately (``(False, None)``).
+    - Any mixed ``service_actor`` combined with ``telegram_actor`` or
+      ``telegram_reply_target`` fails integrity immediately (``(False, None)``).
     - If ``service_actor`` is absent and all present envelope keys are dicts,
       returns ``(True, None)``.
     - If ``service_actor`` is present, verifies the HMAC seal, schema, stored
       ``ExternalServiceRequest`` integrity, exact row match, and call/session/
       bot binding (for cross-session calls, requires a matching delegated
       ``ThreadMessage`` carrying the same sealed actor for ``call.session``).
+      When ``lock_row=True`` (inside a transaction), locks the stored
+      ``ExternalServiceRequest`` row before verifying it.
     """
-    from django_ergo.bots.policy_review import ENVELOPE_KEYS
     from django_ergo.conversation.models import ThreadMessage
 
     if call is None:
@@ -631,18 +658,17 @@ def verify_call_service_envelope(bot: Bot | None, call) -> tuple[bool, Any]:  # 
     raw_meta = getattr(call, "metadata", None)
     if not isinstance(raw_meta, dict):
         return True, None
-    for key in ENVELOPE_KEYS:
-        if key in raw_meta and not isinstance(raw_meta[key], dict):
-            _log_integrity_failure(
-                "verify_call_service_envelope",
-                getattr(call, "pk", ""),
-                f"malformed non-dict {key}",
-            )
-            return False, None
+    if err := _envelope_integrity_error(raw_meta):
+        _log_integrity_failure(
+            "verify_call_service_envelope",
+            getattr(call, "pk", ""),
+            err,
+        )
+        return False, None
     if "service_actor" not in raw_meta:
         return True, None
     actor = raw_meta["service_actor"]
-    row = verified_envelope_request({"service_actor": actor})
+    row = verified_envelope_request({"service_actor": actor}, lock_row=lock_row)
     if row is None:
         return False, None
     call_session_id = str(getattr(call, "session_id", "") or "")
@@ -672,14 +698,29 @@ def verify_call_service_envelope(bot: Bot | None, call) -> tuple[bool, Any]:  # 
             "call session does not match request session",
         )
         return False, None
-    tm = ThreadMessage.objects.filter(
-        pk=tm_id, recipient_session_id=call.session_id
-    ).first()
+    try:
+        tm = ThreadMessage.objects.filter(
+            pk=tm_id, recipient_session_id=call.session_id
+        ).first()
+    except Exception:  # noqa: BLE001 — malformed UUID fails closed
+        _log_integrity_failure(
+            "verify_call_service_envelope",
+            row.pk,
+            "malformed delegated thread_message id",
+        )
+        return False, None
     if tm is None or not isinstance(tm.metadata, dict):
         _log_integrity_failure(
             "verify_call_service_envelope",
             row.pk,
             "delegated thread_message missing or session mismatch",
+        )
+        return False, None
+    if err := _envelope_integrity_error(tm.metadata):
+        _log_integrity_failure(
+            "verify_call_service_envelope",
+            row.pk,
+            f"delegated thread_message {err}",
         )
         return False, None
     tm_binding = _verified_actor_binding(tm.metadata.get("service_actor"))
@@ -693,7 +734,7 @@ def verify_call_service_envelope(bot: Bot | None, call) -> tuple[bool, Any]:  # 
     return True, row
 
 
-def verified_envelope_request(env: dict | None):
+def verified_envelope_request(env: dict | None, *, lock_row: bool = False):
     """Verify a ``{"service_actor": ...}`` envelope's seal, bindings, and stored
     ``ExternalServiceRequest`` row integrity (supports cross-bot/delegated
     contexts where the caller runs on another bot or session)."""
@@ -702,6 +743,9 @@ def verified_envelope_request(env: dict | None):
     from django_ergo.conversation.models import ExternalServiceRequest
 
     if not isinstance(env, dict) or "service_actor" not in env:
+        return None
+    if err := _envelope_integrity_error(env):
+        _log_integrity_failure("verified_envelope_request", "", err)
         return None
     actor = env.get("service_actor")
     binding = _verified_actor_binding(actor)
@@ -714,11 +758,10 @@ def verified_envelope_request(env: dict | None):
         _log_integrity_failure("verified_envelope_request", req, "invalid actor seal")
         return None
     try:
-        row = (
-            ExternalServiceRequest.objects.select_related("session")
-            .filter(pk=binding.request_pk)
-            .first()
-        )
+        qs = ExternalServiceRequest.objects.select_related("session")
+        if lock_row:
+            qs = qs.select_for_update(of=("self",))
+        row = qs.filter(pk=binding.request_pk).first()
     except (ValueError, ValidationError):
         _log_integrity_failure(
             "verified_envelope_request", binding.request_pk, "bad pk"
@@ -1417,7 +1460,7 @@ _OPEN = ("running", "awaiting_approval")
 _TERMINAL = ("completed", "failed", "refused")
 
 
-def settle(  # noqa: PLR0913
+def settle(  # noqa: C901, PLR0913
     request_pk,
     status: str,
     response: dict,
@@ -1467,6 +1510,23 @@ def settle(  # noqa: PLR0913
         ).update(**fields)
         if not updated:
             return False
+        if status == "refused":
+            from django_ergo.bots.policy_review import record_notice_receipt
+
+            primary_key = str((response or {}).get("primary_refusal_key") or "") or (
+                f"resume:{call.pk}" if call is not None else ""
+            )
+            if primary_key:
+                record_notice_receipt(
+                    bot_name=row.bot_name,
+                    kind="service_primary_claim",
+                    notice_key=_primary_claim_receipt_key(row.pk),
+                    event_key=primary_key,
+                    call_id=str(call.pk)
+                    if call is not None
+                    else str(row.call_id or ""),
+                    service_request_id=str(row.pk),
+                )
         session_id = row.session_id
     if status in _TERMINAL:
         if bot is not None:
@@ -1613,6 +1673,80 @@ def _outbox_key(row) -> str:
     )
 
 
+def _primary_claim_receipt_key(request_pk: Any) -> str:
+    return f"service-primary:{request_pk}"
+
+
+def _followup_refusal_notice_key(request_pk: Any, ident: str) -> str:
+    return (
+        "service-refusal:"
+        + hashlib.sha256(f"{request_pk}:{ident}".encode()).hexdigest()[:40]
+    )
+
+
+def _is_primary_refusal_owner(row, ident: str) -> bool:
+    """Authoritative check of whether ``ident`` owns ``row``'s primary refusal outbox.
+
+    Consults only the append-only authenticated ``NoticeDeliveryReceipt``
+    (``service_primary_claim``) or the bound ``row.call_id`` when no claim
+    receipt exists yet (pre-upgrade rows). Never trusts unsealed fields in
+    ``row.response``.
+    """
+    from django_ergo.bots.policy_review import has_verified_notice_receipt
+    from django_ergo.conversation.models import NoticeDeliveryReceipt
+
+    if row is None or not ident:
+        return False
+    claim_key = _primary_claim_receipt_key(row.pk)
+    if has_verified_notice_receipt(
+        bot_name=row.bot_name,
+        kind="service_primary_claim",
+        notice_key=claim_key,
+        event_key=ident,
+        service_request_id=str(row.pk),
+    ):
+        return True
+    if NoticeDeliveryReceipt.objects.filter(notice_key=claim_key).exists():
+        return False
+    return row.call_id is not None and ident == f"resume:{row.call_id}"
+
+
+def service_refusal_delivery_settled(row, bot, event_key: str) -> bool:  # noqa: PLR0911
+    """Whether ``row`` and its durable delivery intent for ``event_key`` are
+    actually settled (checked against authoritative row state and receipts,
+    never trusting unsealed metadata tombstones)."""
+    from django_ergo.bots.policy_review import has_verified_notice_receipt
+    from django_ergo.conversation.models import TelegramNotice
+
+    if row is None or not _row_integrity_ok(row):
+        return False
+    if row.status in ("admitted", *_OPEN):
+        return False
+    target = row.outbox_target or {}
+    is_tg = target.get("channel") == "telegram" and target.get("chat_id") is not None
+    if row.status == "refused" and is_tg and row.outbox_state == "":
+        return False
+    if not is_tg:
+        return True
+    if row.status == "refused" and _is_primary_refusal_owner(row, event_key):
+        return row.outbox_state != ""
+    if not event_key:
+        return True
+    owner = _resolve_issuing_bot(bot, row.bot_name)
+    if owner is not None and _live_room_target(owner, row) is None:
+        return True  # bound room revoked: no follow-up notice can be sent
+    fup_key = _followup_refusal_notice_key(row.pk, event_key)
+    if TelegramNotice.objects.filter(notice_key=fup_key).exists():
+        return True
+    return has_verified_notice_receipt(
+        bot_name=row.bot_name,
+        kind="service_followup",
+        notice_key=fup_key,
+        event_key=event_key,
+        service_request_id=str(row.pk),
+    )
+
+
 _TERMINAL_NOTICE_OUTBOX_STATE = {
     "sent": "posted",
     "followup_sent": "posted",
@@ -1623,10 +1757,12 @@ _TERMINAL_NOTICE_OUTBOX_STATE = {
 
 def _transition_outbox_state(request_pk: str, notice_key: str, new_state: str) -> bool:
     """Atomically advance an integrity-verified row's ``outbox_state`` from
-    ``("", "due")`` to ``new_state`` for its bound ``notice_key``."""
+    ``("", "due")`` to ``new_state`` for its bound ``notice_key`` and record
+    an append-only delivery receipt for terminal outcomes."""
     from django.core.exceptions import ValidationError
     from django.db import transaction
 
+    from django_ergo.bots.policy_review import record_notice_receipt
     from django_ergo.conversation.models import ExternalServiceRequest
 
     with transaction.atomic():
@@ -1643,14 +1779,112 @@ def _transition_outbox_state(request_pk: str, notice_key: str, new_state: str) -
         if not _row_integrity_ok(row):
             _log_integrity_failure("_transition_outbox_state", row.pk)
             return False
-        if row.outbox_notice_key != notice_key or row.outbox_state not in ("", "due"):
+        if row.outbox_notice_key != notice_key:
             return False
-        ExternalServiceRequest.objects.filter(
-            pk=row.pk,
-            outbox_notice_key=notice_key,
-            outbox_state__in=("", "due"),
-        ).update(outbox_state=new_state)
-        return True
+        if row.outbox_state in ("", "due"):
+            ExternalServiceRequest.objects.filter(
+                pk=row.pk,
+                outbox_notice_key=notice_key,
+                outbox_state__in=("", "due"),
+            ).update(outbox_state=new_state)
+            changed = True
+        else:
+            changed = False
+        if new_state in ("posted", "failed", "uncertain") and notice_key.startswith(
+            "service:"
+        ):
+            record_notice_receipt(
+                bot_name=row.bot_name,
+                kind="service_primary",
+                notice_key=notice_key,
+                event_key=row.status,
+                call_id=str(row.call_id or ""),
+                service_request_id=str(row.pk),
+            )
+        return changed
+
+
+def sync_service_notice_receipt_for_prune(  # noqa: C901, PLR0911, PLR0912
+    bot_name: str,
+    notice_key: str,
+    notice_state: str,
+    notice_target: dict | None,
+) -> bool:
+    """Sync one terminal service ``TelegramNotice`` candidate into authoritative
+    storage (``ExternalServiceRequest.outbox_state`` + ``NoticeDeliveryReceipt``)
+    before retention pruning. Returns ``True`` ONLY when durable receipt storage
+    is verified in PostgreSQL; callers must skip deleting candidates that return
+    ``False``."""
+    from django.core.exceptions import ValidationError
+
+    from django_ergo.bots.policy_review import record_notice_receipt
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    if (
+        not bot_name
+        or not notice_key
+        or notice_state not in _TERMINAL_NOTICE_OUTBOX_STATE
+    ):
+        return False
+    target = notice_target if isinstance(notice_target, dict) else {}
+    req_id = str(target.get("service_request") or "")
+
+    if notice_key.startswith("service:"):
+        row = None
+        if req_id:
+            try:
+                row = ExternalServiceRequest.objects.filter(pk=req_id).first()
+            except (ValueError, ValidationError):
+                row = None
+        if row is None:
+            row = ExternalServiceRequest.objects.filter(
+                bot_name=bot_name, outbox_notice_key=notice_key
+            ).first()
+        if row is not None:
+            if not _row_integrity_ok(row):
+                _log_integrity_failure("sync_service_notice_receipt_for_prune", row.pk)
+                return False
+            if row.bot_name != bot_name:
+                return False
+            if row.outbox_state in ("", "due") and row.outbox_notice_key == notice_key:
+                sync_service_notice_state(str(row.pk), notice_key, notice_state)
+                row.refresh_from_db()
+                if row.outbox_state in ("", "due"):
+                    return False
+            return record_notice_receipt(
+                bot_name=row.bot_name,
+                kind="service_primary",
+                notice_key=notice_key,
+                event_key=row.status,
+                call_id=str(row.call_id or ""),
+                service_request_id=str(row.pk),
+            )
+        if not req_id:
+            return False
+        return record_notice_receipt(
+            bot_name=bot_name,
+            kind="service_primary",
+            notice_key=notice_key,
+            event_key=str(target.get("service_status") or ""),
+            call_id="",
+            service_request_id=req_id,
+        )
+
+    if notice_key.startswith("service-refusal:"):
+        if not req_id:
+            return False
+        event_key = str(target.get("event_key") or "")
+        call_id = str(target.get("call_id") or "")
+        return record_notice_receipt(
+            bot_name=bot_name,
+            kind="service_followup",
+            notice_key=notice_key,
+            event_key=event_key,
+            call_id=call_id,
+            service_request_id=req_id,
+        )
+
+    return False
 
 
 def mark_service_notice_posted(request_pk: str, notice_key: str) -> None:
@@ -1830,7 +2064,16 @@ def verify_service_notice_delivery(  # noqa: C901, PLR0911, PLR0912
         return False, None
     is_followup_refusal = notice_key.startswith("service-refusal:")
     if notice_key.startswith("service:"):
+        from django_ergo.bots.policy_review import has_verified_notice_receipt
+
         if row.outbox_state not in ("", "due"):
+            return False, None
+        if has_verified_notice_receipt(
+            bot_name=row.bot_name,
+            kind="service_primary",
+            notice_key=notice_key,
+            service_request_id=row_pk,
+        ):
             return False, None
         if (
             row.status not in _TERMINAL
@@ -1930,6 +2173,20 @@ def post_outbox(request_pk, bot) -> None:  # noqa: C901, PLR0911, PLR0912, PLR09
             return
         key = _outbox_key(row)
         if row.outbox_notice_key not in ("", key):
+            return
+        from django_ergo.bots.policy_review import has_verified_notice_receipt
+
+        if has_verified_notice_receipt(
+            bot_name=row.bot_name,
+            kind="service_primary",
+            notice_key=key,
+            service_request_id=str(row.pk),
+        ):
+            # Already reached a terminal delivery outcome (survives 365-day
+            # notice pruning and any outbox_state reset): never resend.
+            ExternalServiceRequest.objects.filter(
+                pk=row.pk, outbox_state__in=("", "due")
+            ).update(outbox_notice_key=key, outbox_state="posted")
             return
         text = outbox_text(row)
         notice_target = {
@@ -2136,7 +2393,13 @@ def settle_call(bot, call) -> None:  # noqa: C901, PLR0911
 
     from django_ergo.conversation.models import ExternalServiceRequest
 
-    actor = (getattr(call, "metadata", None) or {}).get("service_actor")
+    raw_meta = getattr(call, "metadata", None)
+    if err := _envelope_integrity_error(raw_meta):
+        _log_integrity_failure("settle_call", getattr(call, "pk", ""), err)
+        return
+    actor = (
+        (raw_meta or {}).get("service_actor") if isinstance(raw_meta, dict) else None
+    )
     binding = _verified_actor_binding(actor)
     if binding is None:
         if actor is not None:
@@ -2234,6 +2497,8 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
     from django.db import transaction
     from django.utils import timezone
 
+    from django_ergo.bots.policy_review import has_verified_notice_receipt
+    from django_ergo.bots.policy_review import record_notice_receipt
     from django_ergo.conversation.models import ExternalServiceRequest
     from django_ergo.conversation.models import TelegramNotice
 
@@ -2283,18 +2548,12 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
             refusals = [
                 dict(r) for r in (response.get("refusals") or []) if isinstance(r, dict)
             ]
-            recorded_notices = [
-                str(k)
-                for k in (response.get("recorded_refusal_notices") or [])
-                if isinstance(k, str)
-            ]
             existing_idx = next(
                 (i for i, r in enumerate(refusals) if r.get("key") == ident), None
             )
             existing_entry = (
                 refusals[existing_idx] if existing_idx is not None else None
             )
-            primary_key = str(response.get("primary_refusal_key") or "")
 
             if allow_primary_claim and row.status in ("admitted", *_OPEN):
                 entry = {
@@ -2318,75 +2577,44 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                     "refusals": refusals[-20:],
                     "primary_refusal_key": ident,
                 }
-                if recorded_notices:
-                    settle_response["recorded_refusal_notices"] = recorded_notices[
-                        -200:
-                    ]
                 attempt_primary_settle = True
-            elif row.status == "refused" and (
-                primary_key == ident
-                or (
-                    primary_key == ""
-                    and existing_entry is not None
-                    and existing_entry.get("delivery") == "primary_outbox"
+            elif row.status == "refused" and _is_primary_refusal_owner(row, ident):
+                # This event authoritatively owns the primary outbox (anchored
+                # by NoticeDeliveryReceipt or bound call_id): never emit a
+                # duplicate service-refusal: notice.
+                record_notice_receipt(
+                    bot_name=row.bot_name,
+                    kind="service_primary_claim",
+                    notice_key=_primary_claim_receipt_key(row.pk),
+                    event_key=ident,
+                    call_id=str(row.call_id or ""),
+                    service_request_id=str(row.pk),
                 )
-                or (row.call_id is not None and ident == f"resume:{row.call_id}")
-            ):
-                # This event already settled (or owns) the primary outbox:
-                # never emit a duplicate service-refusal: notice.
-                dirty = False
-                if primary_key != ident:
-                    response["primary_refusal_key"] = ident
-                    dirty = True
-                if existing_entry is None:
-                    refusals.append(
-                        {
-                            "key": ident,
-                            "reason": text[:500],
-                            "at": now_iso,
-                            "delivery": "primary_outbox",
-                        }
-                    )
-                    response["refusals"] = refusals[-20:]
-                    dirty = True
-                elif existing_entry.get("delivery") != "primary_outbox":
-                    refusals[existing_idx] = {
-                        **existing_entry,
-                        "delivery": "primary_outbox",
-                    }
-                    response["refusals"] = refusals[-20:]
-                    dirty = True
-                if dirty:
-                    ExternalServiceRequest.objects.filter(pk=row.pk).update(
-                        response=response
-                    )
                 if owner is not None and row.outbox_state in ("", "due"):
                     action = "ensure_primary_outbox"
             else:
-                notice_key = (
-                    "service-refusal:"
-                    + hashlib.sha256(f"{row.pk}:{ident}".encode()).hexdigest()[:40]
-                )
+                notice_key = _followup_refusal_notice_key(row.pk, ident)
                 message = (
                     f"[{row.issuer_id} / {row.project_id} · request {row.request_id}] "
                     f"follow-up refused: {text[:500]}"
                 )
-                already_recorded = (ident in recorded_notices) or bool(
-                    existing_entry is not None and existing_entry.get("notice_recorded")
-                )
                 telegram = _telegram(owner)
                 record = getattr(telegram, "record_notice", None)
                 post = getattr(telegram, "post_runtime_notice", None)
-                if already_recorded:
-                    # Durable event already recorded a notice once: never
-                    # recreate after 365-day retention pruning. Only retry if a
-                    # live due/followup_due TelegramNotice row still exists.
-                    live_notice = TelegramNotice.objects.filter(
-                        notice_key=notice_key
-                    ).first()
+                live_notice = TelegramNotice.objects.filter(
+                    notice_key=notice_key
+                ).first()
+                if live_notice is not None:
+                    record_notice_receipt(
+                        bot_name=row.bot_name,
+                        kind="service_followup",
+                        notice_key=notice_key,
+                        event_key=ident,
+                        call_id="",
+                        service_request_id=str(row.pk),
+                    )
                     if (
-                        live_notice is not None
-                        and live_notice.notice in ("due", "followup_due")
+                        live_notice.notice in ("due", "followup_due")
                         and owner is not None
                         and callable(post)
                         and _live_room_target(owner, row) is not None
@@ -2394,6 +2622,18 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                         notice_target = dict(live_notice.notice_target or {})
                         message = live_notice.text
                         action = "post_existing_followup"
+                elif has_verified_notice_receipt(
+                    bot_name=row.bot_name,
+                    kind="service_followup",
+                    notice_key=notice_key,
+                    event_key=ident,
+                    call_id="",
+                    service_request_id=str(row.pk),
+                ):
+                    # Authoritative append-only receipt proves this follow-up
+                    # notice was already recorded once: never recreate or blind-
+                    # resend after 365-day retention pruning.
+                    action = "noop"
                 else:
                     room_target = (
                         _live_room_target(owner, row) if owner is not None else None
@@ -2411,9 +2651,18 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                             **room_target,
                             "service_request": str(row.pk),
                             "service_status": "refused",
+                            "event_key": ident,
                         }
                         created = bool(
                             record(notice_key, notice_target, message, kind="service")
+                        )
+                        record_notice_receipt(
+                            bot_name=row.bot_name,
+                            kind="service_followup",
+                            notice_key=notice_key,
+                            event_key=ident,
+                            call_id="",
+                            service_request_id=str(row.pk),
                         )
                         recorded_now = True
                     entry = {
@@ -2430,10 +2679,6 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                     else:
                         refusals.append(entry)
                     response["refusals"] = refusals[-20:]
-                    if recorded_now:
-                        if ident not in recorded_notices:
-                            recorded_notices.append(ident)
-                        response["recorded_refusal_notices"] = recorded_notices[-200:]
                     ExternalServiceRequest.objects.filter(pk=row.pk).update(
                         response=response
                     )

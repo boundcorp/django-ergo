@@ -924,8 +924,12 @@ def refuse_resume(bot: Bot, call, envelope: dict, refusal: str) -> bool:
     """
     from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
     from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.models import StructuredCall
 
+    integrity_ok, _service_row = verify_call_service_envelope(bot, call)
+    if not integrity_ok:
+        return False
     if not StructuredCall.objects.filter(
         pk=call.pk, status=StructuredCallStatus.AWAITING_APPROVAL
     ).update(

@@ -7,6 +7,7 @@ credentials, no provider calls.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -3683,3 +3684,909 @@ def test_disabling_delegate_mid_pause_settles_awaiting_call_durably(
     assert call_rec.status == StructuredCallStatus.FAILED
     assert call_rec.error_category == policy_review.POLICY_REFUSED_CATEGORY
     assert call_rec.metadata["delegate_refusal_settlement"]["state"] == "settled"
+
+
+# ---------------------------------------------------------------------------
+# Corrective continuation tests (revert-sensitive vs b1cee14):
+# P1-1..P1-4, P2-2 + authoritative append-only NoticeDeliveryReceipt + SQL/send
+# instrumentation across every entry point.
+# ---------------------------------------------------------------------------
+
+
+@contextlib.contextmanager
+def _capture_sql_writes():
+    """Instrument every SQL INSERT/UPDATE/DELETE statement on the DB connection."""
+    import re
+
+    from django.db import connection
+
+    write_re = re.compile(r"^\s*(INSERT|UPDATE|DELETE)\b", re.IGNORECASE)
+    writes: list[str] = []
+
+    def _wrapper(execute, sql, params, many, context):
+        if isinstance(sql, str) and write_re.match(sql):
+            writes.append(sql)
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(_wrapper):
+        yield writes
+
+
+class _HardCrash(BaseException):
+    """Simulates a hard worker kill (SIGKILL/OOM) bypassing ``except Exception``."""
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("fault_kind", ["exception", "hard_crash"])
+@pytest.mark.parametrize(
+    "step",
+    [
+        "before_announce",
+        "in_settle",
+        "before_post_outbox",
+        "before_send",
+        "before_mark_posted",
+        "before_redispatch",
+        "before_mark_settled",
+    ],
+)
+def test_b1cee14_fix_p1_1_phase2_exceptions_and_crashes_recover_without_stranding(  # noqa: C901, PLR0913, PLR0915
+    fault_kind, step, tmp_path, lee, minter, runner, free_route, reviewer, monkeypatch
+):
+    """P1-1: BOTH ordinary exceptions (which announce_refusal catches) AND hard
+    crashes injected at every durable step inside refuse_delegate_call Phase 2
+    never prematurely mark settlement complete while ExternalServiceRequest or
+    its durable delivery intent is unsettled; recovery finishes strictly once
+    with 1 notice, 0 duplicates, 0 tool/engine runs, and preserved origin."""
+    from django_ergo.bots import messaging
+    from django_ergo.bots import pools
+    from django_ergo.bots.runtime import delegate_refusal_needs_settlement
+    from django_ergo.bots.runtime import refuse_delegate_resume
+    from django_ergo.conversation.models import TelegramNotice
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    bot, _ = _bot(tmp_path, say("MUST NOT RUN"))
+    tg = bot.plugin("telegram")
+    tg.api = FakeTelegram()
+    row = _admit(
+        minter, bot, project="slopdrama", request_id=f"fix-p11-{fault_kind}-{step}"
+    ).request
+    sender = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+    tm = ThreadMessage.objects.create(
+        sender_session=sender,
+        recipient_session=row.session,
+        text="delegated work",
+        status=ThreadMessageStatus.WAITING,
+        metadata={pools.ORIGIN_KEY: ["private_origin_bot"]},
+    )
+    tool_ran: list[str] = []
+    target_tool = next(
+        t for m in bot.tool_modules for t in m.tools if t.name == "studio_publish"
+    )
+    target_tool.function = lambda ctx, episode="": (
+        tool_ran.append(episode),
+        f"ran:{episode}",
+    )[1]
+
+    call = StructuredCall.objects.create(
+        session=row.session,
+        engine_type="antigravity",
+        model_name="agy",
+        request=row.body["text"],
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        metadata={
+            "service_actor": row.envelope,
+            "thread_message": str(tm.pk),
+            "pending_approvals": [
+                {"id": "t1", "name": "studio_publish", "input": {"episode": "ep1"}}
+            ],
+        },
+    )
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        status="awaiting_approval", call=call
+    )
+
+    def _boom():
+        msg = f"{fault_kind} {step}"
+        if fault_kind == "exception":
+            raise RuntimeError(msg)
+        raise _HardCrash(msg)
+
+    fired = [False]
+    if step == "before_announce":
+        orig = service_intake.announce_service_refusal
+
+        def _hook(*a, **kw):
+            if not fired[0]:
+                fired[0] = True
+                _boom()
+            return orig(*a, **kw)
+
+        monkeypatch.setattr(service_intake, "announce_service_refusal", _hook)
+    elif step == "in_settle":
+        orig = service_intake.settle
+
+        def _hook(*a, **kw):
+            if not fired[0]:
+                fired[0] = True
+                _boom()
+            return orig(*a, **kw)
+
+        monkeypatch.setattr(service_intake, "settle", _hook)
+    elif step == "before_post_outbox":
+        orig = service_intake.post_outbox
+
+        def _hook(*a, **kw):
+            if not fired[0]:
+                fired[0] = True
+                _boom()
+            return orig(*a, **kw)
+
+        monkeypatch.setattr(service_intake, "post_outbox", _hook)
+    elif step == "before_send":
+        orig = tg.post_runtime_notice
+
+        async def _hook(*a, **kw):
+            if not fired[0]:
+                fired[0] = True
+                _boom()
+            return await orig(*a, **kw)
+
+        monkeypatch.setattr(tg, "post_runtime_notice", _hook)
+    elif step == "before_mark_posted":
+        orig = service_intake.mark_service_notice_posted
+
+        def _hook(*a, **kw):
+            if not fired[0]:
+                fired[0] = True
+                _boom()
+            return orig(*a, **kw)
+
+        monkeypatch.setattr(service_intake, "mark_service_notice_posted", _hook)
+    elif step == "before_redispatch":
+        orig = messaging.redispatch_waiting
+
+        def _hook(*a, **kw):
+            if not fired[0]:
+                fired[0] = True
+                _boom()
+            return orig(*a, **kw)
+
+        monkeypatch.setattr(messaging, "redispatch_waiting", _hook)
+    elif step == "before_mark_settled":
+        orig_save = StructuredCall.save
+
+        def _hook(self_obj, *a, **kw):
+            if (
+                not fired[0]
+                and self_obj.pk == call.pk
+                and (self_obj.metadata or {})
+                .get("delegate_refusal_settlement", {})
+                .get("state")
+                == "settled"
+            ):
+                fired[0] = True
+                _boom()
+            return orig_save(self_obj, *a, **kw)
+
+        monkeypatch.setattr(StructuredCall, "save", _hook)
+
+    swallowed_steps = {
+        "before_announce",
+        "in_settle",
+        "before_post_outbox",
+        "before_send",
+        "before_mark_posted",
+    }
+    if fault_kind == "hard_crash" or step not in swallowed_steps:
+        expected_exc = _HardCrash if fault_kind == "hard_crash" else RuntimeError
+        with pytest.raises(expected_exc):
+            refuse_delegate_resume(
+                bot,
+                call,
+                {"service_actor": row.envelope},
+                "Delegated approval refused.",
+            )
+    else:
+        assert refuse_delegate_resume(
+            bot, call, {"service_actor": row.envelope}, "Delegated approval refused."
+        )
+
+    assert fired[0] is True
+    call.refresh_from_db()
+    row.refresh_from_db()
+    tm.refresh_from_db()
+    assert call.status == StructuredCallStatus.FAILED
+    assert call.error_category == policy_review.POLICY_REFUSED_CATEGORY
+    assert tm.status == ThreadMessageStatus.FAILED
+    assert tm.metadata[pools.ORIGIN_KEY] == ["private_origin_bot"]
+
+    # For unsettled steps (before notice is durably recorded), settlement MUST
+    # remain pending and delegate_refusal_needs_settlement MUST be True.
+    if (
+        step in {"before_announce", "in_settle", "before_post_outbox"}
+        or fault_kind == "hard_crash"
+        or step in {"before_redispatch", "before_mark_settled"}
+    ):
+        assert call.metadata["delegate_refusal_settlement"]["state"] == "pending"
+        assert delegate_refusal_needs_settlement(call, bot=bot) is True
+
+    # Recovery via Bot.resume + sweep_notices finishes everything strictly once.
+    async_to_sync(bot.resume)(row.session, True, call_id=str(call.pk))
+    async_to_sync(tg.sweep_notices)()
+
+    call.refresh_from_db()
+    row.refresh_from_db()
+    tm.refresh_from_db()
+    assert call.metadata["delegate_refusal_settlement"]["state"] == "settled"
+    assert delegate_refusal_needs_settlement(call, bot=bot) is False
+    assert row.status == "refused"
+    assert row.outbox_state == "posted"
+    assert tm.status == ThreadMessageStatus.FAILED
+    assert tm.metadata[pools.ORIGIN_KEY] == ["private_origin_bot"]
+    assert tool_ran == []
+    assert len(tg.api.sent()) == 1
+    assert tg.api.sent()[0]["chat_id"] == QA_CHAT
+    assert not TelegramNotice.objects.filter(
+        notice_key__startswith="service-refusal:"
+    ).exists()
+
+    # Replay is a zero-write, zero-send idempotent no-op.
+    with _capture_sql_writes() as writes:
+        assert (
+            async_to_sync(bot.resume)(row.session, True, call_id=str(call.pk)).call
+            is None
+        )
+    assert writes == []
+    assert len(tg.api.sent()) == 1
+
+
+@pytest.mark.django_db
+def test_b1cee14_fix_p1_2_mixed_envelope_rejected_everywhere_and_no_false_approved_message(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, reviewer
+):
+    """P1-2: Mixed {service_actor, telegram_reply_target} and {service_actor,
+    telegram_actor} envelopes fail verify_call_service_envelope with ZERO SQL
+    writes and ZERO Telegram API calls across resume, recover, settle_call,
+    handle_callback, retry_undelivered_escalations, refuse_resume, and after_turn.
+    Also verifies handle_callback never emits 'Approved — update sent to ...'
+    after a genuine Telegram partner refusal."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from django_ergo.bots import messaging
+    from django_ergo.bots.runtime import TurnResult
+    from django_ergo.bots.runtime import refuse_delegate_recovery
+    from django_ergo.bots.runtime import refuse_delegate_resume
+    from django_ergo.plugins.telegram import ESCALATION_DELIVERY_KEY
+    from django_ergo.plugins.telegram import approvals_stamp
+
+    bot, _ = _bot(tmp_path, say("MUST NOT RUN"))
+    tg = bot.plugin("telegram")
+    tg.api = FakeTelegram()
+    victim_chat = -100999888
+
+    row = _admit(minter, bot, project="slopdrama", request_id="fix-p12-mixed").request
+    stamp = approvals_stamp(["t1"])
+    mixed_calls = []
+    for idx, extra in enumerate(
+        (
+            {"telegram_reply_target": {"chat_id": victim_chat}},
+            {"telegram_actor": {"bot_name": bot.name, "telegram_user_id": LEE}},
+            {
+                "telegram_reply_target": {"chat_id": victim_chat},
+                "telegram_actor": {"bot_name": bot.name, "telegram_user_id": LEE},
+            },
+        )
+    ):
+        c = StructuredCall.objects.create(
+            session=row.session,
+            engine_type="antigravity" if idx == 0 else "claude",
+            model_name="agy" if idx == 0 else "test-free",
+            request=row.body["text"],
+            status=StructuredCallStatus.AWAITING_APPROVAL,
+            metadata={
+                "service_actor": row.envelope,
+                **extra,
+                "telegram_approval_prompt": {
+                    "chat_id": int(LEE),
+                    "message_id": 70 + idx,
+                },
+                "pending_approvals": [
+                    {"id": "t1", "name": "studio_publish", "input": {"episode": "ep1"}}
+                ],
+                ESCALATION_DELIVERY_KEY: {
+                    "status": "undelivered",
+                    "stamp": stamp,
+                    "text": "Approve?",
+                    "next_attempt_at": (
+                        timezone.now() - timedelta(minutes=5)
+                    ).isoformat(),
+                },
+            },
+        )
+        mixed_calls.append(c)
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        status="awaiting_approval", call=mixed_calls[0]
+    )
+    svc_plugin = bot.plugin("service_intake")
+
+    with _capture_sql_writes() as writes:
+        for idx, c in enumerate(mixed_calls):
+            assert service_intake.verify_call_service_envelope(bot, c) == (False, None)
+            assert service_intake.verified_call_request(bot, c) is None
+            service_intake.settle_call(bot, c)
+            assert (
+                async_to_sync(bot.resume)(row.session, True, call_id=str(c.pk)).call
+                is None
+            )
+            assert (
+                async_to_sync(bot.recover_delegate_approval)(row.session, c).call
+                is None
+            )
+            assert refuse_delegate_resume(bot, c, c.metadata, "mixed") is False
+            assert refuse_delegate_recovery(bot, c, c.metadata, "mixed") is False
+            assert messaging.refuse_resume(bot, c, c.metadata, "mixed") is False
+            async_to_sync(svc_plugin.after_turn)(
+                row.session, "req", TurnResult(session=row.session, call=c)
+            )
+            async_to_sync(tg.handle_callback)(
+                {
+                    "id": f"cb-mixed-{idx}",
+                    "from": {"id": int(LEE), "username": "lee"},
+                    "message": {
+                        "message_id": 70 + idx,
+                        "chat": {"id": int(LEE), "type": "private"},
+                    },
+                    "data": f"ok:{c.pk}:{stamp}",
+                }
+            )
+        assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 0
+
+    assert writes == [], f"Mixed envelopes must cause ZERO SQL writes, got: {writes}"
+    assert tg.api.calls == [], (
+        f"Mixed envelopes must cause ZERO Telegram calls, got: {tg.api.calls}"
+    )
+    row.refresh_from_db()
+    assert row.status == "awaiting_approval"
+    assert row.outbox_state == ""
+
+    # Genuine Telegram partner escalation refused on resume: Lee must NEVER be
+    # told "Approved — update sent to ...".
+    partner_session = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+    partner_stamp = approvals_stamp(["pt1"])
+    partner_call = StructuredCall.objects.create(
+        session=partner_session,
+        engine_type="claude",
+        model_name="test-free",
+        request="partner publish",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        metadata={
+            "telegram_actor": {
+                "verified": True,
+                "channel": "telegram",
+                "telegram_user_id": GABE,
+                "role": "nonexistent_revoked_role",
+                "bot_name": bot.name,
+                "room_id": "qa",
+                "chat_id": QA_CHAT,
+                "policy_version": "v1",
+                "policy_sha256": "stale",
+            },
+            "telegram_reply_target": {"chat_id": QA_CHAT, "room_id": "qa"},
+            "telegram_approval_prompt": {"chat_id": int(LEE), "message_id": 91},
+            "pending_approvals": [
+                {"id": "pt1", "name": "studio_publish", "input": {"episode": "ep1"}}
+            ],
+        },
+    )
+    async_to_sync(tg.handle_callback)(
+        {
+            "id": "cb-partner-refused",
+            "from": {"id": int(LEE), "username": "lee"},
+            "message": {"message_id": 91, "chat": {"id": int(LEE), "type": "private"}},
+            "data": f"ok:{partner_call.pk}:{partner_stamp}",
+        }
+    )
+    lee_texts = [m["text"] for m in tg.api.sent() if m.get("chat_id") == int(LEE)]
+    assert lee_texts and all("Approved — update sent to" not in t for t in lee_texts)
+    assert any("Not run" in t and "refused" in t for t in lee_texts), lee_texts
+
+
+@pytest.mark.django_db
+def test_b1cee14_fix_p1_3_handle_callback_seal_before_writes_and_telegram_calls(  # noqa: PLR0913
+    tmp_path, lee, minter, runner, free_route, reviewer
+):
+    """P1-3: TelegramPlugin.handle_callback verifies sealed call/row binding
+    before answerCallbackQuery, editMessageReplyMarkup, sendMessage, or
+    authenticated_approval_decisions DB writes — including under row lock."""
+    import copy
+
+    from django_ergo.plugins.telegram import approvals_stamp
+
+    bot, _ = _bot(tmp_path, say("MUST NOT RUN"))
+    tg = bot.plugin("telegram")
+    tg.api = FakeTelegram()
+    row = _admit(minter, bot, project="slopdrama", request_id="fix-p13-cb").request
+    stamp = approvals_stamp(["t1"])
+
+    forged_dict = copy.deepcopy(row.envelope)
+    forged_dict["seal"] = "0" * 64
+    other_session = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+
+    c_forged = StructuredCall.objects.create(
+        session=row.session,
+        engine_type="claude",
+        model_name="test-free",
+        request="forged-dict",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        metadata={
+            "service_actor": forged_dict,
+            "telegram_approval_prompt": {"chat_id": int(LEE), "message_id": 81},
+            "pending_approvals": [{"id": "t1", "name": "studio_publish"}],
+        },
+    )
+    c_nondict = StructuredCall.objects.create(
+        session=row.session,
+        engine_type="claude",
+        model_name="test-free",
+        request="forged-nondict",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        metadata={
+            "service_actor": "not-a-dict",
+            "telegram_approval_prompt": {"chat_id": int(LEE), "message_id": 82},
+            "pending_approvals": [{"id": "t1", "name": "studio_publish"}],
+        },
+    )
+    c_stolen = StructuredCall.objects.create(
+        session=other_session,
+        engine_type="claude",
+        model_name="test-free",
+        request="stolen-cross-session",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        metadata={
+            "service_actor": row.envelope,
+            "telegram_approval_prompt": {"chat_id": int(LEE), "message_id": 83},
+            "pending_approvals": [{"id": "t1", "name": "studio_publish"}],
+        },
+    )
+    # Tamper stored row body directly in DB.
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        body={**row.body, "text": "TAMPERED"}
+    )
+    c_tampered = StructuredCall.objects.create(
+        session=row.session,
+        engine_type="claude",
+        model_name="test-free",
+        request="tampered-row",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        metadata={
+            "service_actor": row.envelope,
+            "telegram_approval_prompt": {"chat_id": int(LEE), "message_id": 84},
+            "pending_approvals": [{"id": "t1", "name": "studio_publish"}],
+        },
+    )
+
+    with _capture_sql_writes() as writes:
+        for idx, c in enumerate((c_forged, c_nondict, c_stolen, c_tampered), start=1):
+            async_to_sync(tg.handle_callback)(
+                {
+                    "id": f"cb-bad-{idx}",
+                    "from": {"id": int(LEE), "username": "lee"},
+                    "message": {
+                        "message_id": 80 + idx,
+                        "chat": {"id": int(LEE), "type": "private"},
+                    },
+                    "data": f"ok:{c.pk}:{stamp}",
+                }
+            )
+
+    assert writes == [], f"Expected ZERO DB writes, got: {writes}"
+    assert tg.api.calls == [], f"Expected ZERO Telegram calls, got: {tg.api.calls}"
+    for c in (c_forged, c_nondict, c_stolen, c_tampered):
+        c.refresh_from_db()
+        assert "authenticated_approval_decisions" not in (c.metadata or {})
+
+
+@pytest.mark.django_db(transaction=True)
+def test_b1cee14_fix_p1_4_authoritative_receipts_resist_forgery_replay_deletion_eviction_and_prune(  # noqa: PLR0913, PLR0915
+    tmp_path, lee, minter, runner, free_route, reviewer, monkeypatch
+):
+    """P1-4: Authoritative append-only NoticeDeliveryReceipt prevents:
+    (a) #454 metadata tombstone forgery/replay from suppressing settlement/notice;
+    (b) #454 metadata tombstone deletion after 365-day prune from blind-resending;
+    (c) #457 unsealed response['recorded_refusal_notices'] / primary_refusal_key
+        forgery from suppressing genuine follow-up notices;
+    (d) #457 metadata deletion and >200 distinct follow-up keys (no [-200:] cap)
+        from blind-resending after 365-day prune;
+    (e) legacy service-refusal: and refusal: pruning without durable receipt
+        (syncs before delete; skips candidates without durable receipt);
+    (f) forged-seal NoticeDeliveryReceipt rows inserted via SQL;
+    (g) migration 0071 -> 0070 -> 0071 drops and recreates both tables cleanly."""
+    import copy
+    import hashlib
+    from datetime import timedelta
+
+    from django.core.management import call_command
+    from django.db import connection
+    from django.utils import timezone
+
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.bots.runtime import delegate_refusal_needs_settlement
+    from django_ergo.bots.runtime import refuse_delegate_resume
+    from django_ergo.conversation.models import TelegramNotice
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+    from django_ergo.plugins.telegram import KEEP_MEDIA_RECORDS
+
+    bot, _ = _bot(tmp_path)
+    tg = bot.plugin("telegram")
+    tg.api = FakeTelegram()
+    old_ts = timezone.now() - KEEP_MEDIA_RECORDS - timedelta(days=2)
+    sender = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+
+    # (a) #454 forged delegate_refusal_settlement={'state':'settled'} CANNOT suppress settlement
+    row_a = _admit(minter, bot, project="slopdrama", request_id="fix-p14-a").request
+    tm_a = ThreadMessage.objects.create(
+        sender_session=sender,
+        recipient_session=row_a.session,
+        text="must fail",
+        status=ThreadMessageStatus.WAITING,
+    )
+    call_a = StructuredCall.objects.create(
+        session=row_a.session,
+        engine_type="antigravity",
+        model_name="agy",
+        request=row_a.body["text"],
+        status=StructuredCallStatus.FAILED,
+        error="Delegated approval refused.",
+        error_category=POLICY_REFUSED_CATEGORY,
+        metadata={
+            "service_actor": row_a.envelope,
+            "thread_message": str(tm_a.pk),
+            "delegate_refusal_settlement": {"state": "settled", "reason": "forged"},
+        },
+    )
+    ExternalServiceRequest.objects.filter(pk=row_a.pk).update(
+        status="awaiting_approval", call=call_a
+    )
+    assert delegate_refusal_needs_settlement(call_a, bot=bot) is True
+    assert (
+        async_to_sync(bot.resume)(row_a.session, True, call_id=str(call_a.pk)).call
+        is not None
+    )
+    row_a.refresh_from_db()
+    tm_a.refresh_from_db()
+    assert row_a.status == "refused" and row_a.outbox_state == "posted"
+    assert tm_a.status == ThreadMessageStatus.FAILED
+    assert len(tg.api.sent()) == 1
+
+    # Deleting primary_refusal_key / refusals from row_a.response cannot cause
+    # duplicate service-refusal: notice when replaying the primary refusal key.
+    ExternalServiceRequest.objects.filter(pk=row_a.pk).update(
+        response={"status": "refused"}
+    )
+    assert (
+        announce_refusal(
+            bot,
+            {"service_actor": row_a.envelope},
+            "Approval not resumed: Delegated approval refused.",
+            key=f"resume:{call_a.pk}",
+        )
+        is False
+    )
+    assert len(tg.api.sent()) == 1
+
+    # (b) #454 deleting delegate_refusal_settlement after 365-day prune CANNOT blind-resend
+    tg.api.calls.clear()
+    session_b = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+    tg_env = {
+        "telegram_actor": {"bot_name": bot.name, "actor_id": LEE},
+        "telegram_reply_target": {"chat_id": QA_CHAT, "room_id": "qa"},
+    }
+    call_b = StructuredCall.objects.create(
+        session=session_b,
+        engine_type="antigravity",
+        model_name="agy",
+        request="del-b",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        metadata=copy.deepcopy(tg_env),
+    )
+    assert refuse_delegate_resume(bot, call_b, tg_env, "Delegated approval refused.")
+    assert len(tg.api.sent()) == 1
+    from django_ergo.conversation.models import NoticeDeliveryReceipt
+
+    receipt_b = NoticeDeliveryReceipt.objects.get(
+        call_id=str(call_b.pk), kind="refusal"
+    )
+    # Append-only enforcement on NoticeDeliveryReceipt:
+    with pytest.raises(TypeError):
+        receipt_b.save()
+    with pytest.raises(TypeError):
+        receipt_b.delete()
+    with pytest.raises(TypeError):
+        NoticeDeliveryReceipt.objects.filter(pk=receipt_b.pk).update(seal="tampered")
+    with pytest.raises(TypeError):
+        NoticeDeliveryReceipt.objects.filter(pk=receipt_b.pk).delete()
+
+    TelegramNotice.objects.update(updated_at=old_ts)
+    async_to_sync(tg.sweep_notices)()
+    assert TelegramNotice.objects.count() == 0
+    call_b.refresh_from_db()
+    meta_b = dict(call_b.metadata)
+    meta_b.pop("delegate_refusal_settlement")
+    StructuredCall.objects.filter(pk=call_b.pk).update(metadata=meta_b)
+    call_b.refresh_from_db()
+    assert delegate_refusal_needs_settlement(call_b, bot=bot) is False
+    assert (
+        async_to_sync(bot.resume)(session_b, True, call_id=str(call_b.pk)).call is None
+    )
+    assert len(tg.api.sent()) == 1  # NO blind resend!
+
+    # (c) #457 forging recorded_refusal_notices AND primary_refusal_key CANNOT suppress follow-up
+    tg.api.calls.clear()
+    row_c = _admit(minter, bot, project="slopdrama", request_id="fix-p14-c").request
+    ExternalServiceRequest.objects.filter(pk=row_c.pk).update(
+        status="refused",
+        outbox_state="posted",
+        response={
+            "status": "refused",
+            "primary_refusal_key": "worker:777",
+            "recorded_refusal_notices": ["worker:777"],
+            "refusals": [
+                {
+                    "key": "worker:777",
+                    "delivery": "primary_outbox",
+                    "notice_recorded": True,
+                }
+            ],
+        },
+    )
+    assert (
+        announce_refusal(
+            bot, {"service_actor": row_c.envelope}, "real refusal", key="worker:777"
+        )
+        is True
+    )
+    assert len(tg.api.sent()) == 1
+
+    # (d) #457 >200 distinct follow-up keys + metadata wipe + 365-day prune NEVER blind-resend
+    tg.api.calls.clear()
+    row_d = _admit(minter, bot, project="slopdrama", request_id="fix-p14-d").request
+    ExternalServiceRequest.objects.filter(pk=row_d.pk).update(
+        status="completed", outbox_state="posted"
+    )
+    for i in range(205):
+        assert (
+            announce_refusal(
+                bot,
+                {"service_actor": row_d.envelope},
+                f"follow-up {i}",
+                key=f"worker:bulk:{i}",
+            )
+            is True
+        )
+    assert len(tg.api.sent()) == 205
+    ExternalServiceRequest.objects.filter(pk=row_d.pk).update(
+        response={"status": "completed"}
+    )
+    TelegramNotice.objects.update(updated_at=old_ts)
+    async_to_sync(tg.sweep_notices)()
+    assert TelegramNotice.objects.count() == 0
+    # Replaying earliest key #0 must NOT blind-resend (no [-200:] eviction!)
+    assert (
+        announce_refusal(
+            bot,
+            {"service_actor": row_d.envelope},
+            "follow-up 0",
+            key="worker:bulk:0",
+        )
+        is False
+    )
+    assert len(tg.api.sent()) == 205
+
+    # (e) Legacy unsynced service-refusal: synced before prune; candidate without
+    #     durable receipt is SKIPPED (not deleted) by prune_notices!
+    tg.api.calls.clear()
+    legacy_key = (
+        "service-refusal:"
+        + hashlib.sha256(f"{row_d.pk}:worker:legacy".encode()).hexdigest()[:40]
+    )
+    n_leg = TelegramNotice.objects.create(
+        notice_key=legacy_key,
+        bot_name=bot.name,
+        kind="service",
+        text="follow-up refused: old",
+        notice="sent",
+        notice_target={
+            "chat_id": QA_CHAT,
+            "room_id": "qa",
+            "service_request": str(row_d.pk),
+            "service_status": "refused",
+        },
+    )
+    n_unanchored = TelegramNotice.objects.create(
+        notice_key="service-refusal:" + "a" * 40,
+        bot_name=bot.name,
+        kind="service",
+        text="no request id",
+        notice="sent",
+        notice_target={"chat_id": QA_CHAT, "room_id": "qa"},
+    )
+    TelegramNotice.objects.filter(pk__in=[n_leg.pk, n_unanchored.pk]).update(
+        updated_at=old_ts
+    )
+    async_to_sync(tg.sweep_notices)()
+    assert not TelegramNotice.objects.filter(pk=n_leg.pk).exists()
+    assert TelegramNotice.objects.filter(pk=n_unanchored.pk).exists()  # skipped!
+    assert (
+        announce_refusal(
+            bot,
+            {"service_actor": row_d.envelope},
+            "follow-up refused: old",
+            key="worker:legacy",
+        )
+        is False
+    )
+    assert tg.api.sent() == []
+
+    # (f) Forged-seal NoticeDeliveryReceipt cannot suppress a genuine notice
+    forged_key = (
+        "service-refusal:"
+        + hashlib.sha256(f"{row_d.pk}:worker:forged-receipt".encode()).hexdigest()[:40]
+    )
+    NoticeDeliveryReceipt.objects.create(
+        notice_key=forged_key,
+        bot_name=bot.name,
+        kind="service_followup",
+        event_key="worker:forged-receipt",
+        call_id="",
+        service_request_id=str(row_d.pk),
+        seal="v1:" + "0" * 64,
+    )
+    assert (
+        announce_refusal(
+            bot,
+            {"service_actor": row_d.envelope},
+            "must still send",
+            key="worker:forged-receipt",
+        )
+        is True
+    )
+    assert len(tg.api.sent()) == 1
+
+    # (g) Migration 0071 -> 0070 -> 0071 reversibility for BOTH tables
+    req_tbl = ExternalServiceRequest._meta.db_table
+    rec_tbl = NoticeDeliveryReceipt._meta.db_table
+    call_command("migrate", "django_ergo", "0070", verbosity=0)
+    try:
+        tables = set(connection.introspection.table_names())
+        assert req_tbl not in tables
+        assert rec_tbl not in tables
+    finally:
+        call_command("migrate", "django_ergo", "0071", verbosity=0)
+    tables = set(connection.introspection.table_names())
+    assert req_tbl in tables
+    assert rec_tbl in tables
+
+
+@pytest.mark.django_db
+def test_b1cee14_fix_p2_2_cross_bot_verified_refusal_recovery_uses_issuing_bot_and_bound_origin(  # noqa: PLR0913, PLR0915
+    tmp_path, lee, minter, runner, free_route, reviewer
+):
+    """P2-2: Cross-bot / cross-session verified service refusal recovery settles
+    via the issuing bot and bound origin room without attaching the recipient
+    bot's call to ExternalServiceRequest.call."""
+    import textwrap
+
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.bots.runtime import Bot
+    from django_ergo.bots.runtime import service_refusal_needs_settlement
+    from django_ergo.bots.runtime import settle_failed_service_call
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    issuing_bot, _ = _bot(tmp_path, say("MUST NOT RUN"))
+    issuing_tg = issuing_bot.plugin("telegram")
+    issuing_tg.api = FakeTelegram()
+
+    helper_dir = tmp_path / "helper_bot"
+    helper_dir.mkdir(parents=True, exist_ok=True)
+    (helper_dir / "agents.md").write_text("Helper bot.")
+    (helper_dir / "bot.yaml").write_text(
+        textwrap.dedent(
+            """\
+            name: helper_bot
+            description: Helper bot
+            engine: {type: claude, config: {model: test-free}}
+            permissions: {users: [lee]}
+            """
+        )
+    )
+    helper_bot = Bot.load(helper_dir)
+    reg = BotRegistry()
+    reg.add(issuing_bot)
+    reg.add(helper_bot)
+
+    # Case 1: open request settled via cross-bot non-delegated pre-failed call
+    row1 = _admit(
+        minter, issuing_bot, project="slopdrama", request_id="fix-p22-cross-open"
+    ).request
+    helper_session = ConversationSession.objects.create(
+        user=lee, bot_name=helper_bot.name
+    )
+    tm1 = ThreadMessage.objects.create(
+        sender_session=row1.session,
+        recipient_session=helper_session,
+        text="cross-bot subtask",
+        status=ThreadMessageStatus.WAITING,
+        metadata={"service_actor": row1.envelope},
+    )
+    call1 = StructuredCall.objects.create(
+        session=helper_session,
+        engine_type="claude",
+        model_name="test-free",
+        request="cross-bot subtask",
+        status=StructuredCallStatus.FAILED,
+        error="Cross-bot policy refused.",
+        error_category=POLICY_REFUSED_CATEGORY,
+        metadata={"service_actor": row1.envelope, "thread_message": str(tm1.pk)},
+    )
+    assert service_refusal_needs_settlement(call1, bot=helper_bot) is True
+    assert settle_failed_service_call(helper_bot, call1) is True
+    row1.refresh_from_db()
+    tm1.refresh_from_db()
+    assert row1.status == "refused"
+    assert row1.outbox_state == "posted"
+    assert row1.call_id is None  # never attach helper_bot's call to issuing request
+    assert tm1.status == ThreadMessageStatus.FAILED
+    assert len(issuing_tg.api.sent()) == 1
+    assert issuing_tg.api.sent()[0]["chat_id"] == QA_CHAT
+    # Replay is idempotent no-op with 0 writes and 0 sends
+    with _capture_sql_writes() as writes:
+        assert settle_failed_service_call(helper_bot, call1) is False
+    assert writes == []
+    assert len(issuing_tg.api.sent()) == 1
+
+    # Case 2: already-completed request emits strictly 1 follow-up refusal via issuing bot
+    issuing_tg.api.calls.clear()
+    row2 = _admit(
+        minter, issuing_bot, project="slopdrama", request_id="fix-p22-cross-fup"
+    ).request
+    ExternalServiceRequest.objects.filter(pk=row2.pk).update(
+        status="completed", outbox_state="posted"
+    )
+    tm2 = ThreadMessage.objects.create(
+        sender_session=row2.session,
+        recipient_session=helper_session,
+        text="cross-bot follow-up",
+        status=ThreadMessageStatus.WAITING,
+        metadata={"service_actor": row2.envelope},
+    )
+    call2 = StructuredCall.objects.create(
+        session=helper_session,
+        engine_type="claude",
+        model_name="test-free",
+        request="cross-bot follow-up",
+        status=StructuredCallStatus.FAILED,
+        error="Cross-bot follow-up refused.",
+        error_category=POLICY_REFUSED_CATEGORY,
+        metadata={"service_actor": row2.envelope, "thread_message": str(tm2.pk)},
+    )
+    assert service_refusal_needs_settlement(call2, bot=helper_bot) is True
+    assert (
+        async_to_sync(helper_bot.resume)(
+            helper_session, True, call_id=str(call2.pk)
+        ).call
+        is not None
+    )
+    tm2.refresh_from_db()
+    assert tm2.status == ThreadMessageStatus.FAILED
+    assert len(issuing_tg.api.sent()) == 1
+    assert issuing_tg.api.sent()[0]["chat_id"] == QA_CHAT
+    assert "follow-up refused" in issuing_tg.api.sent()[0]["text"]
+    assert service_refusal_needs_settlement(call2, bot=helper_bot) is False

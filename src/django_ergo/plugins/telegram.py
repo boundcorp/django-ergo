@@ -225,6 +225,8 @@ def _notice_target(target) -> dict:
         "reply_threading",
         "service_request",
         "service_status",
+        "event_key",
+        "call_id",
     )
     return {k: target[k] for k in keys if isinstance(target.get(k), str | int | bool)}
 
@@ -1734,6 +1736,11 @@ class TelegramPlugin(BotPlugin):
         ) -> None:
             with transaction.atomic():
                 saved = StructuredCall.objects.select_for_update().get(pk=call.pk)
+                locked_ok, _ = service_intake.verify_call_service_envelope(
+                    self.bot, saved, lock_row=True
+                )
+                if not locked_ok:
+                    return
                 meta = dict(saved.metadata or {})
                 record = dict(meta.get(ESCALATION_DELIVERY_KEY) or {})
                 now = timezone.now()
@@ -2875,7 +2882,7 @@ class TelegramPlugin(BotPlugin):
         ).update(notice="failed"):
             logger.error("Telegram upload %s notice has no target; gave up", key)
 
-    async def sweep_notices(self) -> int:
+    async def sweep_notices(self) -> int:  # noqa: C901
         """Sweep upload notices and durable refusal notices (``TelegramNotice``)
         for this bot. Returns notices posted. Idempotent and replica-safe."""
         from asgiref.sync import sync_to_async
@@ -2890,26 +2897,62 @@ class TelegramPlugin(BotPlugin):
             return posted
 
         def prune_notices() -> int:
+            from django_ergo.bots.policy_review import record_notice_receipt
+            from django_ergo.bots.service_intake import (
+                sync_service_notice_receipt_for_prune,
+            )
+
             qs = TelegramNotice.objects.filter(
                 bot_name=name,
                 notice__in=["sent", "followup_sent", "followup_unsure", "failed"],
                 updated_at__lt=timezone.now() - KEEP_MEDIA_RECORDS,
             )
             limit = NOTICE_SWEEP_BATCH * 10
-            candidates = list(qs.order_by("pk").values_list("pk", "notice_key")[:limit])
+            candidates = list(
+                qs.order_by("pk").values_list(
+                    "pk", "notice_key", "kind", "notice", "notice_target"
+                )[:limit]
+            )
             if not candidates:
                 return 0
-            # Sync the exact candidate service notice keys before deleting
-            # their rows so a backlog >200 never prunes an unsynced row.
-            service_keys = [
-                key
-                for _, key in candidates
-                if isinstance(key, str) and key.startswith("service:")
-            ]
-            if service_keys:
-                sync_terminal_service_notices(name, notice_keys=service_keys)
-            pks = [pk for pk, _ in candidates]
-            rows = qs.filter(pk__in=pks).order_by()
+            # Sync every exact candidate (primary service:, follow-up
+            # service-refusal:, runtime refusal:, or other) to its durable
+            # authenticated NoticeDeliveryReceipt before deleting its row;
+            # skip any candidate without a verified durable receipt.
+            deletable_pks: list[int] = []
+            for pk, key, kind, notice_state, target in candidates:
+                if not isinstance(key, str) or not key:
+                    continue
+                try:
+                    if key.startswith(("service:", "service-refusal:")):
+                        ok = sync_service_notice_receipt_for_prune(
+                            name, key, notice_state, target
+                        )
+                    else:
+                        t = target if isinstance(target, dict) else {}
+                        receipt_kind = (
+                            "refusal"
+                            if key.startswith("refusal:")
+                            else (kind or "notice")
+                        )
+                        ok = record_notice_receipt(
+                            bot_name=name,
+                            kind=receipt_kind,
+                            notice_key=key,
+                            event_key=str(t.get("event_key") or ""),
+                            call_id=str(t.get("call_id") or ""),
+                            service_request_id="",
+                        )
+                except Exception:  # noqa: BLE001 — never delete without durable receipt
+                    logger.warning(
+                        "Skipping prune of TelegramNotice %s: receipt sync failed", key
+                    )
+                    ok = False
+                if ok:
+                    deletable_pks.append(pk)
+            if not deletable_pks:
+                return 0
+            rows = qs.filter(pk__in=deletable_pks).order_by()
             return rows._raw_delete(rows.db)  # noqa: SLF001
 
         # Persist terminal service notice outcomes (posted/failed/uncertain)
@@ -2993,6 +3036,29 @@ class TelegramPlugin(BotPlugin):
             await sync_to_async(sync_service_notice_state, thread_sensitive=True)(
                 service_row_pk[0], key, final_state
             )
+        elif final_state in ("sent", "followup_sent", "followup_unsure", "failed"):
+            from django_ergo.bots.policy_review import record_notice_receipt
+
+            bot_name = getattr(self.bot, "name", "") or ""
+            t = target if isinstance(target, dict) else {}
+            if key.startswith("service-refusal:") and t.get("service_request"):
+                await sync_to_async(record_notice_receipt, thread_sensitive=True)(
+                    bot_name=bot_name,
+                    kind="service_followup",
+                    notice_key=key,
+                    event_key=str(t.get("event_key") or ""),
+                    call_id=str(t.get("call_id") or ""),
+                    service_request_id=str(t["service_request"]),
+                )
+            elif key.startswith("refusal:"):
+                await sync_to_async(record_notice_receipt, thread_sensitive=True)(
+                    bot_name=bot_name,
+                    kind="refusal",
+                    notice_key=key,
+                    event_key=str(t.get("event_key") or ""),
+                    call_id=str(t.get("call_id") or ""),
+                    service_request_id="",
+                )
         return posted
 
     @staticmethod
@@ -4119,12 +4185,25 @@ class TelegramPlugin(BotPlugin):
         from django.db import transaction
         from django.utils import timezone
 
+        from django_ergo.bots.service_intake import verify_call_service_envelope
         from django_ergo.conversation.models import StructuredCall
         from django_ergo.conversation.models import StructuredCallStatus
         from django_ergo.conversation.toolkit import approval_pending_digest
         from django_ergo.conversation.toolkit import authenticated_approval_batch
 
         await self.load_chat_migrations()
+        action, _, rest = (query.get("data") or "").partition(":")
+        call_id, _, stamp = rest.partition(":")
+        if action in {"ok", "no"} and _is_uuid(call_id):
+            early_call = await StructuredCall.objects.filter(
+                id=call_id, session__bot_name=self.bot.name
+            ).afirst()
+            if early_call is not None:
+                early_ok, _ = await sync_to_async(
+                    verify_call_service_envelope, thread_sensitive=True
+                )(self.bot, early_call)
+                if not early_ok:
+                    return
         # A saved update can outlive Telegram's callback-query acknowledgement
         # window. Clearing the spinner must not gate the authorized decision.
         await self._acknowledge(query)
@@ -4147,8 +4226,6 @@ class TelegramPlugin(BotPlugin):
         # but the configured sender policy still does, including in private chats.
         elif not self.allowed(sender, None if self.target_thread else chat):
             return
-        action, _, rest = (query.get("data") or "").partition(":")
-        call_id, _, stamp = rest.partition(":")
         if action not in {"ok", "no"} or not _is_uuid(call_id):
             return
         calls = StructuredCall.objects.filter(
@@ -4198,12 +4275,24 @@ class TelegramPlugin(BotPlugin):
         )
         approved = action == "ok"
 
-        async def run(control):  # noqa: C901
-            pending = await StructuredCall.objects.filter(
-                pk=call.pk,
-                session=session,
-                status=StructuredCallStatus.AWAITING_APPROVAL,
+        _integrity_abort = object()
+
+        async def run(control):  # noqa: C901, PLR0912, PLR0915
+            current_call = await StructuredCall.objects.filter(
+                pk=call.pk, session=session
             ).afirst()
+            if current_call is not None:
+                integrity_ok, _ = await sync_to_async(
+                    verify_call_service_envelope, thread_sensitive=True
+                )(self.bot, current_call)
+                if not integrity_ok:
+                    return
+            pending = (
+                current_call
+                if current_call is not None
+                and current_call.status == StructuredCallStatus.AWAITING_APPROVAL
+                else None
+            )
             pending_items = (
                 list((pending.metadata or {}).get("pending_approvals", []))
                 if pending is not None
@@ -4249,11 +4338,16 @@ class TelegramPlugin(BotPlugin):
 
             decisions = dict.fromkeys(waiting, approved)
 
-            def _record_authenticated_batch() -> dict | None:
+            def _record_authenticated_batch() -> dict | object | None:
                 with transaction.atomic():
                     saved = StructuredCall.objects.select_for_update().get(
                         pk=pending.pk
                     )
+                    locked_ok, _ = verify_call_service_envelope(
+                        self.bot, saved, lock_row=True
+                    )
+                    if not locked_ok:
+                        return _integrity_abort
                     if saved.status != StructuredCallStatus.AWAITING_APPROVAL:
                         return None
                     saved_pending = list(
@@ -4286,6 +4380,8 @@ class TelegramPlugin(BotPlugin):
             batch = await sync_to_async(
                 _record_authenticated_batch, thread_sensitive=True
             )()
+            if batch is _integrity_abort:
+                return
             if batch is None:
                 await self.send_text(
                     chat["id"],
@@ -4305,19 +4401,17 @@ class TelegramPlugin(BotPlugin):
             finally:
                 authenticated_approval_batch.reset(token)
 
+            from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+
             if result is None or result.call is None:
                 await self.send_text(
                     chat["id"],
                     "That request was already handled.",
                     **(target_extra if str(chat["id"]) == str(target_chat_id) else {}),
                 )
-            elif "service_actor" in (call.metadata or {}) and not isinstance(
-                (call.metadata or {}).get("telegram_reply_target"), dict
-            ):
+            elif "service_actor" in (call.metadata or {}):
                 # A service request's result goes to its durable outbox (and
                 # only to an explicitly bound room), never to the approver's chat.
-                from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
-
                 if result.call.error_category == POLICY_REFUSED_CATEGORY:
                     text = (
                         "Not run — the service request was refused: "
@@ -4335,10 +4429,15 @@ class TelegramPlugin(BotPlugin):
                         or reply_target.get("room_id")
                         or str(target_chat_id)
                     )
-                    verb = "Approved" if approved else "Declined"
-                    await self.send_text(
-                        chat["id"], f"{verb} — update sent to {where}."
-                    )
+                    if result.call.error_category == POLICY_REFUSED_CATEGORY:
+                        text = (
+                            f"Not run — the request for {where} was refused: "
+                            f"{result.call.error or 'its authorization changed'}"
+                        )
+                    else:
+                        verb = "Approved" if approved else "Declined"
+                        text = f"{verb} — update sent to {where}."
+                    await self.send_text(chat["id"], text)
 
         await self.run_turn(session, run)
 
