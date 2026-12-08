@@ -155,6 +155,9 @@ class WebSearchPlugin(BotPlugin):
     name = "web_search"
     description = "Search the web and read pages"
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     def on_load(self) -> None:
         self.backend = str(self.config.get("backend") or "auto")
         if self.backend not in BACKENDS:

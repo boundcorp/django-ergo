@@ -244,6 +244,16 @@ class AttachmentsPlugin(BotPlugin):
 
     # -- access --------------------------------------------------------------
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
+    def _delegate_session_allowed(
+        self, ctx: ToolContext, session: ConversationSession
+    ) -> bool:
+        from django_ergo.bots.delegate import delegate_session_readable
+
+        return delegate_session_readable(ctx, session)
+
     def session_for(
         self, ctx: ToolContext, session_id: str = ""
     ) -> ConversationSession:
@@ -261,7 +271,11 @@ class AttachmentsPlugin(BotPlugin):
         found = ConversationSession.objects.filter(
             id=session_id, user_id=ctx.session.user_id
         ).first()
-        if found is None or closed_to(ctx.bot, found):
+        if (
+            found is None
+            or closed_to(ctx.bot, found)
+            or not self._delegate_session_allowed(ctx, found)
+        ):
             msg = f"No session {session_id} of yours"
             raise ValueError(msg)
         return found
@@ -288,6 +302,7 @@ class AttachmentsPlugin(BotPlugin):
         if (
             row is None
             or closed_to(ctx.bot, row.session)
+            or not self._delegate_session_allowed(ctx, row.session)
             or (row.private_export_id and row.session_id != ctx.session.id)
             or (row.session_id != ctx.session.id and is_restricted_actor(ctx))
         ):

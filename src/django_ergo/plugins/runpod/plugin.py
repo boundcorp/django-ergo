@@ -21,6 +21,9 @@ class RunpodPlugin(BotPlugin):
         "Approved GPU rental profiles, native workers, collection and durable cleanup."
     )
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     def __init__(self, bot, config=None):
         super().__init__(bot, config)
         unknown = self.config.keys() - {"account", "profiles", "root_only"}

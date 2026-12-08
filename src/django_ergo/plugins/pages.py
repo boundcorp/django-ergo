@@ -79,6 +79,9 @@ class PagesPlugin(BotPlugin):
     name = "pages"
     description = "Write live dashboard pages (.jhtml) over this bot's tables, and pin them in the chat"
 
+    def delegate_unapproved_exec(self) -> bool:
+        return False
+
     def on_load(self) -> None:
         self.max_bytes = int(self.config.get("max_bytes", 500_000))
 

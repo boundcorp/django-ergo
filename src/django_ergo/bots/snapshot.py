@@ -136,6 +136,12 @@ def scope_bots(ctx: ToolContext, bot: str = "") -> list[Bot]:
             else []
         ),
     ]
+    if delegate_owner := str(
+        ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+    ):
+        from django_ergo.bots.delegate import delegate_bot_owner_only
+
+        bots = [b for b in bots if delegate_bot_owner_only(b, delegate_owner)]
     if bot:
         bots = [b for b in bots if b.name == bot]
         if not bots:
@@ -165,9 +171,22 @@ def _sessions(ctx: ToolContext, names: list[str]):
 
     # Sessions under a privacy policy this work isn't under (bots.pools) are
     # out of scope: not counted, named or summarized.
-    return ConversationSession.objects.filter(
+    qs = ConversationSession.objects.filter(
         user_id=ctx.session.user_id, bot_name__in=names
     ).exclude(unreadable(ctx.bot))
+    if delegate_owner := str(
+        ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+    ):
+        from django_ergo.bots.delegate import session_owner_only_refusal
+
+        registry = getattr(ctx.bot, "registry", None)
+        allowed_ids = [
+            s.pk
+            for s in qs.select_related("user")
+            if not session_owner_only_refusal(s, delegate_owner, registry=registry)
+        ]
+        return qs.filter(pk__in=allowed_ids)
+    return qs
 
 
 def _annotated(qs):
@@ -250,7 +269,9 @@ def _signals(ids: list) -> dict:
     }
 
 
-def _blocked_on(ids: list, names: list[str], user_id) -> dict:
+def _blocked_on(
+    ids: list, names: list[str], user_id, *, allowed_session_ids: set | None = None
+) -> dict:
     """session id -> labels of in-scope chats it waits on that are paused for the
     user's approval (a recorded fact; chats out of scope are never named)."""
     found: dict = {}
@@ -267,6 +288,8 @@ def _blocked_on(ids: list, names: list[str], user_id) -> dict:
         .select_related("recipient_session")
         .distinct()
     )
+    if allowed_session_ids is not None:
+        waiting = waiting.filter(recipient_session_id__in=allowed_session_ids)
     for message in waiting:
         found.setdefault(message.sender_session_id, set()).add(
             messaging.label(message.recipient_session)
@@ -317,14 +340,25 @@ def _thread_row(session, current, signals: dict, blocked: dict) -> dict:
 
 
 def _threads(ctx, names, *, limit, offset, **_) -> tuple[list, dict]:
-    qs = _sessions(ctx, names).filter(
+    scoped = _sessions(ctx, names)
+    qs = scoped.filter(
         ~Q(status="completed") | Q(metadata__bot_role__in=list(roles.TOP))
     )
     total = qs.count()
     page = list(_annotated(qs).order_by("-activity", "id")[offset : offset + limit])
     ids = [s.id for s in page]
     signals = _signals(ids) if ids else None
-    blocked = _blocked_on(ids, names, ctx.session.user_id) if ids else {}
+    delegate_owner = str(
+        ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+    )
+    allowed_ids = (
+        set(scoped.values_list("pk", flat=True)) if delegate_owner and ids else None
+    )
+    blocked = (
+        _blocked_on(ids, names, ctx.session.user_id, allowed_session_ids=allowed_ids)
+        if ids
+        else {}
+    )
     rows = [_thread_row(s, ctx.session, signals, blocked) for s in page]
     meta = {
         "total": total,
@@ -386,6 +420,8 @@ def _workers(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
         .exclude(unreadable(ctx.bot, "session__"))
         .filter(Q(status__in=ACTIVE_WORKERS) | Q(updated_at__gte=cutoff))
     )
+    if (getattr(ctx, "turn", None) or {}).get("delegate_owner"):
+        qs = qs.filter(session_id__in=_sessions(ctx, names).values("pk"))
     total = qs.count()
     from django.db.models import Case
     from django.db.models import IntegerField
@@ -437,6 +473,8 @@ def _visible_files(ctx: ToolContext, names: list[str]):
     qs = ConversationAttachment.objects.filter(
         session__user_id=ctx.session.user_id, session__bot_name__in=names
     ).exclude(unreadable(ctx.bot, "session__"))
+    if (getattr(ctx, "turn", None) or {}).get("delegate_owner"):
+        qs = qs.filter(session_id__in=_sessions(ctx, names).values("pk"))
     own = Q(session_id=ctx.session.id)
     others = (
         Q(private_export__isnull=True)

@@ -179,6 +179,15 @@ class BotManagementPlugin(BotPlugin):
         "schedules, dashboards and pages, new bots"
     )
 
+    def delegate_unapproved_exec(self) -> bool:
+        if getattr(self, "mode", "") != "propose_pr" and not getattr(
+            self, "approve_publish", True
+        ):
+            return True
+        return bool(getattr(self, "run_commands", None)) and not getattr(
+            self, "approve_run", True
+        )
+
     @property
     def skill_name(self) -> str:
         return "config_repo"
