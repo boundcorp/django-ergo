@@ -27,6 +27,7 @@ from ergonaut.api.costs import router as costs_router
 from ergonaut.api.illustrate import router as illustrate_router
 from ergonaut.api.pools import router as pools_router
 from ergonaut.api.realtime_voice import router as realtime_voice_router
+from ergonaut.api.studio_render_bridge import router as studio_render_bridge_router
 from ergonaut.api.version import router as version_router
 from ergonaut.api.voice import router as voice_router
 
@@ -36,5 +37,6 @@ api.add_router("/", costs_router)
 api.add_router("/", illustrate_router)
 api.add_router("/", pools_router)
 api.add_router("/", realtime_voice_router)
+api.add_router("/studio-render-bridge/v1/", studio_render_bridge_router)
 api.add_router("/", version_router)
 api.add_router("/", voice_router)

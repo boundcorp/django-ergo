@@ -1,0 +1,1086 @@
+"""Transactional service layer for the authenticated Studio render bridge."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+
+from ergonaut.apps.bots.models import (
+    StudioBridgeArtifact,
+    StudioBridgeAuditEvent,
+    StudioBridgeIntent,
+    StudioBridgeJob,
+    StudioBridgeQueueBinding,
+)
+from ergonaut.studio_bridge.artifacts import (
+    ARTIFACT_KIND_SYNTHETIC_FIXTURE,
+    ARTIFACT_KIND_VERIFIED_RENDER,
+    VerifiedArtifactBytes,
+    infer_content_type,
+    read_and_verify_artifact_file,
+)
+from ergonaut.studio_bridge.config import (
+    MAX_ATTEMPTS_HARD_CAP,
+    MAX_IN_FLIGHT_HARD_CAP,
+    MAX_INTENTS_HARD_CAP,
+    BridgeError,
+    BridgeRuntimeConfig,
+    VerifiedCredential,
+    is_valid_sha256,
+)
+from ergonaut.studio_bridge.policy_seam import (
+    VerifiedBridgeActor,
+    build_legitimate_tool_context,
+    build_service_actor_envelope,
+    resolve_verified_actor,
+)
+from ergonaut.studio_bridge.queue_adapter import (
+    FREE_COST_BASIS,
+    RECONCILIATION_STATES,
+    RenderQueueAdapter,
+    get_queue_adapter,
+)
+from ergonaut.studio_bridge.queue_ids import queue_intent_id
+
+ROUTE_PROVIDER = "ryan-h3"
+ROUTE_MODEL = "h3"
+ALLOWED_ASPECTS = frozenset({"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"})
+ALLOWED_MEGAPIXELS = frozenset({"", "1", "2"})
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+INFLIGHT_QUEUE_STATES = frozenset(
+    {
+        "claiming",
+        "claimed",
+        "reserving",
+        "reserved",
+        "dispatching",
+        "submitting",
+        "submitted",
+        "running",
+        "downloading",
+        "observing",
+        "output_verified",
+        "settling",
+        "cancel_requested",
+    }
+)
+
+
+@dataclass(frozen=True)
+class NormalizedIntent:
+    position: int
+    intent_id: str
+    shot: str
+    revision: int
+    attempt: int
+    prompt: str
+    aspect_ratio: str
+    megapixels: str
+    expand_prompt: bool
+    seed: int
+    fingerprint: str
+
+    def queue_item(self, *, storytime_project: str, episode: str) -> dict[str, Any]:
+        params: dict[str, Any] = {
+            "aspect_ratio": self.aspect_ratio,
+            "expand_prompt": self.expand_prompt,
+            "seed": self.seed,
+        }
+        if self.megapixels:
+            params["megapixels"] = self.megapixels
+        return {
+            "intent_id": queue_intent_id(self.intent_id),
+            "project": storytime_project,
+            "episode": episode,
+            "shot": self.shot,
+            "revision": self.revision,
+            "attempt": self.attempt,
+            "provider": ROUTE_PROVIDER,
+            "model": ROUTE_MODEL,
+            "prompt": self.prompt,
+            "params": params,
+            "references": [],
+        }
+
+
+def canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _validate_id(value: str, *, field: str, max_len: int) -> str:
+    if not isinstance(value, str) or not value or len(value) > max_len or not SAFE_ID_RE.fullmatch(value):
+        raise BridgeError(400, "invalid_input", f"{field} must match [A-Za-z0-9][A-Za-z0-9_.-]* (max {max_len})")
+    if value in (".", ".."):
+        raise BridgeError(400, "invalid_input", f"{field} is invalid")
+    return value
+
+
+def record_audit(
+    *,
+    operation: str,
+    outcome: str,
+    reason_code: str = "",
+    detail: str = "",
+    credential: VerifiedCredential | None = None,
+    studio_account_id: str = "",
+    mapped_telegram_user_id: int | None = None,
+    mapped_role: str = "",
+    studio_project_id: str = "",
+    job: StudioBridgeJob | None = None,
+) -> None:
+    StudioBridgeAuditEvent.objects.create(
+        job=job,
+        service_id=credential.service_id if credential else "",
+        credential_slot=credential.slot if credential else "",
+        credential_fingerprint=credential.fingerprint if credential else "",
+        studio_account_id=studio_account_id[:128],
+        mapped_telegram_user_id=mapped_telegram_user_id,
+        mapped_role=mapped_role[:64],
+        studio_project_id=studio_project_id[:128],
+        operation=operation[:32],
+        outcome=outcome[:32],
+        reason_code=reason_code[:64],
+        detail=detail[:500],
+    )
+
+
+def normalize_intents(
+    raw_intents: list[dict[str, Any]],
+    *,
+    max_intents: int,
+    max_attempts: int,
+) -> list[NormalizedIntent]:
+    if not isinstance(raw_intents, list) or not 1 <= len(raw_intents) <= min(max_intents, MAX_INTENTS_HARD_CAP):
+        raise BridgeError(
+            400,
+            "invalid_intent_count",
+            f"Submit request must contain between 1 and {min(max_intents, MAX_INTENTS_HARD_CAP)} executable intents",
+        )
+    seen_ids: set[str] = set()
+    normalized: list[NormalizedIntent] = []
+    for pos, raw in enumerate(raw_intents):
+        intent_id = _validate_id(raw["intent_id"], field="intent_id", max_len=64)
+        if intent_id in seen_ids:
+            raise BridgeError(400, "duplicate_intent_id", f"Duplicate intent_id {intent_id!r} in submit batch")
+        seen_ids.add(intent_id)
+
+        shot = _validate_id(raw.get("shot") or intent_id, field="shot", max_len=80)
+        revision = raw.get("revision", 1)
+        attempt = raw.get("attempt", 1)
+        if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+            raise BridgeError(400, "invalid_input", "intent revision must be a positive integer")
+        if isinstance(attempt, bool) or not isinstance(attempt, int) or not 1 <= attempt <= max_attempts:
+            raise BridgeError(400, "invalid_input", f"intent attempt must be between 1 and {max_attempts}")
+
+        prompt = str(raw.get("prompt") or "").strip()
+        if not prompt or len(prompt) > 8000:
+            raise BridgeError(400, "invalid_input", "intent prompt is required and must be at most 8000 characters")
+
+        aspect_ratio = str(raw.get("aspect_ratio") or "16:9").strip()
+        if aspect_ratio not in ALLOWED_ASPECTS:
+            raise BridgeError(400, "invalid_input", f"Unsupported aspect_ratio {aspect_ratio!r}")
+
+        megapixels = str(raw.get("megapixels") or "").strip()
+        if megapixels not in ALLOWED_MEGAPIXELS:
+            raise BridgeError(400, "invalid_input", f"Unsupported megapixels {megapixels!r}")
+
+        expand_prompt = raw.get("expand_prompt", False)
+        if not isinstance(expand_prompt, bool):
+            raise BridgeError(400, "invalid_input", "expand_prompt must be a boolean")
+
+        raw_seed = raw.get("seed")
+        if raw_seed is None:
+            seed = int(hashlib.sha256(intent_id.encode("utf-8")).hexdigest()[:8], 16)
+        else:
+            if isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or not 0 <= raw_seed <= 0xFFFFFFFF:
+                raise BridgeError(400, "invalid_input", "seed must be an integer between 0 and 4294967295")
+            seed = raw_seed
+
+        canonical_req = {
+            "provider": ROUTE_PROVIDER,
+            "model": ROUTE_MODEL,
+            "prompt": prompt,
+            "params": {
+                "aspect_ratio": aspect_ratio,
+                "megapixels": megapixels,
+                "expand_prompt": expand_prompt,
+                "seed": seed,
+            },
+            "references": [],
+        }
+        fingerprint = hashlib.sha256(canonical_json(canonical_req).encode("utf-8")).hexdigest()
+        normalized.append(
+            NormalizedIntent(
+                position=pos,
+                intent_id=intent_id,
+                shot=shot,
+                revision=revision,
+                attempt=attempt,
+                prompt=prompt,
+                aspect_ratio=aspect_ratio,
+                megapixels=megapixels,
+                expand_prompt=expand_prompt,
+                seed=seed,
+                fingerprint=fingerprint,
+            )
+        )
+    return normalized
+
+
+def _compute_request_sha256(
+    *,
+    studio_account_id: str,
+    studio_project_id: str,
+    episode: str,
+    handoff_id: str,
+    script_revision: int,
+    script_content_sha256: str,
+    bible_content_sha256: str,
+    season_content_sha256: str,
+    script_approval_ref: str,
+    authorize_free: bool,
+    enable_auto_drain: bool,
+    max_in_flight: int,
+    max_attempts: int,
+    intents: list[NormalizedIntent],
+) -> str:
+    payload = {
+        "studio_account_id": studio_account_id,
+        "studio_project_id": studio_project_id,
+        "episode": episode,
+        "handoff_id": handoff_id,
+        "script_revision": script_revision,
+        "script_content_sha256": script_content_sha256,
+        "bible_content_sha256": bible_content_sha256,
+        "season_content_sha256": season_content_sha256,
+        "script_approval_ref": script_approval_ref,
+        "authorize_free": authorize_free,
+        "enable_auto_drain": enable_auto_drain,
+        "max_in_flight": max_in_flight,
+        "max_attempts": max_attempts,
+        "intents": [
+            {
+                "intent_id": item.intent_id,
+                "shot": item.shot,
+                "revision": item.revision,
+                "attempt": item.attempt,
+                "fingerprint": item.fingerprint,
+            }
+            for item in intents
+        ],
+    }
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _build_ctx_for_job(actor: VerifiedBridgeActor, job: StudioBridgeJob, *, intent_count: int):
+    envelope = build_service_actor_envelope(
+        actor,
+        project_id=job.studio_project_id,
+        script_revision=job.script_revision,
+        script_sha256=job.script_content_sha256,
+        batch_size=intent_count,
+        dedup_key=job.idempotency_key,
+        origin_request_id=job.origin_request_id,
+    )
+    return build_legitimate_tool_context(actor, service_actor_envelope=envelope)
+
+
+def _derive_job_status(job: StudioBridgeJob, intents: list[StudioBridgeIntent]) -> str:
+    if job.last_error_code in {"enqueue_pending", "authorization_pending", "auto_pending"}:
+        return StudioBridgeJob.Status.UNCERTAIN
+    if any(i.reconciliation_required or i.state in RECONCILIATION_STATES for i in intents):
+        return StudioBridgeJob.Status.UNCERTAIN
+    if intents and all(i.state == "done" and hasattr(i, "artifact") for i in intents):
+        return StudioBridgeJob.Status.COMPLETED
+    if job.paused and (job.pause_reason or job.authorized_free):
+        return StudioBridgeJob.Status.PAUSED
+    if any(i.state in INFLIGHT_QUEUE_STATES for i in intents):
+        return StudioBridgeJob.Status.IN_PROGRESS
+    if intents and all(i.state in {"done", "failed", "cancelled"} for i in intents):
+        if any(i.state == "done" for i in intents):
+            return StudioBridgeJob.Status.PARTIAL
+        return StudioBridgeJob.Status.FAILED
+    if any(i.state == "done" for i in intents):
+        return StudioBridgeJob.Status.IN_PROGRESS
+    if job.authorized_free:
+        return StudioBridgeJob.Status.AUTHORIZED_FREE
+    return StudioBridgeJob.Status.ENQUEUED
+
+
+def sync_job_from_queue(
+    *,
+    job: StudioBridgeJob,
+    actor: VerifiedBridgeActor,
+    adapter: RenderQueueAdapter,
+) -> StudioBridgeJob:
+    """Refresh durable job/intent/artifact state from the Storytime queue facade."""
+    intents = list(job.intents.select_related("artifact").order_by("position"))
+    ctx = _build_ctx_for_job(actor, job, intent_count=len(intents))
+    queue_status = adapter.status(ctx, project=job.storytime_project, episode=job.episode)
+
+    rows_by_id: dict[str, dict[str, Any]] = {}
+    for row in queue_status.get("jobs") or []:
+        if row.get("job") == job.source_job_label and isinstance(row.get("intent_id"), str):
+            rows_by_id[row["intent_id"]] = row
+
+    artifact_root: Path | None = None
+    with transaction.atomic():
+        locked_job = StudioBridgeJob.objects.select_for_update().get(pk=job.pk)
+        locked_job.paused = bool(queue_status.get("paused", False))
+        locked_job.pause_reason = str(queue_status.get("pause_reason") or "")[:500]
+        auto_info = queue_status.get("auto_drain") or {}
+        if isinstance(auto_info, dict) and "enabled" in auto_info:
+            locked_job.auto_drain_enabled = bool(auto_info["enabled"])
+
+        refreshed_intents: list[StudioBridgeIntent] = []
+        for intent in StudioBridgeIntent.objects.select_for_update().filter(job=locked_job).order_by("position"):
+            row = rows_by_id.get(queue_intent_id(intent.intent_id))
+            if row is not None:
+                # Pin the queue's canonical fingerprint on first observation and refuse any later drift.
+                row_fp = str(row.get("fingerprint") or "").strip()
+                if row_fp:
+                    if not is_valid_sha256(row_fp):
+                        intent.reconciliation_required = True
+                        intent.save(update_fields=["reconciliation_required", "updated_at"])
+                        refreshed_intents.append(intent)
+                        continue
+                    if not intent.queue_fingerprint:
+                        intent.queue_fingerprint = row_fp
+                    elif intent.queue_fingerprint != row_fp:
+                        intent.reconciliation_required = True
+                        intent.save(update_fields=["reconciliation_required", "updated_at"])
+                        refreshed_intents.append(intent)
+                        continue
+
+                state = str(row.get("state") or intent.state)[:40]
+                intent.state = state
+                intent.provider_ref = str(row.get("provider_ref") or "")[:128]
+                intent.closed_out = bool(row.get("closed_out", False))
+                intent.reconciliation_required = state in RECONCILIATION_STATES
+
+                # Only ingest/bind a verified artifact when the intent is terminally done
+                # and carries an explicit SHA-256 + relative output path inside the root.
+                if state == "done" and not intent.reconciliation_required:
+                    output_rel = str(row.get("output") or "").strip()
+                    output_sha = str(row.get("sha256") or "").strip()
+                    if output_rel and is_valid_sha256(output_sha):
+                        if artifact_root is None:
+                            artifact_root = adapter.artifact_root(ctx)
+                        try:
+                            content_type = infer_content_type(output_rel)
+                            verified = read_and_verify_artifact_file(
+                                artifact_root,
+                                output_rel,
+                                expected_sha256=output_sha,
+                                content_type=content_type,
+                            )
+                        except BridgeError:
+                            intent.reconciliation_required = True
+                        else:
+                            artifact_kind = (
+                                ARTIFACT_KIND_SYNTHETIC_FIXTURE
+                                if locked_job.is_fixture
+                                else ARTIFACT_KIND_VERIFIED_RENDER
+                            )
+                            StudioBridgeArtifact.objects.update_or_create(
+                                intent=intent,
+                                defaults={
+                                    "job": locked_job,
+                                    "studio_project_id": locked_job.studio_project_id,
+                                    "storytime_project": locked_job.storytime_project,
+                                    "episode": locked_job.episode,
+                                    "script_revision": locked_job.script_revision,
+                                    "script_content_sha256": locked_job.script_content_sha256,
+                                    "artifact_kind": artifact_kind,
+                                    "is_fixture": locked_job.is_fixture,
+                                    "content_type": verified.content_type,
+                                    "sha256": verified.sha256,
+                                    "size_bytes": verified.size_bytes,
+                                    "width": verified.width,
+                                    "height": verified.height,
+                                    "storage_relpath": output_rel,
+                                    "verified_at": timezone.now(),
+                                },
+                            )
+                    else:
+                        # Done without verified digest/output stays unverified until reconciled.
+                        intent.reconciliation_required = True
+
+                intent.save(
+                    update_fields=[
+                        "queue_fingerprint",
+                        "state",
+                        "provider_ref",
+                        "closed_out",
+                        "reconciliation_required",
+                        "updated_at",
+                    ]
+                )
+            refreshed_intents.append(intent)
+
+        # Reload with artifacts to compute aggregate status accurately.
+        loaded_intents = list(locked_job.intents.select_related("artifact").order_by("position"))
+        locked_job.status = _derive_job_status(locked_job, loaded_intents)
+        locked_job.save(update_fields=["paused", "pause_reason", "auto_drain_enabled", "status", "updated_at"])
+        return locked_job
+
+
+def serialize_job(job: StudioBridgeJob) -> dict[str, Any]:
+    intents = list(job.intents.select_related("artifact").order_by("position"))
+    intents_out = []
+    artifacts_out = []
+    for intent in intents:
+        artifact = getattr(intent, "artifact", None)
+        artifact_summary = None
+        if artifact is not None and intent.state == "done" and not intent.reconciliation_required:
+            artifact_summary = {
+                "artifact_id": str(artifact.id),
+                "intent_id": intent.intent_id,
+                "artifact_kind": artifact.artifact_kind,
+                "is_fixture": artifact.is_fixture,
+                "content_type": artifact.content_type,
+                "sha256": artifact.sha256,
+                "size_bytes": artifact.size_bytes,
+                "width": artifact.width,
+                "height": artifact.height,
+                "script_revision": artifact.script_revision,
+                "script_content_sha256": artifact.script_content_sha256,
+                "download_path": f"/api/studio-render-bridge/v1/jobs/{job.id}/artifacts/{artifact.id}",
+                "verified_at": artifact.verified_at.isoformat(),
+            }
+            artifacts_out.append(artifact_summary)
+        intents_out.append(
+            {
+                "intent_id": intent.intent_id,
+                "shot": intent.shot,
+                "revision": intent.revision,
+                "attempt": intent.attempt,
+                "max_attempts": intent.max_attempts,
+                "aspect_ratio": intent.aspect_ratio,
+                "seed": intent.seed,
+                "fingerprint": intent.fingerprint,
+                "state": intent.state,
+                "provider_ref": intent.provider_ref,
+                "closed_out": intent.closed_out,
+                "reconciliation_required": intent.reconciliation_required,
+                "artifact": artifact_summary,
+            }
+        )
+    return {
+        "job_id": str(job.id),
+        "idempotency_key": job.idempotency_key,
+        "request_sha256": job.request_sha256,
+        "service_id": job.service_id,
+        "studio_account_id": job.studio_account_id,
+        "mapped_telegram_user_id": job.mapped_telegram_user_id,
+        "mapped_role": job.mapped_role,
+        "policy_version": job.policy_version,
+        "studio_project_id": job.studio_project_id,
+        "storytime_project": job.storytime_project,
+        "episode": job.episode,
+        "handoff_id": job.handoff_id,
+        "script_revision": job.script_revision,
+        "script_content_sha256": job.script_content_sha256,
+        "bible_content_sha256": job.bible_content_sha256,
+        "season_content_sha256": job.season_content_sha256,
+        "script_approval_ref": job.script_approval_ref,
+        "origin_channel": job.origin_channel,
+        "origin_request_id": job.origin_request_id,
+        "route": {"provider": job.route_provider, "model": job.route_model},
+        "cost_basis": job.cost_basis,
+        "authorized_free": job.authorized_free,
+        "free_authorization_id": job.free_authorization_id,
+        "auto_drain_enabled": job.auto_drain_enabled,
+        "max_in_flight": job.max_in_flight,
+        "max_attempts": job.max_attempts,
+        "is_fixture": job.is_fixture,
+        "status": job.status,
+        "paused": job.paused,
+        "pause_reason": job.pause_reason,
+        "reconciliation_required": job.status == StudioBridgeJob.Status.UNCERTAIN
+        or any(i["reconciliation_required"] for i in intents_out),
+        "intents": intents_out,
+        "artifacts": artifacts_out,
+        "created_at": job.created_at.isoformat(),
+        "updated_at": job.updated_at.isoformat(),
+    }
+
+
+def submit_bridge_job(
+    *,
+    config: BridgeRuntimeConfig,
+    credential: VerifiedCredential,
+    bot: Any,
+    studio_account_id: str,
+    idempotency_key: str,
+    payload: dict[str, Any],
+) -> tuple[dict[str, Any], bool]:
+    """Authenticate, bind, deduplicate, enqueue, and optionally free-authorize a Studio render job."""
+    if not idempotency_key or len(idempotency_key) > 128 or any(c.isspace() for c in idempotency_key):
+        raise BridgeError(400, "invalid_idempotency_key", "Idempotency-Key header is required (1-128 non-space chars)")
+
+    studio_project_id = str(payload["studio_project_id"]).strip()
+    episode = _validate_id(str(payload["episode"]).strip(), field="episode", max_len=40)
+    handoff_id = _validate_id(str(payload["handoff_id"]).strip(), field="handoff_id", max_len=128)
+    script_revision = int(payload["script_revision"])
+    if script_revision < 1:
+        raise BridgeError(400, "invalid_input", "script_revision must be a positive integer")
+
+    script_sha = str(payload["script_content_sha256"]).strip()
+    bible_sha = str(payload.get("bible_content_sha256") or "").strip()
+    season_sha = str(payload.get("season_content_sha256") or "").strip()
+    if not is_valid_sha256(script_sha):
+        raise BridgeError(400, "invalid_input", "script_content_sha256 must be a 64-character lowercase hex SHA-256")
+    if bible_sha and not is_valid_sha256(bible_sha):
+        raise BridgeError(400, "invalid_input", "bible_content_sha256 must be empty or a 64-character hex SHA-256")
+    if season_sha and not is_valid_sha256(season_sha):
+        raise BridgeError(400, "invalid_input", "season_content_sha256 must be empty or a 64-character hex SHA-256")
+
+    script_approval_ref = str(payload.get("script_approval_ref") or "").strip()
+    origin_request_id = str(payload.get("origin_request_id") or "").strip()[:128]
+    authorize_free = bool(payload.get("authorize_free", False))
+    enable_auto_drain = bool(payload.get("enable_auto_drain", False))
+
+    try:
+        actor = resolve_verified_actor(
+            config=config,
+            credential=credential,
+            bot=bot,
+            studio_account_id=studio_account_id,
+            operation="submit",
+            studio_project_id=studio_project_id,
+        )
+    except BridgeError as exc:
+        record_audit(
+            operation="submit",
+            outcome="denied",
+            reason_code=exc.code,
+            detail=exc.message,
+            credential=credential,
+            studio_account_id=studio_account_id,
+            studio_project_id=studio_project_id,
+        )
+        raise
+
+    assert actor.project_binding is not None
+    proj = actor.project_binding
+    if episode not in proj.allowed_episodes:
+        record_audit(
+            operation="submit",
+            outcome="denied",
+            reason_code="episode_not_approved",
+            detail=f"Episode {episode!r} not in project allowlist",
+            credential=credential,
+            studio_account_id=studio_account_id,
+            mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+            mapped_role=actor.resolved_role,
+            studio_project_id=studio_project_id,
+        )
+        raise BridgeError(403, "episode_not_approved", "Episode is not on the approved project allowlist")
+
+    if script_sha not in proj.approved_script_sha256s:
+        record_audit(
+            operation="submit",
+            outcome="denied",
+            reason_code="script_not_approved",
+            detail="script_content_sha256 is not on the project's approved script allowlist",
+            credential=credential,
+            studio_account_id=studio_account_id,
+            mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+            mapped_role=actor.resolved_role,
+            studio_project_id=studio_project_id,
+        )
+        raise BridgeError(403, "script_not_approved", "Script hash is not on the approved project allowlist")
+
+    if proj.require_script_approval_ref and not script_approval_ref:
+        raise BridgeError(400, "script_approval_ref_required", "script_approval_ref is required for approved scripts")
+
+    if authorize_free and not proj.auto_authorize_free:
+        record_audit(
+            operation="submit",
+            outcome="denied",
+            reason_code="free_authorization_not_permitted",
+            detail="Server project binding does not allow automatic free-scope authorization on submit",
+            credential=credential,
+            studio_account_id=studio_account_id,
+            mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+            mapped_role=actor.resolved_role,
+            studio_project_id=studio_project_id,
+        )
+        raise BridgeError(
+            403,
+            "free_authorization_not_permitted",
+            "Authenticated enqueue does not grant execution approval; auto_authorize_free is disabled for this project",
+        )
+    if enable_auto_drain and not (authorize_free and proj.auto_drain_enabled):
+        raise BridgeError(
+            403,
+            "auto_drain_not_permitted",
+            "Automatic draining requires authorize_free=true and server-side auto_drain_enabled=true",
+        )
+
+    req_max_in_flight = int(payload.get("max_in_flight", proj.max_in_flight))
+    if not 1 <= req_max_in_flight <= min(proj.max_in_flight, MAX_IN_FLIGHT_HARD_CAP):
+        raise BridgeError(
+            400,
+            "invalid_max_in_flight",
+            f"max_in_flight must be between 1 and {min(proj.max_in_flight, MAX_IN_FLIGHT_HARD_CAP)}",
+        )
+    req_max_attempts = int(payload.get("max_attempts", proj.max_attempts))
+    if not 1 <= req_max_attempts <= min(proj.max_attempts, MAX_ATTEMPTS_HARD_CAP):
+        raise BridgeError(
+            400,
+            "invalid_max_attempts",
+            f"max_attempts must be between 1 and {min(proj.max_attempts, MAX_ATTEMPTS_HARD_CAP)}",
+        )
+
+    intents = normalize_intents(
+        payload["intents"],
+        max_intents=proj.max_intents_per_request,
+        max_attempts=req_max_attempts,
+    )
+    request_sha = _compute_request_sha256(
+        studio_account_id=studio_account_id,
+        studio_project_id=studio_project_id,
+        episode=episode,
+        handoff_id=handoff_id,
+        script_revision=script_revision,
+        script_content_sha256=script_sha,
+        bible_content_sha256=bible_sha,
+        season_content_sha256=season_sha,
+        script_approval_ref=script_approval_ref,
+        authorize_free=authorize_free,
+        enable_auto_drain=enable_auto_drain,
+        max_in_flight=req_max_in_flight,
+        max_attempts=req_max_attempts,
+        intents=intents,
+    )
+
+    adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
+
+    # Atomic idempotency check & durable creation (handles concurrent races cleanly).
+    existing = StudioBridgeJob.objects.filter(
+        service_id=credential.service_id,
+        idempotency_key=idempotency_key,
+    ).first()
+    if existing is not None:
+        if (
+            existing.studio_account_id != studio_account_id
+            or existing.studio_project_id != studio_project_id
+            or existing.request_sha256 != request_sha
+        ):
+            record_audit(
+                operation="submit",
+                outcome="denied",
+                reason_code="idempotency_conflict",
+                detail="Idempotency-Key reused with different request parameters",
+                credential=credential,
+                studio_account_id=studio_account_id,
+                mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+                mapped_role=actor.resolved_role,
+                studio_project_id=studio_project_id,
+            )
+            raise BridgeError(
+                409,
+                "idempotency_conflict",
+                "Idempotency-Key was already used with a different request payload",
+            )
+        refreshed = sync_job_from_queue(job=existing, actor=actor, adapter=adapter)
+        record_audit(
+            operation="submit",
+            outcome="allowed",
+            reason_code="idempotent_replay",
+            detail="Returned existing job for idempotent submit replay",
+            credential=credential,
+            studio_account_id=studio_account_id,
+            mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+            mapped_role=actor.resolved_role,
+            studio_project_id=studio_project_id,
+            job=refreshed,
+        )
+        return serialize_job(refreshed), True
+
+    # Commit the collision guard before any separate queue database can change.
+    # durable=True rejects ordinary enclosing transactions that could roll it back.
+    with transaction.atomic(durable=True):
+        for item in intents:
+            binding, _ = StudioBridgeQueueBinding.objects.get_or_create(
+                queue_intent_id=queue_intent_id(item.intent_id),
+                defaults={
+                    "storytime_project": proj.storytime_project,
+                    "episode": episode,
+                    "original_intent_id": item.intent_id,
+                    "fingerprint": item.fingerprint,
+                },
+            )
+            if (
+                binding.storytime_project != proj.storytime_project
+                or binding.episode != episode
+                or binding.original_intent_id != item.intent_id
+                or binding.fingerprint != item.fingerprint
+            ):
+                raise BridgeError(
+                    409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding"
+                )
+
+    source_job_label = f"studio-bridge:{uuid.uuid4()}"
+    try:
+        with transaction.atomic(durable=True):
+            job = StudioBridgeJob.objects.create(
+                service_id=credential.service_id,
+                credential_slot=credential.slot,
+                credential_fingerprint=credential.fingerprint,
+                idempotency_key=idempotency_key,
+                request_sha256=request_sha,
+                studio_account_id=studio_account_id,
+                mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+                mapped_role=actor.resolved_role,
+                policy_version=actor.policy_version,
+                policy_sha256=actor.policy_sha256,
+                owning_user=actor.owning_user,
+                owning_session=actor.owning_session,
+                bot_name=config.policy.bot_name,
+                studio_project_id=studio_project_id,
+                storytime_project=proj.storytime_project,
+                episode=episode,
+                handoff_id=handoff_id,
+                script_revision=script_revision,
+                script_content_sha256=script_sha,
+                bible_content_sha256=bible_sha,
+                season_content_sha256=season_sha,
+                script_approval_ref=script_approval_ref,
+                origin_channel="studio",
+                origin_request_id=origin_request_id,
+                source_job_label=source_job_label,
+                route_provider=ROUTE_PROVIDER,
+                route_model=ROUTE_MODEL,
+                cost_basis="",
+                authorized_free=False,
+                auto_drain_enabled=False,
+                max_in_flight=req_max_in_flight,
+                max_attempts=req_max_attempts,
+                is_fixture=bool(adapter.is_fixture),
+                status=StudioBridgeJob.Status.UNCERTAIN,
+                last_error_code="enqueue_pending",
+            )
+            StudioBridgeIntent.objects.bulk_create(
+                [
+                    StudioBridgeIntent(
+                        job=job,
+                        position=item.position,
+                        intent_id=item.intent_id,
+                        shot=item.shot,
+                        revision=item.revision,
+                        attempt=item.attempt,
+                        max_attempts=req_max_attempts,
+                        prompt=item.prompt,
+                        aspect_ratio=item.aspect_ratio,
+                        megapixels=item.megapixels,
+                        expand_prompt=item.expand_prompt,
+                        seed=item.seed,
+                        fingerprint=item.fingerprint,
+                        state="unknown",
+                        reconciliation_required=True,
+                    )
+                    for item in intents
+                ]
+            )
+    except IntegrityError as exc:
+        # Concurrent race on the same (service_id, idempotency_key): resolve deterministically.
+        raced = StudioBridgeJob.objects.filter(
+            service_id=credential.service_id,
+            idempotency_key=idempotency_key,
+        ).first()
+        if (
+            raced is not None
+            and raced.studio_account_id == studio_account_id
+            and raced.studio_project_id == studio_project_id
+            and raced.request_sha256 == request_sha
+        ):
+            refreshed = sync_job_from_queue(job=raced, actor=actor, adapter=adapter)
+            return serialize_job(refreshed), True
+        raise BridgeError(
+            409,
+            "idempotency_conflict",
+            "Concurrent submission collided on Idempotency-Key with a different payload",
+        ) from exc
+
+    # The job and its uncertainty marker are committed before touching the
+    # separate queue database. A lost response must never cause a new enqueue.
+    ctx = _build_ctx_for_job(actor, job, intent_count=len(intents))
+    queue_items = [item.queue_item(storytime_project=proj.storytime_project, episode=episode) for item in intents]
+    adapter.enqueue(ctx, items_json=canonical_json(queue_items), job=source_job_label)
+    job.last_error_code = ""
+    job.save(update_fields=["last_error_code", "updated_at"])
+
+    if authorize_free and proj.auto_authorize_free and proj.free_route_only:
+        job.last_error_code = "authorization_pending"
+        job.save(update_fields=["last_error_code", "updated_at"])
+        auth_result = adapter.authorize_free(
+            ctx,
+            project=proj.storytime_project,
+            episode=episode,
+            intent_ids_json=canonical_json([queue_intent_id(item.intent_id) for item in intents]),
+            job=source_job_label,
+        )
+        job.authorized_free = True
+        job.free_authorization_id = str(auth_result.get("authorization_id", ""))[:64]
+        job.cost_basis = str(auth_result.get("cost_basis") or FREE_COST_BASIS)[:128]
+        job.last_error_code = ""
+        job.save(
+            update_fields=["authorized_free", "free_authorization_id", "cost_basis", "last_error_code", "updated_at"]
+        )
+        if enable_auto_drain and proj.auto_drain_enabled:
+            job.last_error_code = "auto_pending"
+            job.save(update_fields=["last_error_code", "updated_at"])
+            adapter.set_auto(
+                ctx,
+                project=proj.storytime_project,
+                episode=episode,
+                enabled=True,
+                reason=f"Studio bridge job {job.id} ({script_approval_ref or handoff_id})",
+            )
+            job.auto_drain_enabled = True
+            job.last_error_code = ""
+            job.save(update_fields=["auto_drain_enabled", "last_error_code", "updated_at"])
+
+    refreshed = sync_job_from_queue(job=job, actor=actor, adapter=adapter)
+    record_audit(
+        operation="submit",
+        outcome="allowed",
+        reason_code="authorized_free" if refreshed.authorized_free else "enqueued_only",
+        detail=f"Enqueued {len(intents)} intent(s) for {proj.storytime_project}/{episode}",
+        credential=credential,
+        studio_account_id=studio_account_id,
+        mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+        mapped_role=actor.resolved_role,
+        studio_project_id=studio_project_id,
+        job=refreshed,
+    )
+    return serialize_job(refreshed), False
+
+
+def _load_owned_job(
+    *,
+    config: BridgeRuntimeConfig,
+    credential: VerifiedCredential,
+    bot: Any,
+    studio_account_id: str,
+    operation: str,
+    job_id: str | None = None,
+    idempotency_key: str | None = None,
+    expected_project_id: str | None = None,
+) -> tuple[VerifiedBridgeActor, StudioBridgeJob]:
+    try:
+        actor = resolve_verified_actor(
+            config=config,
+            credential=credential,
+            bot=bot,
+            studio_account_id=studio_account_id,
+            operation=operation,
+            studio_project_id=expected_project_id,
+        )
+    except BridgeError as exc:
+        record_audit(
+            operation=operation,
+            outcome="denied",
+            reason_code=exc.code,
+            detail=exc.message,
+            credential=credential,
+            studio_account_id=studio_account_id,
+            studio_project_id=expected_project_id or "",
+        )
+        raise
+
+    qs = StudioBridgeJob.objects.filter(
+        service_id=credential.service_id,
+        studio_account_id=studio_account_id,
+    )
+    if job_id is not None:
+        try:
+            parsed_uuid = uuid.UUID(str(job_id))
+        except ValueError as exc:
+            raise BridgeError(404, "job_not_found", "Bridge job not found") from exc
+        job = qs.filter(id=parsed_uuid).first()
+    else:
+        job = qs.filter(idempotency_key=str(idempotency_key or "")).first()
+
+    if job is None:
+        raise BridgeError(404, "job_not_found", "Bridge job not found")
+
+    # Enforce server-side approved project binding on every read (even if project was later removed!).
+    if job.studio_project_id not in actor.account_binding.approved_projects:
+        record_audit(
+            operation=operation,
+            outcome="denied",
+            reason_code="project_not_approved",
+            detail="Job project is no longer approved for bound account",
+            credential=credential,
+            studio_account_id=studio_account_id,
+            mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+            mapped_role=actor.resolved_role,
+            studio_project_id=job.studio_project_id,
+            job=job,
+        )
+        raise BridgeError(403, "project_not_approved", "Project is not approved for this bound account")
+
+    if expected_project_id is not None and job.studio_project_id != expected_project_id:
+        raise BridgeError(404, "job_not_found", "Bridge job not found for requested project")
+
+    project = actor.account_binding.approved_projects[job.studio_project_id]
+    if job.storytime_project != project.storytime_project or job.episode not in project.allowed_episodes:
+        raise BridgeError(403, "project_not_approved", "Job scope is no longer approved")
+    if job.script_content_sha256 not in project.approved_script_sha256s:
+        raise BridgeError(403, "script_not_approved", "Job script hash is no longer approved")
+
+    return actor, job
+
+
+def get_bridge_job_status(
+    *,
+    config: BridgeRuntimeConfig,
+    credential: VerifiedCredential,
+    bot: Any,
+    studio_account_id: str,
+    job_id: str,
+    expected_project_id: str | None = None,
+) -> dict[str, Any]:
+    actor, job = _load_owned_job(
+        config=config,
+        credential=credential,
+        bot=bot,
+        studio_account_id=studio_account_id,
+        operation="status",
+        job_id=job_id,
+        expected_project_id=expected_project_id,
+    )
+    adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
+    refreshed = sync_job_from_queue(job=job, actor=actor, adapter=adapter)
+    record_audit(
+        operation="status",
+        outcome="allowed",
+        reason_code=refreshed.status,
+        credential=credential,
+        studio_account_id=studio_account_id,
+        mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+        mapped_role=actor.resolved_role,
+        studio_project_id=refreshed.studio_project_id,
+        job=refreshed,
+    )
+    return serialize_job(refreshed)
+
+
+def get_bridge_job_by_idempotency(
+    *,
+    config: BridgeRuntimeConfig,
+    credential: VerifiedCredential,
+    bot: Any,
+    studio_account_id: str,
+    idempotency_key: str,
+    expected_project_id: str | None = None,
+) -> dict[str, Any]:
+    actor, job = _load_owned_job(
+        config=config,
+        credential=credential,
+        bot=bot,
+        studio_account_id=studio_account_id,
+        operation="status",
+        idempotency_key=idempotency_key,
+        expected_project_id=expected_project_id,
+    )
+    adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
+    refreshed = sync_job_from_queue(job=job, actor=actor, adapter=adapter)
+    record_audit(
+        operation="status",
+        outcome="allowed",
+        reason_code="idempotency_lookup",
+        credential=credential,
+        studio_account_id=studio_account_id,
+        mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+        mapped_role=actor.resolved_role,
+        studio_project_id=refreshed.studio_project_id,
+        job=refreshed,
+    )
+    return serialize_job(refreshed)
+
+
+def read_bridge_artifact(
+    *,
+    config: BridgeRuntimeConfig,
+    credential: VerifiedCredential,
+    bot: Any,
+    studio_account_id: str,
+    job_id: str,
+    artifact_id: str,
+    expected_project_id: str | None = None,
+) -> tuple[StudioBridgeArtifact, VerifiedArtifactBytes]:
+    """Verify live role, job/project ownership, containment, and SHA-256 before returning artifact bytes."""
+    actor, job = _load_owned_job(
+        config=config,
+        credential=credential,
+        bot=bot,
+        studio_account_id=studio_account_id,
+        operation="artifact_read",
+        job_id=job_id,
+        expected_project_id=expected_project_id,
+    )
+    try:
+        parsed_art_uuid = uuid.UUID(str(artifact_id))
+    except ValueError as exc:
+        raise BridgeError(404, "artifact_not_found", "Artifact not found") from exc
+
+    artifact = (
+        StudioBridgeArtifact.objects.select_related("intent", "job")
+        .filter(id=parsed_art_uuid, job=job, studio_project_id=job.studio_project_id)
+        .first()
+    )
+    if artifact is None:
+        raise BridgeError(404, "artifact_not_found", "Artifact not found")
+
+    if (
+        artifact.script_content_sha256 != job.script_content_sha256
+        or artifact.storytime_project != job.storytime_project
+        or artifact.episode != job.episode
+        or artifact.is_fixture != job.is_fixture
+    ):
+        raise BridgeError(409, "artifact_verification_failed", "Artifact metadata does not match originating job")
+
+    expected_kind = ARTIFACT_KIND_SYNTHETIC_FIXTURE if artifact.is_fixture else ARTIFACT_KIND_VERIFIED_RENDER
+    if artifact.artifact_kind != expected_kind:
+        raise BridgeError(409, "artifact_verification_failed", "Artifact fixture classification mismatch")
+
+    if artifact.intent.state != "done" or artifact.intent.reconciliation_required:
+        raise BridgeError(409, "artifact_not_verified", "Artifact intent is not in a verified completed state")
+
+    adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
+    ctx = _build_ctx_for_job(actor, job, intent_count=job.intents.count())
+    root = adapter.artifact_root(ctx)
+
+    verified = read_and_verify_artifact_file(
+        root,
+        artifact.storage_relpath,
+        expected_sha256=artifact.sha256,
+        content_type=artifact.content_type,
+        expected_size=artifact.size_bytes,
+    )
+    record_audit(
+        operation="artifact_read",
+        outcome="allowed",
+        reason_code=artifact.artifact_kind,
+        detail=f"Served verified {artifact.content_type} ({verified.size_bytes} bytes)",
+        credential=credential,
+        studio_account_id=studio_account_id,
+        mapped_telegram_user_id=actor.account_binding.telegram_user_id,
+        mapped_role=actor.resolved_role,
+        studio_project_id=job.studio_project_id,
+        job=job,
+    )
+    return artifact, verified
