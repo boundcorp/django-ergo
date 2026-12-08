@@ -2517,6 +2517,28 @@ become `[image omitted: name (id=...)]`, and the bot can look again by id.
 `ergo_attachments_unarchive` brings them back. See
 [attachments.md](attachments.md#archiving-session-files).
 
+### service_intake
+
+```yaml
+- name: service_intake
+  issuers:
+    storytime-studio:
+      transport: direct_tls
+      auth: {key_id: storytime-studio:3f9a1c0d2b7e}   # or cert_fingerprint: "sha256:<64 hex>"
+      projects:
+        slopdrama: {humans: [747077773], outbox_room: qa}
+```
+
+Authenticated external service submissions on behalf of a configured
+telegram user (requires the telegram plugin's `users` and `policy`). Keys:
+`issuers` (id to `transport`, `auth` with a `key_id` or `cert_fingerprint`
+reference, never a token, and `projects` with optional `humans` and
+`outbox_room`). Each submission is an append-only `ExternalServiceRequest`
+and one restricted, policy-reviewed, free-only turn in a dedicated session;
+approvals go to the bot's super_admin Telegram route; results go to the
+outbox and, only with `outbox_room`, that room. Adds no tools. See
+[service-intake.md](service-intake.md).
+
 ### telegram
 
 ```yaml

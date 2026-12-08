@@ -24,6 +24,7 @@
 | [Google OAuth](google-oauth.md) | Human-only page to connect Google accounts to a private bot: PKCE, encrypted token storage, disconnect |
 | [Observability](observability.md)       | Read-only Grafana and Prometheus: bounded PromQL, target health, dashboard links, chart attachments |
 | [RunPod workers](runpod.md)             | Native GPU workers, scoped admission, durable rental ownership and independent cleanup              |
+| [External service intake](service-intake.md) | Authenticated service submissions for a configured human: sealed envelope, restricted free-only turn, Lee-only approvals, durable outbox |
 | [Realtime voice](realtime-voice.md) | Native live voice and optional STT → normal text assistant → TTS; separate media consent and release gates |
 | [Model pools](model-pools.md)          | Ordered model pools, rollover gates, metered budgets, coding confinement and inherited privacy        |
 | [Agent skills](agent-skills.md)         | Ergo's skills for Claude Code and Codex, the `ergonaut-remote` command and API keys                 |

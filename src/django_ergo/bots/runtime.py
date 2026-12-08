@@ -1985,6 +1985,10 @@ class Bot:
         )
         if skipped := getattr(turn_engine, "_delegate_skipped", None):
             metadata["delegate_skipped"] = skipped
+        if "service_actor" in metadata and (
+            problem := await self._service_spend_problem(session, turn_engine)
+        ):
+            raise PolicyError(problem)
         outcome = await run_structured_call(
             spec,
             message,
@@ -2018,7 +2022,7 @@ class Bot:
         )
 
     @async_execution
-    async def resume(  # noqa: PLR0913
+    async def resume(  # noqa: C901, PLR0913
         self,
         session: ConversationSession,
         decisions: dict[str, bool] | bool,
@@ -2064,6 +2068,7 @@ class Bot:
             refused = await sync_to_async(
                 messaging.refuse_resume, thread_sensitive=True
             )(self, call, resume_turn, refusal)
+            await self._settle_service_call(call, resume_turn)
             return TurnResult(session=session, call=call if refused else None)
         if resume_turn:
             resume_turn["resumed"] = True
@@ -2080,12 +2085,21 @@ class Bot:
         spec = apply_notification_policy(
             self.reply_spec(toolkits, session), call.metadata or {}
         )
+        engine = self.make_engine(session)
+        if "service_actor" in resume_turn and (
+            problem := await self._service_spend_problem(session, engine)
+        ):
+            refused = await sync_to_async(
+                messaging.refuse_resume, thread_sensitive=True
+            )(self, call, resume_turn, problem)
+            await self._settle_service_call(call, resume_turn)
+            return TurnResult(session=session, call=call if refused else None)
         try:
             outcome = await resume_structured_call(
                 spec,
                 call,
                 decisions,
-                engine=self.make_engine(session),
+                engine=engine,
                 context_builder=builder,
                 control=control,
                 revalidate_digest=revalidate_digest,
@@ -2099,6 +2113,22 @@ class Bot:
             self, session, result
         )
         return result
+
+    async def _settle_service_call(self, call, envelope: dict) -> None:
+        """A refused resume of a service turn settles its request's outbox."""
+        if "service_actor" not in envelope:
+            return
+        from django_ergo.bots.service_intake import settle_call
+
+        await sync_to_async(settle_call, thread_sensitive=True)(self, call)
+
+    async def _service_spend_problem(self, session, engine) -> str:
+        """A service-originated turn runs only on a free route (``bots.service_intake``)."""
+        from django_ergo.bots.service_intake import service_spend_problem
+
+        return await sync_to_async(service_spend_problem, thread_sensitive=True)(
+            self, session, engine
+        )
 
     async def serve(self) -> None:
         """Run every plugin's long-running ``serve`` (e.g. chat channels)."""
