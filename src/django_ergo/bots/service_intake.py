@@ -556,6 +556,8 @@ def envelope_for_request(row) -> dict:
         or str(handoff.get("service_request") or "") != str(row.pk)
         or str(handoff.get("session_id") or "") != str(row.session_id)
         or handoff.get("body_sha256") != row.body_sha256
+        or not isinstance(row.body, dict)
+        or body_sha256(row.body) != row.body_sha256
         or env.get("bot_name") != row.bot_name
     ):
         return untrusted_envelope("service_request_seal", request=str(row.pk))
@@ -641,7 +643,10 @@ def _parse_body(body: Any) -> tuple[dict | None, AdmissionResult | None]:  # noq
     if unknown := keys - BODY_KEYS_REQUIRED - BODY_KEYS_OPTIONAL:
         # e.g. role, approve, decisions, telegram_actor: never accepted
         return None, _deny(400, "unknown_fields", ", ".join(sorted(unknown)))
-    if data["schema_version"] != SCHEMA_VERSION:
+    if (
+        isinstance(data["schema_version"], bool)
+        or data["schema_version"] != SCHEMA_VERSION
+    ):
         return None, _deny(400, "unsupported_schema_version")
     for key in ("issuer", "request_id", "project", "script_revision"):
         if not isinstance(data[key], str) or not _ID.match(data[key]):
@@ -908,6 +913,8 @@ def service_request_status(
     row = _existing(target.name, live.issuer_id, str(request_id))
     if row is None:
         return _deny(404, "unknown_request")
+    if row.project_id not in live.projects:
+        return _deny(403, "project_not_bound")
     return AdmissionResult(
         status=200,
         code="status",
@@ -963,9 +970,11 @@ def _claim(request_pk: str):
         if row.status != S.ADMITTED:
             return None
         if ExternalServiceRequest.objects.filter(
-            session_id=row.session_id, status=S.RUNNING
+            session_id=row.session_id, status__in=(S.RUNNING, S.AWAITING_APPROVAL)
         ).exists():
-            return None  # one turn per dedicated session; the running one drains
+            # One open turn per dedicated session: a parked request's resume
+            # never interleaves with the next request; settling it drains.
+            return None
         ExternalServiceRequest.objects.filter(pk=row.pk).update(status=S.RUNNING)
         row.status = S.RUNNING
         return row

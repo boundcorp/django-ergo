@@ -224,13 +224,19 @@ class ServiceIntakePlugin(BotPlugin):
             await telegram._settle_delivery(call, key, "uncertain")  # noqa: SLF001
             raise
         await telegram._settle_delivery(call, key, "sent")  # noqa: SLF001
+        from django.utils import timezone
+
+        # Only while still parked: a concurrent approval or settlement wins.
         await sync_to_async(
-            ExternalServiceRequest.objects.filter(pk=request_pk).update,
+            ExternalServiceRequest.objects.filter(
+                pk=request_pk, status="awaiting_approval", call_id=call.pk
+            ).update,
             thread_sensitive=True,
         )(
             response={
                 "status": "awaiting_approval",
                 "call_id": str(call.pk),
                 "approval": "sent" if sent is not None else "queued",
+                "at": timezone.now().isoformat(),
             }
         )

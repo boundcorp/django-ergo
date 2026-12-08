@@ -4232,10 +4232,17 @@ class TelegramPlugin(BotPlugin):
             ):
                 # A service request's result goes to its durable outbox (and
                 # only to an explicitly bound room), never to the approver's chat.
-                verb = "Approved" if approved else "Declined"
-                await self.send_text(
-                    chat["id"], f"{verb} — the result is recorded for the service."
-                )
+                from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+
+                if result.call.error_category == POLICY_REFUSED_CATEGORY:
+                    text = (
+                        "Not run — the service request was refused: "
+                        f"{result.call.error or 'its authorization changed'}"
+                    )
+                else:
+                    verb = "Approved" if approved else "Declined"
+                    text = f"{verb} — the result is recorded for the service."
+                await self.send_text(chat["id"], text)
             else:
                 await self.deliver(target_chat_id, result, reply_target=reply_target)
                 if str(chat["id"]) != str(target_chat_id):
