@@ -1050,7 +1050,7 @@ class TelegramPlugin(BotPlugin):
         await self.send_text(chat_id, text)
         return True
 
-    async def after_turn(  # noqa: C901, PLR0911
+    async def after_turn(  # noqa: C901, PLR0911, PLR0912
         self, session, message: str, result: TurnResult
     ) -> None:
         """Pass delegated work on to the immutable original Telegram room/topic or main chat."""
@@ -1066,6 +1066,12 @@ class TelegramPlugin(BotPlugin):
         message_id = call_meta.get("thread_message")
         reply_target = call_meta.get("telegram_reply_target")
         if not message_id:
+            return
+        from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+
+        if "service_actor" in call_meta or UNTRUSTED_ENVELOPE_KEY in call_meta:
+            # Service (or unverified) work reaches Telegram only through its
+            # request's durable outbox and explicitly bound room.
             return
         if not isinstance(reply_target, dict) and not (
             self.notify_delegations and self.bot.is_root(session)
@@ -1884,8 +1890,17 @@ class TelegramPlugin(BotPlugin):
 
     def link_for_context(self, ctx: ToolContext) -> dict:
         """Resolve the immutable delivery target for this turn, never hijacked by
-        another room's or later turn's mutable ``chat_link``."""
-        target = (ctx.turn or {}).get("telegram_reply_target")
+        another room's or later turn's mutable ``chat_link``.
+
+        None for service-originated or unverified work (``{}``): its results go
+        only to the request's durable outbox and explicitly bound room, never
+        to a chat this session (or a delegate's) happens to be linked to."""
+        from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+
+        turn = ctx.turn or {}
+        if "service_actor" in turn or UNTRUSTED_ENVELOPE_KEY in turn:
+            return {}
+        target = turn.get("telegram_reply_target")
         if isinstance(target, dict) and target.get("chat_id") is not None:
             return dict(target)
         session = getattr(ctx, "session", None)
