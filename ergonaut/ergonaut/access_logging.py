@@ -1,7 +1,10 @@
-"""Keep OAuth callback parameters out of Uvicorn's access log."""
+"""Keep sensitive callback and bridge parameters out of Uvicorn's access log."""
 
 import logging
 from urllib.parse import unquote
+
+_STRIP_QUERY_PATHS = ("/oauth/google/callback/",)
+_STRIP_QUERY_PREFIXES = ("/api/studio-render-bridge/",)
 
 
 class OAuthCallbackQueryFilter(logging.Filter):
@@ -12,7 +15,10 @@ class OAuthCallbackQueryFilter(logging.Filter):
             client, method, target, version, status = record.args
             if isinstance(target, str):
                 path, separator, _query = target.partition("?")
-                if separator and unquote(path) == "/oauth/google/callback/":
+                decoded = unquote(path)
+                if separator and (
+                    decoded in _STRIP_QUERY_PATHS or any(decoded.startswith(p) for p in _STRIP_QUERY_PREFIXES)
+                ):
                     record.args = (client, method, path, version, status)
         return True
 

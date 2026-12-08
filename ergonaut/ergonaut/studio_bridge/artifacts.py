@@ -1,0 +1,176 @@
+"""Bounded artifact verification, path containment, and synthetic fixture separation."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import io
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from PIL import Image, UnidentifiedImageError
+
+from ergonaut.studio_bridge.config import BridgeError, is_valid_sha256
+
+MAX_ARTIFACT_BYTES = 10 * 1024 * 1024  # 10 MiB hard ceiling
+MAX_IMAGE_DIM = 8192
+MAX_IMAGE_PIXELS = 16_000_000
+
+ARTIFACT_KIND_VERIFIED_RENDER = "verified_render"
+ARTIFACT_KIND_SYNTHETIC_FIXTURE = "synthetic_fixture"
+
+ALLOWED_IMAGE_CONTENT_TYPES: dict[str, tuple[str, str]] = {
+    "image/png": (".png", "PNG"),
+    "image/jpeg": (".jpg", "JPEG"),
+    "image/webp": (".webp", "WEBP"),
+}
+EXT_TO_CONTENT_TYPE: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+}
+
+
+@dataclass(frozen=True)
+class VerifiedArtifactBytes:
+    raw: bytes
+    sha256: str
+    size_bytes: int
+    content_type: str
+    width: int
+    height: int
+
+
+def infer_content_type(relpath: str) -> str:
+    ext = PurePosixPath(relpath).suffix.lower()
+    content_type = EXT_TO_CONTENT_TYPE.get(ext)
+    if content_type is None:
+        raise BridgeError(409, "artifact_verification_failed", f"Unsupported artifact file extension {ext!r}")
+    return content_type
+
+
+def resolve_contained_path(root: Path, relpath: str) -> tuple[str, Path]:
+    """Resolve a relative artifact path strictly inside ``root`` without symlink escapes or URLs."""
+    if not isinstance(relpath, str) or not relpath.strip():
+        raise BridgeError(409, "artifact_verification_failed", "Artifact path is empty")
+    if "\x00" in relpath or "\\" in relpath or "://" in relpath:
+        raise BridgeError(409, "artifact_verification_failed", "Artifact path contains forbidden characters or scheme")
+    posix = PurePosixPath(relpath)
+    if posix.is_absolute() or ".." in posix.parts:
+        raise BridgeError(
+            409, "artifact_verification_failed", "Artifact path must be relative without parent traversal"
+        )
+    normalized = posix.as_posix().lstrip("./")
+    if not normalized or normalized in (".", ".."):
+        raise BridgeError(409, "artifact_verification_failed", "Artifact path is invalid")
+
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError as exc:
+        raise BridgeError(409, "artifact_verification_failed", "Artifact storage root is unavailable") from exc
+
+    candidate = resolved_root / normalized
+    # Reject symlinks anywhere along the path before resolving.
+    probe = resolved_root
+    for part in PurePosixPath(normalized).parts:
+        probe = probe / part
+        if probe.is_symlink():
+            raise BridgeError(409, "artifact_verification_failed", "Symlink artifact paths are forbidden")
+
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError as exc:
+        raise BridgeError(409, "artifact_verification_failed", "Artifact file is missing") from exc
+
+    if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
+        raise BridgeError(409, "artifact_verification_failed", "Artifact path escapes allowed root or is not a file")
+    return normalized, resolved
+
+
+def validate_image_bytes(
+    raw: bytes,
+    *,
+    expected_sha256: str,
+    content_type: str,
+    expected_size: int | None = None,
+) -> VerifiedArtifactBytes:
+    """Verify bounded bytes, SHA-256 digest, magic signature, and decoded image structure."""
+    meta = ALLOWED_IMAGE_CONTENT_TYPES.get(content_type)
+    if meta is None:
+        raise BridgeError(409, "artifact_verification_failed", f"Unsupported artifact content type {content_type!r}")
+    if not is_valid_sha256(expected_sha256):
+        raise BridgeError(409, "artifact_verification_failed", "Expected artifact SHA-256 is invalid")
+
+    size_bytes = len(raw)
+    if not 1 <= size_bytes <= MAX_ARTIFACT_BYTES:
+        raise BridgeError(409, "artifact_verification_failed", "Artifact size is outside allowed bounds")
+    if expected_size is not None and size_bytes != expected_size:
+        raise BridgeError(409, "artifact_verification_failed", "Artifact byte length does not match recorded size")
+
+    digest = hashlib.sha256(raw).hexdigest()
+    if not hmac.compare_digest(digest, expected_sha256):
+        raise BridgeError(409, "artifact_verification_failed", "Artifact SHA-256 verification failed")
+
+    _, expected_format = meta
+    if content_type == "image/png" and not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise BridgeError(409, "artifact_verification_failed", "Artifact bytes do not match PNG signature")
+    if content_type == "image/jpeg" and not raw.startswith(b"\xff\xd8\xff"):
+        raise BridgeError(409, "artifact_verification_failed", "Artifact bytes do not match JPEG signature")
+    if content_type == "image/webp" and not (len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP"):
+        raise BridgeError(409, "artifact_verification_failed", "Artifact bytes do not match WEBP signature")
+
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            if img.format != expected_format:
+                raise BridgeError(409, "artifact_verification_failed", "Decoded image format does not match type")
+            width, height = img.size
+            if (
+                width <= 0
+                or height <= 0
+                or width > MAX_IMAGE_DIM
+                or height > MAX_IMAGE_DIM
+                or width * height > MAX_IMAGE_PIXELS
+            ):
+                raise BridgeError(409, "artifact_verification_failed", "Artifact image dimensions are out of bounds")
+            img.verify()
+        with Image.open(io.BytesIO(raw)) as img2:
+            img2.load()
+    except BridgeError:
+        raise
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        raise BridgeError(409, "artifact_verification_failed", "Artifact image payload is malformed") from exc
+
+    return VerifiedArtifactBytes(
+        raw=raw,
+        sha256=digest,
+        size_bytes=size_bytes,
+        content_type=content_type,
+        width=width,
+        height=height,
+    )
+
+
+def read_and_verify_artifact_file(
+    root: Path,
+    relpath: str,
+    *,
+    expected_sha256: str,
+    content_type: str,
+    expected_size: int | None = None,
+) -> VerifiedArtifactBytes:
+    """Read bounded bytes from a strictly contained file and verify SHA-256 + image integrity."""
+    _, resolved = resolve_contained_path(root, relpath)
+    try:
+        with resolved.open("rb") as fh:
+            raw = fh.read(MAX_ARTIFACT_BYTES + 1)
+    except OSError as exc:
+        raise BridgeError(409, "artifact_verification_failed", "Artifact file could not be read") from exc
+    if len(raw) > MAX_ARTIFACT_BYTES:
+        raise BridgeError(409, "artifact_verification_failed", "Artifact exceeds maximum byte limit")
+    return validate_image_bytes(
+        raw,
+        expected_sha256=expected_sha256,
+        content_type=content_type,
+        expected_size=expected_size,
+    )

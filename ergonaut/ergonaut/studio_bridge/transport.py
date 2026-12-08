@@ -1,0 +1,242 @@
+"""Direct-TLS transport enforcement, ASGI bridge listener, and durable replay protection.
+
+Security properties:
+- Regular HTTP on ``ergonaut.ergonaut.svc.cluster.local:8000`` and public Ingress
+  TLS-terminated-then-HTTP hops are NEVER accepted for the Studio render bridge,
+  even when ``ERGONAUT_BEHIND_TLS_PROXY=1`` sets ``SECURE_PROXY_SSL_HEADER``.
+- ``DirectTLSBridgeASGI`` runs on a dedicated internal TLS listener (e.g. port 8443)
+  with real server certificates, exposes ONLY ``/api/studio-render-bridge/v1/*``,
+  rejects proxy forwarding headers, validates ``Host`` against the explicit
+  allowlist, and stamps an unforgeable process-private sentinel onto ``scope``.
+- Every request carries ``X-Bridge-Timestamp`` (bounded UTC epoch skew) and
+  ``X-Bridge-Nonce`` (uniquely recorded in Postgres ``StudioBridgeNonce``).
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import ssl
+import time
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from django.db import IntegrityError, transaction
+from django.utils import timezone
+
+from ergonaut.studio_bridge.config import PROTOCOL_VERSION, BridgeError, BridgeRuntimeConfig
+
+BRIDGE_PATH_PREFIX = "/api/studio-render-bridge/v1/"
+DIRECT_TLS_SCOPE_KEY = "ergonaut.studio_bridge.direct_tls"
+_DIRECT_TLS_SENTINEL = object()
+
+NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+FORBIDDEN_PROXY_META_KEYS = (
+    "HTTP_X_FORWARDED_PROTO",
+    "HTTP_X_FORWARDED_FOR",
+    "HTTP_X_FORWARDED_HOST",
+    "HTTP_FORWARDED",
+)
+FORBIDDEN_PROXY_HEADERS = frozenset({b"x-forwarded-proto", b"x-forwarded-for", b"x-forwarded-host", b"forwarded"})
+FORBIDDEN_QUERY_TOKEN_KEYS = frozenset({"token", "access_token", "bearer", "api_key", "key"})
+
+
+def direct_tls_test_environ() -> dict[str, Any]:
+    """Return the unforgeable process-private marker for in-process Django test clients.
+
+    External HTTP clients cannot supply non-``HTTP_`` WSGI/ASGI sentinel objects.
+    """
+    return {DIRECT_TLS_SCOPE_KEY: _DIRECT_TLS_SENTINEL}
+
+
+def _has_direct_tls_marker(request: Any) -> bool:
+    scope = getattr(request, "scope", None)
+    if isinstance(scope, dict) and scope.get(DIRECT_TLS_SCOPE_KEY) is _DIRECT_TLS_SENTINEL:
+        return True
+    meta = getattr(request, "META", None)
+    if isinstance(meta, dict) and meta.get(DIRECT_TLS_SCOPE_KEY) is _DIRECT_TLS_SENTINEL:
+        return True
+    return False
+
+
+def assert_direct_tls_and_host(request: Any, config: BridgeRuntimeConfig) -> None:
+    """Enforce direct TLS termination (never proxy-terminated HTTP), no query tokens, and Host allowlist."""
+    # Reject tokens in query parameters immediately (must never appear in URLs/access logs).
+    query_dict = getattr(request, "GET", None)
+    if query_dict:
+        lowered = {k.lower() for k in query_dict.keys()}
+        if lowered & FORBIDDEN_QUERY_TOKEN_KEYS:
+            raise BridgeError(400, "token_in_query_forbidden", "Bridge credentials must never be passed in URL query")
+
+    meta = getattr(request, "META", {}) or {}
+    for proxy_key in FORBIDDEN_PROXY_META_KEYS:
+        if meta.get(proxy_key):
+            raise BridgeError(
+                403,
+                "proxy_hop_forbidden",
+                "Bridge endpoints require direct end-to-end TLS and refuse proxy-forwarded requests",
+            )
+
+    if not _has_direct_tls_marker(request):
+        raise BridgeError(
+            426,
+            "direct_tls_required",
+            "Bridge endpoints require the dedicated direct-TLS listener; plaintext or proxy-terminated HTTP is refused",
+        )
+
+    raw_host = str(meta.get("HTTP_HOST", "") or "").strip().lower()
+    if not raw_host:
+        raise BridgeError(400, "invalid_host", "Missing Host header")
+    hostname_only = raw_host.split(":", 1)[0]
+    if raw_host not in config.allowed_hosts and hostname_only not in config.allowed_hosts:
+        raise BridgeError(400, "invalid_host", "Host header is not on the Studio render bridge allowlist")
+
+
+def check_and_record_replay(
+    request: Any,
+    *,
+    service_id: str,
+    skew_seconds: int,
+    now_epoch: float | None = None,
+) -> tuple[int, str]:
+    """Validate ``X-Bridge-Protocol``, ``X-Bridge-Timestamp``, and unique ``X-Bridge-Nonce``."""
+    from ergonaut.apps.bots.models import StudioBridgeNonce
+
+    headers = getattr(request, "headers", {}) or {}
+    protocol = str(headers.get("X-Bridge-Protocol", "") or "").strip()
+    if protocol != PROTOCOL_VERSION:
+        raise BridgeError(400, "invalid_protocol", f"X-Bridge-Protocol must be {PROTOCOL_VERSION!r}")
+
+    raw_ts = str(headers.get("X-Bridge-Timestamp", "") or "").strip()
+    if not raw_ts or not re.fullmatch(r"\d{9,12}", raw_ts):
+        raise BridgeError(401, "invalid_timestamp", "X-Bridge-Timestamp must be a Unix UTC epoch integer")
+    ts = int(raw_ts)
+    current = int(time.time() if now_epoch is None else now_epoch)
+    if abs(current - ts) > skew_seconds:
+        raise BridgeError(401, "timestamp_out_of_window", "Request timestamp is outside the allowed replay window")
+
+    nonce = str(headers.get("X-Bridge-Nonce", "") or "").strip()
+    if not NONCE_RE.fullmatch(nonce):
+        raise BridgeError(400, "invalid_nonce", "X-Bridge-Nonce must be 16-64 URL-safe characters")
+
+    now_dt = timezone.now() if now_epoch is None else datetime.fromtimestamp(current, tz=UTC)
+    expires_at = now_dt + timedelta(seconds=skew_seconds * 2 + 60)
+
+    # Best-effort prune of expired nonces for this service before inserting.
+    StudioBridgeNonce.objects.filter(service_id=service_id, expires_at__lt=now_dt).delete()
+    try:
+        with transaction.atomic():
+            StudioBridgeNonce.objects.create(
+                service_id=service_id,
+                nonce=nonce,
+                request_timestamp=ts,
+                expires_at=expires_at,
+            )
+    except IntegrityError as exc:
+        raise BridgeError(409, "replay_detected", "X-Bridge-Nonce has already been used") from exc
+
+    return ts, nonce
+
+
+class DirectTLSBridgeASGI:
+    """Dedicated ASGI wrapper for the Studio render bridge TLS listener.
+
+    Mounts ONLY ``/api/studio-render-bridge/v1/*`` (all other paths get 404),
+    refuses non-HTTPS ASGI scopes and proxy forwarding headers, and injects
+    ``_DIRECT_TLS_SENTINEL`` only when constructed with ``tls_verified=True``.
+    """
+
+    def __init__(self, inner_app: Any, *, tls_verified: bool = False):
+        if not tls_verified:
+            raise ValueError("DirectTLSBridgeASGI must only be mounted on a TLS-enabled server")
+        self._inner = inner_app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            if scope.get("type") == "lifespan":
+                await self._inner(scope, receive, send)
+            return
+
+        path = str(scope.get("path", ""))
+        if not path.startswith(BRIDGE_PATH_PREFIX):
+            await _send_json_error(
+                send, 404, "not_found", "Only Studio render bridge endpoints are served on this port"
+            )
+            return
+
+        if scope.get("scheme") != "https":
+            await _send_json_error(
+                send, 426, "direct_tls_required", "Bridge TLS listener refuses non-HTTPS connections"
+            )
+            return
+
+        raw_headers = scope.get("headers") or []
+        for name, value in raw_headers:
+            if name.lower() in FORBIDDEN_PROXY_HEADERS and value:
+                await _send_json_error(
+                    send,
+                    403,
+                    "proxy_hop_forbidden",
+                    "Direct-TLS bridge listener refuses proxy-forwarded requests",
+                )
+                return
+
+        marked_scope = dict(scope)
+        marked_scope[DIRECT_TLS_SCOPE_KEY] = _DIRECT_TLS_SENTINEL
+        await self._inner(marked_scope, receive, send)
+
+
+async def _send_json_error(send: Any, status: int, code: str, message: str) -> None:
+    body = json.dumps({"error": {"code": code, "message": message}}).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode("ascii")),
+                (b"cache-control", b"no-store"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+def build_bridge_tls_asgi_app() -> DirectTLSBridgeASGI:
+    """Return the dedicated bridge-only ASGI app for Uvicorn TLS serving."""
+    from ergonaut.asgi import application
+
+    return DirectTLSBridgeASGI(application, tls_verified=True)
+
+
+def build_uvicorn_tls_config(
+    *,
+    host: str,
+    port: int,
+    certfile: str,
+    keyfile: str,
+    ca_certs: str | None = None,
+    require_client_cert: bool = False,
+) -> Any:
+    """Create a hardened Uvicorn Config for direct-TLS bridge serving (TLS >= 1.2)."""
+    import uvicorn
+
+    if not certfile or not keyfile:
+        raise ValueError("Both certfile and keyfile are required for direct-TLS bridge serving")
+    if require_client_cert and not ca_certs:
+        raise ValueError("ca_certs is required when require_client_cert=True")
+
+    ssl_cert_reqs = ssl.CERT_REQUIRED if require_client_cert else ssl.CERT_NONE
+    return uvicorn.Config(
+        app=build_bridge_tls_asgi_app(),
+        host=host,
+        port=port,
+        ssl_certfile=certfile,
+        ssl_keyfile=keyfile,
+        ssl_ca_certs=ca_certs,
+        ssl_cert_reqs=ssl_cert_reqs,
+        ssl_version=ssl.PROTOCOL_TLS_SERVER,
+        proxy_headers=False,
+        server_header=False,
+        access_log=True,
+    )

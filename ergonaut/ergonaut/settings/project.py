@@ -87,6 +87,32 @@ REALTIME_VOICE_TEXT_AGENT_MEDIA_AUTHORIZATIONS = json.loads(
 # Server-owned policy is read on each native operation so a genuine fresh quote
 # can be installed atomically without redeploying every Ergonaut role.
 RUNPOD_ACCOUNTS_FILE = os.environ.get("RUNPOD_ACCOUNTS_FILE", "")
+# Authenticated Studio-to-Ergonaut render bridge (docs/studio-render-bridge-contract.md).
+# Fail-closed by default: disabled unless explicitly enabled with digest-only verifiers,
+# direct-TLS listener, explicit bridge host allowlist, and server-owned account/project policy.
+# Receiver stores ONLY SHA-256 verifiers (never the raw bearer token).
+STORYTIME_RENDER_BRIDGE_ENABLED = env_variable_truthy("STORYTIME_RENDER_BRIDGE_ENABLED")
+STORYTIME_RENDER_BRIDGE_SERVICE_ID = (
+    os.environ.get("STORYTIME_RENDER_BRIDGE_SERVICE_ID", "storytime-studio").strip() or "storytime-studio"
+)
+STORYTIME_RENDER_BRIDGE_TOKEN_SHA256 = os.environ.get("STORYTIME_RENDER_BRIDGE_TOKEN_SHA256", "").strip()
+STORYTIME_RENDER_BRIDGE_TOKEN_SHA256_NEXT = os.environ.get("STORYTIME_RENDER_BRIDGE_TOKEN_SHA256_NEXT", "").strip()
+STORYTIME_RENDER_BRIDGE_REVOKED_SHA256 = [
+    h.strip() for h in os.environ.get("STORYTIME_RENDER_BRIDGE_REVOKED_SHA256", "").split(",") if h.strip()
+]
+STORYTIME_RENDER_BRIDGE_TRANSPORT_MODE = (
+    os.environ.get("STORYTIME_RENDER_BRIDGE_TRANSPORT_MODE", "direct_tls").strip() or "direct_tls"
+)
+STORYTIME_RENDER_BRIDGE_ALLOWED_HOSTS = [
+    h.strip().lower() for h in os.environ.get("STORYTIME_RENDER_BRIDGE_ALLOWED_HOSTS", "").split(",") if h.strip()
+]
+STORYTIME_RENDER_BRIDGE_TIMESTAMP_SKEW_SECONDS = int(
+    os.environ.get("STORYTIME_RENDER_BRIDGE_TIMESTAMP_SKEW_SECONDS", "60") or 60
+)
+STORYTIME_RENDER_BRIDGE_POLICY_FILE = os.environ.get("STORYTIME_RENDER_BRIDGE_POLICY_FILE", "").strip()
+STORYTIME_RENDER_BRIDGE_POLICY_JSON = os.environ.get("STORYTIME_RENDER_BRIDGE_POLICY_JSON", "").strip()
+# Strictly off in production; only tests may enable the segregated synthetic fixture adapter.
+STORYTIME_RENDER_BRIDGE_ALLOW_FIXTURE_ADAPTER = False
 # Extra silence after Silero's own end-of-speech threshold, before background dispatch.
 REALTIME_VOICE_PAUSE_GRACE_SECONDS = 2.0
 ROOT_URLCONF = "ergonaut.settings.urls"
