@@ -136,9 +136,10 @@ class _FakeRegistry:
 
 @pytest.fixture(autouse=True)
 def _remove_ephemeral_test_keys(request):
+    tmp_path = request.getfixturevalue("tmp_path") if "tmp_path" in request.fixturenames else None
     yield
-    if "tmp_path" in request.fixturenames:
-        for path in request.getfixturevalue("tmp_path").glob("*_srv.key"):
+    if tmp_path is not None:
+        for path in tmp_path.glob("*_srv.key"):
             path.unlink(missing_ok=True)
 
 
@@ -187,6 +188,7 @@ def _generate_ephemeral_test_pki(tmp_path: Path, *, ca_name: str = "Test Bridge 
             serialization.NoEncryption(),
         )
     )
+    key_path.chmod(0o600)
     return ca_path, cert_path, key_path
 
 
