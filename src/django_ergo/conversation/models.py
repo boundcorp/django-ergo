@@ -2226,3 +2226,133 @@ class TelegramNotice(models.Model):
 
     def __str__(self):
         return f"{self.notice_key} {self.notice}"
+
+
+class ExternalServiceRequestStatus(models.TextChoices):
+    ADMITTED = "admitted", "Admitted"
+    RUNNING = "running", "Running"
+    AWAITING_APPROVAL = "awaiting_approval", "Awaiting approval"
+    COMPLETED = "completed", "Completed"
+    FAILED = "failed", "Failed"
+    REFUSED = "refused", "Refused"
+
+
+class ExternalServiceRequest(models.Model):
+    """One authenticated external service submission (``bots.service_intake``).
+
+    Append-only: the admission fields (issuer, credential reference, body and
+    its hash, human, project, script, policy, session, seal) are written once
+    by ``admit_service_request`` and never change; ``save`` refuses to alter
+    them and rows are never deleted. Only the run status and the result outbox
+    move, by conditional updates. ``(bot_name, issuer_id, request_id)`` is
+    unique: the same id with the same body returns this row, a different body
+    is a conflict.
+    """
+
+    IMMUTABLE_FIELDS = (
+        "bot_name",
+        "issuer_id",
+        "transport",
+        "auth_key_id",
+        "auth_cert_fingerprint",
+        "request_id",
+        "body_sha256",
+        "body",
+        "human_platform_id",
+        "human_role",
+        "project_id",
+        "script_revision",
+        "script_sha256",
+        "policy_version",
+        "policy_sha256",
+        "session_id",
+        "envelope",
+        "received_at",
+    )
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    bot_name = models.CharField(max_length=100)
+    issuer_id = models.CharField(max_length=100)
+    transport = models.CharField(max_length=32)
+    auth_key_id = models.CharField(max_length=200, blank=True, default="")
+    auth_cert_fingerprint = models.CharField(max_length=200, blank=True, default="")
+    request_id = models.CharField(max_length=200)
+    body_sha256 = models.CharField(max_length=64)
+    body = models.JSONField(default=dict)
+    human_platform_id = models.CharField(max_length=32)
+    # The human's live role at admission (evidence only; every use re-reads it).
+    human_role = models.CharField(max_length=64)
+    project_id = models.CharField(max_length=200)
+    script_revision = models.CharField(max_length=200)
+    script_sha256 = models.CharField(max_length=64)
+    policy_version = models.CharField(max_length=200)
+    policy_sha256 = models.CharField(max_length=64)
+    session = models.ForeignKey(
+        ConversationSession,
+        on_delete=models.PROTECT,
+        related_name="service_requests",
+    )
+    # The sealed ``service_actor`` envelope (``service_intake``).
+    envelope = models.JSONField(default=dict)
+    received_at = models.DateTimeField(auto_now_add=True)
+    status = models.CharField(
+        max_length=24,
+        choices=ExternalServiceRequestStatus.choices,
+        default=ExternalServiceRequestStatus.ADMITTED,
+    )
+    call = models.ForeignKey(
+        "StructuredCall",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="+",
+    )
+    error = models.TextField(blank=True, default="")
+    # Durable result outbox: what the issuer polls, plus where (if anywhere)
+    # the result is also posted on Telegram (an explicitly bound room only).
+    response = models.JSONField(default=dict, blank=True)
+    outbox_target = models.JSONField(default=dict, blank=True)
+    outbox_state = models.CharField(max_length=16, blank=True, default="")
+    outbox_notice_key = models.CharField(max_length=64, blank=True, default="")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["bot_name", "issuer_id", "request_id"],
+                name="unique_external_service_request",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["bot_name", "status"]),
+            models.Index(fields=["session", "status"]),
+        ]
+
+    def __str__(self):
+        return f"{self.issuer_id}:{self.request_id} {self.status}"
+
+    def save(self, *args, **kwargs):
+        if not self._state.adding:
+            saved = (
+                type(self)
+                .objects.filter(pk=self.pk)
+                .values(*self.IMMUTABLE_FIELDS)
+                .first()
+            )
+            if saved is not None:
+                changed = [
+                    name
+                    for name in self.IMMUTABLE_FIELDS
+                    if saved[name] != getattr(self, name)
+                ]
+                if changed:
+                    msg = (
+                        "ExternalServiceRequest admission fields are append-only: "
+                        + ", ".join(changed)
+                    )
+                    raise ValueError(msg)
+        super().save(*args, **kwargs)
+
+    def delete(self, *args, **kwargs):
+        msg = "ExternalServiceRequest rows are append-only and never deleted"
+        raise ValueError(msg)

@@ -4091,7 +4091,7 @@ class TelegramPlugin(BotPlugin):
         )
         approved = action == "ok"
 
-        async def run(control):
+        async def run(control):  # noqa: C901
             pending = await StructuredCall.objects.filter(
                 pk=call.pk,
                 session=session,
@@ -4203,6 +4203,15 @@ class TelegramPlugin(BotPlugin):
                     chat["id"],
                     "That request was already handled.",
                     **(target_extra if str(chat["id"]) == str(target_chat_id) else {}),
+                )
+            elif "service_actor" in (call.metadata or {}) and not isinstance(
+                (call.metadata or {}).get("telegram_reply_target"), dict
+            ):
+                # A service request's result goes to its durable outbox (and
+                # only to an explicitly bound room), never to the approver's chat.
+                verb = "Approved" if approved else "Declined"
+                await self.send_text(
+                    chat["id"], f"{verb} — the result is recorded for the service."
                 )
             else:
                 await self.deliver(target_chat_id, result, reply_target=reply_target)

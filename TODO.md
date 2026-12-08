@@ -63,6 +63,12 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
 
 ### Next
 
+- [ ] **External service intake** (stacked on #453, library only;
+  `docs/service-intake.md`): wire an Ergonaut Celery task as
+  `SERVICE_REQUEST_RUNNER` and a beat entry for `sweep_service_requests`;
+  integrate the PR #456 receiver through the hook contract
+  (`register_service_transport` / `admit_service_request`) after both
+  reviews; endpoint, credentials and deployment are separate.
 - [ ] **Tooling recommendations, phase 1** (R1-R4, audit 2026-11-27): R3 (guarded
   `ergo_attachments_edit`/`_append`) and R4 (`ergo_bot_cost`) have landed with
   tests; R1 still needs plugin error-path migration and R2 still needs the

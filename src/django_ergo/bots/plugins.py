@@ -58,6 +58,7 @@ OFFICIAL_PLUGINS = {
     "web_search": "django_ergo.plugins.web_search.WebSearchPlugin",
     "runpod": "django_ergo.plugins.runpod.plugin.RunpodPlugin",
     "observability": "django_ergo.plugins.observability.ObservabilityPlugin",
+    "service_intake": "django_ergo.plugins.service_intake.ServiceIntakePlugin",
 }
 
 

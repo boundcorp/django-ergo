@@ -1,0 +1,1250 @@
+"""Authenticated external service intake (``service_issuers``).
+
+A trusted service (for example Storytime Studio) submits work for a bot on
+behalf of a human who is already a configured user of that bot. This module
+is the runtime half: config parsing, the transport capability, admission,
+the sealed ``service_actor`` envelope, its live re-verification, and the
+run of one real bot turn per request. The receiver (the HTTP endpoint that
+authenticates the transport) lives elsewhere and talks to this module only
+through the hook contract below. See ``docs/service-intake.md``.
+
+Hook contract for a receiver
+----------------------------
+
+1. Once per process, register the transport name the receiver authenticates
+   and keep the returned minter private::
+
+       MINTER = register_service_transport("direct_tls")
+
+   A name can be registered once; a second registration raises.
+
+2. After (and only after) the transport is authenticated, mint a single-use
+   capability naming the credential that was verified, and admit the raw
+   body with it (sync; runs the ORM)::
+
+       auth = MINTER.authenticated(cert_fingerprint="sha256:<64 hex>")
+       # or MINTER.authenticated(key_id="storytime-studio:3f9a1c0d2b7e")
+       result = admit_service_request(auth, bot="storytime", body=raw_bytes)
+       return JsonResponse(result.payload(), status=result.status)
+
+   ``admit_service_request`` accepts nothing else as proof of authentication:
+   not a bool, a dict, request JSON, a copied or pickled capability, a
+   capability minted for another transport, or one already used or older
+   than ``CAPABILITY_TTL`` seconds.
+
+3. Poll the result outbox with ``service_request_status(auth, bot=..,
+   request_id=..)`` (a fresh capability per call), or read
+   ``ExternalServiceRequest.response``.
+
+What a service can never do: act as ``super_admin`` (a service turn is
+always restricted, Lee included), choose the human's role, approve or
+satisfy an approval, reach Telegram outside the project's explicitly bound
+room, or run on a metered (paid) model route.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+import threading
+import time
+from dataclasses import dataclass
+from dataclasses import field
+from typing import TYPE_CHECKING
+from typing import Any
+
+if TYPE_CHECKING:
+    from django_ergo.bots.runtime import Bot
+
+log = logging.getLogger(__name__)
+
+PLUGIN_NAME = "service_intake"
+SEAL_PURPOSE = "service-intake"
+SCHEMA_VERSION = 1
+MAX_BODY_BYTES = 64 * 1024
+MAX_TEXT_CHARS = 16000
+CAPABILITY_TTL = 60.0
+MAX_KEY_ID_CHARS = 64
+MAX_REFERENCES = 4
+MIN_SECRET_LOOKING_CHARS = 24
+BODY_KEYS_REQUIRED = frozenset(
+    {
+        "schema_version",
+        "issuer",
+        "request_id",
+        "project",
+        "human_id",
+        "script_revision",
+        "script_sha256",
+        "text",
+    }
+)
+BODY_KEYS_OPTIONAL = frozenset({"script_text"})
+SERVICE_REFUSAL = (
+    "Stopped before running: the service access this was submitted under has "
+    "changed since (the issuer, its credential, the project binding, the "
+    "requester's role or the policy changed). Nothing was run."
+)
+MIXED_REFUSAL = "Mixed service and Telegram provenance; not running it."
+
+_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+class ServiceConfigError(ValueError):
+    pass
+
+
+# -- config ----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ServiceProject:
+    key: str
+    humans: tuple[str, ...] | None = None  # None: any configured bot user
+    outbox_room: str = ""  # an explicitly bound Telegram room, else none
+
+
+@dataclass(frozen=True)
+class ServiceIssuer:
+    """One issuer. ``auth`` is a REFERENCE (a key id or a certificate
+    fingerprint the transport verifies), never a token or key material."""
+
+    issuer_id: str
+    transport: str
+    # Accepted credential references (several only to overlap a rotation).
+    key_ids: tuple[str, ...] = ()
+    cert_fingerprints: tuple[str, ...] = ()
+    projects: dict[str, ServiceProject] = field(default_factory=dict)
+
+    def credential_matches(self, key_id: str, cert_fingerprint: str) -> bool:
+        if self.key_ids:
+            return bool(key_id) and key_id in self.key_ids and not cert_fingerprint
+        return (
+            bool(cert_fingerprint)
+            and normalize_fingerprint(cert_fingerprint) in self.cert_fingerprints
+            and not key_id
+        )
+
+
+def normalize_fingerprint(value: Any) -> str:
+    """``sha256:<64 lowercase hex>`` from common spellings, else ''."""
+    if not isinstance(value, str):
+        return ""
+    text = value.strip().lower()
+    text = text.removeprefix("sha256:").removeprefix("sha256/")
+    text = text.replace(":", "").replace(" ", "")
+    return f"sha256:{text}" if _HEX64.match(text) else ""
+
+
+def _looks_like_secret(value: str) -> bool:
+    from django_ergo.bots.policy_review import _random_looking
+
+    # A reference may embed a short identifier (e.g. 12 hex of a verifier
+    # digest); a long random-looking run is key material.
+    return len(value) > MAX_KEY_ID_CHARS or any(
+        len(part) >= MIN_SECRET_LOOKING_CHARS and _random_looking(part)
+        for part in re.split(r"[:._-]", value)
+    )
+
+
+def parse_service_issuers(raw: Any) -> dict[str, ServiceIssuer]:  # noqa: C901, PLR0912, PLR0915
+    """Parse the protected ``issuers`` block; fail closed on anything odd."""
+    if raw in (None, {}):
+        return {}
+    if not isinstance(raw, dict):
+        msg = "service_intake.issuers must be a mapping"
+        raise ServiceConfigError(msg)
+    issuers: dict[str, ServiceIssuer] = {}
+    for raw_id, spec in raw.items():
+        issuer_id = str(raw_id)
+        if not _ID.match(issuer_id) or not isinstance(spec, dict):
+            msg = f"service_intake issuer {issuer_id!r} is invalid"
+            raise ServiceConfigError(msg)
+        unknown = set(spec) - {"transport", "auth", "projects"}
+        if unknown:
+            msg = f"service_intake issuer {issuer_id!r}: unknown keys {sorted(unknown)}"
+            raise ServiceConfigError(msg)
+        transport = str(spec.get("transport") or "")
+        if not _ID.match(transport):
+            msg = f"service_intake issuer {issuer_id!r} needs a transport name"
+            raise ServiceConfigError(msg)
+        auth = spec.get("auth")
+        if not isinstance(auth, dict) or set(auth) - {"key_id", "cert_fingerprint"}:
+            bad = sorted(set(auth or {}) - {"key_id", "cert_fingerprint"})
+            msg = (
+                f"service_intake issuer {issuer_id!r}: auth takes only key_id or "
+                f"cert_fingerprint (a reference, never a token){': ' if bad else ''}"
+                f"{', '.join(bad)}"
+            )
+            raise ServiceConfigError(msg)
+        key_ids = _references(auth.get("key_id"))
+        fingerprints_raw = _references(auth.get("cert_fingerprint"))
+        if bool(key_ids) == bool(fingerprints_raw):
+            msg = f"service_intake issuer {issuer_id!r}: set exactly one of key_id, cert_fingerprint"
+            raise ServiceConfigError(msg)
+        if any(not _ID.match(k) or _looks_like_secret(k) for k in key_ids):
+            msg = (
+                f"service_intake issuer {issuer_id!r}: key_id must be a short "
+                "reference name, not key material"
+            )
+            raise ServiceConfigError(msg)
+        fingerprints = tuple(normalize_fingerprint(f) for f in fingerprints_raw)
+        if not all(fingerprints):
+            msg = f"service_intake issuer {issuer_id!r}: cert_fingerprint must be sha256:<64 hex>"
+            raise ServiceConfigError(msg)
+        projects_raw = spec.get("projects")
+        if not isinstance(projects_raw, dict) or not projects_raw:
+            msg = f"service_intake issuer {issuer_id!r} needs at least one project binding"
+            raise ServiceConfigError(msg)
+        projects: dict[str, ServiceProject] = {}
+        for raw_key, raw_project in projects_raw.items():
+            key = str(raw_key)
+            project = raw_project or {}
+            if not _ID.match(key) or not isinstance(project, dict):
+                msg = f"service_intake issuer {issuer_id!r}: project {key!r} is invalid"
+                raise ServiceConfigError(msg)
+            if set(project) - {"humans", "outbox_room"}:
+                msg = f"service_intake project {key!r}: unknown keys"
+                raise ServiceConfigError(msg)
+            humans = project.get("humans")
+            if humans is not None:
+                if not isinstance(humans, list) or not all(
+                    _platform_id(h) for h in humans
+                ):
+                    msg = f"service_intake project {key!r}: humans must be numeric ids"
+                    raise ServiceConfigError(msg)
+                humans = tuple(_platform_id(h) for h in humans)
+            projects[key] = ServiceProject(
+                key=key,
+                humans=humans,
+                outbox_room=str(project.get("outbox_room") or ""),
+            )
+        issuers[issuer_id] = ServiceIssuer(
+            issuer_id=issuer_id,
+            transport=transport,
+            key_ids=key_ids,
+            cert_fingerprints=fingerprints,
+            projects=projects,
+        )
+    return issuers
+
+
+def _references(value: Any) -> tuple[str, ...]:
+    """One reference or a list of them (rotation overlap), as strings."""
+    if value in (None, "", []):
+        return ()
+    items = value if isinstance(value, list) else [value]
+    if not all(isinstance(v, str) and v for v in items) or len(items) > MAX_REFERENCES:
+        msg = "credential references must be non-empty strings (at most 4)"
+        raise ServiceConfigError(msg)
+    return tuple(items)
+
+
+def _platform_id(value: Any) -> str:
+    """A positive numeric platform user id as a string, else ''."""
+    from django_ergo.bots.policy_review import ANONYMOUS_TELEGRAM_IDS
+
+    if isinstance(value, bool):
+        return ""
+    text = str(value).strip() if isinstance(value, int | str) else ""
+    if not text.isdigit() or int(text) <= 0 or text in ANONYMOUS_TELEGRAM_IDS:
+        return ""
+    return text
+
+
+def _issuing_bot(bot: Bot | None, bot_name: str) -> Bot | None:
+    if bot is None or not bot_name:
+        return None
+    if bot_name == getattr(bot, "name", None):
+        return bot
+    bots = getattr(getattr(bot, "registry", None), "bots", None)
+    return bots.get(bot_name) if isinstance(bots, dict) else None
+
+
+def live_issuers(bot: Bot | None) -> dict[str, ServiceIssuer]:
+    """The bot's current issuers (re-read on every use; a reload replaces them)."""
+    plugin_fn = getattr(bot, "plugin", None)
+    plugin = plugin_fn(PLUGIN_NAME) if callable(plugin_fn) else None
+    issuers = getattr(plugin, "issuers", None)
+    return issuers if isinstance(issuers, dict) else {}
+
+
+def _telegram(bot: Bot | None):
+    plugin_fn = getattr(bot, "plugin", None)
+    return plugin_fn("telegram") if callable(plugin_fn) else None
+
+
+# -- transport capability ------------------------------------------------------------
+
+_LOCK = threading.Lock()
+_TRANSPORTS: dict[str, TransportMinter] = {}
+_ISSUED: dict[int, TransportAuthentication] = {}
+_MINT = object()
+
+
+class TransportAuthentication:
+    """Proof, in this process, that a registered transport authenticated a
+    credential just now. Single use, short-lived, never copied or pickled;
+    only ``TransportMinter.authenticated`` makes one that admission accepts."""
+
+    __slots__ = ("cert_fingerprint", "issued_at", "key_id", "transport")
+
+    def __init__(self, token, *, transport: str, key_id: str, cert_fingerprint: str):
+        if token is not _MINT:
+            msg = "TransportAuthentication is minted only by a registered transport"
+            raise TypeError(msg)
+        self.transport = transport
+        self.key_id = key_id
+        self.cert_fingerprint = cert_fingerprint
+        self.issued_at = time.monotonic()
+
+    def __copy__(self):
+        msg = "A transport capability cannot be copied"
+        raise TypeError(msg)
+
+    def __deepcopy__(self, memo):
+        msg = "A transport capability cannot be copied"
+        raise TypeError(msg)
+
+    def __reduce__(self):
+        msg = "A transport capability cannot be pickled"
+        raise TypeError(msg)
+
+    def __repr__(self) -> str:
+        return f"<TransportAuthentication {self.transport}>"
+
+
+class TransportMinter:
+    """Held privately by one receiver; mints capabilities for its transport."""
+
+    __slots__ = ("transport",)
+
+    def __init__(self, token, transport: str):
+        if token is not _MINT:
+            msg = "Use register_service_transport()"
+            raise TypeError(msg)
+        self.transport = transport
+
+    def __copy__(self):
+        msg = "A transport minter cannot be copied"
+        raise TypeError(msg)
+
+    __deepcopy__ = __copy__  # type: ignore[assignment]
+
+    def __reduce__(self):
+        msg = "A transport minter cannot be pickled"
+        raise TypeError(msg)
+
+    def authenticated(
+        self, *, key_id: str = "", cert_fingerprint: str = ""
+    ) -> TransportAuthentication:
+        """Call only after the transport verified this credential."""
+        if _TRANSPORTS.get(self.transport) is not self:
+            msg = "This minter is not the registered one for its transport"
+            raise PermissionError(msg)
+        key_id = str(key_id or "")
+        fingerprint = (
+            normalize_fingerprint(cert_fingerprint) if cert_fingerprint else ""
+        )
+        if (
+            bool(key_id) == bool(fingerprint)
+            or (cert_fingerprint and not fingerprint)
+            or (key_id and not _ID.match(key_id))
+        ):
+            msg = "Name exactly one verified credential: key_id or cert_fingerprint"
+            raise ValueError(msg)
+        cap = TransportAuthentication(
+            _MINT,
+            transport=self.transport,
+            key_id=key_id,
+            cert_fingerprint=fingerprint,
+        )
+        now = time.monotonic()
+        with _LOCK:
+            for stale in [
+                k for k, v in _ISSUED.items() if now - v.issued_at > CAPABILITY_TTL
+            ]:
+                _ISSUED.pop(stale, None)
+            _ISSUED[id(cap)] = cap
+        return cap
+
+
+def register_service_transport(name: str) -> TransportMinter:
+    """Register a receiver's transport once per process; keep the minter private."""
+    if not isinstance(name, str) or not _ID.match(name):
+        msg = f"Invalid transport name {name!r}"
+        raise ValueError(msg)
+    with _LOCK:
+        if name in _TRANSPORTS:
+            msg = f"Service transport {name!r} is already registered"
+            raise PermissionError(msg)
+        minter = TransportMinter(_MINT, name)
+        _TRANSPORTS[name] = minter
+        return minter
+
+
+def _consume(auth: Any) -> TransportAuthentication | None:
+    """The capability if it is a live, unused one this process minted."""
+    if type(auth) is not TransportAuthentication:
+        return None
+    with _LOCK:
+        issued = _ISSUED.pop(id(auth), None)
+    if issued is not auth:
+        return None
+    if time.monotonic() - auth.issued_at > CAPABILITY_TTL:
+        return None
+    if auth.transport not in _TRANSPORTS:
+        return None
+    return auth
+
+
+def _reset_transports_for_tests() -> None:
+    with _LOCK:
+        _TRANSPORTS.clear()
+        _ISSUED.clear()
+
+
+# -- envelope -------------------------------------------------------------------------
+
+
+def _binding(env: dict) -> dict:
+    handoff = env.get("handoff") if isinstance(env.get("handoff"), dict) else {}
+    return {
+        "bot": str(env.get("bot_name") or ""),
+        "request": str(handoff.get("service_request") or ""),
+        "session": str(handoff.get("session_id") or ""),
+        "body": str(handoff.get("body_sha256") or ""),
+    }
+
+
+def _seal(env: dict) -> str:
+    from django_ergo.bots.policy_review import _seal_envelope
+
+    unsealed = {k: v for k, v in env.items() if k != "seal"}
+    return _seal_envelope(
+        {"service_actor": unsealed}, purpose=SEAL_PURPOSE, binding=_binding(unsealed)
+    )
+
+
+def _seal_ok(env: dict) -> bool:
+    from django_ergo.bots.policy_review import verify_envelope_signature
+
+    unsealed = {k: v for k, v in env.items() if k != "seal"}
+    return verify_envelope_signature(
+        {"service_actor": unsealed},
+        env.get("seal"),
+        purpose=SEAL_PURPOSE,
+        binding=_binding(unsealed),
+    )
+
+
+@dataclass(frozen=True)
+class ServiceActorCheck:
+    """A ``service_actor`` that verified against the issuing bot's live config."""
+
+    human_id: str
+    role: str
+    label: str
+    bot_name: str
+    issuer_id: str
+    transport: str
+    project_id: str
+    script_revision: str
+    script_sha256: str
+    service_request_id: str
+    policy_version: str
+    policy_sha256: str
+
+
+def verified_service_actor(  # noqa: C901, PLR0911
+    raw: Any, bot: Bot | None
+) -> ServiceActorCheck | None:
+    """Re-validate a persisted ``service_actor`` on every use (no ORM).
+
+    The runtime seal must verify (so the envelope is exactly what admission
+    wrote for that request, session and body), and the issuing bot's LIVE
+    config must still name the issuer with the same transport and credential
+    reference, still bind the project (and the human, if listed), still
+    configure the human with exactly this role, and still have the same role
+    policy version and hash. Anything else fails closed.
+    """
+    from django_ergo.bots.policy_review import RolePolicy
+
+    if not isinstance(raw, dict):
+        return None
+    if (
+        raw.get("schema_version") != SCHEMA_VERSION
+        or raw.get("verified") is not True
+        or raw.get("basis") != "service"
+    ):
+        return None
+    if not _seal_ok(raw):
+        return None
+    issuer = raw.get("issuer") if isinstance(raw.get("issuer"), dict) else {}
+    human = raw.get("human_actor") if isinstance(raw.get("human_actor"), dict) else {}
+    handoff = raw.get("handoff") if isinstance(raw.get("handoff"), dict) else {}
+    bot_name = str(raw.get("bot_name") or "")
+    issuing = _issuing_bot(bot, bot_name)
+    if issuing is None:
+        return None
+    live = live_issuers(issuing).get(str(issuer.get("service_id") or ""))
+    if live is None or issuer.get("kind") != "service":
+        return None
+    if live.transport != issuer.get("transport") or not live.credential_matches(
+        str(issuer.get("key_id") or ""), str(issuer.get("cert_fingerprint") or "")
+    ):
+        return None
+    project = live.projects.get(str(handoff.get("project_id") or ""))
+    if project is None:
+        return None
+    human_id = _platform_id(human.get("actor_id"))
+    role = str(human.get("role") or "")
+    if not human_id or not role or human.get("kind") != "telegram_user":
+        return None
+    if project.humans is not None and human_id not in project.humans:
+        return None
+    telegram = _telegram(issuing)
+    entry_for = getattr(telegram, "user_entry_for", None)
+    entry = entry_for(human_id) if callable(entry_for) else None
+    if entry is None or entry.role != role:
+        return None
+    policy = getattr(telegram, "policy", None)
+    if not isinstance(policy, RolePolicy) or role not in policy.roles:
+        return None
+    if (
+        raw.get("policy_version") != policy.version
+        or raw.get("policy_sha256") != policy.sha256
+    ):
+        return None
+    return ServiceActorCheck(
+        human_id=human_id,
+        role=role,
+        label=str(entry.label or human_id),
+        bot_name=bot_name,
+        issuer_id=live.issuer_id,
+        transport=live.transport,
+        project_id=project.key,
+        script_revision=str(handoff.get("script_revision") or ""),
+        script_sha256=str(handoff.get("script_sha256") or ""),
+        service_request_id=str(handoff.get("service_request") or ""),
+        policy_version=policy.version,
+        policy_sha256=policy.sha256,
+    )
+
+
+def service_refusal(env: dict, bot: Bot | None) -> str:
+    """Why work carrying a ``service_actor`` must not run now ('' if it may)."""
+    if "telegram_actor" in env or "telegram_reply_target" in env:
+        return MIXED_REFUSAL
+    if verified_service_actor(env.get("service_actor"), bot) is None:
+        return SERVICE_REFUSAL
+    return ""
+
+
+def envelope_for_request(row) -> dict:
+    """The verified ``{"service_actor": ...}`` of a stored request, else the
+    fail-closed integrity marker (runtime use: ``TrustedEnvelope``)."""
+    from django_ergo.bots.policy_review import untrusted_envelope
+
+    env = row.envelope if isinstance(row.envelope, dict) else {}
+    handoff = env.get("handoff") if isinstance(env.get("handoff"), dict) else {}
+    if (
+        not _seal_ok(env)
+        or str(handoff.get("service_request") or "") != str(row.pk)
+        or str(handoff.get("session_id") or "") != str(row.session_id)
+        or handoff.get("body_sha256") != row.body_sha256
+        or env.get("bot_name") != row.bot_name
+    ):
+        return untrusted_envelope("service_request_seal", request=str(row.pk))
+    return {"service_actor": json.loads(json.dumps(env))}
+
+
+# -- spend ----------------------------------------------------------------------------
+
+
+def service_spend_problem(bot: Bot, session, engine) -> str:
+    """Why a service turn may not use this engine ('' if it may). Runs the ORM.
+
+    Stricter than ordinary turns: the bridge is free-only. The route must be a
+    providers.yaml provider billed as a subscription, with no spend guard; a
+    metered route, a private pool, an unknown provider or the legacy default
+    engine (an API key) is refused before anything is sent.
+    """
+    if getattr(engine, "spend_guard", None) is not None:
+        return "service requests run only on free (subscription) routes; this route is metered"
+    try:
+        spec = bot.engine_spec(session)
+    except Exception as exc:  # noqa: BLE001 — refuse, never guess
+        return f"service requests could not resolve their route ({type(exc).__name__})"
+    providers = getattr(getattr(bot, "providers", None), "providers", None) or {}
+    provider = providers.get(str(spec.config.get("provider") or ""))
+    if provider is None or getattr(provider, "metered", True):
+        return (
+            "service requests run only on free (subscription) providers.yaml routes; "
+            "this bot's route is not one"
+        )
+    return ""
+
+
+# -- admission ------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AdmissionResult:
+    """What the receiver answers. ``status`` is the HTTP status to return."""
+
+    status: int
+    code: str
+    created: bool = False
+    request: Any = None
+    detail: str = ""
+
+    def payload(self) -> dict:
+        out: dict[str, Any] = {"code": self.code}
+        if self.detail:
+            out["detail"] = self.detail
+        if self.request is not None:
+            out.update(
+                id=str(self.request.pk),
+                request_id=self.request.request_id,
+                status=self.request.status,
+                body_sha256=self.request.body_sha256,
+            )
+        return out
+
+
+def _deny(status: int, code: str, detail: str = "") -> AdmissionResult:
+    return AdmissionResult(status=status, code=code, detail=detail)
+
+
+def _parse_body(body: Any) -> tuple[dict | None, AdmissionResult | None]:  # noqa: C901, PLR0911, PLR0912
+    if isinstance(body, str):
+        body = body.encode()
+    if not isinstance(body, bytes | bytearray):
+        return None, _deny(400, "invalid_body", "body must be raw JSON bytes")
+    if len(body) > MAX_BODY_BYTES:
+        return None, _deny(413, "body_too_large")
+    try:
+        data = json.loads(bytes(body).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None, _deny(400, "invalid_json")
+    if not isinstance(data, dict):
+        return None, _deny(400, "invalid_body", "body must be a JSON object")
+    keys = set(data)
+    if missing := BODY_KEYS_REQUIRED - keys:
+        return None, _deny(400, "missing_fields", ", ".join(sorted(missing)))
+    if unknown := keys - BODY_KEYS_REQUIRED - BODY_KEYS_OPTIONAL:
+        # e.g. role, approve, decisions, telegram_actor: never accepted
+        return None, _deny(400, "unknown_fields", ", ".join(sorted(unknown)))
+    if data["schema_version"] != SCHEMA_VERSION:
+        return None, _deny(400, "unsupported_schema_version")
+    for key in ("issuer", "request_id", "project", "script_revision"):
+        if not isinstance(data[key], str) or not _ID.match(data[key]):
+            return None, _deny(400, "invalid_field", key)
+    if not isinstance(data["script_sha256"], str) or not _HEX64.match(
+        data["script_sha256"]
+    ):
+        return None, _deny(400, "invalid_field", "script_sha256")
+    if not _platform_id(data["human_id"]) or isinstance(data["human_id"], float):
+        return None, _deny(400, "invalid_field", "human_id")
+    text = data["text"]
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_TEXT_CHARS:
+        return None, _deny(400, "invalid_field", "text")
+    if "script_text" in data:
+        script = data["script_text"]
+        if not isinstance(script, str) or (
+            hashlib.sha256(script.encode()).hexdigest() != data["script_sha256"]
+        ):
+            return None, _deny(400, "script_hash_mismatch")
+    return data, None
+
+
+def body_sha256(data: dict) -> str:
+    canonical = json.dumps(
+        data, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    )
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _find_bot(bot: Any, registry=None) -> Bot | None:
+    if not isinstance(bot, str):
+        return bot
+    from django_ergo.bots.background import find_bot
+
+    try:
+        return find_bot(bot, registry)
+    except LookupError:
+        return None
+
+
+def admit_service_request(  # noqa: C901, PLR0911, PLR0912
+    auth: TransportAuthentication, *, bot: str | Bot, body: bytes | str, registry=None
+) -> AdmissionResult:
+    """Admit one authenticated service submission (sync; runs the ORM).
+
+    Callable only with a fresh capability from a registered transport (see
+    the module docstring). Writes the append-only ``ExternalServiceRequest``
+    and its sealed ``service_actor`` envelope, and queues one real bot turn in
+    the issuer/project's dedicated session. Repeating a ``request_id`` with the
+    same body returns the existing row (200) and starts nothing; a different
+    body is a 409 conflict.
+    """
+    cap = _consume(auth)
+    if cap is None:
+        return _deny(401, "unauthenticated_transport")
+    data, error = _parse_body(body)
+    if error is not None:
+        return error
+    target = _find_bot(bot, registry)
+    issuers = live_issuers(target)
+    if target is None or not issuers:
+        return _deny(404, "unknown_bot")
+    issuer = issuers.get(data["issuer"])
+    if issuer is None:
+        return _deny(403, "unknown_issuer")
+    if issuer.transport != cap.transport or not issuer.credential_matches(
+        cap.key_id, cap.cert_fingerprint
+    ):
+        # The transport authenticated some other credential (another issuer's,
+        # a rotated one, or another transport's): never this issuer.
+        return _deny(403, "issuer_credential_mismatch")
+    project = issuer.projects.get(data["project"])
+    if project is None:
+        return _deny(403, "project_not_bound")
+    human_id = _platform_id(data["human_id"])
+    if project.humans is not None and human_id not in project.humans:
+        return _deny(403, "human_not_bound")
+    telegram = _telegram(target)
+    from django_ergo.bots.policy_review import RolePolicy
+
+    policy = getattr(telegram, "policy", None)
+    if not isinstance(policy, RolePolicy):
+        return _deny(503, "policy_not_configured")
+    entry_for = getattr(telegram, "user_entry_for", None)
+    entry = entry_for(human_id) if callable(entry_for) else None
+    if entry is None or entry.role not in policy.roles:
+        return _deny(403, "unknown_human")
+    digest = body_sha256(data)
+    existing = _existing(target.name, issuer.issuer_id, data["request_id"])
+    if existing is not None:
+        return _duplicate(existing, digest)
+    from django.db import IntegrityError
+
+    try:
+        row = _create(target, issuer, project, data, digest, entry, policy, cap)
+    except IntegrityError:
+        # A concurrent admission of the same id won the unique constraint.
+        existing = _existing(target.name, issuer.issuer_id, data["request_id"])
+        if existing is None:
+            raise
+        return _duplicate(existing, digest)
+    except _NoOwnerError:
+        return _deny(503, "no_session_owner")
+    return AdmissionResult(status=201, code="admitted", created=True, request=row)
+
+
+class _NoOwnerError(Exception):
+    pass
+
+
+def _existing(bot_name: str, issuer_id: str, request_id: str):
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    return ExternalServiceRequest.objects.filter(
+        bot_name=bot_name, issuer_id=issuer_id, request_id=request_id
+    ).first()
+
+
+def _duplicate(existing, digest: str) -> AdmissionResult:
+    if existing.body_sha256 != digest:
+        return AdmissionResult(
+            status=409,
+            code="request_id_conflict",
+            request=None,
+            detail="this request_id was already admitted with a different body",
+        )
+    return AdmissionResult(status=200, code="duplicate", request=existing)
+
+
+def _create(bot, issuer, project, data, digest, entry, policy, cap):  # noqa: PLR0913
+    import uuid
+
+    from django.db import transaction
+
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    with transaction.atomic():
+        session = _dedicated_session(bot, issuer.issuer_id, project.key)
+        row = ExternalServiceRequest(
+            id=uuid.uuid4(),
+            bot_name=bot.name,
+            issuer_id=issuer.issuer_id,
+            transport=cap.transport,
+            auth_key_id=cap.key_id,
+            auth_cert_fingerprint=cap.cert_fingerprint,
+            request_id=data["request_id"],
+            body_sha256=digest,
+            body=data,
+            human_platform_id=entry.telegram_id,
+            human_role=entry.role,
+            project_id=project.key,
+            script_revision=data["script_revision"],
+            script_sha256=data["script_sha256"],
+            policy_version=policy.version,
+            policy_sha256=policy.sha256,
+            session=session,
+            outbox_target=_outbox_target(bot, project),
+        )
+        env = {
+            "schema_version": SCHEMA_VERSION,
+            "verified": True,
+            "basis": "service",
+            "bot_name": bot.name,
+            "issuer": {
+                "kind": "service",
+                "service_id": issuer.issuer_id,
+                "transport": cap.transport,
+                "authenticated_by": cap.transport,
+                "key_id": cap.key_id,
+                "cert_fingerprint": cap.cert_fingerprint,
+            },
+            "human_actor": {
+                "kind": "telegram_user",
+                "actor_id": entry.telegram_id,
+                "role": entry.role,
+                "verified": True,
+            },
+            "handoff": {
+                "service_request": str(row.pk),
+                "request_id": data["request_id"],
+                "session_id": str(session.pk),
+                "project_id": project.key,
+                "script_revision": data["script_revision"],
+                "script_sha256": data["script_sha256"],
+                "body_sha256": digest,
+                "batch_size": 1,
+            },
+            "policy_version": policy.version,
+            "policy_sha256": policy.sha256,
+        }
+        env["seal"] = _seal(env)
+        row.envelope = env
+        with transaction.atomic():  # savepoint: a unique clash leaves the outer usable
+            row.save(force_insert=True)
+        rid = str(row.pk)
+        transaction.on_commit(lambda: dispatch_service_request(rid))
+    return row
+
+
+def _outbox_target(bot, project: ServiceProject) -> dict:
+    """The explicitly bound Telegram room for results, if the project names one."""
+    if not project.outbox_room:
+        return {}
+    telegram = _telegram(bot)
+    room = (getattr(telegram, "rooms", None) or {}).get(project.outbox_room)
+    if room is None:
+        return {}
+    return {
+        "channel": "telegram",
+        "room_id": room.key,
+        "chat_id": telegram.room_active_chat_id(room),
+    }
+
+
+def _dedicated_session(bot, issuer_id: str, project_id: str):
+    """The one session per (issuer, project); created under the owner's lock."""
+    from asgiref.sync import async_to_sync
+    from django.contrib.auth import get_user_model
+
+    telegram = _telegram(bot)
+    owner = async_to_sync(telegram.thread_owner)() if telegram is not None else None
+    if owner is None:
+        raise _NoOwnerError
+    get_user_model().objects.select_for_update().get(pk=owner.pk)
+    found = (
+        bot.sessions()
+        .filter(
+            metadata__service_intake__issuer=issuer_id,
+            metadata__service_intake__project=project_id,
+        )
+        .order_by("created_at")
+        .first()
+    )
+    if found is not None:
+        return found
+    return async_to_sync(bot.create_session)(
+        owner,
+        parent=async_to_sync(bot.root_session)(owner),
+        title=f"Service: {issuer_id} / {project_id}",
+        metadata={"service_intake": {"issuer": issuer_id, "project": project_id}},
+    )
+
+
+def service_request_status(
+    auth: TransportAuthentication,
+    *,
+    bot: str | Bot,
+    issuer: str,
+    request_id: str,
+    registry=None,
+) -> AdmissionResult:
+    """The outbox of one request, for its own authenticated issuer only."""
+    cap = _consume(auth)
+    if cap is None:
+        return _deny(401, "unauthenticated_transport")
+    target = _find_bot(bot, registry)
+    live = live_issuers(target).get(str(issuer))
+    if target is None or live is None:
+        return _deny(404, "unknown_issuer")
+    if live.transport != cap.transport or not live.credential_matches(
+        cap.key_id, cap.cert_fingerprint
+    ):
+        return _deny(403, "issuer_credential_mismatch")
+    row = _existing(target.name, live.issuer_id, str(request_id))
+    if row is None:
+        return _deny(404, "unknown_request")
+    return AdmissionResult(
+        status=200,
+        code="status",
+        request=row,
+        detail=json.dumps(row.response or {}, default=str),
+    )
+
+
+# -- running ----------------------------------------------------------------------
+
+
+def dispatch_service_request(request_pk: str) -> None:
+    """Run the request's turn: ``DJANGO_ERGO["SERVICE_REQUEST_RUNNER"]`` (a
+    broker task), else a background thread."""
+    from django_ergo.settings import api_settings
+
+    runner = getattr(api_settings, "SERVICE_REQUEST_RUNNER", None)
+    if runner is not None:
+        runner(request_pk)
+        return
+    threading.Thread(
+        target=_run_in_thread,
+        args=(request_pk,),
+        daemon=True,
+        name=f"service-request-{request_pk}",
+    ).start()
+
+
+def _run_in_thread(request_pk: str) -> None:
+    from django.db import close_old_connections
+
+    try:
+        run_service_request(request_pk)
+    except Exception:
+        log.exception("Service request %s failed to run", request_pk)
+    finally:
+        close_old_connections()
+
+
+def _claim(request_pk: str):
+    from django.db import transaction
+
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import ExternalServiceRequest
+    from django_ergo.conversation.models import ExternalServiceRequestStatus as S
+
+    with transaction.atomic():
+        row = ExternalServiceRequest.objects.filter(pk=request_pk).first()
+        if row is None or row.status != S.ADMITTED:
+            return None
+        ConversationSession.objects.select_for_update().get(pk=row.session_id)
+        row = ExternalServiceRequest.objects.select_for_update().get(pk=request_pk)
+        if row.status != S.ADMITTED:
+            return None
+        if ExternalServiceRequest.objects.filter(
+            session_id=row.session_id, status=S.RUNNING
+        ).exists():
+            return None  # one turn per dedicated session; the running one drains
+        ExternalServiceRequest.objects.filter(pk=row.pk).update(status=S.RUNNING)
+        row.status = S.RUNNING
+        return row
+
+
+def run_service_request(request_pk: str, registry=None) -> str:
+    """Run one admitted request as a real bot turn (sync). Returns its status."""
+    from asgiref.sync import async_to_sync
+
+    from django_ergo.bots.policy_review import TrustedEnvelope
+    from django_ergo.bots.policy_review import envelope_refusal
+    from django_ergo.conversation.models import ExternalServiceRequestStatus as S
+
+    row = _claim(str(request_pk))
+    if row is None:
+        return ""
+    try:
+        bot = _find_bot(row.bot_name, registry)
+        if bot is None:
+            settle(row.pk, S.FAILED, {"status": "failed", "error": "bot not loaded"})
+            return S.FAILED
+        env = TrustedEnvelope.for_service_request(row).verified_dict(row.session)
+        if refusal := envelope_refusal(env, bot):
+            settle(
+                row.pk,
+                S.REFUSED,
+                {"status": "refused", "reason": refusal},
+                bot=bot,
+                error=refusal,
+            )
+            return S.REFUSED
+        session = row.session
+        actor = env["service_actor"]
+        metadata = {
+            **env,
+            "message_provenance": {
+                "kind": "service",
+                "service_request": str(row.pk),
+                "issuer": row.issuer_id,
+                "project_id": row.project_id,
+                "script_revision": row.script_revision,
+                "script_sha256": row.script_sha256,
+                "origin": {
+                    "label": f"service {row.issuer_id} / {row.project_id}",
+                    "timestamp": row.received_at.isoformat(),
+                    "message_id": row.request_id,
+                },
+            },
+        }
+        author = {
+            "kind": "service_request",
+            "ref": str(row.pk),
+            "display_name": (
+                f"{row.issuer_id} for {actor['human_actor']['actor_id']} "
+                f"({actor['human_actor']['role']})"
+            ),
+            "issuer": row.issuer_id,
+            "human_platform_id": row.human_platform_id,
+        }
+        try:
+            async_to_sync(bot.ask)(
+                session, row.body["text"], author=author, turn_metadata=metadata
+            )
+        except Exception as exc:  # noqa: BLE001 — recorded in the outbox
+            detail = str(exc)[:500] or type(exc).__name__
+            settle(
+                row.pk,
+                S.FAILED,
+                {"status": "failed", "error": detail},
+                bot=bot,
+                error=detail,
+            )
+            return S.FAILED
+        # The plugin's after_turn recorded the outcome; a turn that ended in
+        # neither (no plugin outcome) is settled from its call.
+        return reconcile(row.pk, bot=bot)
+    finally:
+        _drain(row.session_id)
+
+
+def _drain(session_id) -> None:
+    from django_ergo.conversation.models import ExternalServiceRequest
+    from django_ergo.conversation.models import ExternalServiceRequestStatus as S
+
+    nxt = (
+        ExternalServiceRequest.objects.filter(session_id=session_id, status=S.ADMITTED)
+        .order_by("received_at")
+        .values_list("pk", flat=True)
+        .first()
+    )
+    if nxt is not None:
+        dispatch_service_request(str(nxt))
+
+
+# -- outbox ----------------------------------------------------------------------------
+
+_OPEN = ("running", "awaiting_approval")
+
+
+def settle(  # noqa: PLR0913
+    request_pk,
+    status: str,
+    response: dict,
+    *,
+    bot=None,
+    call=None,
+    error: str = "",
+    from_states: tuple[str, ...] = _OPEN,
+) -> bool:
+    """Record a request's outcome in its durable outbox (conditional update)."""
+    from django.utils import timezone
+
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    fields: dict[str, Any] = {
+        "status": status,
+        "response": {**response, "at": timezone.now().isoformat()},
+        "error": error[:2000],
+    }
+    if call is not None:
+        fields["call"] = call
+    updated = ExternalServiceRequest.objects.filter(
+        pk=request_pk, status__in=from_states
+    ).update(**fields)
+    if updated and bot is not None and status != "awaiting_approval":
+        post_outbox(request_pk, bot)
+    return bool(updated)
+
+
+def outbox_text(row) -> str:
+    response = row.response or {}
+    head = f"[{row.issuer_id} / {row.project_id} · request {row.request_id}]"
+    if row.status == "completed":
+        return f"{head}\n{response.get('text') or '(no text)'}"
+    if row.status == "refused":
+        return f"{head} refused: {response.get('reason') or row.error}"
+    return f"{head} failed: {response.get('error') or row.error or 'unknown error'}"
+
+
+def post_outbox(request_pk, bot) -> None:
+    """Post a settled result to the project's explicitly bound Telegram room
+    through the plugin's durable notice (``TelegramPlugin.announce``). No
+    bound room: the outbox row is the only delivery."""
+    from asgiref.sync import async_to_sync
+
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    row = ExternalServiceRequest.objects.filter(pk=request_pk).first()
+    if row is None:
+        return
+    target = row.outbox_target or {}
+    if target.get("channel") != "telegram" or target.get("chat_id") is None:
+        ExternalServiceRequest.objects.filter(pk=row.pk, outbox_state="").update(
+            outbox_state="stored"
+        )
+        return
+    telegram = _telegram(bot)
+    announce = getattr(telegram, "announce", None)
+    key = (
+        "service:" + hashlib.sha256(f"{row.pk}:{row.status}".encode()).hexdigest()[:40]
+    )
+    claimed = ExternalServiceRequest.objects.filter(
+        pk=row.pk, outbox_notice_key=""
+    ).update(outbox_notice_key=key, outbox_state="due")
+    if not claimed or not callable(announce):
+        return
+    room_target = {"chat_id": int(target["chat_id"]), "room_id": target.get("room_id")}
+    try:
+        posted = async_to_sync(announce)(
+            key, room_target, outbox_text(row), kind="service"
+        )
+    except Exception:  # noqa: BLE001 — the TelegramNotice row is retried by the sweep
+        log.warning("Could not post service request %s to its bound room", row.pk)
+        posted = False
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(
+        outbox_state="posted" if posted else "due"
+    )
+
+
+def reconcile(request_pk, *, bot=None) -> str:
+    """Settle an open request from its turn's call when no hook did."""
+    from django_ergo.conversation.models import ExternalServiceRequest
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import StructuredCallStatus as C
+
+    row = ExternalServiceRequest.objects.filter(pk=request_pk).first()
+    if row is None or row.status not in _OPEN:
+        return row.status if row is not None else ""
+    call = row.call or (
+        StructuredCall.objects.filter(
+            session_id=row.session_id,
+            metadata__service_actor__handoff__service_request=str(row.pk),
+        )
+        .order_by("-created_at")
+        .first()
+    )
+    if call is None:
+        settle(
+            row.pk,
+            "failed",
+            {"status": "failed", "error": "turn did not start"},
+            bot=bot,
+            error="turn did not start",
+        )
+    elif call.status == C.AWAITING_APPROVAL:
+        if row.status != "awaiting_approval":  # the hook already recorded it otherwise
+            settle(
+                row.pk,
+                "awaiting_approval",
+                {"status": "awaiting_approval", "call_id": str(call.pk)},
+                call=call,
+            )
+    elif call.status == C.COMPLETED:
+        settle(
+            row.pk,
+            "completed",
+            {"status": "completed", "call_id": str(call.pk), "text": _call_text(call)},
+            bot=bot,
+            call=call,
+        )
+    else:
+        why = call.error or call.error_category or call.status
+        settle(
+            row.pk,
+            "failed",
+            {"status": "failed", "call_id": str(call.pk), "error": why},
+            bot=bot,
+            call=call,
+            error=why,
+        )
+    row.refresh_from_db()
+    return row.status
+
+
+def settle_call(bot, call) -> None:
+    """Settle the request a (refused or finished) service call belongs to."""
+    actor = (getattr(call, "metadata", None) or {}).get("service_actor")
+    handoff = (actor or {}).get("handoff") if isinstance(actor, dict) else None
+    request_pk = (
+        (handoff or {}).get("service_request") if isinstance(handoff, dict) else None
+    )
+    if not request_pk:
+        return
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    ExternalServiceRequest.objects.filter(
+        pk=request_pk, status__in=_OPEN, call__isnull=True
+    ).update(call=call)
+    reconcile(request_pk, bot=bot)
+
+
+def _call_text(call) -> str:
+    response = call.response if isinstance(call.response, dict) else {}
+    return str(response.get("text") or "")
+
+
+def sweep_service_requests(bot_name: str = "", *, stale_after: int = 120) -> int:
+    """Recover: re-dispatch admitted requests nobody ran, and settle open ones
+    whose turn ended without a hook (crash, refusal on resume). Never re-runs
+    a request that started a turn."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    cutoff = timezone.now() - timedelta(seconds=stale_after)
+    rows = ExternalServiceRequest.objects.filter(updated_at__lt=cutoff)
+    if bot_name:
+        rows = rows.filter(bot_name=bot_name)
+    handled = 0
+    for row in rows.filter(status="admitted").order_by("received_at")[:50]:
+        dispatch_service_request(str(row.pk))
+        handled += 1
+    for row in rows.filter(status__in=_OPEN).order_by("received_at")[:50]:
+        bot = _find_bot(row.bot_name)
+        call = row.call
+        if row.status == "running" and call is None:
+            continue  # may still be running; never re-run it
+        if call is not None and call.status in ("running", "awaiting_approval"):
+            continue
+        reconcile(row.pk, bot=bot)
+        handled += 1
+    return handled
