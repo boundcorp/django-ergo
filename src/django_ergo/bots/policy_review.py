@@ -917,6 +917,36 @@ def verify_notice_receipt_row(  # noqa: PLR0911, PLR0913
     return not (call_id and receipt.call_id and receipt.call_id != call_id)
 
 
+def verified_primary_claim_owner(
+    *,
+    bot_name: str,
+    notice_key: str,
+    service_request_id: str,
+) -> str | None:
+    """Return the earliest verified ``service_primary_claim`` ``event_key`` for
+    this request, ignoring any forged or wrongly-bound rows at ``notice_key``."""
+    from django_ergo.conversation.models import NoticeDeliveryReceipt
+
+    if not bot_name or not notice_key or not service_request_id:
+        return None
+    for receipt in NoticeDeliveryReceipt.objects.filter(
+        notice_key=notice_key,
+        bot_name=bot_name,
+        kind="service_primary_claim",
+        service_request_id=service_request_id,
+    ).order_by("created_at", "id"):
+        if receipt.event_key and verify_notice_receipt_row(
+            receipt,
+            bot_name=bot_name,
+            kind="service_primary_claim",
+            notice_key=notice_key,
+            event_key=receipt.event_key,
+            service_request_id=service_request_id,
+        ):
+            return receipt.event_key
+    return None
+
+
 def record_notice_receipt(  # noqa: PLR0913
     *,
     bot_name: str,
@@ -926,7 +956,16 @@ def record_notice_receipt(  # noqa: PLR0913
     call_id: str = "",
     service_request_id: str = "",
 ) -> bool:
-    """Idempotently persist and verify an append-only ``NoticeDeliveryReceipt``."""
+    """Idempotently persist and verify an append-only ``NoticeDeliveryReceipt``.
+
+    Forged or wrongly-bound rows occupying ``notice_key`` are ignored and never
+    prevent appending an authentic receipt for the true bindings. For
+    ``service_primary_claim``, only the first verified ``event_key`` owns the
+    claim (competing genuine events return ``False``).
+    """
+    from django.db import IntegrityError
+    from django.db import transaction
+
     from django_ergo.conversation.models import NoticeDeliveryReceipt
 
     if not notice_key or not kind or not bot_name:
@@ -937,6 +976,33 @@ def record_notice_receipt(  # noqa: PLR0913
     kind_str = str(kind)[:32]
     bot_str = str(bot_name)[:100]
     key_str = str(notice_key)[:64]
+
+    if kind_str == "service_primary_claim":
+        if not event_str or not req_str:
+            return False
+        owner = verified_primary_claim_owner(
+            bot_name=bot_str,
+            notice_key=key_str,
+            service_request_id=req_str,
+        )
+        if owner is not None:
+            return owner == event_str
+    else:
+        existing = verified_notice_receipt(
+            bot_name=bot_str,
+            kind=kind_str,
+            notice_key=key_str,
+            event_key=event_str,
+            call_id=call_str,
+            service_request_id=req_str,
+        )
+        if (
+            existing is not None
+            and (not event_str or existing.event_key == event_str)
+            and (not call_str or existing.call_id == call_str)
+        ):
+            return True
+
     seal = seal_notice_receipt(
         bot_name=bot_str,
         kind=kind_str,
@@ -945,17 +1011,27 @@ def record_notice_receipt(  # noqa: PLR0913
         call_id=call_str,
         service_request_id=req_str,
     )
-    receipt, _created = NoticeDeliveryReceipt.objects.get_or_create(
-        notice_key=key_str,
-        defaults={
-            "bot_name": bot_str,
-            "kind": kind_str,
-            "event_key": event_str,
-            "call_id": call_str,
-            "service_request_id": req_str,
-            "seal": seal,
-        },
-    )
+    try:
+        with transaction.atomic():
+            receipt, _created = NoticeDeliveryReceipt.objects.get_or_create(
+                notice_key=key_str,
+                bot_name=bot_str,
+                kind=kind_str,
+                event_key=event_str,
+                call_id=call_str,
+                service_request_id=req_str,
+                seal=seal,
+            )
+    except IntegrityError:
+        receipt = NoticeDeliveryReceipt.objects.filter(
+            notice_key=key_str,
+            bot_name=bot_str,
+            kind=kind_str,
+            event_key=event_str,
+            call_id=call_str,
+            service_request_id=req_str,
+            seal=seal,
+        ).first()
     return verify_notice_receipt_row(
         receipt,
         bot_name=bot_str,
@@ -976,26 +1052,29 @@ def verified_notice_receipt(  # noqa: PLR0913
     call_id: str = "",
     service_request_id: str = "",
 ):
-    """Return the ``NoticeDeliveryReceipt`` for ``notice_key`` only if its seal
-    and bindings verify."""
+    """Return an authenticated ``NoticeDeliveryReceipt`` for ``notice_key``
+    whose HMAC seal and exact bindings verify, ignoring any forged rows."""
     from django_ergo.conversation.models import NoticeDeliveryReceipt
 
     if not notice_key or not kind or not bot_name:
         return None
-    receipt = NoticeDeliveryReceipt.objects.filter(notice_key=notice_key).first()
-    if receipt is None:
-        return None
-    if not verify_notice_receipt_row(
-        receipt,
+    for receipt in NoticeDeliveryReceipt.objects.filter(
+        notice_key=notice_key,
         bot_name=bot_name,
         kind=kind,
-        notice_key=notice_key,
-        event_key=event_key,
-        call_id=call_id,
         service_request_id=service_request_id,
-    ):
-        return None
-    return receipt
+    ).order_by("created_at", "id"):
+        if verify_notice_receipt_row(
+            receipt,
+            bot_name=bot_name,
+            kind=kind,
+            notice_key=notice_key,
+            event_key=event_key,
+            call_id=call_id,
+            service_request_id=service_request_id,
+        ):
+            return receipt
+    return None
 
 
 def has_verified_notice_receipt(  # noqa: PLR0913

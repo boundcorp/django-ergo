@@ -915,40 +915,53 @@ def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
 def refuse_resume(bot: Bot, call, envelope: dict, refusal: str) -> bool:
     """Fail a paused ``call`` whose actor no longer verifies (``Bot.resume``).
 
-    Run before anything is prepared or any model is called: the call fails
-    durably (only if it is still awaiting approval, so a refusal happens
-    once), its delegated message fails without a sender reply, the origin
-    room/topic is told, and the session's queue moves on. Returns whether
-    this call failed it (``call`` is refreshed); False if it was already
-    decided elsewhere.
+    Run before anything is prepared or any model is called: verifies call/row/bot
+    integrity under ``select_for_update`` inside a transaction before any write,
+    fails the call durably (only if it is still awaiting approval, so a refusal
+    happens once), fails its delegated message without a sender reply, tells the
+    origin room/topic, and moves the session's queue on. Returns whether this
+    call failed it (``call`` is refreshed); False if it failed integrity or was
+    already decided elsewhere.
     """
     from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
     from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.bots.service_intake import _envelope_integrity_error
     from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.models import StructuredCall
 
-    integrity_ok, _service_row = verify_call_service_envelope(bot, call)
-    if not integrity_ok:
+    if _envelope_integrity_error(envelope):
         return False
-    if not StructuredCall.objects.filter(
-        pk=call.pk, status=StructuredCallStatus.AWAITING_APPROVAL
-    ).update(
-        status=StructuredCallStatus.FAILED,
-        error=refusal,
-        error_category=POLICY_REFUSED_CATEGORY,
-        updated_at=timezone.now(),
-    ):
-        return False
+    with transaction.atomic():
+        locked = (
+            StructuredCall.objects.select_for_update(of=("self",))
+            .select_related("session")
+            .filter(pk=call.pk)
+            .first()
+        )
+        if locked is None or locked.status != StructuredCallStatus.AWAITING_APPROVAL:
+            return False
+        integrity_ok, _service_row = verify_call_service_envelope(
+            bot, locked, lock_row=True
+        )
+        if not integrity_ok:
+            return False
+        locked.status = StructuredCallStatus.FAILED
+        locked.error = refusal
+        locked.error_category = POLICY_REFUSED_CATEGORY
+        locked.updated_at = timezone.now()
+        locked.save(update_fields=["status", "error", "error_category", "updated_at"])
+        message_id = (locked.metadata or {}).get("thread_message")
+        message = (
+            ThreadMessage.objects.select_for_update().filter(id=message_id).first()
+            if message_id
+            else None
+        )
+        if message is not None and message.status not in (
+            ThreadMessageStatus.ANSWERED,
+            ThreadMessageStatus.FAILED,
+        ):
+            fail(message, refusal, notify_sender=False)
     call.refresh_from_db()
-    message_id = (call.metadata or {}).get("thread_message")
-    message = (
-        ThreadMessage.objects.filter(id=message_id).first() if message_id else None
-    )
-    if message is not None and message.status not in (
-        ThreadMessageStatus.ANSWERED,
-        ThreadMessageStatus.FAILED,
-    ):
-        fail(message, refusal, notify_sender=False)
     announce_refusal(
         bot, envelope, f"Approval not resumed: {refusal}", key=f"resume:{call.pk}"
     )

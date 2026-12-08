@@ -2365,6 +2365,14 @@ class NoticeDeliveryReceiptQuerySet(models.QuerySet):
         msg = "NoticeDeliveryReceipt records are append-only and immutable"
         raise TypeError(msg)
 
+    def _update(self, values):
+        msg = "NoticeDeliveryReceipt records are append-only and immutable"
+        raise TypeError(msg)
+
+    def update_or_create(self, defaults=None, create_defaults=None, **kwargs):
+        msg = "NoticeDeliveryReceipt records are append-only and immutable"
+        raise TypeError(msg)
+
     def bulk_update(self, objs, fields, batch_size=None):
         msg = "NoticeDeliveryReceipt records are append-only and immutable"
         raise TypeError(msg)
@@ -2376,6 +2384,10 @@ class NoticeDeliveryReceiptQuerySet(models.QuerySet):
         return super().bulk_create(objs, **kwargs)
 
     def delete(self):
+        msg = "NoticeDeliveryReceipt records are append-only and never deleted"
+        raise TypeError(msg)
+
+    def _raw_delete(self, using):
         msg = "NoticeDeliveryReceipt records are append-only and never deleted"
         raise TypeError(msg)
 
@@ -2394,7 +2406,7 @@ class NoticeDeliveryReceipt(models.Model):
     """
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    notice_key = models.CharField(max_length=64, unique=True)
+    notice_key = models.CharField(max_length=64, db_index=True)
     bot_name = models.CharField(max_length=100, db_index=True)
     kind = models.CharField(max_length=32)
     event_key = models.CharField(max_length=255, blank=True, default="")
@@ -2412,6 +2424,20 @@ class NoticeDeliveryReceipt(models.Model):
             models.Index(fields=["bot_name", "kind", "event_key"]),
             models.Index(fields=["service_request_id", "event_key"]),
             models.Index(fields=["call_id", "kind"]),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=(
+                    "notice_key",
+                    "bot_name",
+                    "kind",
+                    "event_key",
+                    "call_id",
+                    "service_request_id",
+                    "seal",
+                ),
+                name="unique_notice_delivery_receipt",
+            )
         ]
 
     def __str__(self):

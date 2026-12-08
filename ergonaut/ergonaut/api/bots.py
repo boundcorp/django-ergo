@@ -1567,19 +1567,43 @@ async def resume_session(request, session_id: str, model: str = ""):
     With ``model`` (an Auto chat's other tier candidate), the chat moves to it
     first: the user's choice after a provider refused the turn at its limit."""
     session = await get_session(request, session_id)
-    last = await session.structured_calls.filter(kind="chat_reply").order_by("-created_at").afirst()
-    if last is None or last.status not in RESUMABLE:
-        raise HttpError(409, "The last turn didn't fail; there's nothing to resume")
-    why = error_out(last)["error_summary"].rstrip(".") or "it failed"
-    if model:
-        bot = get_bot(session.bot_name, request.auth)
-        try:
-            await sync_to_async(bot.reroute)(session, model, f"retried by hand after: {why}")
-        except ValueError as e:
-            raise HttpError(400, str(e)) from e
-    last.metadata = {**(last.metadata or {}), "dismissed": True, "resumed": True}
-    await last.asave(update_fields=["metadata", "updated_at"])
-    note = MAX_TOKENS_RESUME_NOTE if last.status == "failed" and "max_tokens" in (last.error or "") else RESUME_NOTE
+
+    def _verify_and_mark_resumed() -> tuple[str, str, str]:
+        from django_ergo.bots import webhooks
+        from django_ergo.bots.service_intake import verify_call_service_envelope
+
+        with transaction.atomic():
+            last = (
+                StructuredCall.objects.select_for_update(of=("self",))
+                .select_related("session")
+                .filter(session_id=session.pk, kind="chat_reply")
+                .order_by("-created_at")
+                .first()
+            )
+            if last is None or last.status not in RESUMABLE:
+                raise HttpError(409, "The last turn didn't fail; there's nothing to resume")
+            bot = None
+            if model:
+                bot = get_bot(session.bot_name, request.auth)
+            else:
+                reg = webhooks.get_registry()
+                if reg is not None and session.bot_name in reg:
+                    bot = reg.get(session.bot_name)
+            integrity_ok, _service_row = verify_call_service_envelope(bot, last, lock_row=True)
+            if not integrity_ok:
+                raise HttpError(409, "Call provenance failed integrity verification")
+            why = error_out(last)["error_summary"].rstrip(".") or "it failed"
+            if model:
+                try:
+                    bot.reroute(session, model, f"retried by hand after: {why}")
+                except ValueError as e:
+                    raise HttpError(400, str(e)) from e
+            last.metadata = {**(last.metadata or {}), "dismissed": True, "resumed": True}
+            last.save(update_fields=["metadata", "updated_at"])
+            return last.status, last.error or "", why
+
+    last_status, last_error, why = await sync_to_async(_verify_and_mark_resumed, thread_sensitive=True)()
+    note = MAX_TOKENS_RESUME_NOTE if last_status == "failed" and "max_tokens" in last_error else RESUME_NOTE
     event = await sync_to_async(messaging.send_event)(
         session,
         note.format(why=why),
@@ -1593,13 +1617,34 @@ async def resume_session(request, session_id: str, model: str = ""):
 @router.post("/calls/{call_id}/dismiss", response=CallOut)
 async def dismiss_call(request, call_id: str):
     """Hide a failed call's error banner (and its yellow dot) without resuming."""
-    session_ids = visible_sessions(request.auth).values("id")
-    call = await StructuredCall.objects.filter(id=uuid_or_404(call_id, "call"), session_id__in=session_ids).afirst()
-    if call is None:
-        raise HttpError(404, "No such call")
-    call.metadata = {**(call.metadata or {}), "dismissed": True}
-    await call.asave(update_fields=["metadata", "updated_at"])
-    return call_out(call)
+    target_id = uuid_or_404(call_id, "call")
+
+    def _verify_and_dismiss():
+        from django_ergo.bots import webhooks
+        from django_ergo.bots.service_intake import verify_call_service_envelope
+
+        session_ids = visible_sessions(request.auth).values("id")
+        with transaction.atomic():
+            call = (
+                StructuredCall.objects.select_for_update(of=("self",))
+                .select_related("session")
+                .filter(id=target_id, session_id__in=session_ids)
+                .first()
+            )
+            if call is None:
+                raise HttpError(404, "No such call")
+            bot = None
+            reg = webhooks.get_registry()
+            if reg is not None and call.session is not None and call.session.bot_name in reg:
+                bot = reg.get(call.session.bot_name)
+            integrity_ok, _service_row = verify_call_service_envelope(bot, call, lock_row=True)
+            if not integrity_ok:
+                raise HttpError(409, "Call provenance failed integrity verification")
+            call.metadata = {**(call.metadata or {}), "dismissed": True}
+            call.save(update_fields=["metadata", "updated_at"])
+            return call_out(call)
+
+    return await sync_to_async(_verify_and_dismiss, thread_sensitive=True)()
 
 
 def record_authenticated_approval(call_id, user, approve, approval_ids, expected_pending, request_payload, *, bot=None):
@@ -1608,7 +1653,7 @@ def record_authenticated_approval(call_id, user, approve, approval_ids, expected
     from django_ergo.conversation.toolkit import approval_pending_digest
 
     with transaction.atomic():
-        call = StructuredCall.objects.select_for_update().get(pk=call_id)
+        call = StructuredCall.objects.select_for_update(of=("self",)).select_related("session").get(pk=call_id)
         integrity_ok, _service_row = verify_call_service_envelope(bot, call, lock_row=True)
         if not integrity_ok:
             raise HttpError(409, "Call provenance failed integrity verification")

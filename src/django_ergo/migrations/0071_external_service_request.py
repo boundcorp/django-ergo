@@ -125,7 +125,7 @@ class Migration(migrations.Migration):
                         serialize=False,
                     ),
                 ),
-                ("notice_key", models.CharField(max_length=64, unique=True)),
+                ("notice_key", models.CharField(db_index=True, max_length=64)),
                 ("bot_name", models.CharField(db_index=True, max_length=100)),
                 ("kind", models.CharField(max_length=32)),
                 ("event_key", models.CharField(blank=True, default="", max_length=255)),
@@ -159,6 +159,42 @@ class Migration(migrations.Migration):
                         name="django_ergo_call_id_0aec24_idx",
                     ),
                 ],
+                "constraints": [
+                    models.UniqueConstraint(
+                        fields=(
+                            "notice_key",
+                            "bot_name",
+                            "kind",
+                            "event_key",
+                            "call_id",
+                            "service_request_id",
+                            "seal",
+                        ),
+                        name="unique_notice_delivery_receipt",
+                    )
+                ],
             },
+        ),
+        migrations.RunSQL(
+            sql="""
+                CREATE OR REPLACE FUNCTION django_ergo_notice_receipt_append_only()
+                RETURNS trigger
+                LANGUAGE plpgsql
+                AS $$
+                BEGIN
+                    RAISE EXCEPTION 'NoticeDeliveryReceipt records are append-only and immutable';
+                END;
+                $$;
+
+                CREATE TRIGGER django_ergo_noticedeliveryreceipt_append_only
+                BEFORE UPDATE OR DELETE ON django_ergo_noticedeliveryreceipt
+                FOR EACH ROW
+                EXECUTE FUNCTION django_ergo_notice_receipt_append_only();
+            """,
+            reverse_sql="""
+                DROP TRIGGER IF EXISTS django_ergo_noticedeliveryreceipt_append_only
+                    ON django_ergo_noticedeliveryreceipt;
+                DROP FUNCTION IF EXISTS django_ergo_notice_receipt_append_only();
+            """,
         ),
     ]

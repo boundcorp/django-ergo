@@ -2568,7 +2568,9 @@ def _refusal_side_effects_settled(
         )
         if spec is not None:
             notice_key, bot_name, _target = spec
-            if TelegramNotice.objects.filter(notice_key=notice_key).exists():
+            if TelegramNotice.objects.filter(
+                notice_key=notice_key, bot_name=bot_name
+            ).exists():
                 return True
             return has_verified_notice_receipt(
                 bot_name=bot_name,
@@ -2663,6 +2665,19 @@ def settle_failed_service_call(bot, call) -> bool:
     message_id = (call.metadata or {}).get("thread_message")
     if message_id:
         with transaction.atomic():
+            locked_call = (
+                StructuredCall.objects.select_for_update(of=("self",))
+                .select_related("session")
+                .filter(pk=call.pk)
+                .first()
+            )
+            if locked_call is None:
+                return False
+            locked_ok, locked_row = verify_call_service_envelope(
+                bot, locked_call, lock_row=True
+            )
+            if not locked_ok or locked_row is None:
+                return False
             message = (
                 ThreadMessage.objects.select_for_update().filter(id=message_id).first()
             )
@@ -2678,6 +2693,14 @@ def settle_failed_service_call(bot, call) -> bool:
     )
     if same_origin:
         settle_call(bot, call)
+        if service_refusal_needs_settlement(call, bot=bot):
+            resume_turn = envelope_from_metadata(call.metadata)
+            announce_refusal(
+                bot,
+                resume_turn,
+                f"Approval not resumed: {reason}",
+                key=f"resume:{call.pk}",
+            )
     else:
         resume_turn = envelope_from_metadata(call.metadata)
         announce_refusal(

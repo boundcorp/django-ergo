@@ -493,9 +493,25 @@ def _verified_actor_binding(actor: Any) -> _ActorBinding | None:
     )
 
 
+def _session_bot_name(obj) -> str | None:
+    """Read the authoritative live ``ConversationSession.bot_name`` for a row or call."""
+    from django_ergo.conversation.models import ConversationSession
+
+    session_id = getattr(obj, "session_id", None)
+    if session_id is not None:
+        return (
+            ConversationSession.objects.filter(pk=session_id)
+            .values_list("bot_name", flat=True)
+            .first()
+        )
+    session = getattr(obj, "session", None)
+    return getattr(session, "bot_name", None) if session is not None else None
+
+
 def _row_integrity_ok(row) -> bool:
     """Shared row-integrity predicate: verify a stored ``ExternalServiceRequest``'s
-    sealed envelope, canonical body hash, and exact column-to-envelope bindings."""
+    sealed envelope, canonical body hash, live session-bot binding, and exact
+    column-to-envelope bindings."""
     if row is None:
         return False
     env = row.envelope if isinstance(row.envelope, dict) else None
@@ -509,6 +525,8 @@ def _row_integrity_ok(row) -> bool:
         or binding.body_sha256 != row.body_sha256
         or body_sha256(row.body) != row.body_sha256
     ):
+        return False
+    if _session_bot_name(row) != row.bot_name:
         return False
     issuer = env.get("issuer") if isinstance(env.get("issuer"), dict) else {}
     human = env.get("human_actor") if isinstance(env.get("human_actor"), dict) else {}
@@ -655,6 +673,17 @@ def verify_call_service_envelope(  # noqa: C901, PLR0911, PLR0912
 
     if call is None:
         return True, None
+    bot_has_name = bot is not None and hasattr(bot, "name")
+    if bot_has_name:
+        call_bot_name = _session_bot_name(call)
+        bot_name = getattr(bot, "name", None)
+        if not bot_name or call_bot_name != bot_name:
+            _log_integrity_failure(
+                "verify_call_service_envelope",
+                getattr(call, "pk", ""),
+                "call session bot does not match bot",
+            )
+            return False, None
     raw_meta = getattr(call, "metadata", None)
     if not isinstance(raw_meta, dict):
         return True, None
@@ -667,6 +696,13 @@ def verify_call_service_envelope(  # noqa: C901, PLR0911, PLR0912
         return False, None
     if "service_actor" not in raw_meta:
         return True, None
+    if bot is not None and not bot_has_name:
+        _log_integrity_failure(
+            "verify_call_service_envelope",
+            getattr(call, "pk", ""),
+            "bot missing name for service envelope check",
+        )
+        return False, None
     actor = raw_meta["service_actor"]
     row = verified_envelope_request({"service_actor": actor}, lock_row=lock_row)
     if row is None:
@@ -1551,11 +1587,15 @@ def fail_parked_call(call, refusal: str) -> None:
         return
     with transaction.atomic():
         saved = (
-            StructuredCall.objects.select_for_update()
+            StructuredCall.objects.select_for_update(of=("self",))
+            .select_related("session")
             .filter(pk=call.pk, status=StructuredCallStatus.AWAITING_APPROVAL)
             .first()
         )
         if saved is None:
+            return
+        integrity_ok, _ = verify_call_service_envelope(None, saved, lock_row=True)
+        if not integrity_ok:
             return
         now = timezone.now()
         saved.status = StructuredCallStatus.FAILED
@@ -1687,27 +1727,23 @@ def _followup_refusal_notice_key(request_pk: Any, ident: str) -> str:
 def _is_primary_refusal_owner(row, ident: str) -> bool:
     """Authoritative check of whether ``ident`` owns ``row``'s primary refusal outbox.
 
-    Consults only the append-only authenticated ``NoticeDeliveryReceipt``
-    (``service_primary_claim``) or the bound ``row.call_id`` when no claim
-    receipt exists yet (pre-upgrade rows). Never trusts unsealed fields in
-    ``row.response``.
+    Consults only the earliest verified append-only ``NoticeDeliveryReceipt``
+    (``service_primary_claim``) or the bound ``row.call_id`` when no authentic
+    claim receipt exists yet (pre-upgrade rows or forged-only rows). Never
+    trusts unsealed fields in ``row.response`` or unverified receipt rows.
     """
-    from django_ergo.bots.policy_review import has_verified_notice_receipt
-    from django_ergo.conversation.models import NoticeDeliveryReceipt
+    from django_ergo.bots.policy_review import verified_primary_claim_owner
 
     if row is None or not ident:
         return False
     claim_key = _primary_claim_receipt_key(row.pk)
-    if has_verified_notice_receipt(
+    owner_event = verified_primary_claim_owner(
         bot_name=row.bot_name,
-        kind="service_primary_claim",
         notice_key=claim_key,
-        event_key=ident,
         service_request_id=str(row.pk),
-    ):
-        return True
-    if NoticeDeliveryReceipt.objects.filter(notice_key=claim_key).exists():
-        return False
+    )
+    if owner_event is not None:
+        return owner_event == ident
     return row.call_id is not None and ident == f"resume:{row.call_id}"
 
 
@@ -1736,13 +1772,19 @@ def service_refusal_delivery_settled(row, bot, event_key: str) -> bool:  # noqa:
     if owner is not None and _live_room_target(owner, row) is None:
         return True  # bound room revoked: no follow-up notice can be sent
     fup_key = _followup_refusal_notice_key(row.pk, event_key)
-    if TelegramNotice.objects.filter(notice_key=fup_key).exists():
+    if TelegramNotice.objects.filter(
+        notice_key=fup_key, bot_name=row.bot_name
+    ).exists():
         return True
+    call_id = (
+        event_key.removeprefix("resume:") if event_key.startswith("resume:") else ""
+    )
     return has_verified_notice_receipt(
         bot_name=row.bot_name,
         kind="service_followup",
         notice_key=fup_key,
         event_key=event_key,
+        call_id=call_id,
         service_request_id=str(row.pk),
     )
 
@@ -1872,6 +1914,13 @@ def sync_service_notice_receipt_for_prune(  # noqa: C901, PLR0911, PLR0912
 
     if notice_key.startswith("service-refusal:"):
         if not req_id:
+            return False
+        try:
+            row = ExternalServiceRequest.objects.filter(pk=req_id).first()
+        except (ValueError, ValidationError):
+            row = None
+        if row is not None and (not _row_integrity_ok(row) or row.bot_name != bot_name):
+            _log_integrity_failure("sync_service_notice_receipt_for_prune", row.pk)
             return False
         event_key = str(target.get("event_key") or "")
         call_id = str(target.get("call_id") or "")
@@ -2594,6 +2643,9 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                     action = "ensure_primary_outbox"
             else:
                 notice_key = _followup_refusal_notice_key(row.pk, ident)
+                fup_call_id = (
+                    ident.removeprefix("resume:") if ident.startswith("resume:") else ""
+                )
                 message = (
                     f"[{row.issuer_id} / {row.project_id} · request {row.request_id}] "
                     f"follow-up refused: {text[:500]}"
@@ -2602,7 +2654,7 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                 record = getattr(telegram, "record_notice", None)
                 post = getattr(telegram, "post_runtime_notice", None)
                 live_notice = TelegramNotice.objects.filter(
-                    notice_key=notice_key
+                    notice_key=notice_key, bot_name=row.bot_name
                 ).first()
                 if live_notice is not None:
                     record_notice_receipt(
@@ -2610,7 +2662,7 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                         kind="service_followup",
                         notice_key=notice_key,
                         event_key=ident,
-                        call_id="",
+                        call_id=fup_call_id,
                         service_request_id=str(row.pk),
                     )
                     if (
@@ -2627,7 +2679,7 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                     kind="service_followup",
                     notice_key=notice_key,
                     event_key=ident,
-                    call_id="",
+                    call_id=fup_call_id,
                     service_request_id=str(row.pk),
                 ):
                     # Authoritative append-only receipt proves this follow-up
@@ -2652,6 +2704,7 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                             "service_request": str(row.pk),
                             "service_status": "refused",
                             "event_key": ident,
+                            **({"call_id": fup_call_id} if fup_call_id else {}),
                         }
                         created = bool(
                             record(notice_key, notice_target, message, kind="service")
@@ -2661,7 +2714,7 @@ def announce_service_refusal(  # noqa: C901, PLR0911, PLR0915
                             kind="service_followup",
                             notice_key=notice_key,
                             event_key=ident,
-                            call_id="",
+                            call_id=fup_call_id,
                             service_request_id=str(row.pk),
                         )
                         recorded_now = True

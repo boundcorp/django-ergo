@@ -1220,3 +1220,286 @@ def test_b1cee14_fix_ergonaut_p2_2_fail_dead_calls_verifies_integrity_and_cross_
     assert tm_x.status == ThreadMessageStatus.FAILED
     assert len(fake_tg.sent()) == 1
     assert fake_tg.sent()[0]["chat_id"] == -100777888
+
+
+# ---------------------------------------------------------------------------
+# Corrective continuation tests for 029b9db P1-1, P1-3, P1-4, P2-1, P2-2
+# (Every parametrized test below fails on 029b9db and passes after fixes.)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "forged_454_bad_seal",
+        "forged_454_wrong_bot",
+        "forged_454_wrong_notice_key",
+        "forged_457_delegated_followup",
+        "forged_457_non_delegated_followup",
+    ],
+)
+def test_029b9db_fix_ergonaut_p1_1_beat_discovers_forged_receipt_and_followup_calls(  # noqa: PLR0915
+    scenario,
+    tmp_path,
+    cook,  # noqa: F811
+    recovery,
+    monkeypatch,
+):
+    """P1-1 (Ergonaut): tasks.recover_dead_turns never trusts bare SQL existence
+    of NoticeDeliveryReceipt or unsealed delegate_refusal_settlement='settled' to
+    suppress unnotified #454 or #457 (delegated or non-delegated) follow-up calls."""
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY, seal_notice_receipt
+    from django_ergo.conversation.models import (
+        ExternalServiceRequest,
+        NoticeDeliveryReceipt,
+        StructuredCallStatus,
+    )
+
+    getattr(tasks, "_RECOVERY_CURSORS", {}).clear()  # noqa: SLF001
+    bot, fake_tg, _reg = _make_ergonaut_service_bot(tmp_path, monkeypatch)
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _s: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _sid: None)
+
+    if scenario.startswith("forged_454_"):
+        sess = ConversationSession.objects.create(user=cook, bot_name=bot.name)
+        target_call = StructuredCall.objects.create(
+            session=sess,
+            engine_type="antigravity",
+            model_name="agy",
+            request=f"unnotified-{scenario}",
+            status=StructuredCallStatus.FAILED,
+            error="Delegated approval refused.",
+            error_category=POLICY_REFUSED_CATEGORY,
+            metadata={
+                "telegram_reply_target": {"chat_id": -100777888},
+                "telegram_actor": {"bot_name": bot.name, "user_id": "2002"},
+                "delegate_refusal_settlement": {
+                    "state": "settled",
+                    "reason": "Delegated approval refused.",
+                },
+            },
+        )
+        nk = f"refusal:forged-{target_call.pk.hex[:16]}"
+        r_bot = "wrong_bot" if scenario == "forged_454_wrong_bot" else bot.name
+        r_kind = "refusal"
+        r_seal = (
+            "v1:" + "0" * 64
+            if scenario == "forged_454_bad_seal"
+            else seal_notice_receipt(
+                bot_name=r_bot,
+                kind=r_kind,
+                notice_key=nk,
+                event_key=f"resume:{target_call.pk}",
+                call_id=str(target_call.pk),
+                service_request_id="",
+            )
+        )
+        NoticeDeliveryReceipt.objects.create(
+            notice_key=nk,
+            bot_name=r_bot,
+            kind=r_kind,
+            event_key=f"resume:{target_call.pk}",
+            call_id=str(target_call.pk),
+            service_request_id="",
+            seal=r_seal,
+        )
+    else:
+        row = _admit_ergonaut_row(bot, f"fix029-p11-{scenario}", monkeypatch)
+        ExternalServiceRequest.objects.filter(pk=row.pk).update(status="completed", outbox_state="posted")
+        row.refresh_from_db()
+        is_delegated = scenario == "forged_457_delegated_followup"
+        meta: dict = {"service_actor": row.envelope}
+        if is_delegated:
+            meta["delegate_refusal_settlement"] = {
+                "state": "settled",
+                "reason": "Delegated follow-up refused.",
+            }
+        target_call = StructuredCall.objects.create(
+            session=row.session,
+            engine_type="antigravity" if is_delegated else "claude",
+            model_name="agy" if is_delegated else "claude-test",
+            request=f"unnotified-{scenario}",
+            status=StructuredCallStatus.FAILED,
+            error="Follow-up refused.",
+            error_category=POLICY_REFUSED_CATEGORY,
+            metadata=meta,
+        )
+
+    enqueued: list[tuple[str, str]] = []
+    monkeypatch.setattr(tasks.recover_delegate_approval, "delay", lambda sid, cid: enqueued.append((sid, cid)))
+
+    assert tasks.recover_dead_turns() == 1
+    assert enqueued == [(str(target_call.session_id), str(target_call.pk))]
+
+    tasks.recover_delegate_approval.run(str(target_call.session_id), str(target_call.pk))
+    assert len(fake_tg.sent()) == 1
+
+    # Once genuinely settled, beat returns 0 (no no-op loop).
+    enqueued.clear()
+    assert tasks.recover_dead_turns() == 0
+    assert enqueued == []
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "endpoint",
+    ["dismiss_call", "resume_session", "resume_session_with_model", "stop_paused_turn"],
+)
+@pytest.mark.parametrize(
+    "provenance_kind",
+    ["forged_dict", "non_dict", "mixed", "tampered_row_body", "tampered_row_session_bot"],
+)
+def test_029b9db_fix_ergonaut_p1_3_dismiss_resume_stop_zero_writes_before_seal(  # noqa: PLR0915
+    endpoint,
+    provenance_kind,
+    tmp_path,
+    cook,  # noqa: F811
+    monkeypatch,
+):
+    """P1-3 (Ergonaut): dismiss_call, resume_session (with or without model reroute),
+    and stop_paused_turn execute ZERO DB writes and ZERO side effects before
+    locked seal/row/bot validation."""
+    import copy
+    from types import SimpleNamespace
+
+    from asgiref.sync import async_to_sync
+    from django_ergo.bots import messaging, webhooks
+    from django_ergo.conversation.models import ExternalServiceRequest, StructuredCallStatus
+    from ninja.errors import HttpError
+
+    from ergonaut.api import bots as api_bots
+
+    bot, _fake_tg, reg = _make_ergonaut_service_bot(tmp_path, monkeypatch)
+    monkeypatch.setattr(webhooks, "get_registry", lambda: reg)
+    row = _admit_ergonaut_row(bot, f"fix029-p13-{endpoint}-{provenance_kind}", monkeypatch)
+
+    meta: dict = {}
+    if provenance_kind == "forged_dict":
+        bad = copy.deepcopy(row.envelope)
+        bad["seal"] = "v1:" + "0" * 64
+        meta["service_actor"] = bad
+    elif provenance_kind == "non_dict":
+        meta["service_actor"] = "not-a-dict"
+    elif provenance_kind == "mixed":
+        meta["service_actor"] = row.envelope
+        meta["telegram_reply_target"] = {"chat_id": -100777888}
+    elif provenance_kind == "tampered_row_body":
+        meta["service_actor"] = row.envelope
+        ExternalServiceRequest.objects.filter(pk=row.pk).update(body={"prompt": "TAMPERED"})
+    else:
+        meta["service_actor"] = row.envelope
+        ConversationSession.objects.filter(pk=row.session_id).update(bot_name="other_bot")
+
+    status = StructuredCallStatus.AWAITING_APPROVAL if endpoint == "stop_paused_turn" else StructuredCallStatus.FAILED
+    call_row = StructuredCall.objects.create(
+        session=row.session,
+        kind="chat_reply",
+        engine_type="claude",
+        model_name="claude-test",
+        request="tampered call",
+        status=status,
+        error="boom" if status == StructuredCallStatus.FAILED else "",
+        metadata=meta,
+    )
+
+    req = SimpleNamespace(auth=cook)
+    rerouted: list[tuple] = []
+    sent_events: list[tuple] = []
+    enqueued_runs: list[tuple] = []
+    monkeypatch.setattr(bot, "reroute", lambda *a, **kw: rerouted.append(a))
+    monkeypatch.setattr(messaging, "send_event", lambda *a, **kw: sent_events.append(a))
+    monkeypatch.setattr(tasks.run_turn, "delay", lambda *a, **kw: enqueued_runs.append(a))
+    monkeypatch.setattr(api_bots, "get_bot", lambda _name, _user: bot)
+
+    with _capture_ergonaut_sql_writes() as writes:
+        if endpoint == "dismiss_call":
+            with pytest.raises(HttpError) as exc_info:
+                async_to_sync(api_bots.dismiss_call)(req, str(call_row.pk))
+            assert exc_info.value.status_code == 409
+        elif endpoint == "resume_session":
+            with pytest.raises(HttpError) as exc_info:
+                async_to_sync(api_bots.resume_session)(req, str(row.session_id))
+            assert exc_info.value.status_code == 409
+        elif endpoint == "resume_session_with_model":
+            with pytest.raises(HttpError) as exc_info:
+                async_to_sync(api_bots.resume_session)(req, str(row.session_id), model="alt-model")
+            assert exc_info.value.status_code == 409
+        else:
+            assert tasks.stop_paused_turn(row.session_id) is False
+
+    assert writes == [], f"Unexpected DB writes on {endpoint}/{provenance_kind}: {writes}"
+    assert rerouted == []
+    assert sent_events == []
+    assert enqueued_runs == []
+    call_row.refresh_from_db()
+    assert "dismissed" not in (call_row.metadata or {})
+
+
+@pytest.mark.django_db
+def test_029b9db_fix_ergonaut_p2_1_p2_2_fail_dead_calls_locked_and_cursor_reset(
+    tmp_path,
+    cook,  # noqa: F811
+    recovery,
+    monkeypatch,
+):
+    """P2-1 & P2-2 (Ergonaut):
+    - fail_dead_calls wraps verify_call_service_envelope(..., lock_row=True) + UPDATE
+      inside atomic select_for_update (so mid-flight row tampering writes nothing);
+    - _load_recovery_cursor returns None and clears stale process-local cursor when
+      Redis is reachable and the key is absent, falling back only when Redis is
+      unavailable or raises."""
+    from django_ergo.bots import service_intake
+    from django_ergo.conversation.models import ExternalServiceRequest, StructuredCallStatus
+
+    bot, _fake_tg, _reg = _make_ergonaut_service_bot(tmp_path, monkeypatch)
+    row = _admit_ergonaut_row(bot, "fix029-p21-dead-lock", monkeypatch)
+    old_ts = timezone.now() - timezone.timedelta(minutes=30)
+    c_dead = StructuredCall.objects.create(
+        session=row.session,
+        engine_type="claude",
+        model_name="claude-test",
+        request="dead service call",
+        status=StructuredCallStatus.IN_PROGRESS,
+        metadata={"service_actor": row.envelope},
+    )
+    StructuredCall.objects.filter(pk=c_dead.pk).update(updated_at=old_ts)
+
+    seen_lock_row: list[bool] = []
+    orig = service_intake.verify_call_service_envelope
+
+    def spy_tamper(b, c, *, lock_row=False):
+        seen_lock_row.append(lock_row)
+        if lock_row:
+            ExternalServiceRequest.objects.filter(pk=row.pk).update(body={"prompt": "TAMPERED_UNDER_LOCK"})
+        return orig(b, c, lock_row=lock_row)
+
+    monkeypatch.setattr(service_intake, "verify_call_service_envelope", spy_tamper)
+    assert tasks.fail_dead_calls(StructuredCall.objects.filter(pk=c_dead.pk)) == 0
+    assert seen_lock_row == [True]
+    c_dead.refresh_from_db()
+    assert c_dead.status == StructuredCallStatus.IN_PROGRESS
+
+    # P2-2: _load_recovery_cursor returns None when Redis is reachable and key absent.
+    key = "ergonaut:test:cursor_reset"
+    tasks._RECOVERY_CURSORS[key] = ("2026-01-01T00:00:00+00:00", "old-pk")  # noqa: SLF001
+
+    class ReachableEmptyRedis:
+        def get(self, _k):
+            return None
+
+    monkeypatch.setattr(tasks, "redis_client", lambda: ReachableEmptyRedis())
+    assert tasks._load_recovery_cursor(key) is None  # noqa: SLF001
+    assert key not in tasks._RECOVERY_CURSORS  # noqa: SLF001
+
+    # Still falls back to _RECOVERY_CURSORS when Redis raises or is None.
+    tasks._RECOVERY_CURSORS[key] = ("2026-01-02T00:00:00+00:00", "fallback-pk")  # noqa: SLF001
+
+    class BrokenRedis:
+        def get(self, _k):
+            raise RuntimeError("redis down")
+
+    monkeypatch.setattr(tasks, "redis_client", lambda: BrokenRedis())
+    assert tasks._load_recovery_cursor(key) == ("2026-01-02T00:00:00+00:00", "fallback-pk")  # noqa: SLF001
+    monkeypatch.setattr(tasks, "redis_client", lambda: None)
+    assert tasks._load_recovery_cursor(key) == ("2026-01-02T00:00:00+00:00", "fallback-pk")  # noqa: SLF001
