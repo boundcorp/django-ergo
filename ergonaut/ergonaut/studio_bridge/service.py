@@ -710,12 +710,20 @@ def submit_bridge_job(
     with transaction.atomic(durable=True):
         for item in intents:
             binding, _ = StudioBridgeQueueBinding.objects.get_or_create(
-                storytime_project=proj.storytime_project,
-                episode=episode,
                 queue_intent_id=queue_intent_id(item.intent_id),
-                defaults={"original_intent_id": item.intent_id, "fingerprint": item.fingerprint},
+                defaults={
+                    "storytime_project": proj.storytime_project,
+                    "episode": episode,
+                    "original_intent_id": item.intent_id,
+                    "fingerprint": item.fingerprint,
+                },
             )
-            if binding.original_intent_id != item.intent_id or binding.fingerprint != item.fingerprint:
+            if (
+                binding.storytime_project != proj.storytime_project
+                or binding.episode != episode
+                or binding.original_intent_id != item.intent_id
+                or binding.fingerprint != item.fingerprint
+            ):
                 raise BridgeError(
                     409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding"
                 )

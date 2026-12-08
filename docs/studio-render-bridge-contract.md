@@ -291,7 +291,7 @@ The Studio wire protocol retains its original intent ID (including 64-hex IDs).
 For the internal Storytime queue only, the receiver maps each ID to `stb_` plus
 the first 52 lowercase hex characters of SHA-256 over the UTF-8 bytes of
 `studio-render-bridge/queue-intent-id/v1`, one NUL byte, and the original ID's
-UTF-8 bytes. The result is 56 characters. A durable, scope-specific binding
+UTF-8 bytes. The result is 56 characters. A durable, globally unique binding
 of queue ID to original ID and request fingerprint must reject collisions or
 changed fingerprints; the mapping alone is not collision detection. Queue
 IDs are never the consumer's canonical IDs.

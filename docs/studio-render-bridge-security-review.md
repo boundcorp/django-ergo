@@ -12,7 +12,7 @@
 - Adapter tests previously substituted fake tools for Storytime and cannot prove real integration. The real queue checks canonical Episode, exact source job identity, exact free authorization and excludes mixed paid work, but delegated runtime and provider-permission enforcement remain unverified. Separate queue DB changes inside a receiver transaction require explicit crash/unknown-POST and concurrency verification against the real database and adapter.
 - The receiver migration depends on `django_ergo.0068` and `ergonaut_bots.0009`; PR #453 branch contains `django_ergo.0069_telegram_media_delivery`, so no same-app 0010 name collision was seen. Combined migration graph and ordering still require validation on the actual merge heads.
 
-- Studio canonical SHA-256 intent IDs remain 64 characters on the wire. The receiver now derives a 56-character domain-separated internal queue ID and stores a scope-specific original ID and fingerprint binding with collision rejection. The actual Storytime queue integration and crash recovery still need end-to-end verification; Studio account IDs must come from authenticated metadata, not request JSON.
+- Studio canonical SHA-256 intent IDs remain 64 characters on the wire. The receiver now derives a 56-character domain-separated internal queue ID and stores a globally unique original ID, project, episode, and fingerprint binding with collision rejection. The actual Storytime queue integration and crash recovery still need end-to-end verification; Studio account IDs must come from authenticated metadata, not request JSON.
 
 ## Required work before readiness
 

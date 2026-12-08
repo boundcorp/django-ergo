@@ -1506,3 +1506,28 @@ def test_job_reads_recheck_script_approval(bridge_env):
     )
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "script_not_approved"
+
+
+def test_queue_binding_is_global_across_projects(bridge_env):
+    from ergonaut.apps.bots.models import StudioBridgeQueueBinding
+    from ergonaut.studio_bridge.queue_ids import queue_intent_id
+
+    original_id = "a" * 64
+    StudioBridgeQueueBinding.objects.create(
+        storytime_project="other-project",
+        episode="other-episode",
+        queue_intent_id=queue_intent_id(original_id),
+        original_intent_id=original_id,
+        fingerprint="0" * 64,
+    )
+    body = _sample_submit_body()
+    body["intents"][0]["intent_id"] = original_id
+    response = Client().post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(body),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="binding-cross-project"),
+    )
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "intent_conflict"
+    assert bridge_env.adapter.enqueue_calls == 0
