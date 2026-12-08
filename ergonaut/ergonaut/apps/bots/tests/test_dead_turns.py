@@ -408,3 +408,76 @@ def test_delegate_recovery_and_dead_turn_sweep_respect_admission_drain(cook, rec
         assert row.status == "in_progress"
     finally:
         admission_drain.release(token)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recover_dead_turns_resumes_interrupted_delegate_refusal_settlement(cook, recovery, monkeypatch):  # noqa: F811
+    from django_ergo.bots import messaging, policy_review
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    sender = ConversationSession.objects.create(user=cook, bot_name="storytime")
+    recipient = ConversationSession.objects.create(user=cook, bot_name="ficsit")
+    tm = ThreadMessage.objects.create(
+        sender_session=sender,
+        recipient_session=recipient,
+        text="Add milk",
+        status=ThreadMessageStatus.WAITING,
+    )
+    row = call(recipient, 1)
+    StructuredCall.objects.filter(pk=row.pk).update(
+        engine_type="antigravity",
+        status="in_progress",
+        metadata={
+            "thread_message": str(tm.pk),
+            "telegram_actor": {"verified": True, "bot_name": "storytime", "role": "writer"},
+            "delegate_approval_recovery": {"phase": "approval_claimed", "decisions": {"tu_1": True}},
+        },
+    )
+
+    redispatched = []
+    orig_redispatch = messaging.redispatch_waiting
+    fault_fired = {"done": False}
+
+    def fail_redispatch_once(sess_id, *args, **kwargs):
+        if not fault_fired["done"]:
+            fault_fired["done"] = True
+            raise RuntimeError("injected crash before redispatch_waiting")
+        redispatched.append(str(sess_id))
+        return orig_redispatch(sess_id, *args, **kwargs)
+
+    bot = SimpleNamespace(
+        name="ficsit",
+        plugin=lambda _name: None,
+        registry=None,
+        recover_delegate_approval=lambda *_a, **_kw: pytest.fail("must not execute"),
+    )
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _session_id: None)
+    monkeypatch.setattr(messaging, "redispatch_waiting", fail_redispatch_once)
+
+    with pytest.raises(RuntimeError, match="injected crash"):
+        tasks.recover_delegate_approval.run(str(recipient.pk), str(row.pk))
+
+    row.refresh_from_db()
+    tm.refresh_from_db()
+    assert row.status == "failed"
+    assert row.error_category == policy_review.POLICY_REFUSED_CATEGORY
+    assert row.metadata["delegate_refusal_settlement"]["state"] == "pending"
+    assert tm.status == ThreadMessageStatus.FAILED
+
+    # Beat sweep discovers the pending refusal settlement and enqueues recovery.
+    queued = []
+    monkeypatch.setattr(tasks.recover_delegate_approval, "delay", lambda *args: queued.append(args))
+    assert tasks.recover_dead_turns() == 1
+    assert queued == [(str(recipient.pk), str(row.pk))]
+
+    # Retried recovery task finishes settlement without re-running tools.
+    tasks.recover_delegate_approval.run(str(recipient.pk), str(row.pk))
+    row.refresh_from_db()
+    assert row.metadata["delegate_refusal_settlement"]["state"] == "settled"
+    assert str(recipient.pk) in redispatched
+
+    # Beat sweep no longer re-enqueues settled refusals.
+    queued.clear()
+    assert tasks.recover_dead_turns() == 0
+    assert queued == []

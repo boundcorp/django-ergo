@@ -1318,11 +1318,26 @@ def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
             if not locked:
                 raise self.retry(countdown=3)
             session = ConversationSession.objects.select_related("user").get(pk=session_id)
-            call = StructuredCall.objects.filter(pk=call_id, session=session, status="in_progress").first()
+            call = StructuredCall.objects.filter(pk=call_id, session=session).first()
             if call is None:
                 return
             bot = loaded_bot(session)
             resume_turn = envelope_from_metadata(call.metadata)
+            if call.status == "failed":
+                from django_ergo.bots.runtime import delegate_refusal_needs_settlement
+
+                if delegate_refusal_needs_settlement(call, bot=bot):
+                    refuse_delegate_recovery(
+                        bot,
+                        call,
+                        resume_turn,
+                        call.error or "Delegated approval refused.",
+                    )
+                    notify(session_id)
+                    queue_waiting(session_id)
+                return
+            if call.status != "in_progress":
+                return
             refusal = envelope_refusal(resume_turn, bot)
             if not refusal and resume_turn:
                 refusal = "Delegated approval recovery does not accept Telegram or external-service envelopes."
@@ -1410,10 +1425,26 @@ def recover_dead_turns() -> int:
     with execution() as admitted:
         if not admitted:
             return 0
+        from django_ergo.bots.admission_drain import is_draining
+        from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+
         old = timezone.now() - timezone.timedelta(minutes=DEAD_TURN_MINUTES)
         recovered = fail_dead_calls(
             StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session__isnull=False)
         )
+        if redis_client() is not None and not is_draining():
+            pending_refusals = StructuredCall.objects.filter(
+                engine_type="antigravity",
+                status="failed",
+                error_category=POLICY_REFUSED_CATEGORY,
+                metadata__delegate_refusal_settlement__state="pending",
+                session__isnull=False,
+            ).only("id", "session_id")[:100]
+            for call in pending_refusals:
+                if turn_running(call.session_id):
+                    continue
+                recover_delegate_approval.delay(str(call.session_id), str(call.pk))
+                recovered += 1
         recover_dead_deliveries()
         return recovered
 

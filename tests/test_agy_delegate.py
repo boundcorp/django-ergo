@@ -3913,6 +3913,218 @@ async def test_bot_resume_carried_origin_valid_envelope_and_policy_error_settle_
     assert await sync(messaging.busy)(s3) is False
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("entry", ["resume", "recover"])
+@pytest.mark.parametrize(
+    "fault_stage", ["messaging_fail", "pre_failed_orphan", "notice", "redispatch"]
+)
+async def test_delegate_refusal_settlement_crash_boundaries_resumable_and_idempotent(  # noqa: C901, PLR0915
+    tmp_path, agy, monkeypatch, entry, fault_stage
+):
+    from django_ergo.bots import messaging
+    from django_ergo.bots import policy_review
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import TelegramNotice
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+    from tests.test_bot_plugins import FakeTelegram
+
+    await sync(quota)()
+    monkeypatch.setenv("TG_CRASH_TEST_TOKEN", "fake-token")
+    story_yaml = f"""
+        name: storytime
+        engine: {{type: claude, config: {{model: claude-test}}}}
+        permissions: {{users: [{OWNER}]}}
+        plugins:
+          - name: telegram
+            token_env: TG_CRASH_TEST_TOKEN
+            owner: {OWNER}
+            users:
+              "1001": {{role: super_admin, label: Lee}}
+            rooms:
+              qa: {{chat_id: -100777888, title: QA}}
+            policy:
+              version: "v1"
+              super_admin_roles: [super_admin]
+              roles: {{super_admin: "Full"}}
+              reviewer: {{model: claude-haiku}}
+    """
+    storytime = load_bot(tmp_path / "storytime", story_yaml, name="storytime")
+    fake_tg = FakeTelegram()
+    storytime.plugin("telegram").api = fake_tg
+    fb_yaml = FICSIT_YAML.replace(
+        "      enabled: true\n",
+        "      enabled: true\n      fallback: engine\n",
+    )
+    bot = load_bot(tmp_path / "ficsit_crash", fb_yaml)
+    registry = BotRegistry()
+    registry.add(storytime)
+    registry.add(bot)
+
+    user = await User.objects.acreate(username=OWNER, email=OWNER, is_superuser=True)
+    sender_sess = await storytime.create_session(user, title="QA")
+    session = await bot.create_session(user, title=f"Crash {entry} {fault_stage}")
+
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk", "qty": 2}})
+    call = (await bot.ask(session, "Add milk")).call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": f"batch-crash-{entry}-{fault_stage}",
+        "actor_id": str(user.pk),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    policy = storytime.plugin("telegram").policy
+    tg_env = {
+        "telegram_actor": {
+            "verified": True,
+            "channel": "telegram",
+            "telegram_user_id": "1001",
+            "role": "super_admin",
+            "label": "Lee",
+            "bot_name": "storytime",
+            "room_id": "qa",
+            "chat_id": -100777888,
+            "policy_version": policy.version,
+            "policy_sha256": policy.sha256,
+        },
+        "telegram_reply_target": {
+            "chat_id": -100777888,
+            "message_thread_id": 42,
+            "message_id": 555,
+        },
+    }
+    tm = await ThreadMessage.objects.acreate(
+        sender_session=sender_sess,
+        recipient_session=session,
+        text="Add milk",
+        status=ThreadMessageStatus.WAITING,
+        metadata=tg_env,
+    )
+    meta = {
+        **call.metadata,
+        **tg_env,
+        "thread_message": str(tm.pk),
+        "authenticated_approval_decisions": [batch],
+        "tool_invocations": {"prior_tool": {"status": "completed", "result": "kept"}},
+    }
+    if entry == "recover":
+        call.status = StructuredCallStatus.IN_PROGRESS
+        meta["delegate_approval_recovery"] = {
+            "batch_id": batch["id"],
+            "pending": pending,
+            "decisions": {tool_id: True},
+            "tool_revisions": dict(call.metadata["delegate_tool_revisions"]),
+            "expires_at": call.metadata["delegate_approval_expires_at"],
+            "phase": "approval_claimed",
+        }
+    call.metadata = meta
+    await call.asave(update_fields=["status", "metadata"])
+    before_agy = len(agy.log())
+
+    redispatched = []
+    orig_fail = messaging.fail
+    orig_announce = policy_review.announce_refusal
+    orig_redispatch = messaging.redispatch_waiting
+    fault_fired = {"done": False}
+
+    def fail_once(*args, **kwargs):
+        if fault_stage == "messaging_fail" and not fault_fired["done"]:
+            fault_fired["done"] = True
+            msg = "injected crash before ThreadMessage.fail"
+            raise RuntimeError(msg)
+        return orig_fail(*args, **kwargs)
+
+    def announce_once(*args, **kwargs):
+        if fault_stage == "notice" and not fault_fired["done"]:
+            fault_fired["done"] = True
+            msg = "injected crash before announce_refusal"
+            raise RuntimeError(msg)
+        return orig_announce(*args, **kwargs)
+
+    def redispatch_once(sess_id, *args, **kwargs):
+        if fault_stage == "redispatch" and not fault_fired["done"]:
+            fault_fired["done"] = True
+            msg = "injected crash before redispatch_waiting"
+            raise RuntimeError(msg)
+        redispatched.append(str(sess_id))
+        return orig_redispatch(sess_id, *args, **kwargs)
+
+    monkeypatch.setattr(messaging, "fail", fail_once)
+    monkeypatch.setattr(policy_review, "announce_refusal", announce_once)
+    monkeypatch.setattr(messaging, "redispatch_waiting", redispatch_once)
+
+    async def attempt():
+        tok = authenticated_approval_batch.set(batch)
+        try:
+            if entry == "resume":
+                return await bot.resume(session, {tool_id: True}, call_id=str(call.pk))
+            return await bot.recover_delegate_approval(session, call)
+        finally:
+            authenticated_approval_batch.reset(tok)
+
+    if fault_stage == "pre_failed_orphan":
+        # Simulate external/partial failure where call became FAILED (policy_refused)
+        # before linked ThreadMessage, TelegramNotice, or redispatch ran.
+        await StructuredCall.objects.filter(pk=call.pk).aupdate(
+            status=StructuredCallStatus.FAILED,
+            error="Delegated approval refused before crash.",
+            error_category=policy_review.POLICY_REFUSED_CATEGORY,
+        )
+        await call.arefresh_from_db()
+    else:
+        with pytest.raises(RuntimeError, match="injected crash"):
+            await attempt()
+        await call.arefresh_from_db()
+        await tm.arefresh_from_db()
+        if fault_stage == "messaging_fail":
+            # Transaction rolled back cleanly: call is not orphaned as FAILED.
+            assert call.status == (
+                StructuredCallStatus.AWAITING_APPROVAL
+                if entry == "resume"
+                else StructuredCallStatus.IN_PROGRESS
+            )
+            assert tm.status == ThreadMessageStatus.WAITING
+        elif fault_stage == "notice":
+            # Atomic commit persisted FAILED call, FAILED message, and durable TelegramNotice outbox!
+            assert call.status == StructuredCallStatus.FAILED
+            assert tm.status == ThreadMessageStatus.FAILED
+            assert await TelegramNotice.objects.acount() == 1
+            assert len(fake_tg.sent()) == 0
+        elif fault_stage == "redispatch":
+            # Notice was posted once before crash; redispatch has not succeeded yet.
+            assert len(fake_tg.sent()) == 1
+            assert redispatched == []
+
+    # Retry completes settlement cleanly without running tools or duplicating notices.
+    retried = await attempt()
+    assert retried.call is not None
+    assert retried.call.status == StructuredCallStatus.FAILED
+    assert retried.call.error_category == policy_review.POLICY_REFUSED_CATEGORY
+    assert retried.call.metadata["tool_invocations"]["prior_tool"]["result"] == "kept"
+    assert tool_id not in retried.call.metadata["tool_invocations"]
+    await tm.arefresh_from_db()
+    assert tm.status == ThreadMessageStatus.FAILED
+    assert await ThreadMessage.objects.filter(in_reply_to=tm).acount() == 0
+    assert await TelegramNotice.objects.acount() == 1
+    assert len(fake_tg.sent()) == 1
+    assert str(session.pk) in redispatched
+    assert await sync(messaging.busy)(session) is False
+    assert len(agy.log()) == before_agy
+
+    # Subsequent replay is a strict idempotent no-op (no duplicate notice, no extra redispatch).
+    replay = await attempt()
+    assert replay.call is None
+    assert len(fake_tg.sent()) == 1
+    assert len(redispatched) == 1
+
+
 def sync(fn):
     from asgiref.sync import sync_to_async
 

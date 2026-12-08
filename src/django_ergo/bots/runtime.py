@@ -2124,7 +2124,10 @@ class Bot:
         else:
             call = await self.pending_call(session)
         if call is None:
-            return TurnResult(session=session)
+            settled_call = await sync_to_async(
+                _resume_pending_delegate_refusal, thread_sensitive=True
+            )(self, session, call_id=call_id)
+            return TurnResult(session=session, call=settled_call)
         if revalidate_digest and str(call.pk) != revalidate_call_id:
             return TurnResult(session=session)
         if isinstance(decisions, bool):
@@ -2134,7 +2137,20 @@ class Bot:
         from django_ergo.bots.policy_review import envelope_refusal
 
         is_delegated = call.engine_type == "antigravity"
+        from django_ergo.conversation.models import StructuredCallStatus
+
+        await call.arefresh_from_db()
         resume_turn = envelope_from_metadata(call.metadata)
+        if call.status == StructuredCallStatus.FAILED:
+            refused = await sync_to_async(
+                refuse_delegate_recovery, thread_sensitive=True
+            )(
+                self,
+                call,
+                resume_turn,
+                call.error or "Delegated approval refused.",
+            )
+            return TurnResult(session=session, call=call if refused else None)
         refusal = envelope_refusal(resume_turn, self)
         if not refusal and is_delegated and resume_turn:
             refusal = "Delegated approval resume does not accept Telegram or external-service envelopes."
@@ -2142,9 +2158,14 @@ class Bot:
             # The actor it paused for no longer verifies (or an external envelope
             # reached a delegated call): fail it durably and tell its origin room,
             # before any preparation, routing or model call.
-            refused = await sync_to_async(
-                messaging.refuse_resume, thread_sensitive=True
-            )(self, call, resume_turn, refusal)
+            if is_delegated:
+                refused = await sync_to_async(
+                    refuse_delegate_resume, thread_sensitive=True
+                )(self, call, resume_turn, refusal)
+            else:
+                refused = await sync_to_async(
+                    messaging.refuse_resume, thread_sensitive=True
+                )(self, call, resume_turn, refusal)
             return TurnResult(session=session, call=call if refused else None)
         if resume_turn:
             resume_turn["resumed"] = True
@@ -2176,7 +2197,7 @@ class Bot:
                         getattr(turn_engine, "hard_refusal", "") or ""
                     ):
                         refused = await sync_to_async(
-                            messaging.refuse_resume, thread_sensitive=True
+                            refuse_delegate_resume, thread_sensitive=True
                         )(
                             self,
                             call,
@@ -2207,7 +2228,7 @@ class Bot:
                 if not is_delegated:
                     raise
                 refused = await sync_to_async(
-                    messaging.refuse_resume, thread_sensitive=True
+                    refuse_delegate_resume, thread_sensitive=True
                 )(self, call, resume_turn, str(exc))
                 return TurnResult(session=session, call=call if refused else None)
             from django_ergo.bots.recurring_reply import apply_notification_policy
@@ -2243,9 +2264,21 @@ class Bot:
         from django_ergo.bots.policy_review import envelope_from_metadata
         from django_ergo.bots.policy_review import envelope_refusal
         from django_ergo.bots.recurring_reply import apply_notification_policy
+        from django_ergo.conversation.models import StructuredCallStatus
         from django_ergo.conversation.structured import recover_delegated_approval
 
+        await call.arefresh_from_db()
         resume_turn = envelope_from_metadata(call.metadata)
+        if call.status == StructuredCallStatus.FAILED:
+            refused = await sync_to_async(
+                refuse_delegate_recovery, thread_sensitive=True
+            )(
+                self,
+                call,
+                resume_turn,
+                call.error or "Delegated approval refused.",
+            )
+            return TurnResult(session=session, call=call if refused else None)
         refusal = envelope_refusal(resume_turn, self)
         if not refusal and resume_turn:
             refusal = "Delegated approval recovery does not accept Telegram or external-service envelopes."
@@ -2327,46 +2360,285 @@ async def _carried_origin_for_call(call) -> list[str]:
     return [str(n) for n in raw_origin] if isinstance(raw_origin, list) else []
 
 
-def refuse_delegate_recovery(bot, call, resume_turn: dict, reason: str) -> bool:
-    """Atomically fail an IN_PROGRESS delegated approval call with durable refusal,
-    linked ThreadMessage settlement, deduplicated origin notice, and waiting redispatch."""
+def _notice_target_fields(target) -> dict:
+    """JSON-safe routing fields matching TelegramPlugin._notice_target."""
+    if not isinstance(target, dict):
+        return {}
+    keys = (
+        "chat_id",
+        "room_id",
+        "message_thread_id",
+        "is_topic_message",
+        "message_id",
+        "reply_threading",
+    )
+    return {k: target[k] for k in keys if isinstance(target.get(k), str | int | bool)}
+
+
+def _refusal_notice_outbox_spec(
+    bot, env: dict | None, text: str, *, key: str
+) -> tuple[str, str, dict] | None:
+    """Compute the exact TelegramNotice outbox key/bot/target for ``announce_refusal``."""
+    from django_ergo.bots.policy_review import _issuing_telegram_plugin
+    from django_ergo.bots.policy_review import _refusal_notice_key
+
+    target = (env or {}).get("telegram_reply_target")
+    if bot is None or not isinstance(target, dict) or target.get("chat_id") is None:
+        return None
+    actor = (env or {}).get("telegram_actor")
+    issuer = actor.get("bot_name") if isinstance(actor, dict) else ""
+    plugin = _issuing_telegram_plugin(bot, str(issuer or ""))
+    if plugin is None:
+        plugin_fn = getattr(bot, "plugin", None)
+        plugin = plugin_fn("telegram") if callable(plugin_fn) else None
+    if not callable(getattr(plugin, "announce", None)):
+        return None
+    bot_name = getattr(getattr(plugin, "bot", None), "name", "") or ""
+    notice_key = _refusal_notice_key(bot_name, target, text, key)
+    return notice_key, bot_name, _notice_target_fields(target)
+
+
+def delegate_refusal_needs_settlement(call, *, bot=None) -> bool:
+    """Whether a FAILED policy_refused delegated call still has unfinished settlement."""
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.conversation.models import StructuredCallStatus
+    from django_ergo.conversation.models import TelegramNotice
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    if (
+        call.engine_type != "antigravity"
+        or call.status != StructuredCallStatus.FAILED
+        or call.error_category != POLICY_REFUSED_CATEGORY
+    ):
+        return False
+    meta = call.metadata or {}
+    settlement = meta.get("delegate_refusal_settlement")
+    if isinstance(settlement, dict) and settlement.get("state") == "pending":
+        return True
+    message_id = meta.get("thread_message")
+    if message_id:
+        tm_status = (
+            ThreadMessage.objects.filter(id=message_id)
+            .values_list("status", flat=True)
+            .first()
+        )
+        if tm_status is not None and tm_status not in (
+            ThreadMessageStatus.ANSWERED,
+            ThreadMessageStatus.FAILED,
+        ):
+            return True
+    resume_turn = envelope_from_metadata(meta)
+    reason = str(
+        (settlement.get("reason") if isinstance(settlement, dict) else "")
+        or call.error
+        or ""
+    )
+    if reason:
+        spec = _refusal_notice_outbox_spec(
+            bot, resume_turn, f"Approval not resumed: {reason}", key=f"resume:{call.pk}"
+        )
+        if (
+            spec is not None
+            and not TelegramNotice.objects.filter(notice_key=spec[0]).exists()
+        ):
+            return True
+    return False
+
+
+def _resume_pending_delegate_refusal(
+    bot, session: ConversationSession, *, call_id: str = ""
+) -> StructuredCall | None:
+    """Finish settlement for an interrupted delegated policy refusal on ``session``."""
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    qs = session.structured_calls.filter(
+        engine_type="antigravity",
+        status=StructuredCallStatus.FAILED,
+        error_category=POLICY_REFUSED_CATEGORY,
+    ).order_by("-created_at")
+    if call_id:
+        qs = qs.filter(pk=call_id)
+    for candidate in qs[:5]:
+        if delegate_refusal_needs_settlement(candidate, bot=bot):
+            resume_turn = envelope_from_metadata(candidate.metadata)
+            if refuse_delegate_call(
+                bot,
+                candidate,
+                resume_turn,
+                candidate.error or "Delegated approval refused.",
+                from_statuses=(),
+            ):
+                return candidate
+    return None
+
+
+def refuse_delegate_call(  # noqa: PLR0915
+    bot,
+    call,
+    resume_turn: dict,
+    reason: str,
+    *,
+    from_statuses: tuple[str, ...],
+) -> bool:
+    """Atomically fail and durably settle a delegated approval refusal across crash boundaries.
+
+    Phase 1 (single DB transaction under row lock): transitions ``call`` from
+    ``from_statuses`` to ``FAILED`` (preserving existing metadata such as
+    ``tool_invocations``), fails any unsettled linked ``ThreadMessage`` with
+    ``notify_sender=False``, and records the durable ``TelegramNotice`` outbox row
+    so notice retry survives crashes immediately after commit. If ``call`` is
+    already ``FAILED`` (``policy_refused``) with unfinished settlement from a
+    prior interrupted attempt, resumes idempotently without re-running tools.
+
+    Phase 2 (post-commit, resumable on retry): delivers the deduplicated origin
+    notice via ``announce_refusal``, calls ``messaging.redispatch_waiting``, and
+    marks ``metadata["delegate_refusal_settlement"]["state"] = "settled"``.
+    """
+    from django.db import transaction
     from django.utils import timezone
 
     from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
     from django_ergo.bots.policy_review import announce_refusal
     from django_ergo.conversation.models import StructuredCallStatus
+    from django_ergo.conversation.models import TelegramNotice
     from django_ergo.conversation.models import ThreadMessage
     from django_ergo.conversation.models import ThreadMessageStatus
 
-    if not StructuredCall.objects.filter(
-        pk=call.pk, status=StructuredCallStatus.IN_PROGRESS
-    ).update(
-        status=StructuredCallStatus.FAILED,
-        error=reason,
-        error_category=POLICY_REFUSED_CATEGORY,
-        updated_at=timezone.now(),
-    ):
-        return False
+    effective_reason = reason
+    should_finalize = False
+    with transaction.atomic():
+        locked = StructuredCall.objects.select_for_update().filter(pk=call.pk).first()
+        if locked is None:
+            return False
+        meta = dict(locked.metadata or {})
+        settlement = meta.get("delegate_refusal_settlement")
+        if locked.status in from_statuses:
+            effective_reason = reason
+            meta["delegate_refusal_settlement"] = {
+                "state": "pending",
+                "reason": effective_reason,
+            }
+            locked.status = StructuredCallStatus.FAILED
+            locked.error = effective_reason
+            locked.error_category = POLICY_REFUSED_CATEGORY
+            locked.metadata = meta
+            locked.updated_at = timezone.now()
+            locked.save(
+                update_fields=[
+                    "status",
+                    "error",
+                    "error_category",
+                    "metadata",
+                    "updated_at",
+                ]
+            )
+            should_finalize = True
+        elif (
+            locked.status == StructuredCallStatus.FAILED
+            and locked.error_category == POLICY_REFUSED_CATEGORY
+        ):
+            effective_reason = str(
+                (settlement.get("reason") if isinstance(settlement, dict) else "")
+                or locked.error
+                or reason
+            )
+            if delegate_refusal_needs_settlement(locked, bot=bot):
+                if (
+                    not isinstance(settlement, dict)
+                    or settlement.get("state") != "pending"
+                ):
+                    meta["delegate_refusal_settlement"] = {
+                        "state": "pending",
+                        "reason": effective_reason,
+                    }
+                    locked.metadata = meta
+                    locked.updated_at = timezone.now()
+                    locked.save(update_fields=["metadata", "updated_at"])
+                should_finalize = True
+        if not should_finalize:
+            return False
+
+        message_id = meta.get("thread_message")
+        message = (
+            ThreadMessage.objects.select_for_update().filter(id=message_id).first()
+            if message_id
+            else None
+        )
+        if message is not None and message.status not in (
+            ThreadMessageStatus.ANSWERED,
+            ThreadMessageStatus.FAILED,
+        ):
+            messaging.fail(message, effective_reason, notify_sender=False)
+
+        notice_text = f"Approval not resumed: {effective_reason}"
+        outbox = _refusal_notice_outbox_spec(
+            bot, resume_turn, notice_text, key=f"resume:{call.pk}"
+        )
+        if outbox is not None:
+            notice_key, bot_name, notice_target = outbox
+            TelegramNotice.objects.get_or_create(
+                notice_key=notice_key,
+                defaults={
+                    "bot_name": bot_name,
+                    "kind": "refusal",
+                    "text": notice_text,
+                    "notice_target": notice_target,
+                },
+            )
+
     call.refresh_from_db()
-    message_id = (call.metadata or {}).get("thread_message")
-    message = (
-        ThreadMessage.objects.filter(id=message_id).first() if message_id else None
-    )
-    if message is not None and message.status not in (
-        ThreadMessageStatus.ANSWERED,
-        ThreadMessageStatus.FAILED,
-    ):
-        messaging.fail(message, reason, notify_sender=False)
     announce_refusal(
         bot,
         resume_turn,
-        f"Approval not resumed: {reason}",
+        f"Approval not resumed: {effective_reason}",
         key=f"resume:{call.pk}",
     )
     messaging.redispatch_waiting(
         call.session_id, registry=getattr(bot, "registry", None)
     )
+    with transaction.atomic():
+        locked = StructuredCall.objects.select_for_update().filter(pk=call.pk).first()
+        if locked is not None:
+            meta = dict(locked.metadata or {})
+            meta["delegate_refusal_settlement"] = {
+                "state": "settled",
+                "reason": effective_reason,
+            }
+            locked.metadata = meta
+            locked.updated_at = timezone.now()
+            locked.save(update_fields=["metadata", "updated_at"])
+    call.refresh_from_db()
     return True
+
+
+def refuse_delegate_resume(bot, call, resume_turn: dict, reason: str) -> bool:
+    """Atomically fail and durably settle an AWAITING_APPROVAL delegated call."""
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    return refuse_delegate_call(
+        bot,
+        call,
+        resume_turn,
+        reason,
+        from_statuses=(StructuredCallStatus.AWAITING_APPROVAL,),
+    )
+
+
+def refuse_delegate_recovery(bot, call, resume_turn: dict, reason: str) -> bool:
+    """Atomically fail and durably settle an IN_PROGRESS delegated approval call."""
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    return refuse_delegate_call(
+        bot,
+        call,
+        resume_turn,
+        reason,
+        from_statuses=(StructuredCallStatus.IN_PROGRESS,),
+    )
 
 
 def _as_list(made) -> list:
