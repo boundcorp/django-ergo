@@ -1367,3 +1367,46 @@ def test_empty_script_allowlist_denies_and_oversized_body_is_bounded(bridge_env)
     )
     assert oversized.status_code == 413
     assert oversized.json()["error"]["code"] == "payload_too_large"
+
+
+def test_queue_id_mapping_is_domain_separated_and_bounded():
+    from ergonaut.studio_bridge.queue_ids import queue_intent_id
+
+    intent_id = "a" * 64
+    expected = (
+        "stb_"
+        + hashlib.sha256(b"studio-render-bridge/queue-intent-id/v1\0" + intent_id.encode("utf-8")).hexdigest()[:52]
+    )
+    assert queue_intent_id(intent_id) == expected
+    assert len(expected) == 56
+    assert queue_intent_id("b" * 64) != expected
+
+
+def test_queue_binding_rejects_collision_and_preserves_wire_id(bridge_env, monkeypatch):
+    from ergonaut.studio_bridge import service
+    from ergonaut.studio_bridge.queue_ids import queue_intent_id
+
+    client = Client()
+    body = _sample_submit_body()
+    original_id = "a" * 64
+    body["intents"][0]["intent_id"] = original_id
+    first = client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(body),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="binding-first"),
+    )
+    assert first.status_code == 201
+    assert first.json()["intents"][0]["intent_id"] == original_id
+    assert ("title-e", "ep01", queue_intent_id(original_id)) in bridge_env.adapter.rows
+    monkeypatch.setattr(service, "queue_intent_id", lambda _: queue_intent_id(original_id))
+    body["intents"][0]["intent_id"] = "b" * 64
+    collision = client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(body),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="binding-collision"),
+    )
+    assert collision.status_code == 409
+    assert collision.json()["error"]["code"] == "intent_conflict"
+    assert bridge_env.adapter.enqueue_calls == 1

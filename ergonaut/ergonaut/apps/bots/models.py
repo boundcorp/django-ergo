@@ -274,6 +274,24 @@ class StudioBridgeJob(models.Model):
         ]
 
 
+class StudioBridgeQueueBinding(models.Model):
+    """Persistent collision and fingerprint guard for queue identifiers."""
+
+    storytime_project = models.CharField(max_length=128)
+    episode = models.CharField(max_length=128)
+    queue_intent_id = models.CharField(max_length=56)
+    original_intent_id = models.CharField(max_length=64)
+    fingerprint = models.CharField(max_length=64)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["storytime_project", "episode", "queue_intent_id"],
+                name="unique_bridge_queue_binding",
+            ),
+        ]
+
+
 class StudioBridgeIntent(models.Model):
     """One finite executable H3 shot intent bound to a ``StudioBridgeJob``."""
 

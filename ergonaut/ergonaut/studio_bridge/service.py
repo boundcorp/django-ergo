@@ -18,6 +18,7 @@ from ergonaut.apps.bots.models import (
     StudioBridgeAuditEvent,
     StudioBridgeIntent,
     StudioBridgeJob,
+    StudioBridgeQueueBinding,
 )
 from ergonaut.studio_bridge.artifacts import (
     ARTIFACT_KIND_SYNTHETIC_FIXTURE,
@@ -47,6 +48,7 @@ from ergonaut.studio_bridge.queue_adapter import (
     RenderQueueAdapter,
     get_queue_adapter,
 )
+from ergonaut.studio_bridge.queue_ids import queue_intent_id
 
 ROUTE_PROVIDER = "ryan-h3"
 ROUTE_MODEL = "h3"
@@ -95,7 +97,7 @@ class NormalizedIntent:
         if self.megapixels:
             params["megapixels"] = self.megapixels
         return {
-            "intent_id": self.intent_id,
+            "intent_id": queue_intent_id(self.intent_id),
             "project": storytime_project,
             "episode": episode,
             "shot": self.shot,
@@ -338,7 +340,7 @@ def sync_job_from_queue(
 
         refreshed_intents: list[StudioBridgeIntent] = []
         for intent in StudioBridgeIntent.objects.select_for_update().filter(job=locked_job).order_by("position"):
-            row = rows_by_id.get(intent.intent_id)
+            row = rows_by_id.get(queue_intent_id(intent.intent_id))
             if row is not None:
                 # Pin the queue's canonical fingerprint on first observation and refuse any later drift.
                 row_fp = str(row.get("fingerprint") or "").strip()
@@ -763,6 +765,17 @@ def submit_bridge_job(
                     for item in intents
                 ]
             )
+            for item in intents:
+                binding, _ = StudioBridgeQueueBinding.objects.get_or_create(
+                    storytime_project=proj.storytime_project,
+                    episode=episode,
+                    queue_intent_id=queue_intent_id(item.intent_id),
+                    defaults={"original_intent_id": item.intent_id, "fingerprint": item.fingerprint},
+                )
+                if binding.original_intent_id != item.intent_id or binding.fingerprint != item.fingerprint:
+                    raise BridgeError(
+                        409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding"
+                    )
             ctx = _build_ctx_for_job(actor, job, intent_count=len(intents))
             queue_items = [
                 item.queue_item(storytime_project=proj.storytime_project, episode=episode) for item in intents
@@ -774,7 +787,7 @@ def submit_bridge_job(
                     ctx,
                     project=proj.storytime_project,
                     episode=episode,
-                    intent_ids_json=canonical_json([item.intent_id for item in intents]),
+                    intent_ids_json=canonical_json([queue_intent_id(item.intent_id) for item in intents]),
                     job=source_job_label,
                 )
                 job.authorized_free = True

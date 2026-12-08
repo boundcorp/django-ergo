@@ -24,6 +24,7 @@ from typing import Any, Protocol
 from PIL import Image
 
 from ergonaut.studio_bridge.config import BridgeError
+from ergonaut.studio_bridge.queue_ids import queue_intent_id
 
 FREE_COST_BASIS = "lee_2026-11-30_1824_utc_ryan_hosted_free_v1"
 ALLOWLISTED_BOT_TOOLS = frozenset(
@@ -260,7 +261,7 @@ class FixtureRenderQueueAdapter:
         provider_ref: str = "gj_fixture_0001",
     ) -> tuple[str, str]:
         """Write a deterministic synthetic PNG fixture under the isolated fixture root."""
-        row = self.rows[(project, episode, intent_id)]
+        row = self.rows[(project, episode, queue_intent_id(intent_id))]
         buf = io.BytesIO()
         img = Image.new("RGB", size, color=color)
         img.save(buf, format="PNG")
@@ -288,7 +289,7 @@ class FixtureRenderQueueAdapter:
         sha256: str = "",
         closed_out: bool = False,
     ) -> None:
-        row = self.rows[(project, episode, intent_id)]
+        row = self.rows[(project, episode, queue_intent_id(intent_id))]
         row.state = state
         row.provider_ref = provider_ref
         row.output = output
