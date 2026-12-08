@@ -656,7 +656,7 @@ def test_plaintext_http_and_proxy_spoofing_and_host_checks_fail_closed(bridge_en
         ("is_super_admin", True),
         ("service_actor", {"verified": True}),
         ("owner_id", "ae074ced8b45"),
-        ("session_id", str(uuid.uuid4())),
+        ("session_id", "19aba4de-3360-467e-9e4f-b439e12783e7"),
         ("provider", "gemini"),
         ("model", "gemini-3.1-flash-image"),
         ("paid", True),
