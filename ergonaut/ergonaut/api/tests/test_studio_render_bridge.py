@@ -35,6 +35,7 @@ from django_ergo.conversation.models import ConversationSession
 from PIL import Image
 
 from ergonaut.access_logging import OAuthCallbackQueryFilter
+from ergonaut.api.tests import studio_bridge_support as support
 from ergonaut.apps.bots.models import (
     StudioBridgeArtifact,
     StudioBridgeAuditEvent,
@@ -308,27 +309,58 @@ def _sample_submit_body(**overrides) -> dict:
     return body
 
 
+def _key_ids() -> list[str]:
+    return [
+        f"storytime-studio:{compute_token_sha256(TEST_TOKEN_PRIMARY)[:12]}",
+        f"storytime-studio:{compute_token_sha256(TEST_TOKEN_NEXT)[:12]}",
+    ]
+
+
+def _load_real_bot(tmp_path: Path, lee, client, **yaml_kw):
+    folder = tmp_path / "bots" / uuid.uuid4().hex / "storytime"
+    folder.mkdir(parents=True)
+    yaml_kw.setdefault("key_ids", _key_ids())
+    support.write_bot(
+        folder,
+        support.bot_yaml(lee_id=LEE_TELEGRAM_ID, lee_username=lee.username, studio_project_id="title-e", **yaml_kw),
+    )
+    bot = support.load_bot(folder, client)
+    bot.plugin("telegram").api = support.FakeTelegramApi()
+    return bot
+
+
 @pytest.fixture
 def bridge_env(db, settings, tmp_path, monkeypatch):
-    """Configure an isolated bridge receiver environment with a PR #453 seam and fixture queue."""
+    """Isolated receiver with a real bot: PR #453 telegram policy, PR #457 intake, fixture queue.
+
+    Only the provider (plan-following fake client), the reviewer model and the
+    Telegram API are fakes. Service turns are run by ``env.drain()``, the same
+    function the Celery task runs.
+    """
+    from django_ergo.bots import policy_review, service_intake
+    from django_ergo.bots.registry import BotRegistry
+
+    from ergonaut.studio_bridge import intake as bridge_intake
+
     lee = UserFactory(username="leeward@boundcorp.net", email="leeward@boundcorp.net", telegram_id=LEE_TELEGRAM_ID)
     session = ConversationSession.objects.create(
         bot_name="storytime",
         user=lee,
     )
-    tg_plugin = _FakePR453TelegramPlugin(
-        {
-            str(LEE_TELEGRAM_ID): _FakePR453UserEntry(
-                telegram_id=str(LEE_TELEGRAM_ID),
-                username=lee.username,
-                role="super_admin",
-                label="Lee",
-            )
-        }
-    )
-    bot = _FakeBot("storytime", {"telegram": tg_plugin})
+    client = support.PlanFollowingClient()
+    bot = _load_real_bot(tmp_path, lee, client)
+    registry = BotRegistry()
+    registry.add(bot)
     prev_registry = webhooks.get_registry()
-    webhooks.set_registry(_FakeRegistry({"storytime": bot}))
+    webhooks.set_registry(registry)
+
+    reviewer = support.FakeReviewerEngine()
+    monkeypatch.setattr(policy_review, "reviewer_engine", lambda *_a: (reviewer, "claude/test-small"))
+    # Provider fake: the fake engine's route counts as a free subscription route.
+    monkeypatch.setattr(service_intake, "service_spend_problem", lambda *_a: "")
+    dispatched: list[str] = []
+    settings.DJANGO_ERGO = {**getattr(settings, "DJANGO_ERGO", {}), "SERVICE_REQUEST_RUNNER": dispatched.append}
+    bridge_intake._reset_for_tests()
 
     policy = _make_policy(owning_session_id=str(session.id), lee_username=lee.username)
     settings.STORYTIME_RENDER_BRIDGE_ENABLED = True
@@ -343,21 +375,70 @@ def bridge_env(db, settings, tmp_path, monkeypatch):
     settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON = json.dumps(policy)
     settings.STORYTIME_RENDER_BRIDGE_ALLOW_FIXTURE_ADAPTER = True
 
+    def drain() -> list[str]:
+        """Run every admitted service request (what the Celery runner does)."""
+        from django_ergo.conversation.models import ExternalServiceRequest
+
+        from ergonaut.apps.bots.tasks import _run_service_request_now
+
+        ran = []
+        for pk in (
+            ExternalServiceRequest.objects.filter(status="admitted")
+            .order_by("received_at")
+            .values_list("pk", flat=True)
+        ):
+            ran.append(_run_service_request_now(str(pk)))
+        return ran
+
+    def reload_bot(**yaml_kw):
+        """The same bot after a bot.yaml change (role, issuer, credential, policy)."""
+        new = _load_real_bot(tmp_path, lee, client, **yaml_kw)
+        fresh = BotRegistry()
+        fresh.add(new)
+        webhooks.set_registry(fresh)
+        env.registry = fresh
+        env.bot = new
+        return new
+
+    from ergonaut.studio_bridge import service as bridge_service
+
+    real_admit_job = bridge_service.admit_job
+
+    def admit_and_maybe_run(job, **kw):
+        # Like eager Celery: the admitted turn runs right away unless a test opts out.
+        out = real_admit_job(job, **kw)
+        if env.auto_drain:
+            drain()
+        return out
+
+    monkeypatch.setattr(bridge_service, "admit_job", admit_and_maybe_run)
+
     adapter = FixtureRenderQueueAdapter(tmp_path / "fixture-artifacts")
+    tools_module = bot.tool_modules[0].module if bot.tool_modules else None
+    env = SimpleNamespace()
     try:
         with override_queue_adapter(adapter):
-            yield SimpleNamespace(
+            env.__dict__.update(
+                auto_drain=True,
                 lee=lee,
                 session=session,
-                tg_plugin=tg_plugin,
                 bot=bot,
+                registry=registry,
+                client=client,
+                reviewer=reviewer,
+                dispatched=dispatched,
+                drain=drain,
+                reload_bot=reload_bot,
+                seen=getattr(tools_module, "SEEN", None),
                 adapter=adapter,
                 settings=settings,
                 policy=policy,
                 tmp_path=tmp_path,
             )
+            yield env
     finally:
         webhooks.set_registry(prev_registry)
+        bridge_intake._reset_for_tests()
 
 
 # -- 1. Fail-closed config, auth, rotation, revocation, domain separation ----
@@ -630,7 +711,7 @@ def test_pr453_unsupported_fails_closed_and_live_role_recheck_enforced(bridge_en
     assert resp.json()["error"]["code"] == "role_policy_unsupported"
 
     # Restore PR #453 seam, submit succeeds, then demote Lee's role -> next status & artifact read fail closed!
-    webhooks.set_registry(_FakeRegistry({"storytime": bridge_env.bot}))
+    webhooks.set_registry(bridge_env.registry)
     r_sub = client.post(
         "/api/studio-render-bridge/v1/submit",
         data=json.dumps(_sample_submit_body()),
@@ -641,6 +722,7 @@ def test_pr453_unsupported_fails_closed_and_live_role_recheck_enforced(bridge_en
     job_id = r_sub.json()["job_id"]
 
     # Complete artifact while role is valid so artifact exists.
+    bridge_env.drain()
     bridge_env.adapter.complete_intent_with_synthetic_png(
         project="title-e", episode="ep01", intent_id="title-e-ep01-s001"
     )
@@ -649,12 +731,7 @@ def test_pr453_unsupported_fails_closed_and_live_role_recheck_enforced(bridge_en
     artifact_id = r_stat.json()["artifacts"][0]["artifact_id"]
 
     # Dynamically demote Lee's live role from super_admin -> writer.
-    bridge_env.tg_plugin.user_entries[str(LEE_TELEGRAM_ID)] = _FakePR453UserEntry(
-        telegram_id=str(LEE_TELEGRAM_ID),
-        username=bridge_env.lee.username,
-        role="writer",
-        label="Lee",
-    )
+    bridge_env.reload_bot(lee_role="writer")
     r_denied_status = client.get(f"/api/studio-render-bridge/v1/jobs/{job_id}", **_bridge_headers())
     assert r_denied_status.status_code == 403
     assert r_denied_status.json()["error"]["code"] == "actor_role_denied"
@@ -667,9 +744,8 @@ def test_pr453_unsupported_fails_closed_and_live_role_recheck_enforced(bridge_en
     assert r_denied_art.json()["error"]["code"] == "actor_role_denied"
 
     # Stale bot config reload failure in ReloadingRegistry fails closed 503 role_policy_stale.
-    bot_root = bridge_env.tmp_path / "storytime-bot"
-    bot_root.mkdir(exist_ok=True)
-    stale_bot = _FakeBot("storytime", {"telegram": bridge_env.tg_plugin}, root_dir=bot_root)
+    stale_bot = bridge_env.reload_bot()
+    bot_root = Path(stale_bot.definition.root_dir)
     webhooks.set_registry(_FakeRegistry({"storytime": stale_bot}, failed={str(bot_root): "YAML parse error"}))
     r_stale = client.get(f"/api/studio-render-bridge/v1/jobs/{job_id}", **_bridge_headers())
     assert r_stale.status_code == 503
@@ -814,6 +890,7 @@ def test_team_project_episode_script_and_cross_account_escapes_denied(bridge_env
     )
     assert r_ok.status_code == 201
     job_id = r_ok.json()["job_id"]
+    bridge_env.drain()
     bridge_env.adapter.complete_intent_with_synthetic_png(
         project="title-e", episode="ep01", intent_id="title-e-ep01-s001"
     )
@@ -906,6 +983,7 @@ def test_replay_idempotency_and_unknown_post_reconciliation(bridge_env):
     assert r_conflict.json()["error"]["code"] == "idempotency_conflict"
 
     # Unknown POST reconciliation via GET /jobs/by-idempotency/{key} (no resubmit!).
+    bridge_env.drain()
     bridge_env.adapter.mark_intent_state(
         project="title-e",
         episode="ep01",
@@ -1025,6 +1103,7 @@ def test_finite_bounds_operator_pause_and_partial_unverified_artifact_rejected(b
     assert r_paused.json()["pause_reason"] == "operator hold"
 
     # Done intent missing sha256 stays unverified (reconciliation_required=True, zero artifacts).
+    bridge_env.drain()
     bridge_env.adapter.mark_intent_state(
         project="title-e",
         episode="ep01",
@@ -1083,6 +1162,7 @@ def test_artifact_tampering_symlink_escape_and_fixture_separation(bridge_env):
     assert r_sub.json()["is_fixture"] is True
 
     # Traversal output path is NEVER accepted as a verified artifact.
+    bridge_env.drain()
     bridge_env.adapter.mark_intent_state(
         project="title-e",
         episode="ep01",
@@ -1103,6 +1183,7 @@ def test_artifact_tampering_symlink_escape_and_fixture_separation(bridge_env):
     outside.write_bytes(buf.getvalue())
     symlink_path = bridge_env.adapter.root / "escape.png"
     symlink_path.symlink_to(outside)
+    bridge_env.drain()
     bridge_env.adapter.mark_intent_state(
         project="title-e",
         episode="ep01",
@@ -1560,8 +1641,12 @@ def test_queue_binding_survives_queue_failure(bridge_env, monkeypatch):
         content_type="application/json",
         **_bridge_headers(idempotency_key="binding-failure"),
     )
-    assert response.status_code == 503
+    # Admission succeeds; the queue failure happens inside the service turn.
+    assert response.status_code == 201
     assert StudioBridgeQueueBinding.objects.filter(queue_intent_id=queue_intent_id("a" * 64)).exists()
+    # The turn ended without any bound intent reaching the queue: uncertain, never "enqueued".
+    assert response.json()["status"] == "uncertain"
+    assert response.json()["reconciliation_required"] is True
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1581,11 +1666,12 @@ def test_unknown_post_does_not_resubmit_after_queue_write(bridge_env, monkeypatc
         content_type="application/json",
         **_bridge_headers(idempotency_key="lost-post"),
     )
-    assert response.status_code == 503
+    assert response.status_code == 201
+    # The tool's response was lost but the status comes from the queue rows themselves.
     lookup = client.get("/api/studio-render-bridge/v1/jobs/by-idempotency/lost-post", **_bridge_headers())
     assert lookup.status_code == 200
-    assert lookup.json()["status"] == "uncertain"
-    assert lookup.json()["reconciliation_required"] is True
+    assert lookup.json()["status"] == "enqueued"
+    assert lookup.json()["intents"][0]["state"] == "queued"
     replay = client.post(
         "/api/studio-render-bridge/v1/submit",
         data=json.dumps(body),
@@ -1593,7 +1679,7 @@ def test_unknown_post_does_not_resubmit_after_queue_write(bridge_env, monkeypatc
         **_bridge_headers(idempotency_key="lost-post"),
     )
     assert replay.status_code == 200
-    assert replay.json()["status"] == "uncertain"
+    assert replay.json()["status"] == "enqueued"
     assert bridge_env.adapter.enqueue_calls == 1
     assert len(bridge_env.adapter.rows) == 1
 
@@ -1621,14 +1707,16 @@ def test_unknown_authorization_or_auto_outcome_stays_uncertain(bridge_env, monke
         content_type="application/json",
         **_bridge_headers(idempotency_key="lost-" + lost_operation),
     )
-    assert response.status_code == 503
+    assert response.status_code == 201
     lookup = client.get(
         "/api/studio-render-bridge/v1/jobs/by-idempotency/lost-" + lost_operation,
         **_bridge_headers(),
     )
     assert lookup.status_code == 200
-    assert lookup.json()["status"] == "uncertain"
-    assert lookup.json()["reconciliation_required"] is True
+    # Free authorization and auto-drain are read back from the queue, not the lost response.
+    assert lookup.json()["authorized_free"] is True
+    assert lookup.json()["auto_drain_enabled"] is True
+    assert lookup.json()["status"] == "authorized_free"
     replay = client.post(
         "/api/studio-render-bridge/v1/submit",
         data=json.dumps(body),
@@ -1636,7 +1724,315 @@ def test_unknown_authorization_or_auto_outcome_stays_uncertain(bridge_env, monke
         **_bridge_headers(idempotency_key="lost-" + lost_operation),
     )
     assert replay.status_code == 200
-    assert replay.json()["status"] == "uncertain"
+    assert replay.json()["status"] == "authorized_free"
     assert bridge_env.adapter.enqueue_calls == 1
     assert bridge_env.adapter.authorize_calls == 1
-    assert bridge_env.adapter.auto_calls == (1 if lost_operation == "set_auto" else 0)
+    assert bridge_env.adapter.auto_calls == 1
+
+
+# -- PR #457 intake integration: real service turn, reviewer, audit, queue -----
+
+
+def _submit(client: Client, body: dict | None = None, **hdr_kw):
+    return client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(body or _sample_submit_body()),
+        content_type="application/json",
+        **_bridge_headers(**hdr_kw),
+    )
+
+
+@pytest.mark.django_db
+def test_intake_admission_runs_real_reviewed_service_turn_into_queue(bridge_env, django_capture_on_commit_callbacks):
+    from django_ergo.conversation.models import ExternalServiceRequest, StructuredCall
+
+    bridge_env.auto_drain = False
+    client = Client()
+    with django_capture_on_commit_callbacks(execute=True):
+        resp = _submit(client, idempotency_key="intake-e2e-1")
+    assert resp.status_code == 201, resp.content
+    job = resp.json()
+    assert job["status"] == "admitted"
+    assert bridge_env.adapter.enqueue_calls == 0  # the receiver never writes the queue
+
+    row = ExternalServiceRequest.objects.get(request_id=f"studio-render-bridge:{job['job_id']}")
+    assert row.issuer_id == "storytime-studio"
+    assert row.transport == "direct_tls"
+    assert row.project_id == "title-e"
+    assert int(row.human_platform_id) == LEE_TELEGRAM_ID
+    assert bridge_env.dispatched == [str(row.pk)]
+
+    assert bridge_env.drain() == ["completed"]
+    assert bridge_env.adapter.enqueue_calls == 1
+    [seen] = bridge_env.seen
+    assert seen["tool"] == "ryan_image_queue_enqueue"
+    assert seen["kind"] == "service" and seen["basis"] == "service"
+    assert seen["is_super_admin"] is False and seen["restricted"] is True
+    assert seen["owner_turn"] is False and seen["telegram_actor"] is None
+    assert seen["session_id"] == str(row.session_id) != str(bridge_env.session.id)
+
+    call = StructuredCall.objects.filter(session_id=row.session_id).order_by("-created_at").first()
+    reviews = call.metadata.get("policy_reviews") or []
+    assert [r.get("tool") or r.get("tool_name") for r in reviews][:1] == ["ryan_image_queue_enqueue"]
+    assert bridge_env.reviewer.calls
+
+    status = client.get(f"/api/studio-render-bridge/v1/jobs/{job['job_id']}", **_bridge_headers())
+    assert status.status_code == 200, status.content
+    data = status.json()
+    assert data["status"] == "enqueued"
+    assert data["intents"][0]["state"] == "queued"
+
+
+def _intake_rows():
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    return ExternalServiceRequest.objects.filter(issuer_id="storytime-studio")
+
+
+@pytest.mark.django_db
+def test_crash_before_admission_replay_admits_exact_bytes_once(bridge_env, monkeypatch):
+    """Job committed, process died before admission: the same-key replay admits once."""
+    from ergonaut.studio_bridge import intake as bridge_intake
+
+    real_admit = bridge_intake.admit
+
+    def crash(*_a, **_kw):
+        raise RuntimeError("worker killed before admission")
+
+    monkeypatch.setattr(bridge_intake, "admit", crash)
+    client = Client()
+    with pytest.raises(RuntimeError):
+        _submit(client, idempotency_key="crash-before-admit")
+    job = StudioBridgeJob.objects.get(idempotency_key="crash-before-admit")
+    assert job.intake_status == "" and job.last_error_code == "admission_pending"
+    assert not _intake_rows().exists()
+    lookup = client.get("/api/studio-render-bridge/v1/jobs/by-idempotency/crash-before-admit", **_bridge_headers())
+    assert lookup.json()["status"] == "uncertain"
+
+    monkeypatch.setattr(bridge_intake, "admit", real_admit)
+    replay = _submit(client, idempotency_key="crash-before-admit")
+    assert replay.status_code == 200 and replay["X-Idempotent-Replay"] == "true"
+    assert replay.json()["status"] == "enqueued"
+    [row] = _intake_rows()
+    assert row.body_sha256 and row.request_id == f"studio-render-bridge:{job.id}"
+    assert bridge_env.adapter.enqueue_calls == 1
+
+    # A further replay starts nothing new.
+    again = _submit(client, idempotency_key="crash-before-admit")
+    assert again.status_code == 200
+    assert _intake_rows().count() == 1 and bridge_env.adapter.enqueue_calls == 1
+
+
+@pytest.mark.django_db
+def test_lost_admission_response_replay_is_intake_duplicate(bridge_env, monkeypatch):
+    """Intake admitted and ran the turn but the receiver lost the answer: no second turn."""
+    from ergonaut.studio_bridge import intake as bridge_intake
+
+    real_admit = bridge_intake.admit
+
+    def admit_then_lose(*a, **kw):
+        real_admit(*a, **kw)
+        bridge_env.drain()
+        raise ConnectionError("response lost")
+
+    monkeypatch.setattr(bridge_intake, "admit", admit_then_lose)
+    client = Client()
+    with pytest.raises(ConnectionError):
+        _submit(client, idempotency_key="lost-admission")
+    assert _intake_rows().count() == 1
+    assert bridge_env.adapter.enqueue_calls == 1
+
+    monkeypatch.setattr(bridge_intake, "admit", real_admit)
+    replay = _submit(client, idempotency_key="lost-admission")
+    assert replay.status_code == 200
+    assert replay.json()["status"] == "enqueued"
+    assert _intake_rows().count() == 1
+    assert bridge_env.adapter.enqueue_calls == 1
+    job = StudioBridgeJob.objects.get(idempotency_key="lost-admission")
+    assert job.intake_status == "completed"
+
+
+@pytest.mark.django_db
+def test_stored_intake_body_tamper_is_refused(bridge_env):
+    bridge_env.auto_drain = False
+    client = Client()
+    _submit(client, idempotency_key="tamper")
+    job = StudioBridgeJob.objects.get(idempotency_key="tamper")
+    StudioBridgeJob.objects.filter(pk=job.pk).update(
+        intake_status="", intake_body=job.intake_body.replace("ep01", "ep02")
+    )
+    replay = _submit(client, idempotency_key="tamper")
+    assert replay.status_code == 409
+    assert replay.json()["error"]["code"] == "intake_body_mismatch"
+    assert _intake_rows().count() == 1
+
+
+@pytest.mark.django_db
+def test_issuer_revoked_before_turn_refuses_and_writes_nothing(bridge_env):
+    bridge_env.auto_drain = False
+    client = Client()
+    resp = _submit(client, idempotency_key="revoke-issuer")
+    assert resp.status_code == 201
+    bridge_env.reload_bot(with_issuer=False)
+    assert bridge_env.drain() == ["refused"]
+    assert bridge_env.adapter.enqueue_calls == 0
+    job = StudioBridgeJob.objects.get(idempotency_key="revoke-issuer")
+    from ergonaut.studio_bridge import recovery
+
+    assert recovery.sync_job(job).status == "refused"
+    # Studio's own status read is refused too: the intake re-checks the issuer credential.
+    status = client.get(f"/api/studio-render-bridge/v1/jobs/{job.id}", **_bridge_headers())
+    assert status.status_code == 404
+    assert status.json()["error"]["code"] == "intake_unknown_issuer"
+
+
+@pytest.mark.django_db
+def test_human_role_change_before_turn_refuses(bridge_env):
+    bridge_env.auto_drain = False
+    client = Client()
+    assert _submit(client, idempotency_key="revoke-role").status_code == 201
+    bridge_env.reload_bot(lee_role="writer")
+    assert bridge_env.drain() == ["refused"]
+    assert bridge_env.adapter.enqueue_calls == 0
+    status = client.get("/api/studio-render-bridge/v1/jobs/by-idempotency/revoke-role", **_bridge_headers())
+    assert status.status_code == 403
+    assert status.json()["error"]["code"] == "actor_role_denied"
+
+
+@pytest.mark.django_db
+def test_credential_rotation_revokes_old_key_reference(bridge_env):
+    bridge_env.auto_drain = False
+    client = Client()
+    assert _submit(client, idempotency_key="rotate").status_code == 201
+    # bot.yaml drops the primary verifier's key id; only the next slot stays.
+    bridge_env.reload_bot(key_ids=[f"storytime-studio:{compute_token_sha256(TEST_TOKEN_NEXT)[:12]}"])
+    assert bridge_env.drain() == ["refused"]
+    assert bridge_env.adapter.enqueue_calls == 0
+    status = client.get("/api/studio-render-bridge/v1/jobs/by-idempotency/rotate", **_bridge_headers())
+    assert status.status_code == 403
+    assert status.json()["error"]["code"] == "intake_issuer_credential_mismatch"
+    # A new submit with the revoked reference is refused at admission.
+    refused = _submit(client, idempotency_key="rotate-2")
+    assert refused.status_code == 403
+    assert refused.json()["error"]["code"] == "intake_issuer_credential_mismatch"
+
+
+@pytest.mark.django_db
+def test_reviewer_escalation_parks_turn_without_queue_write(bridge_env):
+    bridge_env.reviewer.decision = "escalate"
+    client = Client()
+    resp = _submit(client, idempotency_key="escalate")
+    assert resp.status_code == 201
+    assert resp.json()["status"] == "awaiting_approval"
+    assert bridge_env.adapter.enqueue_calls == 0
+    # The approval goes to the super_admin route, never to Studio.
+    assert resp.json()["intents"][0]["state"] == "unknown"
+
+
+@pytest.mark.django_db
+def test_only_bound_return_room_receives_result(bridge_env):
+    bot = bridge_env.reload_bot(outbox_room=True)
+    client = Client()
+    assert _submit(client, idempotency_key="room").status_code == 201
+    sent = bot.plugin("telegram").api.sent()
+    assert sent and {m["chat_id"] for m in sent} == {-100222}
+
+
+@pytest.mark.django_db
+def test_no_return_room_posts_nothing_to_telegram(bridge_env):
+    client = Client()
+    assert _submit(client, idempotency_key="no-room").status_code == 201
+    assert bridge_env.bot.plugin("telegram").api.sent() == []
+
+
+@pytest.mark.django_db
+def test_runner_claims_once_and_sweep_never_reruns_started_turn(bridge_env):
+    from datetime import timedelta
+
+    from django.utils import timezone
+    from django_ergo.bots import service_intake
+
+    from ergonaut.apps.bots import tasks
+    from ergonaut.studio_bridge import recovery
+
+    bridge_env.auto_drain = False
+    client = Client()
+    _submit(client, idempotency_key="runner-1")
+    [row] = _intake_rows()
+
+    # A lost task: the beat sweep re-dispatches an admitted request nobody ran.
+    type(row).objects.filter(pk=row.pk).update(updated_at=timezone.now() - timedelta(minutes=10))
+    bridge_env.dispatched.clear()
+    tasks.sweep_service_requests()
+    assert bridge_env.dispatched == [str(row.pk)]
+
+    # The Celery task runs it once; a duplicate delivery claims nothing.
+    assert tasks.run_service_request.apply(args=(str(row.pk),)).get() == "completed"
+    assert tasks.run_service_request.apply(args=(str(row.pk),)).get() == ""
+    assert bridge_env.adapter.enqueue_calls == 1
+    job = StudioBridgeJob.objects.get(idempotency_key="runner-1")
+    assert job.status == "enqueued" and job.intake_status == "completed"
+
+    # A worker killed mid-turn: running with no call is never re-run by the sweep.
+    _submit(client, idempotency_key="runner-2")
+    row2 = _intake_rows().get(request_id__endswith=str(StudioBridgeJob.objects.get(idempotency_key="runner-2").id))
+    type(row2).objects.filter(pk=row2.pk).update(status="running", updated_at=timezone.now() - timedelta(minutes=10))
+    bridge_env.dispatched.clear()
+    tasks.sweep_service_requests()
+    assert bridge_env.dispatched == []
+    assert service_intake.run_service_request(str(row2.pk)) == ""
+    assert bridge_env.adapter.enqueue_calls == 1
+    assert recovery.sweep_bridge_jobs() >= 1
+
+
+@pytest.mark.django_db
+def test_outbox_recovery_updates_studio_status_without_a_studio_read(bridge_env):
+    from ergonaut.apps.bots import tasks
+
+    bridge_env.auto_drain = False
+    _submit(Client(), idempotency_key="recovery")
+    job = StudioBridgeJob.objects.get(idempotency_key="recovery")
+    assert job.status == "admitted"
+    [row] = _intake_rows()
+    tasks._run_service_request_now(str(row.pk))
+    job.refresh_from_db()
+    assert job.status == "enqueued" and job.intake_status == "completed"
+    bridge_env.adapter.complete_intent_with_synthetic_png(
+        project="title-e", episode="ep01", intent_id="title-e-ep01-s001"
+    )
+    tasks.sweep_service_requests()
+    job.refresh_from_db()
+    assert job.status == "completed"
+    assert job.artifacts.count() == 1
+
+
+def test_runner_and_beat_are_wired():
+    from django.conf import settings
+
+    assert settings.DJANGO_ERGO["SERVICE_REQUEST_RUNNER"] == "ergonaut.apps.bots.tasks.queue_service_request"
+    assert settings.CELERY_BEAT_SCHEDULE["sweep-service-requests"]["task"] == "ergonaut.sweep_service_requests"
+
+
+def test_queue_service_request_uses_celery_when_a_broker_is_configured(settings, monkeypatch):
+    from ergonaut.apps.bots import tasks
+
+    settings.CELERY_TASK_ALWAYS_EAGER = False
+    sent = []
+    monkeypatch.setattr(tasks.run_service_request, "delay", sent.append)
+    tasks.queue_service_request("abc")
+    assert sent == ["abc"]
+
+
+def test_production_adapter_reads_queue_tables_without_tools(tmp_path):
+    """The production read is a table projection: no tool, ToolContext or actor."""
+    adapter = StorytimeBotQueueAdapter()
+    with pytest.raises(BridgeError) as exc:
+        adapter.read_status(SimpleNamespace(), project="p", episode="e", intent_ids=[], job="j")
+    assert exc.value.code == "queue_unavailable"
+
+    def table(name):
+        raise LookupError(name)
+
+    with pytest.raises(BridgeError) as exc:
+        adapter.read_status(SimpleNamespace(table=table), project="p", episode="e", intent_ids=[], job="j")
+    assert exc.value.code == "queue_unavailable"

@@ -813,6 +813,16 @@ for a notice whose post died mid-way, so a webhook bot's quiet room is not
 left waiting for its next message; see
 [the room policy contract](telegram-room-policy-contract.md) §3.3.
 
+External service requests ([service intake](service-intake.md)) run as
+Celery tasks too: `SERVICE_REQUEST_RUNNER` is
+`ergonaut.apps.bots.tasks.queue_service_request`, one
+`ergonaut.run_service_request` task per admitted request (claimed once, so
+a duplicate delivery runs nothing). Beat's `sweep_service_requests` (every
+minute) re-dispatches admitted requests whose task was lost, settles open
+ones whose turn ended without settling (a killed worker, a refused resume),
+never re-runs a request that started a turn, and refreshes the Studio render
+bridge jobs that follow those requests.
+
 With Celery a restart is gentler on workers than that suggests: each worker
 is a database row plus one short Celery step at a time, a step in flight
 finishes during Celery's warm shutdown, and beat's `resume_workers`

@@ -209,6 +209,9 @@ class StudioBridgeJob(models.Model):
         PAUSED = "paused", "Paused"
         REVOKED = "revoked", "Revoked"
         UNCERTAIN = "uncertain", "Uncertain"
+        ADMITTED = "admitted", "Admitted"
+        AWAITING_APPROVAL = "awaiting_approval", "Awaiting Approval"
+        REFUSED = "refused", "Refused"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     service_id = models.CharField(max_length=100, db_index=True)
@@ -254,6 +257,13 @@ class StudioBridgeJob(models.Model):
     max_in_flight = models.PositiveSmallIntegerField(default=2)
     max_attempts = models.PositiveSmallIntegerField(default=1)
     is_fixture = models.BooleanField(default=False)
+
+    # PR #457 service intake: the exact request bytes and the outbox we last saw.
+    intake_request_id = models.CharField(max_length=128, blank=True, default="")
+    intake_body = models.TextField(blank=True, default="")
+    intake_body_sha256 = models.CharField(max_length=64, blank=True, default="")
+    intake_status = models.CharField(max_length=32, blank=True, default="")
+    intake_response = models.JSONField(default=dict, blank=True)
 
     status = models.CharField(max_length=32, choices=Status.choices, default=Status.ENQUEUED, db_index=True)
     paused = models.BooleanField(default=False)

@@ -1,6 +1,8 @@
 # Studio render bridge security review — 2026-12-08
 
-**Disposition: blocked for live use.** Production adapter calls fail with `503 service_actor_policy_unsupported`; fixtures remain available for isolated tests. No credential, certificate, key, infrastructure, deployment, provider, or spending action is authorized by this report. The initial proposed runbook is not an executable or approved provisioning procedure and must not be used as evidence of launch readiness.
+**Update, integration PR (2026-12-08):** the fail-closed placeholder is replaced by PR #457's service intake as the only admission path (contract §0). The receiver no longer builds a `ToolContext`, names an owner session for the turn, or calls a queue tool; queue writes happen only inside the restricted service turn, through the bot's tools, each one policy-reviewed and audited. Status and artifacts come from a read-only projection of the Storytime queue tables for the job's globally bound queue ids. Offline tests run the real bot runtime, intake, reviewer pipeline and Celery task with a fake provider, a fake reviewer model and a fixture queue; the real Storytime queue tools were not run by a service turn (consumer and bot checks are runbook §0.3). Still not live: no credential, certificate, issuer entry or listener exists.
+
+**Original disposition: blocked for live use.** Production adapter calls fail with `503 service_actor_policy_unsupported`; fixtures remain available for isolated tests. No credential, certificate, key, infrastructure, deployment, provider, or spending action is authorized by this report. The initial proposed runbook is not an executable or approved provisioning procedure and must not be used as evidence of launch readiness.
 
 ## Findings and contract changes
 

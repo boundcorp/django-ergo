@@ -1,6 +1,8 @@
 """PR #453 Telegram role-policy adapter seam and verified actor resolution.
 
-This module intentionally does NOT copy or mint PR #453 trust state. It queries
+This module intentionally does NOT copy or mint PR #453 trust state, and it
+builds no ``ToolContext``: the service turn's context comes only from PR #457's
+intake (``ergonaut.studio_bridge.intake``). It queries
 the live ``telegram`` plugin's PR #453 runtime interface (``user_entry_for`` and
 ``policy``) on every request and fails closed with ``503 role_policy_unsupported``
 when the host does not yet run PR #453's Telegram role-policy runtime.
@@ -13,7 +15,6 @@ from pathlib import Path
 from typing import Any
 
 from django.contrib.auth import get_user_model
-from django_ergo.bots.tools import ToolContext
 from django_ergo.conversation.models import ConversationSession
 
 from ergonaut.studio_bridge.config import (
@@ -225,78 +226,4 @@ def resolve_verified_actor(
         owning_user=owning_user,
         owning_session=owning_session,
         bot=bot,
-    )
-
-
-def build_service_actor_envelope(
-    actor: VerifiedBridgeActor,
-    *,
-    project_id: str,
-    script_revision: int,
-    script_sha256: str,
-    batch_size: int,
-    dedup_key: str,
-    origin_request_id: str,
-) -> dict[str, Any]:
-    """Build a canonical PR #453 §2.3 ``service_actor`` provenance envelope.
-
-    Strictly separates service issuer from verified human actor so downstream
-    runtime abstractions never confuse a service request with an interactive
-    ``owner_turn``.
-    """
-    return {
-        "schema_version": 1,
-        "verified": True,
-        "issuer": {
-            "kind": "service",
-            "service_id": actor.credential.service_id,
-            "authenticated_by": "direct_tls_sha256_bearer",
-            "credential_slot": actor.credential.slot,
-            "credential_fingerprint": actor.credential.fingerprint,
-        },
-        "human_actor": {
-            "kind": "telegram_user",
-            "actor_id": str(actor.account_binding.telegram_user_id),
-            "studio_account_id": actor.account_binding.studio_account_id,
-            "ergonaut_username": actor.account_binding.ergonaut_username,
-            "role": actor.resolved_role,
-            "policy_version": actor.policy_version,
-            "policy_sha256": actor.policy_sha256,
-            "verified": True,
-        },
-        "handoff": {
-            "project_id": project_id,
-            "script_version": str(script_revision),
-            "script_sha256": script_sha256,
-            "batch_size": batch_size,
-            "dedup_key": dedup_key,
-            "canonical_response_origin": {
-                "channel": "studio",
-                "request_id": origin_request_id,
-            },
-        },
-    }
-
-
-def build_legitimate_tool_context(
-    actor: VerifiedBridgeActor,
-    *,
-    service_actor_envelope: dict[str, Any],
-) -> ToolContext:
-    """Construct a real ``ToolContext`` bound to the previously authenticated owner session.
-
-    Never fakes ``_ThreadContext`` or sets ``message_author`` so ``ctx.owner_turn``
-    remains ``False``.
-    """
-    return ToolContext(
-        bot=actor.bot,
-        session=actor.owning_session,
-        user=actor.owning_user,
-        turn={
-            "service_actor": service_actor_envelope,
-            "message_provenance": {
-                "kind": "studio_render_bridge",
-                "service_id": actor.credential.service_id,
-            },
-        },
     )

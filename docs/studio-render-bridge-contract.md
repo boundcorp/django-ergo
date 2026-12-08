@@ -1,13 +1,69 @@
 # Studio-to-Ergonaut Render Bridge Contract (`studio-render-bridge-v1`)
 
-> **Security review, 2026-12-08: NOT READY FOR LIVE USE.** Production queue operations now return `503 service_actor_policy_unsupported`: PR #453 rejects service actors, and calling Storytime functions directly bypasses its gates. An empty `approved_script_sha256s` list approves no scripts; submissions require an explicit matching hash. Submit bodies are limited to 4 MiB. The previous claims below about a working delegated seam and live queue integration are superseded until corrected and integration-tested. See [security review](studio-render-bridge-security-review.md).
+> **Integration, 2026-12-08: code complete in the integration PR, not live.** Submissions are admitted through PR #457's service intake as one restricted, policy-reviewed service turn; the receiver never writes the queue or builds a tool context (§0). Nothing is provisioned or deployed: no credential, certificate, `bot.yaml` issuer entry or listener exists, and the Storytime queue tools have not yet been run by a real service turn (see the [runbook](studio-render-bridge-runbook.md) §0 and [security review](studio-render-bridge-security-review.md)). An empty `approved_script_sha256s` list approves no scripts. Submit bodies are limited to 4 MiB.
 
 - **Status:** Receiver code, tests, client protocol, and dry-run runbook implemented in `django-ergo` (`ergonaut/ergonaut/studio_bridge/`, `ergonaut/ergonaut/api/studio_render_bridge.py`). **Not deployed, no credentials or certificates provisioned, no live provider calls.**
-- **Prerequisite:** [django-ergo PR #453](https://github.com/boundcorp/django-ergo/pull/453) (Telegram multi-room policy runtime). Until PR #453 is present on the host, the receiver **fails closed** with `503 role_policy_unsupported`.
+- **Prerequisites:** [django-ergo PR #453](https://github.com/boundcorp/django-ergo/pull/453) (Telegram role policy, merged) and PR #457 (external service intake). Without PR #453's runtime on the host the receiver **fails closed** with `503 role_policy_unsupported`.
 - **Consumer:** `audiographic` (`boundcorp/storytime` Studio backend, preserving canonical commit `1779b7d`).
 - **Receiver:** Load-bearing `ergonaut` web workload (`django-ergo`).
 
 ---
+
+## 0. Service intake integration (contract changes for the consumer)
+
+**Flow.** `POST /submit` → socket-checked direct TLS → digest-only bearer →
+protected policy (credential → account → project, live role, episode,
+approved script hash) → durable job and queue-ID bindings, with the exact
+intake body bytes stored on the job → `admit_service_request` with a
+single-use `direct_tls` capability for `key_id = "<service_id>:<verifier
+fingerprint (12 hex)>"`. The intake writes an append-only
+`ExternalServiceRequest` (request id `studio-render-bridge:<job_id>`, issuer
+= `service_id`, project = `studio_project_id`, human = the bound Telegram
+user, script revision and hash) and queues one restricted service turn in
+its dedicated session. A Celery worker runs it: real `Bot.ask` →
+`StructuredCall` → each queue tool call reviewed by the role policy reviewer
+and audited in `StructuredCall.metadata["policy_reviews"]` → the bot's own
+`ryan_image_queue_enqueue`, then (when the project allows it and the request
+asks) `ryan_image_queue_authorize_free` and `ryan_image_queue_auto`. The turn
+is free-only; an escalation goes to the super_admin Telegram route, never to
+Studio.
+
+**What changed for Studio (v1 wire format unchanged otherwise):**
+
+1. `201` from `/submit` now means *admitted*: `status` is `admitted` (no
+   queue rows yet). Queue state follows asynchronously; poll the job.
+2. New `status` values: `admitted` (turn queued), `awaiting_approval`
+   (reviewer escalated; nothing was queued), `refused` (the intake refused
+   the turn: issuer, credential, project, human, role or policy changed).
+   `in_progress` also covers a running turn. `uncertain` now also means
+   "admission outcome unknown" or "turn ended but the bound intents are not
+   in the queue"; reconcile, do not resubmit with a new key.
+3. `authorized_free`, `free_authorization_id`, `cost_basis` and
+   `auto_drain_enabled` are read back from the queue's own tables, not from
+   a tool response, so a lost tool response no longer leaves them unknown.
+4. Replays: re-POSTing the same `Idempotency-Key` with the same body is now
+   the recovery path for a lost `/submit` response. If admission did not
+   happen, the receiver admits the stored bytes once; if it did, the intake
+   answers duplicate and nothing new runs. A changed body is still `409
+   idempotency_conflict`.
+5. New error codes (status kept from the intake): `intake_<code>`, for
+   example `403 intake_issuer_credential_mismatch` (key id not listed),
+   `404 intake_unknown_issuer`, `403 intake_unknown_human`,
+   `503 intake_policy_not_configured`; plus `413 intake_request_too_large`
+   and `409 intake_body_mismatch`. Status and artifact reads also re-check
+   the issuer credential through the intake.
+6. **Batch size:** one request must fit one service turn (16,000 characters
+   of request text). Measured: about 32 intents with 60-character prompts,
+   25 to 28 with 200-character prompts, 16 to 18 with 500-character prompts.
+   Larger batches answer `413 intake_request_too_large`; split them.
+7. Results are posted to Telegram only when the issuer's project names an
+   `outbox_room`; otherwise they stay in the outbox and the job status.
+
+Operator configuration this needs (not provisioned): a `service_intake`
+issuer in the Storytime `bot.yaml` whose id equals the bridge `service_id`,
+`transport: direct_tls`, `auth.key_id` listing
+`<service_id>:<fingerprint>` for each active verifier slot, and a project
+entry keyed by each `studio_project_id`.
 
 ## 1. Security & Transport Architecture
 

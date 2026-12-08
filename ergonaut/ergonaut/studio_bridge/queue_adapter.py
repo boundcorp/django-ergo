@@ -1,13 +1,19 @@
-"""Adapter facade to the Storytime durable Ryan H3 image queue and segregated test fixture adapter.
+"""Storytime image queue access for the Studio render bridge receiver.
 
-Production mode uses ``StorytimeBotQueueAdapter``, which calls ONLY the four
-explicitly allowlisted queue facade functions on the loaded ``storytime`` bot
-(``ryan_image_queue_enqueue``, ``ryan_image_queue_authorize_free``,
-``ryan_image_queue_status``, ``ryan_image_queue_auto``) with a legitimate
-``ToolContext`` bound to the previously authenticated owner session.
+Writes: the receiver never writes the queue. Enqueue, free authorization and
+auto-drain happen only inside the restricted service turn that PR #457's
+intake runs, through the bot's own ``ryan_image_queue_*`` tools, each one
+reviewed by the role policy reviewer. ``StorytimeBotQueueAdapter``'s write
+methods therefore still fail closed.
 
-Paid functions (``ryan_image_queue_approve``, ``image_queue_grant``) and
-arbitrary tools are never resolved or exposed.
+Reads: ``StorytimeBotQueueAdapter.read_status`` is a read-only projection of
+the loaded Storytime bot's queue tables (``ImageJob``, ``ImageJobEvent``,
+``RyanImageApproval``, ``ImageQueueControl``) for the exact globally bound
+queue intent ids of one bridge job. It runs no tool, builds no
+``ToolContext`` and takes no actor, and changes nothing.
+
+``FixtureRenderQueueAdapter`` is an in-memory, test-only queue the test bot's
+tools write through (with the real service turn's ``ToolContext``).
 """
 
 from __future__ import annotations
@@ -62,9 +68,11 @@ class RenderQueueAdapter(Protocol):
 
     def set_auto(self, ctx: Any, *, project: str, episode: str, enabled: bool, reason: str) -> dict[str, Any]: ...
 
-    def status(self, ctx: Any, *, project: str, episode: str) -> dict[str, Any]: ...
+    def read_status(
+        self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str
+    ) -> dict[str, Any]: ...
 
-    def artifact_root(self, ctx: Any) -> Path: ...
+    def artifact_root(self, bot: Any) -> Path: ...
 
 
 class StorytimeBotQueueAdapter:
@@ -115,11 +123,53 @@ class StorytimeBotQueueAdapter:
             reason=reason,
         )
 
-    def status(self, ctx: Any, *, project: str, episode: str) -> dict[str, Any]:
-        return self._call(ctx, "ryan_image_queue_status", project=project, episode=episode)
+    def read_status(self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str) -> dict[str, Any]:
+        """Read-only projection of the bound intents' queue rows (no tool, no actor)."""
+        if bot is None or not callable(getattr(bot, "table", None)):
+            raise BridgeError(503, "queue_unavailable", "Storytime bot is not loaded")
+        try:
+            jobs_t = bot.table("ImageJob")
+            events_t = bot.table("ImageJobEvent")
+            approvals_t = bot.table("RyanImageApproval")
+            control_t = bot.table("ImageQueueControl")
+        except LookupError as exc:
+            raise BridgeError(503, "queue_unavailable", "Storytime queue tables are not available") from exc
+        wanted = sorted(set(intent_ids))
+        rows = []
+        for row in jobs_t.objects.filter(project=project, episode=episode, intent_id__in=wanted).order_by("intent_id"):
+            origin = events_t.objects.filter(job=row, note="Ryan source scope").order_by("pk").first()
+            evidence = origin.evidence if origin is not None and isinstance(origin.evidence, dict) else {}
+            rows.append(
+                {
+                    "intent_id": row.intent_id,
+                    "state": row.state,
+                    "fingerprint": row.fingerprint,
+                    "provider_ref": row.provider_ref,
+                    "output": row.output,
+                    "sha256": row.sha256,
+                    "job": str(evidence.get("job") or ""),
+                    "closed_out": False,
+                }
+            )
+        free = [
+            grant
+            for grant in approvals_t.objects.filter(project=project, episode=episode, job=job, revoked=False)
+            if grant.approval_decision == {"cost_basis": FREE_COST_BASIS} and grant.card == FREE_COST_BASIS
+        ]
+        covered = {intent for grant in free for intent in (grant.members or {})}
+        control = control_t.objects.filter(project=project, episode=episode).first()
+        return {
+            "jobs": rows,
+            "paused": control.paused if control is not None else True,
+            "pause_reason": (control.reason if control is not None else "") or "",
+            "free_authorization": {
+                "authorized": bool(wanted) and set(wanted) <= covered,
+                "authorization_id": str(free[0].pk) if free else "",
+                "cost_basis": FREE_COST_BASIS if free else "",
+            },
+        }
 
-    def artifact_root(self, ctx: Any) -> Path:
-        bot = getattr(ctx, "bot", None)
+    def artifact_root(self, bot: Any) -> Path:
         plugin = bot.plugin("local_shell") if bot is not None and callable(getattr(bot, "plugin", None)) else None
         root = getattr(plugin, "root", None)
         if not root:
@@ -167,6 +217,7 @@ class FixtureRenderQueueAdapter:
         self.authorize_calls: int = 0
         self.auto_calls: int = 0
         self.last_ctx: Any = None
+        self.status_reads: int = 0
 
     def enqueue(self, ctx: Any, *, items_json: str, job: str) -> dict[str, Any]:
         self.enqueue_calls += 1
@@ -299,37 +350,46 @@ class FixtureRenderQueueAdapter:
     def pause_scope(self, *, project: str, episode: str, reason: str) -> None:
         self.paused_scopes[(project, episode)] = (True, reason)
 
-    def status(self, ctx: Any, *, project: str, episode: str) -> dict[str, Any]:
-        self.last_ctx = ctx
+    def read_status(self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str) -> dict[str, Any]:
+        self.status_reads += 1
+        wanted = set(intent_ids)
         rows = [
             {
                 "intent_id": row.intent_id,
                 "state": row.state,
                 "fingerprint": row.fingerprint,
                 "provider_ref": row.provider_ref,
-                "reservation_ref": "",
-                "exposure_bound_usd": "0",
-                "actual_usd": "0",
                 "output": row.output,
                 "sha256": row.sha256,
                 "job": row.job,
                 "closed_out": row.closed_out,
             }
-            for (proj, ep, _), row in sorted(self.rows.items())
-            if proj == project and ep == episode
+            for (proj, ep, intent), row in sorted(self.rows.items())
+            if proj == project and ep == episode and intent in wanted
         ]
-        paused, pause_reason = self.paused_scopes.get((project, episode), (False, ""))
-        auto = self.auto_scopes.get((project, episode), {"enabled": False, "reason": ""})
-        blocked = [r["intent_id"] for r in rows if r["state"] in RECONCILIATION_STATES]
+        paused, pause_reason = self.paused_scopes.get((project, episode), (True, ""))
+        auth = next(
+            (
+                (auth_id, a)
+                for auth_id, a in self.authorizations.items()
+                if a["project"] == project and a["episode"] == episode and a["job"] == job and not a["revoked"]
+            ),
+            None,
+        )
+        auto = self.auto_scopes.get((project, episode))
         return {
             "jobs": rows,
             "paused": paused,
             "pause_reason": pause_reason,
-            "auto_drain": {"enabled": bool(auto["enabled"]), "reason": auto["reason"], "max_in_flight": 2},
-            "blocked_for_reconciliation": blocked,
+            "free_authorization": {
+                "authorized": auth is not None and bool(wanted) and wanted <= set(auth[1]["intents"]),
+                "authorization_id": str(auth[0]) if auth else "",
+                "cost_basis": FREE_COST_BASIS if auth else "",
+            },
+            "auto_drain": {"enabled": bool(auto and auto["enabled"])},
         }
 
-    def artifact_root(self, ctx: Any) -> Path:
+    def artifact_root(self, bot: Any) -> Path:
         return self.root
 
 

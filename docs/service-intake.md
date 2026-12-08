@@ -156,9 +156,19 @@ outbox (`detail` is its JSON: `status` of `admitted`, `running`,
 settles open ones whose turn ended without the hook (for example a refused
 resume). It never re-runs a request that started a turn.
 
+## Ergonaut
+
+Ergonaut runs each admitted request with the Celery task
+`ergonaut.run_service_request` (`SERVICE_REQUEST_RUNNER` =
+`ergonaut.apps.bots.tasks.queue_service_request`; without a broker, a
+background thread) and sweeps every minute with `ergonaut.sweep_service_requests`
+(beat), which calls `sweep_service_requests` for each bot with this plugin.
+
+The Studio render bridge receiver (`ergonaut/studio_bridge/intake.py`,
+[contract](studio-render-bridge-contract.md) §0) is the first transport: it
+registers `direct_tls`, and after its socket-checked TLS listener and
+digest-only bearer check it mints `key_id=f"{service_id}:{fingerprint}"`.
+
 ## Not in this change
 
-- The receiver endpoint, TLS/bearer verification, and any credential or
-  certificate provisioning (PR #456 and its review).
-- An Ergonaut Celery task for `SERVICE_REQUEST_RUNNER` and a beat entry for
-  `sweep_service_requests`.
+- Any credential, certificate, bot.yaml issuer entry or deployment.
