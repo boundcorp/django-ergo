@@ -1126,6 +1126,9 @@ class Bot:
             engine = build_engine(spec)
         if skipped is not None:
             engine._delegate_skipped = skipped  # noqa: SLF001
+        # The route this engine was built for: a service turn's free-only check
+        # reads it here rather than selecting a route a second time.
+        engine._ergo_engine_spec = spec  # noqa: SLF001
         if spec.engine_type == FIREWORKS and hasattr(engine, "authorize"):
             # The only place a grant is minted: from this bot's own reviewed
             # config or its chat's selection, for this engine (this turn) only.
@@ -2085,7 +2088,7 @@ class Bot:
         spec = apply_notification_policy(
             self.reply_spec(toolkits, session), call.metadata or {}
         )
-        engine = self.make_engine(session)
+        engine = await sync_to_async(self.make_engine, thread_sensitive=True)(session)
         if "service_actor" in resume_turn and (
             problem := await self._service_spend_problem(session, engine)
         ):

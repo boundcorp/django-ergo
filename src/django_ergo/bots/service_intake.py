@@ -568,19 +568,21 @@ def envelope_for_request(row) -> dict:
 def service_spend_problem(bot: Bot, session, engine) -> str:
     """Why a service turn may not use this engine ('' if it may). Runs the ORM.
 
-    Stricter than ordinary turns: the bridge is free-only. The route must be a
-    providers.yaml provider billed as a subscription, with no spend guard; a
-    metered route, a private pool, an unknown provider or the legacy default
-    engine (an API key) is refused before anything is sent.
+    Stricter than ordinary turns: the bridge is free-only. The route checked is
+    the one this engine was built for (``Bot.make_engine`` records it), never a
+    second selection. It must be a providers.yaml provider billed as a
+    subscription, with no spend guard; a metered route, a private pool, a
+    delegate engine, an unknown provider or the legacy default engine (an API
+    key) is refused before anything is sent.
     """
     if getattr(engine, "spend_guard", None) is not None:
         return "service requests run only on free (subscription) routes; this route is metered"
-    try:
-        spec = bot.engine_spec(session)
-    except Exception as exc:  # noqa: BLE001 — refuse, never guess
-        return f"service requests could not resolve their route ({type(exc).__name__})"
+    spec = getattr(engine, "_ergo_engine_spec", None)
+    config = getattr(spec, "config", None)
+    if not isinstance(config, dict):
+        return "service requests could not verify the route this turn selected"
     providers = getattr(getattr(bot, "providers", None), "providers", None) or {}
-    provider = providers.get(str(spec.config.get("provider") or ""))
+    provider = providers.get(str(config.get("provider") or ""))
     if provider is None or getattr(provider, "metered", True):
         return (
             "service requests run only on free (subscription) providers.yaml routes; "
