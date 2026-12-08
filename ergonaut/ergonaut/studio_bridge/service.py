@@ -165,7 +165,7 @@ def normalize_intents(
     seen_ids: set[str] = set()
     normalized: list[NormalizedIntent] = []
     for pos, raw in enumerate(raw_intents):
-        intent_id = _validate_id(raw["intent_id"], field="intent_id", max_len=56)
+        intent_id = _validate_id(raw["intent_id"], field="intent_id", max_len=64)
         if intent_id in seen_ids:
             raise BridgeError(400, "duplicate_intent_id", f"Duplicate intent_id {intent_id!r} in submit batch")
         seen_ids.add(intent_id)
@@ -581,7 +581,7 @@ def submit_bridge_job(
         )
         raise BridgeError(403, "episode_not_approved", "Episode is not on the approved project allowlist")
 
-    if proj.approved_script_sha256s and script_sha not in proj.approved_script_sha256s:
+    if script_sha not in proj.approved_script_sha256s:
         record_audit(
             operation="submit",
             outcome="denied",

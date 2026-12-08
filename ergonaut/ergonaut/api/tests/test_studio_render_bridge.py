@@ -28,8 +28,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from django.db import connections
 from django.test import Client
-from django_ergo.bots import bot_tool, webhooks
-from django_ergo.bots.tools import ToolContext
+from django_ergo.bots import webhooks
 from django_ergo.conversation.models import ConversationSession
 from PIL import Image
 
@@ -42,9 +41,8 @@ from ergonaut.apps.bots.models import (
 from ergonaut.apps.users.factories import UserFactory
 from ergonaut.apps.users.models import ApiKey
 from ergonaut.studio_bridge.client import BridgeClientError, StudioRenderBridgeClient
-from ergonaut.studio_bridge.config import PROTOCOL_VERSION, compute_token_sha256
+from ergonaut.studio_bridge.config import PROTOCOL_VERSION, BridgeError, compute_token_sha256
 from ergonaut.studio_bridge.queue_adapter import (
-    FREE_COST_BASIS,
     FixtureRenderQueueAdapter,
     StorytimeBotQueueAdapter,
     override_queue_adapter,
@@ -208,7 +206,9 @@ def _make_policy(
                     "free_route_only": True,
                     "auto_authorize_free": auto_authorize_free,
                     "auto_drain_enabled": auto_drain_enabled,
-                    "approved_script_sha256s": approved_script_sha256s or [],
+                    "approved_script_sha256s": [TEST_SCRIPT_SHA]
+                    if approved_script_sha256s is None
+                    else approved_script_sha256s,
                     "require_script_approval_ref": True,
                     "max_intents_per_request": 500,
                     "max_in_flight": 2,
@@ -1030,196 +1030,14 @@ def test_finite_bounds_operator_pause_and_partial_unverified_artifact_rejected(b
 # -- 6. Auth enqueued != approved & legitimate StorytimeBotQueueAdapter ------
 
 
-@pytest.mark.django_db
-def test_auth_enqueued_not_approved_and_legitimate_bot_queue_adapter(db, settings, tmp_path):
-    """Verify enqueue!=authorize_free and real StorytimeBotQueueAdapter passes legitimate ToolContext."""
-    lee = UserFactory(username="leeward@boundcorp.net", email="leeward@boundcorp.net", telegram_id=LEE_TELEGRAM_ID)
-    session = ConversationSession.objects.create(bot_name="storytime", user=lee)
-
-    workspace = tmp_path / "storytime-workspace"
-    workspace.mkdir()
-    captured: dict = {"ctxs": [], "rows": {}}
-
-    @bot_tool(takes_context=True)
-    def ryan_image_queue_enqueue(ctx, items_json: str, job: str) -> dict:
-        captured["ctxs"].append(("enqueue", ctx))
-        allowed = {
-            "intent_id",
-            "project",
-            "episode",
-            "shot",
-            "revision",
-            "attempt",
-            "provider",
-            "model",
-            "prompt",
-            "params",
-            "references",
-        }
-        for item in json.loads(items_json):
-            assert not (set(item) - allowed), f"Disallowed H3 queue keys: {set(item) - allowed}"
-            fp = hashlib.sha256(json.dumps(item, sort_keys=True).encode("utf-8")).hexdigest()
-            captured["rows"][item["intent_id"]] = {
-                "intent_id": item["intent_id"],
-                "state": "queued",
-                "fingerprint": fp,
-                "provider_ref": "",
-                "output": "",
-                "sha256": "",
-                "job": job,
-                "closed_out": False,
-            }
-        return {"created": list(captured["rows"]), "existing": []}
-
-    @bot_tool(takes_context=True)
-    def ryan_image_queue_authorize_free(ctx, project: str, episode: str, intent_ids_json: str, job: str) -> dict:
-        captured["ctxs"].append(("authorize_free", ctx))
-        return {"authorization_id": 77, "intents": json.loads(intent_ids_json), "cost_basis": FREE_COST_BASIS}
-
-    @bot_tool(takes_context=True)
-    def ryan_image_queue_auto(ctx, project: str, episode: str, enabled: bool, reason: str) -> dict:
-        captured["ctxs"].append(("auto", ctx))
-        return {"project": project, "episode": episode, "auto": enabled, "paused": False, "max_in_flight": 2}
-
-    @bot_tool(takes_context=True)
-    def ryan_image_queue_status(ctx, project: str, episode: str) -> dict:
-        captured["ctxs"].append(("status", ctx))
-        return {
-            "jobs": list(captured["rows"].values()),
-            "paused": False,
-            "pause_reason": "",
-            "auto_drain": {"enabled": True},
-        }
-
-    @bot_tool(takes_context=True)
-    def ryan_image_queue_approve(ctx, *args, **kwargs) -> dict:
-        raise AssertionError("Paid approval tool must NEVER be invoked by the bridge")
-
-    tool_mod = SimpleNamespace(
-        tools=[
-            ryan_image_queue_enqueue.__bot_tool__,
-            ryan_image_queue_authorize_free.__bot_tool__,
-            ryan_image_queue_auto.__bot_tool__,
-            ryan_image_queue_status.__bot_tool__,
-            ryan_image_queue_approve.__bot_tool__,
-        ]
-    )
-    tg_plugin = _FakePR453TelegramPlugin(
-        {str(LEE_TELEGRAM_ID): _FakePR453UserEntry(str(LEE_TELEGRAM_ID), lee.username, "super_admin", "Lee")}
-    )
-    bot = _FakeBot(
-        "storytime", {"telegram": tg_plugin, "local_shell": SimpleNamespace(root=str(workspace))}, [tool_mod]
-    )
-
-    prev_reg = webhooks.get_registry()
-    webhooks.set_registry(_FakeRegistry({"storytime": bot}))
-    try:
-        settings.STORYTIME_RENDER_BRIDGE_ENABLED = True
-        settings.STORYTIME_RENDER_BRIDGE_SERVICE_ID = "storytime-studio"
-        settings.STORYTIME_RENDER_BRIDGE_TOKEN_SHA256 = compute_token_sha256(TEST_TOKEN_PRIMARY)
-        settings.STORYTIME_RENDER_BRIDGE_TOKEN_SHA256_NEXT = ""
-        settings.STORYTIME_RENDER_BRIDGE_REVOKED_SHA256 = []
-        settings.STORYTIME_RENDER_BRIDGE_TRANSPORT_MODE = "direct_tls"
-        settings.STORYTIME_RENDER_BRIDGE_ALLOWED_HOSTS = [TEST_BRIDGE_HOST]
-        settings.STORYTIME_RENDER_BRIDGE_TIMESTAMP_SKEW_SECONDS = 60
-        settings.STORYTIME_RENDER_BRIDGE_ALLOW_FIXTURE_ADAPTER = False
-        settings.STORYTIME_RENDER_BRIDGE_POLICY_FILE = ""
-        settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON = json.dumps(
-            _make_policy(
-                owning_session_id=str(session.id),
-                lee_username=lee.username,
-                auto_authorize_free=False,
-                auto_drain_enabled=False,
-            )
-        )
-
-        client = Client()
-        # Asking for authorize_free when server policy forbids it fails closed 403.
-        r_denied = client.post(
-            "/api/studio-render-bridge/v1/submit",
-            data=json.dumps(_sample_submit_body(authorize_free=True)),
-            content_type="application/json",
-            **_bridge_headers(idempotency_key="idem-no-auto-free"),
-        )
-        assert r_denied.status_code == 403
-        assert r_denied.json()["error"]["code"] == "free_authorization_not_permitted"
-
-        # Enqueue-only succeeds with authorized_free=False (enqueued != approved).
-        r_enq = client.post(
-            "/api/studio-render-bridge/v1/submit",
-            data=json.dumps(_sample_submit_body(authorize_free=False)),
-            content_type="application/json",
-            **_bridge_headers(idempotency_key="idem-enq-only"),
-        )
-        assert r_enq.status_code == 201
-        assert r_enq.json()["authorized_free"] is False
-        assert r_enq.json()["status"] == "enqueued"
-        assert r_enq.json()["is_fixture"] is False
-
-        # Verify ToolContext legitimacy (never _ThreadContext, owner_turn is False, service_actor present).
-        _, ctx = captured["ctxs"][0]
-        assert isinstance(ctx, ToolContext)
-        assert ctx.owner_turn is False
-        assert ctx.session.id == session.id
-        assert ctx.user.pk == lee.pk
-        assert ctx.turn["service_actor"]["issuer"]["service_id"] == "storytime-studio"
-        assert ctx.turn["service_actor"]["human_actor"]["actor_id"] == str(LEE_TELEGRAM_ID)
-
-        # Verify adapter refuses paid tool resolution even internally.
-        with pytest.raises(Exception, match="not on the bridge allowlist"):
-            StorytimeBotQueueAdapter()._resolve_tool(ctx, "ryan_image_queue_approve")
-
-        # Now allow auto_authorize_free + auto_drain in server policy and verify free-only route + verified_render artifact.
-        settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON = json.dumps(
-            _make_policy(
-                owning_session_id=str(session.id),
-                lee_username=lee.username,
-                auto_authorize_free=True,
-                auto_drain_enabled=True,
-            )
-        )
-        r_free = client.post(
-            "/api/studio-render-bridge/v1/submit",
-            data=json.dumps(_sample_submit_body(authorize_free=True, enable_auto_drain=True)),
-            content_type="application/json",
-            **_bridge_headers(idempotency_key="idem-free-ok"),
-        )
-        assert r_free.status_code == 201
-        assert r_free.json()["authorized_free"] is True
-        assert r_free.json()["free_authorization_id"] == "77"
-        assert r_free.json()["cost_basis"] == FREE_COST_BASIS
-        assert r_free.json()["auto_drain_enabled"] is True
-
-        # Produce a valid PNG in workspace root -> verified_render (NOT synthetic_fixture).
-        buf = io.BytesIO()
-        Image.new("RGB", (32, 32), color=(10, 200, 100)).save(buf, format="PNG")
-        png_bytes = buf.getvalue()
-        png_sha = hashlib.sha256(png_bytes).hexdigest()
-        out_path = workspace / "renders" / "s001.png"
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(png_bytes)
-        captured["rows"]["title-e-ep01-s001"].update(
-            state="done", provider_ref="gj_live_test_1", output="renders/s001.png", sha256=png_sha
-        )
-
-        job_id = r_free.json()["job_id"]
-        r_status = client.get(f"/api/studio-render-bridge/v1/jobs/{job_id}", **_bridge_headers())
-        assert r_status.status_code == 200
-        art_meta = r_status.json()["artifacts"][0]
-        assert art_meta["artifact_kind"] == "verified_render"
-        assert art_meta["is_fixture"] is False
-
-        r_art = client.get(
-            f"/api/studio-render-bridge/v1/jobs/{job_id}/artifacts/{art_meta['artifact_id']}",
-            **_bridge_headers(),
-        )
-        assert r_art.status_code == 200
-        assert r_art["X-Artifact-Kind"] == "verified_render"
-        assert r_art["X-Bridge-Synthetic-Fixture"] == "false"
-        assert r_art["X-Artifact-SHA256"] == png_sha
-        assert r_art.content == png_bytes
-    finally:
-        webhooks.set_registry(prev_reg)
+def test_production_adapter_refuses_dispatch_before_calling_any_tool():
+    called = []
+    tool = SimpleNamespace(name="ryan_image_queue_enqueue", function=lambda *a, **k: called.append(True))
+    ctx = SimpleNamespace(bot=SimpleNamespace(tool_modules=[SimpleNamespace(tools=[tool])]))
+    with pytest.raises(BridgeError, match="integrated runtime policy gate") as exc:
+        StorytimeBotQueueAdapter().enqueue(ctx, items_json="[]", job="job")
+    assert exc.value.code == "service_actor_policy_unsupported"
+    assert not called
 
 
 # -- 7. Artifact integrity, traversal, symlink escape & fixture separation ---
@@ -1492,3 +1310,60 @@ def test_dryrun_operator_validator_rejects_raw_token_on_receiver():
                 "stringData": {"token": "raw-token-forbidden-here"},
             }
         )
+
+
+def test_artifact_open_rejects_symlink_swapped_after_validation(tmp_path, monkeypatch):
+    from ergonaut.studio_bridge import artifacts
+
+    root = tmp_path / "root"
+    root.mkdir()
+    image = root / "image.png"
+    image.write_bytes(b"placeholder")
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(b"outside")
+    original_resolve = artifacts.resolve_contained_path
+
+    def swap_after_validation(root, relpath):
+        result = original_resolve(root, relpath)
+        image.unlink()
+        image.symlink_to(outside)
+        return result
+
+    monkeypatch.setattr(artifacts, "resolve_contained_path", swap_after_validation)
+    with pytest.raises(BridgeError, match="could not be read"):
+        artifacts.read_and_verify_artifact_file(root, "image.png", expected_sha256="0" * 64, content_type="image/png")
+
+
+def test_canonical_studio_sha256_intent_id_validation():
+    from ergonaut.api.studio_render_bridge import BridgeIntentIn
+    from ergonaut.studio_bridge.service import normalize_intents
+
+    intent_id = hashlib.sha256(b"studio canonical intent").hexdigest()
+    item = BridgeIntentIn.model_validate({"intent_id": intent_id, "prompt": "coastal lighthouse"})
+    assert normalize_intents([item.model_dump()], max_intents=1, max_attempts=1)[0].intent_id == intent_id
+    with pytest.raises(BridgeError):
+        normalize_intents([{**item.model_dump(), "intent_id": "x" * 63 + "/"}], max_intents=1, max_attempts=1)
+
+
+@pytest.mark.django_db
+def test_empty_script_allowlist_denies_and_oversized_body_is_bounded(bridge_env):
+    policy = json.loads(bridge_env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON)
+    policy["account_bindings"]["studio_user:lee"]["approved_projects"]["title-e"]["approved_script_sha256s"] = []
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON = json.dumps(policy)
+    client = Client()
+    denied = client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=json.dumps(_sample_submit_body()),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="empty-list"),
+    )
+    assert denied.status_code == 403
+    assert denied.json()["error"]["code"] == "script_not_approved"
+    oversized = client.post(
+        "/api/studio-render-bridge/v1/submit",
+        data=b" " * (4 * 1024 * 1024 + 1),
+        content_type="application/json",
+        **_bridge_headers(idempotency_key="oversized"),
+    )
+    assert oversized.status_code == 413
+    assert oversized.json()["error"]["code"] == "payload_too_large"

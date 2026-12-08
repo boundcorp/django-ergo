@@ -41,7 +41,7 @@ class BridgeIntentIn(Schema):
 
     model_config = ConfigDict(extra="forbid")
 
-    intent_id: str = Field(..., min_length=1, max_length=56)
+    intent_id: str = Field(..., min_length=1, max_length=64)
     shot: str = Field(default="", max_length=80)
     revision: int = Field(default=1, ge=1)
     attempt: int = Field(default=1, ge=1, le=4)
@@ -134,7 +134,10 @@ def submit_render_job(request):
     try:
         config, credential, studio_account_id, bot = _authenticate_bridge_request(request, operation="submit")
         try:
-            raw_body = json.loads((request.body or b"").decode("utf-8"))
+            body = request.read(4 * 1024 * 1024 + 1)
+            if len(body) > 4 * 1024 * 1024:
+                raise BridgeError(413, "payload_too_large", "Request body exceeds 4 MiB")
+            raw_body = json.loads((body or b"").decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise BridgeError(400, "invalid_json", "Request body must be valid UTF-8 JSON") from exc
         if not isinstance(raw_body, dict):

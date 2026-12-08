@@ -279,7 +279,7 @@ class StudioBridgeIntent(models.Model):
 
     job = models.ForeignKey(StudioBridgeJob, on_delete=models.CASCADE, related_name="intents")
     position = models.PositiveSmallIntegerField()
-    intent_id = models.CharField(max_length=56)
+    intent_id = models.CharField(max_length=64)
     shot = models.CharField(max_length=80)
     revision = models.PositiveIntegerField(default=1)
     attempt = models.PositiveSmallIntegerField(default=1)

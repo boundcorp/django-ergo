@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import io
+import os
+import stat
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -160,12 +162,28 @@ def read_and_verify_artifact_file(
     expected_size: int | None = None,
 ) -> VerifiedArtifactBytes:
     """Read bounded bytes from a strictly contained file and verify SHA-256 + image integrity."""
-    _, resolved = resolve_contained_path(root, relpath)
+    normalized, _ = resolve_contained_path(root, relpath)
+    # Walk with directory descriptors and O_NOFOLLOW so path components cannot
+    # be swapped to symlinks between validation and open.
+    descriptors = []
     try:
-        with resolved.open("rb") as fh:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        descriptors.append(directory)
+        parts = PurePosixPath(normalized).parts
+        for part in parts[:-1]:
+            directory = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            descriptors.append(directory)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        descriptors.append(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("artifact is not a regular file")
+        with os.fdopen(os.dup(fd), "rb") as fh:
             raw = fh.read(MAX_ARTIFACT_BYTES + 1)
     except OSError as exc:
         raise BridgeError(409, "artifact_verification_failed", "Artifact file could not be read") from exc
+    finally:
+        for fd in reversed(descriptors):
+            os.close(fd)
     if len(raw) > MAX_ARTIFACT_BYTES:
         raise BridgeError(409, "artifact_verification_failed", "Artifact exceeds maximum byte limit")
     return validate_image_bytes(

@@ -1,5 +1,7 @@
 # Studio-to-Ergonaut Render Bridge Contract (`studio-render-bridge-v1`)
 
+> **Security review, 2026-12-08: NOT READY FOR LIVE USE.** Production queue operations now return `503 service_actor_policy_unsupported`: PR #453 rejects service actors, and calling Storytime functions directly bypasses its gates. An empty `approved_script_sha256s` list approves no scripts; submissions require an explicit matching hash. Submit bodies are limited to 4 MiB. The previous claims below about a working delegated seam and live queue integration are superseded until corrected and integration-tested. See [security review](studio-render-bridge-security-review.md).
+
 - **Status:** Receiver code, tests, client protocol, and dry-run runbook implemented in `django-ergo` (`ergonaut/ergonaut/studio_bridge/`, `ergonaut/ergonaut/api/studio_render_bridge.py`). **Not deployed, no credentials or certificates provisioned, no live provider calls.**
 - **Prerequisite:** [django-ergo PR #453](https://github.com/boundcorp/django-ergo/pull/453) (Telegram multi-room policy runtime). Until PR #453 is present on the host, the receiver **fails closed** with `503 role_policy_unsupported`.
 - **Consumer:** `audiographic` (`boundcorp/storytime` Studio backend, preserving canonical commit `1779b7d`).

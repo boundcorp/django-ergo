@@ -84,20 +84,12 @@ class StorytimeBotQueueAdapter:
         raise BridgeError(503, "queue_unavailable", f"Storytime queue tool {name!r} is not available on loaded bot")
 
     def _call(self, ctx: Any, name: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
-        func = self._resolve_tool(ctx, name)
-        try:
-            result = func(ctx, *args, **kwargs)
-        except BridgeError:
-            raise
-        except PermissionError as exc:
-            raise BridgeError(403, "queue_permission_denied", str(exc) or "Queue refused operation") from exc
-        except ValueError as exc:
-            raise BridgeError(400, "queue_validation_failed", str(exc) or "Queue rejected request") from exc
-        except Exception as exc:  # noqa: BLE001 — fail closed without leaking internals
-            raise BridgeError(502, "queue_adapter_error", f"Storytime queue error: {type(exc).__name__}") from exc
-        if not isinstance(result, dict):
-            raise BridgeError(502, "queue_adapter_error", f"Storytime queue tool {name!r} returned non-dict response")
-        return result
+        # PR #453 refuses service actors; direct calls would bypass its policy gates.
+        raise BridgeError(
+            503,
+            "service_actor_policy_unsupported",
+            "Service actor queue dispatch requires an integrated runtime policy gate",
+        )
 
     def enqueue(self, ctx: Any, *, items_json: str, job: str) -> dict[str, Any]:
         return self._call(ctx, "ryan_image_queue_enqueue", items_json=items_json, job=job)

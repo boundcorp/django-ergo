@@ -1,5 +1,7 @@
 # Studio Render Bridge — Operator Provisioning, Rotation & Rollback Runbook (Dry-Run Tested)
 
+> **BLOCKED:** This is a draft proposal, not an executable or approved deployment procedure. Production queue operations are disabled pending delegated authorization and the other blockers in [the security review](studio-render-bridge-security-review.md). Do not provision or roll out from this runbook.
+
 > **IMPORTANT:** This runbook documents the future privileged operator workflow. **Do NOT execute privileged SOPS, secret, certificate, `infra-octo`, or rollout commands without explicit Lee approval**, an Ergonaut quiet-window heads-up, and verified completion of all prerequisite code PRs (PR #453 + receiver PR + Storytime consumer PR).
 
 ---
