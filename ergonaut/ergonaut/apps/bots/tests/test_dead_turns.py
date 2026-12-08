@@ -299,7 +299,7 @@ def test_recover_delegate_approval_task_runs_envelope_refusal_before_admin_gate(
     row.metadata = {
         **(row.metadata or {}),
         "thread_message": str(message.pk),
-        "service_actor": {"channel": "service", "verified": True, "role": "super_admin"},
+        "telegram_actor": {"verified": True, "bot_name": "storytime", "role": "writer"},
         "delegate_approval_recovery": {
             "phase": "approval_claimed",
             "decisions": {"tu_1": True},
@@ -481,3 +481,204 @@ def test_recover_dead_turns_resumes_interrupted_delegate_refusal_settlement(cook
     queued.clear()
     assert tasks.recover_dead_turns() == 0
     assert queued == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recover_delegate_approval_forged_service_actor_zero_writes_zero_sends(cook, recovery, monkeypatch):  # noqa: F811
+    from django_ergo.conversation.models import TelegramNotice, ThreadMessageStatus
+
+    message, row = delivery(cook, status=ThreadMessageStatus.WAITING)
+    row.engine_type = "antigravity"
+    row.status = "in_progress"
+    row.metadata = {
+        **(row.metadata or {}),
+        "thread_message": str(message.pk),
+        "service_actor": {"channel": "service", "verified": True, "seal": "0" * 64},
+        "telegram_reply_target": {"chat_id": -100888777},
+        "delegate_approval_recovery": {
+            "phase": "approval_claimed",
+            "decisions": {"tu_1": True},
+        },
+    }
+    row.save(update_fields=["engine_type", "status", "metadata"])
+
+    bot = SimpleNamespace(
+        name="ficsit",
+        plugin=lambda _name: None,
+        registry=None,
+        recover_delegate_approval=lambda *_a, **_kw: pytest.fail("must not execute"),
+    )
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _session: bot)
+    monkeypatch.setattr(tasks, "queue_waiting", lambda _session_id: None)
+    tasks.recover_delegate_approval.run(str(message.recipient_session_id), str(row.pk))
+
+    row.refresh_from_db()
+    message.refresh_from_db()
+    assert row.status == "in_progress"
+    assert message.status == ThreadMessageStatus.WAITING
+    assert TelegramNotice.objects.count() == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_recover_dead_turns_discovers_and_settles_pre_failed_service_orphans(tmp_path, cook, recovery, monkeypatch):  # noqa: F811
+    import hashlib
+    import json
+    import textwrap
+
+    from django_ergo.bots import service_intake
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.bots.runtime import Bot
+    from django_ergo.conversation.models import ExternalServiceRequest, StructuredCallStatus
+
+    owner = cook.email
+    lee_tg = "1001"
+    gabe_tg = "2002"
+    qa_chat = -100777888
+    fp = "a" * 64
+
+    class _FakeTG:
+        def __init__(self):
+            self.calls = []
+
+        async def call(self, method, data=None, **kwargs):
+            self.calls.append((method, {**(data or {}), **kwargs}))
+            return {"ok": True, "result": {"message_id": len(self.calls)}}
+
+        def sent(self):
+            return [p for m, p in self.calls if m == "sendMessage"]
+
+    monkeypatch.setenv("ERGO_ORPHAN_TG_TOKEN", "fake-token")
+    bot_dir = tmp_path / "storytime_orphan"
+    bot_dir.mkdir(parents=True, exist_ok=True)
+    (bot_dir / "agents.md").write_text("Storytime")
+    (bot_dir / "bot.yaml").write_text(
+        textwrap.dedent(
+            f"""\
+            name: storytime_orphan
+            description: Storytime
+            engine: {{type: claude, config: {{model: claude-test}}}}
+            permissions: {{users: [{owner}]}}
+            plugins:
+              - name: telegram
+                token_env: ERGO_ORPHAN_TG_TOKEN
+                owner: {owner}
+                users:
+                  "{lee_tg}": {{username: "{owner}", role: super_admin, label: Lee}}
+                  "{gabe_tg}": {{role: writer, label: Gabe}}
+                rooms:
+                  qa: {{chat_id: {qa_chat}, title: QA}}
+                policy:
+                  version: "v1"
+                  super_admin_roles: [super_admin]
+                  roles: {{super_admin: "Full", writer: "Drafts"}}
+                  reviewer: {{model: claude-haiku}}
+              - name: service_intake
+                issuers:
+                  storytime-studio:
+                    transport: direct_tls
+                    auth: {{cert_fingerprint: "sha256:{fp}"}}
+                    projects:
+                      slopdrama: {{humans: [{gabe_tg}], outbox_room: qa}}
+            """
+        )
+    )
+    bot = Bot.load(bot_dir)
+    fake_tg = _FakeTG()
+    bot.plugin("telegram").api = fake_tg
+    reg = BotRegistry()
+    reg.add(bot)
+    monkeypatch.setattr(service_intake, "_TRANSPORTS", {})
+    minter = service_intake.register_service_transport("direct_tls")
+    monkeypatch.setattr(service_intake, "dispatch_service_request", lambda _pk: None)
+
+    def _admit_one(req_id: str):
+        raw = json.dumps(
+            {
+                "schema_version": 1,
+                "issuer": "storytime-studio",
+                "request_id": req_id,
+                "project": "slopdrama",
+                "human_id": gabe_tg,
+                "script_revision": "rev-1",
+                "script_sha256": hashlib.sha256(b"script").hexdigest(),
+                "text": "Draft scene",
+            }
+        ).encode()
+        res = service_intake.admit_service_request(
+            minter.authenticated(cert_fingerprint=f"sha256:{fp}"), bot=bot, body=raw
+        )
+        assert res.status in (200, 201)
+        return res.request
+
+    # 1. Delegated pre-failed policy_refused orphan (no delegate_refusal_settlement)
+    r_del = _admit_one("orphan-del-1")
+    c_del = StructuredCall.objects.create(
+        session=r_del.session,
+        engine_type="antigravity",
+        model_name="agy",
+        request=r_del.body["text"],
+        status=StructuredCallStatus.FAILED,
+        error="Delegated approval refused.",
+        error_category=POLICY_REFUSED_CATEGORY,
+        metadata={"service_actor": r_del.envelope},
+    )
+    ExternalServiceRequest.objects.filter(pk=r_del.pk).update(status="awaiting_approval", call=c_del)
+
+    # 2. Non-delegated pre-failed policy_refused orphan
+    r_nd = _admit_one("orphan-nondel-1")
+    c_nd = StructuredCall.objects.create(
+        session=r_nd.session,
+        engine_type="claude",
+        model_name="test-free",
+        request=r_nd.body["text"],
+        status=StructuredCallStatus.FAILED,
+        error="Policy refused.",
+        error_category=POLICY_REFUSED_CATEGORY,
+        metadata={"service_actor": r_nd.envelope},
+    )
+    ExternalServiceRequest.objects.filter(pk=r_nd.pk).update(status="awaiting_approval", call=c_nd)
+
+    # 3. Forged pre-failed call (must NOT be enqueued!)
+    forged_env = {**r_del.envelope, "seal": "0" * 64}
+    c_forged = StructuredCall.objects.create(
+        session=r_del.session,
+        engine_type="antigravity",
+        model_name="agy",
+        request="forged",
+        status=StructuredCallStatus.FAILED,
+        error="forged",
+        error_category=POLICY_REFUSED_CATEGORY,
+        metadata={"service_actor": forged_env, "delegate_refusal_settlement": {"state": "pending"}},
+    )
+
+    enqueued: list[tuple[str, str]] = []
+    monkeypatch.setattr(tasks.recover_delegate_approval, "delay", lambda sid, cid: enqueued.append((sid, cid)))
+    monkeypatch.setattr(tasks, "loaded_bot", lambda _s: bot)
+    monkeypatch.setattr(
+        bot,
+        "recover_delegate_approval",
+        lambda *_a, **_kw: pytest.fail("bot.recover_delegate_approval must not run for pre-failed orphans"),
+    )
+
+    found = tasks.recover_dead_turns()
+    assert found == 2
+    assert (str(r_del.session_id), str(c_del.pk)) in enqueued
+    assert (str(r_nd.session_id), str(c_nd.pk)) in enqueued
+    assert (str(r_del.session_id), str(c_forged.pk)) not in enqueued
+
+    for sid, cid in enqueued:
+        tasks.recover_delegate_approval.run(sid, cid)
+
+    r_del.refresh_from_db()
+    r_nd.refresh_from_db()
+    c_del.refresh_from_db()
+    assert r_del.status == "refused" and r_del.outbox_state == "posted"
+    assert r_nd.status == "refused" and r_nd.outbox_state == "posted"
+    assert c_del.metadata["delegate_refusal_settlement"]["state"] == "settled"
+    assert len(fake_tg.sent()) == 2
+
+    # Next beat tick discovers 0 items.
+    enqueued.clear()
+    assert tasks.recover_dead_turns() == 0
+    assert enqueued == []

@@ -1308,7 +1308,13 @@ def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
     """Recover a durable approval under the same admission and turn lock as live turns."""
     from django_ergo.bots.admission_drain import execution
     from django_ergo.bots.policy_review import envelope_from_metadata, envelope_refusal
-    from django_ergo.bots.runtime import refuse_delegate_recovery
+    from django_ergo.bots.runtime import (
+        delegate_refusal_needs_settlement,
+        refuse_delegate_recovery,
+        service_refusal_needs_settlement,
+        settle_failed_service_call,
+    )
+    from django_ergo.bots.service_intake import settle_call, verify_call_service_envelope
     from django_ergo.conversation.models import ConversationSession, StructuredCall
 
     with execution(scope=str(session_id)) as admitted:
@@ -1322,19 +1328,27 @@ def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
             if call is None:
                 return
             bot = loaded_bot(session)
+            integrity_ok, service_row = verify_call_service_envelope(bot, call)
+            if not integrity_ok:
+                return
             resume_turn = envelope_from_metadata(call.metadata)
             if call.status == "failed":
-                from django_ergo.bots.runtime import delegate_refusal_needs_settlement
-
-                if delegate_refusal_needs_settlement(call, bot=bot):
-                    refuse_delegate_recovery(
-                        bot,
-                        call,
-                        resume_turn,
-                        call.error or "Delegated approval refused.",
-                    )
-                    notify(session_id)
-                    queue_waiting(session_id)
+                if call.engine_type == "antigravity":
+                    if delegate_refusal_needs_settlement(call, bot=bot):
+                        refuse_delegate_recovery(
+                            bot,
+                            call,
+                            resume_turn,
+                            call.error or "Delegated approval refused.",
+                        )
+                        if service_row is not None:
+                            settle_call(bot, call)
+                        notify(session_id)
+                        queue_waiting(session_id)
+                elif service_row is not None and service_refusal_needs_settlement(call, bot=bot):
+                    if settle_failed_service_call(bot, call):
+                        notify(session_id)
+                        queue_waiting(session_id)
                 return
             if call.status != "in_progress":
                 return
@@ -1343,6 +1357,8 @@ def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
                 refusal = "Delegated approval recovery does not accept Telegram or external-service envelopes."
             if refusal:
                 refuse_delegate_recovery(bot, call, resume_turn, refusal)
+                if service_row is not None:
+                    settle_call(bot, call)
                 notify(session_id)
                 queue_waiting(session_id)
                 return
@@ -1433,17 +1449,74 @@ def recover_dead_turns() -> int:
             StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session__isnull=False)
         )
         if redis_client() is not None and not is_draining():
-            pending_refusals = StructuredCall.objects.filter(
+            from django.db.models import Q
+            from django_ergo.bots import service_intake
+            from django_ergo.bots.runtime import delegate_refusal_needs_settlement
+            from django_ergo.bots.service_intake import verify_call_service_envelope
+            from django_ergo.conversation.models import ExternalServiceRequest
+
+            enqueued_calls: set[str] = set()
+            unsettled_delegated = StructuredCall.objects.filter(
+                Q(metadata__delegate_refusal_settlement__state__isnull=True)
+                | ~Q(metadata__delegate_refusal_settlement__state="settled"),
                 engine_type="antigravity",
                 status="failed",
                 error_category=POLICY_REFUSED_CATEGORY,
-                metadata__delegate_refusal_settlement__state="pending",
                 session__isnull=False,
-            ).only("id", "session_id")[:100]
-            for call in pending_refusals:
+            ).select_related("session")[:100]
+            for call in unsettled_delegated:
                 if turn_running(call.session_id):
                     continue
-                recover_delegate_approval.delay(str(call.session_id), str(call.pk))
+                integrity_ok, _srow = verify_call_service_envelope(None, call)
+                if not integrity_ok:
+                    continue
+                settlement = (call.metadata or {}).get("delegate_refusal_settlement")
+                if isinstance(settlement, dict) and settlement.get("state") == "pending":
+                    needs = True
+                else:
+                    bot = None
+                    try:
+                        bot = loaded_bot(call.session)
+                    except Exception:  # noqa: BLE001
+                        bot = None
+                    needs = delegate_refusal_needs_settlement(call, bot=bot)
+                if needs:
+                    enqueued_calls.add(str(call.pk))
+                    recover_delegate_approval.delay(str(call.session_id), str(call.pk))
+                    recovered += 1
+
+            # Discover verified pre-failed policy_refused service orphans
+            # (both delegated and non-delegated) whose request/outbox is unsettled.
+            unsettled_service_rows = (
+                ExternalServiceRequest.objects.filter(
+                    Q(status__in=("admitted", "running", "awaiting_approval"))
+                    | Q(
+                        status="refused",
+                        outbox_target__channel="telegram",
+                        outbox_state="",
+                    )
+                )
+                .select_related("session", "call")
+                .order_by("received_at")[:100]
+            )
+            for srow in unsettled_service_rows:
+                if srow.session_id is None or turn_running(srow.session_id):
+                    continue
+                if not service_intake._row_integrity_ok(srow):  # noqa: SLF001
+                    continue
+                scall = service_intake._find_call(srow)  # noqa: SLF001
+                if (
+                    scall is None
+                    or str(scall.pk) in enqueued_calls
+                    or scall.status != "failed"
+                    or scall.error_category != POLICY_REFUSED_CATEGORY
+                ):
+                    continue
+                integrity_ok, _ = verify_call_service_envelope(None, scall)
+                if not integrity_ok:
+                    continue
+                enqueued_calls.add(str(scall.pk))
+                recover_delegate_approval.delay(str(srow.session_id), str(scall.pk))
                 recovered += 1
         recover_dead_deliveries()
         return recovered

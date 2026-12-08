@@ -452,14 +452,21 @@ class VerifiedActor:
 
 
 def envelope_from_metadata(metadata: dict | None) -> dict:
-    """Defensive copy of immutable actor/reply provenance keys from metadata."""
+    """Defensive copy of immutable actor/reply provenance keys from metadata.
+
+    Any present envelope key whose value is not a dict fails closed as an
+    explicit ``untrusted_envelope`` marker rather than being silently dropped.
+    """
     if not isinstance(metadata, dict):
         return {}
     out: dict[str, Any] = {}
     for key in ENVELOPE_KEYS:
-        val = metadata.get(key)
-        if isinstance(val, dict):
-            out[key] = copy.deepcopy(val)
+        if key not in metadata:
+            continue
+        val = metadata[key]
+        if not isinstance(val, dict):
+            return untrusted_envelope("malformed_envelope_key", key=key)
+        out[key] = copy.deepcopy(val)
     return out
 
 
@@ -645,14 +652,40 @@ STALE_ACTOR_REFUSAL = (
 )
 
 
-def envelope_refusal(env: dict | None, bot: Bot | None) -> str:
+def _requires_authenticated_telegram_actor(bot: Bot | None) -> bool:
+    """Whether a bare ``telegram_reply_target`` without ``telegram_actor`` must be refused.
+
+    Policy-governed, room-configured, or service-intake bots (and unknown or
+    non-Telegram bots) always require an authenticated ``telegram_actor``
+    alongside ``telegram_reply_target``. Legacy single-user Telegram bots
+    without ``policy``, ``rooms``, or ``service_intake`` emit only
+    ``telegram_reply_target`` on ordinary turns.
+    """
+    if bot is None:
+        return True
+    plugin_fn = getattr(bot, "plugin", None)
+    if not callable(plugin_fn):
+        return True
+    telegram = plugin_fn("telegram")
+    if telegram is None:
+        return True
+    if getattr(telegram, "policy", None) is not None or bool(
+        getattr(telegram, "rooms", None)
+    ):
+        return True
+    return plugin_fn("service_intake") is not None
+
+
+def envelope_refusal(env: dict | None, bot: Bot | None) -> str:  # noqa: PLR0911
     """Why work carrying persisted provenance ``env`` must not run now ('' if it may).
 
     Runtime-internal gate run before every worker step and background task:
-    the integrity marker, a ``service_actor``, or a ``telegram_actor`` that no
+    the integrity marker, a ``service_actor``, a ``telegram_actor`` that no
     longer verifies against the issuing bot's live config (the same check as
-    ``verified_actor``: user, role, room/chat, policy version and hash) all
-    refuse. Work with no envelope (Lee in Ergonaut, schedules) is unaffected.
+    ``verified_actor``: user, role, room/chat, policy version and hash), or a
+    bare ``telegram_reply_target`` without an authenticated actor on any
+    policy/room/service-intake/non-Telegram bot all refuse. Work with no
+    envelope (Lee in Ergonaut, schedules) is unaffected.
     """
     if not isinstance(env, dict) or not env:
         return ""
@@ -662,14 +695,16 @@ def envelope_refusal(env: dict | None, bot: Bot | None) -> str:
         from django_ergo.bots.service_intake import service_refusal
 
         return service_refusal(env, bot)
-    if "telegram_actor" in env and (
-        _verified_telegram_actor(env.get("telegram_actor"), bot) is None
-    ):
+    if "telegram_actor" in env:
+        if _verified_telegram_actor(env.get("telegram_actor"), bot) is None:
+            return STALE_ACTOR_REFUSAL
+        return ""
+    if "telegram_reply_target" in env and _requires_authenticated_telegram_actor(bot):
         return STALE_ACTOR_REFUSAL
     return ""
 
 
-def announce_refusal(
+def announce_refusal(  # noqa: C901, PLR0911
     bot: Bot | None, env: dict | None, text: str, *, key: str = ""
 ) -> bool:
     """Tell the envelope's origin room/topic that its work was refused (sync).
@@ -680,9 +715,23 @@ def announce_refusal(
     retried with backoff by the plugin's sweep if it cannot be posted now, so
     announcing the same ``key`` twice posts it once. ``key`` names the refused
     work (a thread message, a call, a worker); without one it is derived from
-    the origin and the text. Returns whether this call posted it.
+    the origin and the text. Mixed service/Telegram, untrusted, malformed, or
+    unauthenticated bare-target envelopes never send to Telegram. Returns
+    whether this call posted it.
     """
-    if isinstance((env or {}).get("service_actor"), dict):
+    if not isinstance(env, dict) or not env:
+        return False
+    if UNTRUSTED_ENVELOPE_KEY in env:
+        return False
+    if "service_actor" in env:
+        # Mixed service + Telegram envelopes and non-dict service_actor values
+        # must never fall through to generic Telegram refusal notices or sends.
+        if (
+            "telegram_actor" in env
+            or "telegram_reply_target" in env
+            or not isinstance(env.get("service_actor"), dict)
+        ):
+            return False
         # A service request's origin is its durable outbox and bound room.
         from django_ergo.bots.service_intake import announce_service_refusal
 
@@ -691,12 +740,16 @@ def announce_refusal(
         except Exception:  # noqa: BLE001 — the refusal itself stands; log only
             log.warning("Could not record a refused service job's notice")
             return False
-    target = (env or {}).get("telegram_reply_target")
+    target = env.get("telegram_reply_target")
     if bot is None or not isinstance(target, dict) or target.get("chat_id") is None:
         return False
     # The origin room belongs to the bot that issued the actor (a delegated
     # message may be refused on another bot); else this bot's own plugin.
-    actor = (env or {}).get("telegram_actor")
+    actor = env.get("telegram_actor")
+    if "telegram_actor" in env and not isinstance(actor, dict):
+        return False
+    if not isinstance(actor, dict) and _requires_authenticated_telegram_actor(bot):
+        return False
     issuer = actor.get("bot_name") if isinstance(actor, dict) else ""
     plugin = _issuing_telegram_plugin(bot, str(issuer or ""))
     if plugin is None:

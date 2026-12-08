@@ -1765,28 +1765,22 @@ class TelegramPlugin(BotPlugin):
                 saved.metadata = meta
                 saved.save(update_fields=["metadata"])
 
+        from django_ergo.bots import messaging
+        from django_ergo.bots import service_intake
         from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
         from django_ergo.bots.policy_review import envelope_from_metadata
         from django_ergo.bots.policy_review import envelope_refusal
 
         delivered = 0
         for call in await sync_to_async(due, thread_sensitive=True)():
+            integrity_ok, service_row = await sync_to_async(
+                service_intake.verify_call_service_envelope, thread_sensitive=True
+            )(self.bot, call)
+            if not integrity_ok:
+                continue
             env = envelope_from_metadata(call.metadata)
-            if "service_actor" in env or UNTRUSTED_ENVELOPE_KEY in env:
-                from django_ergo.bots import messaging
-                from django_ergo.bots import service_intake
-
-                row = (
-                    None
-                    if UNTRUSTED_ENVELOPE_KEY in env
-                    else await sync_to_async(
-                        service_intake.verified_envelope_request, thread_sensitive=True
-                    )(env)
-                )
-                if row is None:
-                    await sync_to_async(update, thread_sensitive=True)(
-                        call, None, "service_integrity_failed", force_stale=True
-                    )
+            if service_row is not None or UNTRUSTED_ENVELOPE_KEY in env:
+                if UNTRUSTED_ENVELOPE_KEY in env:
                     continue
                 if refusal := envelope_refusal(env, self.bot):
                     await sync_to_async(messaging.refuse_resume, thread_sensitive=True)(
@@ -2894,16 +2888,33 @@ class TelegramPlugin(BotPlugin):
         name = getattr(self.bot, "name", "") or ""
         if not name:
             return posted
-        # Persist terminal service notice outcomes (posted/failed/uncertain)
-        # onto ExternalServiceRequest BEFORE retention pruning removes rows.
-        await sync_to_async(sync_terminal_service_notices, thread_sensitive=True)(name)
-        await sync_to_async(_delete_batch, thread_sensitive=True)(
-            TelegramNotice.objects.filter(
+
+        def prune_notices() -> int:
+            qs = TelegramNotice.objects.filter(
                 bot_name=name,
                 notice__in=["sent", "followup_sent", "followup_unsure", "failed"],
                 updated_at__lt=timezone.now() - KEEP_MEDIA_RECORDS,
             )
-        )
+            limit = NOTICE_SWEEP_BATCH * 10
+            candidates = list(qs.order_by("pk").values_list("pk", "notice_key")[:limit])
+            if not candidates:
+                return 0
+            # Sync the exact candidate service notice keys before deleting
+            # their rows so a backlog >200 never prunes an unsynced row.
+            service_keys = [
+                key
+                for _, key in candidates
+                if isinstance(key, str) and key.startswith("service:")
+            ]
+            if service_keys:
+                sync_terminal_service_notices(name, notice_keys=service_keys)
+            pks = [pk for pk, _ in candidates]
+            rows = qs.filter(pk__in=pks).order_by()
+            return rows._raw_delete(rows.db)  # noqa: SLF001
+
+        # Persist terminal service notice outcomes (posted/failed/uncertain)
+        # onto ExternalServiceRequest BEFORE retention pruning removes rows.
+        await sync_to_async(prune_notices, thread_sensitive=True)()
         await sync_to_async(_recover_notices, thread_sensitive=True)(
             TelegramNotice, name
         )

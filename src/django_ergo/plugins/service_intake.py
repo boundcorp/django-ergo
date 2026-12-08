@@ -49,10 +49,12 @@ class ServiceIntakePlugin(BotPlugin):
     def delegate_unapproved_exec(self) -> bool:
         """ServiceIntakePlugin exposes no tools or unapproved execution.
 
-        Allows normal owner turns on bots loading ``service_intake`` to use
-        approval-gated delegated turns under #454. Service turns themselves
-        remain ineligible for delegate engines and paid fallbacks via
-        ``service_spend_problem`` and ``is_restricted_actor``.
+        Note: ``SHARED_CHANNEL_PLUGINS`` in ``django_ergo.bots.delegate``
+        unconditionally blocks any bot loading ``service_intake`` from running
+        on consumer ``agy`` (``delegate_refusal`` / ``PolicyError``), and
+        service turns themselves remain ineligible for delegate engines and
+        paid fallbacks via ``service_spend_problem`` and
+        ``is_restricted_actor``.
         """
         return False
 
@@ -121,6 +123,7 @@ class ServiceIntakePlugin(BotPlugin):
                         "status": "refused",
                         "call_id": str(call.pk),
                         "reason": result.error,
+                        "primary_refusal_key": f"resume:{call.pk}",
                     },
                     bot=self.bot,
                     call=call,
@@ -156,7 +159,12 @@ class ServiceIntakePlugin(BotPlugin):
             await sync_to_async(service_intake.settle, thread_sensitive=True)(
                 request_pk,
                 "refused",
-                {"status": "refused", "call_id": str(call.pk), "reason": refusal},
+                {
+                    "status": "refused",
+                    "call_id": str(call.pk),
+                    "reason": refusal,
+                    "primary_refusal_key": f"resume:{call.pk}",
+                },
                 bot=self.bot,
                 call=call,
                 error=refusal,
