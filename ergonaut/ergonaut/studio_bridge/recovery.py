@@ -34,6 +34,7 @@ OPEN_STATUSES = (
 )
 SWEEP_LIMIT = 200
 SWEEP_MAX_AGE = timedelta(days=14)
+SWEEP_CURSOR_KEY = "ergonaut:sweep_bridge_jobs:cursor"
 
 
 def _adapter():
@@ -43,6 +44,30 @@ def _adapter():
 
     allow = bool(getattr(settings, "STORYTIME_RENDER_BRIDGE_ALLOW_FIXTURE_ADAPTER", False))
     return get_queue_adapter(allow_fixture=allow)
+
+
+def _resolve_registry(registry=None):
+    from django_ergo.bots import webhooks
+
+    reg = registry if registry is not None else webhooks.get_registry()
+    if reg is None:
+        return None
+    if callable(getattr(reg, "latest", None)):
+        reg = reg.latest()
+    return reg
+
+
+def _loaded_bots(registry=None) -> dict[str, object]:
+    reg = _resolve_registry(registry)
+    if reg is None:
+        return {}
+    loaded: dict[str, object] = {}
+    for entry in list(reg):
+        bot = reg.get(entry) if isinstance(entry, str) else entry
+        name = getattr(bot, "name", None)
+        if bot is not None and isinstance(name, str) and name:
+            loaded[name] = bot
+    return loaded
 
 
 def _bot(name: str, registry=None):
@@ -55,14 +80,17 @@ def _bot(name: str, registry=None):
 
 
 def sync_job(job: StudioBridgeJob, *, registry=None) -> StudioBridgeJob | None:
-    """Refresh one job from its intake row and the queue (None if bot not loaded or row invalid)."""
-    from ergonaut.studio_bridge.service import sync_job_from_queue
+    """Refresh one job from its intake row and the queue (None if bot not loaded, unadmitted, or row invalid)."""
+    from ergonaut.studio_bridge.service import _intake_row, _is_unadmitted_uncertain, sync_job_from_queue
 
     bot = _bot(job.bot_name, registry)
     if bot is None or getattr(bot, "name", None) != job.bot_name:
         return None
+    row = _intake_row(job)
+    if row is None and _is_unadmitted_uncertain(job):
+        return None
     try:
-        return sync_job_from_queue(job=job, bot=bot, adapter=_adapter())
+        return sync_job_from_queue(job=job, bot=bot, adapter=_adapter(), outbox=row)
     except BridgeError as exc:
         log.warning("Studio bridge job %s not synced: %s", job.pk, exc.code)
         return None
@@ -92,15 +120,34 @@ def sync_for_service_request(request_pk: str, *, registry=None) -> StudioBridgeJ
 
 
 def sweep_bridge_jobs(*, registry=None, limit: int = SWEEP_LIMIT) -> int:
-    """Refresh open jobs that have an intake request (beat runs this). Bounded."""
+    """Refresh open jobs for loaded bots using bounded fair cursor pagination.
+
+    Scoped strictly to loaded bots so unloaded/other bots' rows never enter the
+    scan window and are never mutated. Uses a durable cursor over
+    ``("updated_at", "pk")`` (Redis-backed with no stale process-local fallback
+    after another worker resets it) so stuck, tampered, or unadmitted rows can
+    never starve newer healthy bridge jobs.
+    """
+    from ergonaut.apps.bots import tasks
+
+    if limit <= 0:
+        return 0
+    reg = _resolve_registry(registry)
+    loaded = _loaded_bots(reg)
+    if not loaded:
+        return 0
     since = timezone.now() - SWEEP_MAX_AGE
-    jobs = (
-        StudioBridgeJob.objects.filter(status__in=OPEN_STATUSES, created_at__gte=since)
-        .exclude(intake_request_id="")
-        .order_by("updated_at")[:limit]
+    qs = StudioBridgeJob.objects.filter(
+        bot_name__in=list(loaded),
+        status__in=OPEN_STATUSES,
+        created_at__gte=since,
+    ).exclude(intake_request_id="")
+    return tasks._scan_with_cursor(
+        qs,
+        cursor_key=SWEEP_CURSOR_KEY,
+        ts_field="updated_at",
+        handle_row=lambda job: sync_job(job, registry=reg) is not None,
+        page_size=limit,
+        max_scan=limit,
+        max_actions=limit,
     )
-    synced = 0
-    for job in jobs:
-        if sync_job(job, registry=registry) is not None:
-            synced += 1
-    return synced

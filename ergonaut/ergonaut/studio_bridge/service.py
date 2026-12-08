@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 import uuid
 from dataclasses import dataclass
@@ -48,6 +49,9 @@ from ergonaut.studio_bridge.queue_adapter import (
     get_queue_adapter,
 )
 from ergonaut.studio_bridge.queue_ids import queue_intent_id
+from ergonaut.studio_bridge.transport import record_replay_nonce
+
+log = logging.getLogger(__name__)
 
 ROUTE_PROVIDER = "ryan-h3"
 ROUTE_MODEL = "h3"
@@ -401,14 +405,32 @@ def _record_admission(job: StudioBridgeJob, result) -> None:
     job.save(update_fields=["intake_status", "intake_response", "last_error_code", "last_error_message", "updated_at"])
 
 
+def _commit_replay_nonce(
+    *,
+    config: BridgeRuntimeConfig,
+    credential: VerifiedCredential,
+    replay_nonce: tuple[int, str, Any] | None,
+) -> None:
+    if replay_nonce is None:
+        return
+    request_ts, nonce, now_dt = replay_nonce
+    record_replay_nonce(
+        service_id=credential.service_id,
+        nonce=nonce,
+        request_timestamp=request_ts,
+        skew_seconds=config.timestamp_skew_seconds,
+        now_dt=now_dt,
+    )
+
+
 def admit_job(job: StudioBridgeJob, *, credential: VerifiedCredential, bot: Any) -> StudioBridgeJob:
     """Admit (or re-admit, byte-identically) the job's stored intake body.
 
     Only called on an authenticated request: the capability names this
     request's transport-verified credential. A same-key replay after a lost
     admission response sends the same bytes; the intake answers
-    ``duplicate`` and starts nothing new. Tampered rows fail closed with zero
-    writes and zero sends.
+    ``duplicate`` and starts nothing new. Tampered rows and 4xx credential/
+    issuer/policy rejections fail closed with zero writes and zero sends.
     """
     _verify_job_intake_integrity(job, bot=bot, credential=credential)
     body = job.intake_body.encode("utf-8")
@@ -418,11 +440,12 @@ def admit_job(job: StudioBridgeJob, *, credential: VerifiedCredential, bot: Any)
         _record_admission(job, result)
         return job
     error = intake.admission_error(result)
-    if result.code == "request_integrity_error":
+    if result.status < 500 or result.code == "request_integrity_error":
         raise error
-    job.last_error_code = "admission_pending" if result.status >= 500 else error.code[:64]
-    job.last_error_message = error.message[:500]
-    job.save(update_fields=["last_error_code", "last_error_message", "updated_at"])
+    if job.last_error_code != "admission_pending" or job.last_error_message != error.message[:500]:
+        job.last_error_code = "admission_pending"
+        job.last_error_message = error.message[:500]
+        job.save(update_fields=["last_error_code", "last_error_message", "updated_at"])
     raise error
 
 
@@ -591,12 +614,21 @@ def sync_job_from_queue(
         return locked_job
 
 
-def _sync_with_outbox(job: StudioBridgeJob, *, credential: VerifiedCredential, bot: Any, adapter) -> StudioBridgeJob:
+def _sync_with_outbox(
+    job: StudioBridgeJob,
+    *,
+    config: BridgeRuntimeConfig,
+    credential: VerifiedCredential,
+    bot: Any,
+    adapter,
+    replay_nonce: tuple[int, str, Any] | None = None,
+) -> StudioBridgeJob:
     """Status for an authenticated read: the intake re-checks the live issuer credential."""
     _verify_job_intake_integrity(job, bot=bot, credential=credential)
     result = intake.outbox_status(credential, bot=bot, issuer=job.service_id, request_id=job.intake_request_id)
     if result.status == 404 and result.code == "unknown_request":
         if _is_unadmitted_uncertain(job):
+            _commit_replay_nonce(config=config, credential=credential, replay_nonce=replay_nonce)
             return job
         raise BridgeError(
             409,
@@ -606,6 +638,7 @@ def _sync_with_outbox(job: StudioBridgeJob, *, credential: VerifiedCredential, b
     if result.status != 200:
         raise intake.admission_error(result)
     _verify_intake_row_matches_job(result.request, job, bot=bot)
+    _commit_replay_nonce(config=config, credential=credential, replay_nonce=replay_nonce)
     return sync_job_from_queue(job=job, bot=bot, adapter=adapter, outbox=result.request)
 
 
@@ -698,8 +731,16 @@ def submit_bridge_job(
     studio_account_id: str,
     idempotency_key: str,
     payload: dict[str, Any],
+    replay_nonce: tuple[int, str, Any] | None = None,
 ) -> tuple[dict[str, Any], bool]:
-    """Authenticate, bind, deduplicate, enqueue, and optionally free-authorize a Studio render job."""
+    """Authenticate, validate, bind, deduplicate, and admit a Studio render job.
+
+    Every validation check (credential/fingerprint binding, bot.yaml key_id and
+    issuer/project/human bindings, schema, script/episode allowlists, intake
+    body size limit, idempotency conflict, and queue-binding conflict) runs
+    read-only BEFORE the first database write so rejected submissions leave
+    zero rows anywhere.
+    """
     if not idempotency_key or len(idempotency_key) > 128 or any(c.isspace() for c in idempotency_key):
         raise BridgeError(400, "invalid_idempotency_key", "Idempotency-Key header is required (1-128 non-space chars)")
 
@@ -735,44 +776,32 @@ def submit_bridge_job(
             studio_project_id=studio_project_id,
         )
     except BridgeError as exc:
-        record_audit(
-            operation="submit",
-            outcome="denied",
-            reason_code=exc.code,
-            detail=exc.message,
-            credential=credential,
-            studio_account_id=studio_account_id,
-            studio_project_id=studio_project_id,
+        log.warning(
+            "Studio bridge submit denied for service=%s fp=%s account=%s project=%s: %s",
+            credential.service_id,
+            credential.fingerprint,
+            studio_account_id,
+            studio_project_id,
+            exc.code,
         )
         raise
 
     assert actor.project_binding is not None
     proj = actor.project_binding
     if episode not in proj.allowed_episodes:
-        record_audit(
-            operation="submit",
-            outcome="denied",
-            reason_code="episode_not_approved",
-            detail=f"Episode {episode!r} not in project allowlist",
-            credential=credential,
-            studio_account_id=studio_account_id,
-            mapped_telegram_user_id=actor.account_binding.telegram_user_id,
-            mapped_role=actor.resolved_role,
-            studio_project_id=studio_project_id,
+        log.warning(
+            "Studio bridge submit denied (episode_not_approved) for service=%s project=%s episode=%s",
+            credential.service_id,
+            studio_project_id,
+            episode,
         )
         raise BridgeError(403, "episode_not_approved", "Episode is not on the approved project allowlist")
 
     if script_sha not in proj.approved_script_sha256s:
-        record_audit(
-            operation="submit",
-            outcome="denied",
-            reason_code="script_not_approved",
-            detail="script_content_sha256 is not on the project's approved script allowlist",
-            credential=credential,
-            studio_account_id=studio_account_id,
-            mapped_telegram_user_id=actor.account_binding.telegram_user_id,
-            mapped_role=actor.resolved_role,
-            studio_project_id=studio_project_id,
+        log.warning(
+            "Studio bridge submit denied (script_not_approved) for service=%s project=%s",
+            credential.service_id,
+            studio_project_id,
         )
         raise BridgeError(403, "script_not_approved", "Script hash is not on the approved project allowlist")
 
@@ -780,16 +809,10 @@ def submit_bridge_job(
         raise BridgeError(400, "script_approval_ref_required", "script_approval_ref is required for approved scripts")
 
     if authorize_free and not proj.auto_authorize_free:
-        record_audit(
-            operation="submit",
-            outcome="denied",
-            reason_code="free_authorization_not_permitted",
-            detail="Server project binding does not allow automatic free-scope authorization on submit",
-            credential=credential,
-            studio_account_id=studio_account_id,
-            mapped_telegram_user_id=actor.account_binding.telegram_user_id,
-            mapped_role=actor.resolved_role,
-            studio_project_id=studio_project_id,
+        log.warning(
+            "Studio bridge submit denied (free_authorization_not_permitted) for service=%s project=%s",
+            credential.service_id,
+            studio_project_id,
         )
         raise BridgeError(
             403,
@@ -840,6 +863,16 @@ def submit_bridge_job(
         intents=intents,
     )
 
+    # Read-only preflight against live bot.yaml service_intake issuer/key_id/project/human/policy
+    # bindings BEFORE any database write.
+    intake.preflight_admission(
+        credential,
+        bot=bot,
+        issuer_id=credential.service_id,
+        project_id=studio_project_id,
+        human_id=actor.account_binding.telegram_user_id,
+    )
+
     adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
 
     # Atomic idempotency check & durable creation (handles concurrent races cleanly).
@@ -854,16 +887,10 @@ def submit_bridge_job(
             or existing.studio_project_id != studio_project_id
             or existing.request_sha256 != request_sha
         ):
-            record_audit(
-                operation="submit",
-                outcome="denied",
-                reason_code="idempotency_conflict",
-                detail="Idempotency-Key reused with different request parameters",
-                credential=credential,
-                studio_account_id=studio_account_id,
-                mapped_telegram_user_id=actor.account_binding.telegram_user_id,
-                mapped_role=actor.resolved_role,
-                studio_project_id=studio_project_id,
+            log.warning(
+                "Studio bridge submit denied (idempotency_conflict) for service=%s project=%s",
+                credential.service_id,
+                studio_project_id,
             )
             raise BridgeError(
                 409,
@@ -873,8 +900,27 @@ def submit_bridge_job(
         _verify_job_intake_integrity(existing, bot=bot, credential=credential)
         if not existing.intake_status:
             # Admission outcome unknown (lost response, crash): re-send the stored bytes.
+            existing_row = _intake_row(existing)
+            if existing_row is not None:
+                _verify_intake_row_matches_job(existing_row, existing, bot=bot)
             admit_job(existing, credential=credential, bot=bot)
-        refreshed = _sync_with_outbox(existing, credential=credential, bot=bot, adapter=adapter)
+            refreshed = _sync_with_outbox(
+                existing,
+                config=config,
+                credential=credential,
+                bot=bot,
+                adapter=adapter,
+                replay_nonce=replay_nonce,
+            )
+        else:
+            refreshed = _sync_with_outbox(
+                existing,
+                config=config,
+                credential=credential,
+                bot=bot,
+                adapter=adapter,
+                replay_nonce=replay_nonce,
+            )
         record_audit(
             operation="submit",
             outcome="allowed",
@@ -889,29 +935,7 @@ def submit_bridge_job(
         )
         return serialize_job(refreshed), True
 
-    # Commit the collision guard before any separate queue database can change.
-    # durable=True rejects ordinary enclosing transactions that could roll it back.
-    with transaction.atomic(durable=True):
-        for item in intents:
-            binding, _ = StudioBridgeQueueBinding.objects.get_or_create(
-                queue_intent_id=queue_intent_id(item.intent_id),
-                defaults={
-                    "storytime_project": proj.storytime_project,
-                    "episode": episode,
-                    "original_intent_id": item.intent_id,
-                    "fingerprint": item.fingerprint,
-                },
-            )
-            if (
-                binding.storytime_project != proj.storytime_project
-                or binding.episode != episode
-                or binding.original_intent_id != item.intent_id
-                or binding.fingerprint != item.fingerprint
-            ):
-                raise BridgeError(
-                    409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding"
-                )
-
+    # Build and size-check the canonical intake body BEFORE any database write (enforces 413).
     job_id = uuid.uuid4()
     source_job_label = f"studio-bridge:{job_id}"
     queue_items = [item.queue_item(storytime_project=proj.storytime_project, episode=episode) for item in intents]
@@ -939,8 +963,45 @@ def submit_bridge_job(
             plan=plan,
         ),
     )
+
+    # Read-only pre-check for queue-binding collisions before issuing any SQL write.
+    qids = [queue_intent_id(item.intent_id) for item in intents]
+    existing_bindings = {
+        b.queue_intent_id: b for b in StudioBridgeQueueBinding.objects.filter(queue_intent_id__in=qids)
+    }
+    for item in intents:
+        existing_binding = existing_bindings.get(queue_intent_id(item.intent_id))
+        if existing_binding is not None and (
+            existing_binding.storytime_project != proj.storytime_project
+            or existing_binding.episode != episode
+            or existing_binding.original_intent_id != item.intent_id
+            or existing_binding.fingerprint != item.fingerprint
+        ):
+            raise BridgeError(409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding")
+
+    # Commit queue bindings, job, intents, and replay nonce together in ONE durable transaction.
+    # No queue writes occur during /submit; any race or error rolls back all rows atomically.
     try:
         with transaction.atomic(durable=True):
+            for item in intents:
+                binding, _ = StudioBridgeQueueBinding.objects.get_or_create(
+                    queue_intent_id=queue_intent_id(item.intent_id),
+                    defaults={
+                        "storytime_project": proj.storytime_project,
+                        "episode": episode,
+                        "original_intent_id": item.intent_id,
+                        "fingerprint": item.fingerprint,
+                    },
+                )
+                if (
+                    binding.storytime_project != proj.storytime_project
+                    or binding.episode != episode
+                    or binding.original_intent_id != item.intent_id
+                    or binding.fingerprint != item.fingerprint
+                ):
+                    raise BridgeError(
+                        409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding"
+                    )
             job = StudioBridgeJob.objects.create(
                 id=job_id,
                 intake_request_id=intake.intake_request_id(job_id),
@@ -1004,6 +1065,7 @@ def submit_bridge_job(
                     for item in intents
                 ]
             )
+            _commit_replay_nonce(config=config, credential=credential, replay_nonce=replay_nonce)
     except IntegrityError as exc:
         # Concurrent race on the same (service_id, idempotency_key): resolve deterministically.
         raced = StudioBridgeJob.objects.filter(
@@ -1019,8 +1081,27 @@ def submit_bridge_job(
         ):
             _verify_job_intake_integrity(raced, bot=bot, credential=credential)
             if not raced.intake_status:
+                raced_row = _intake_row(raced)
+                if raced_row is not None:
+                    _verify_intake_row_matches_job(raced_row, raced, bot=bot)
                 admit_job(raced, credential=credential, bot=bot)
-            refreshed = _sync_with_outbox(raced, credential=credential, bot=bot, adapter=adapter)
+                refreshed = _sync_with_outbox(
+                    raced,
+                    config=config,
+                    credential=credential,
+                    bot=bot,
+                    adapter=adapter,
+                    replay_nonce=replay_nonce,
+                )
+            else:
+                refreshed = _sync_with_outbox(
+                    raced,
+                    config=config,
+                    credential=credential,
+                    bot=bot,
+                    adapter=adapter,
+                    replay_nonce=replay_nonce,
+                )
             return serialize_job(refreshed), True
         raise BridgeError(
             409,
@@ -1069,14 +1150,13 @@ def _load_owned_job(
             studio_project_id=expected_project_id,
         )
     except BridgeError as exc:
-        record_audit(
-            operation=operation,
-            outcome="denied",
-            reason_code=exc.code,
-            detail=exc.message,
-            credential=credential,
-            studio_account_id=studio_account_id,
-            studio_project_id=expected_project_id or "",
+        log.warning(
+            "Studio bridge %s denied for service=%s fp=%s account=%s: %s",
+            operation,
+            credential.service_id,
+            credential.fingerprint,
+            studio_account_id,
+            exc.code,
         )
         raise
 
@@ -1099,17 +1179,11 @@ def _load_owned_job(
 
     # Enforce server-side approved project binding on every read (even if project was later removed!).
     if job.studio_project_id not in actor.account_binding.approved_projects:
-        record_audit(
-            operation=operation,
-            outcome="denied",
-            reason_code="project_not_approved",
-            detail="Job project is no longer approved for bound account",
-            credential=credential,
-            studio_account_id=studio_account_id,
-            mapped_telegram_user_id=actor.account_binding.telegram_user_id,
-            mapped_role=actor.resolved_role,
-            studio_project_id=job.studio_project_id,
-            job=job,
+        log.warning(
+            "Studio bridge %s denied (project_not_approved) for service=%s job=%s",
+            operation,
+            credential.service_id,
+            job.id,
         )
         raise BridgeError(403, "project_not_approved", "Project is not approved for this bound account")
 
@@ -1133,6 +1207,7 @@ def get_bridge_job_status(
     studio_account_id: str,
     job_id: str,
     expected_project_id: str | None = None,
+    replay_nonce: tuple[int, str, Any] | None = None,
 ) -> dict[str, Any]:
     actor, job = _load_owned_job(
         config=config,
@@ -1144,7 +1219,14 @@ def get_bridge_job_status(
         expected_project_id=expected_project_id,
     )
     adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
-    refreshed = _sync_with_outbox(job, credential=credential, bot=bot, adapter=adapter)
+    refreshed = _sync_with_outbox(
+        job,
+        config=config,
+        credential=credential,
+        bot=bot,
+        adapter=adapter,
+        replay_nonce=replay_nonce,
+    )
     record_audit(
         operation="status",
         outcome="allowed",
@@ -1167,6 +1249,7 @@ def get_bridge_job_by_idempotency(
     studio_account_id: str,
     idempotency_key: str,
     expected_project_id: str | None = None,
+    replay_nonce: tuple[int, str, Any] | None = None,
 ) -> dict[str, Any]:
     actor, job = _load_owned_job(
         config=config,
@@ -1178,7 +1261,14 @@ def get_bridge_job_by_idempotency(
         expected_project_id=expected_project_id,
     )
     adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
-    refreshed = _sync_with_outbox(job, credential=credential, bot=bot, adapter=adapter)
+    refreshed = _sync_with_outbox(
+        job,
+        config=config,
+        credential=credential,
+        bot=bot,
+        adapter=adapter,
+        replay_nonce=replay_nonce,
+    )
     record_audit(
         operation="status",
         outcome="allowed",
@@ -1202,6 +1292,7 @@ def read_bridge_artifact(
     job_id: str,
     artifact_id: str,
     expected_project_id: str | None = None,
+    replay_nonce: tuple[int, str, Any] | None = None,
 ) -> tuple[StudioBridgeArtifact, VerifiedArtifactBytes]:
     """Verify live role, job/project ownership, containment, and SHA-256 before returning artifact bytes."""
     actor, job = _load_owned_job(
@@ -1259,6 +1350,7 @@ def read_bridge_artifact(
         content_type=artifact.content_type,
         expected_size=artifact.size_bytes,
     )
+    _commit_replay_nonce(config=config, credential=credential, replay_nonce=replay_nonce)
     record_audit(
         operation="artifact_read",
         outcome="allowed",

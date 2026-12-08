@@ -65,11 +65,79 @@ def intake_key_id(credential: VerifiedCredential) -> str:
     return f"{credential.service_id}:{credential.fingerprint}"
 
 
+def verified_key_id(credential: VerifiedCredential) -> str:
+    """Validate and derive ``<service_id>:<verified_digest[:12]>`` from a transport-verified credential.
+
+    Never trusts a presented ``credential.fingerprint`` without verifying in constant time
+    that it matches the first 12 hex characters of ``credential.verified_digest``.
+    """
+    if (
+        not isinstance(credential, VerifiedCredential)
+        or not isinstance(credential.service_id, str)
+        or not credential.service_id
+        or not service_intake._ID.match(credential.service_id)
+        or not is_valid_sha256(credential.verified_digest)
+        or not isinstance(credential.fingerprint, str)
+        or not credential.fingerprint
+        or not hmac.compare_digest(credential.fingerprint, credential.verified_digest[:12])
+    ):
+        raise BridgeError(401, "unauthorized", "No transport-verified credential")
+    key_id = f"{credential.service_id}:{credential.verified_digest[:12]}"
+    if not service_intake._ID.match(key_id):
+        raise BridgeError(401, "unauthorized", "No transport-verified credential")
+    return key_id
+
+
 def capability_for(credential: VerifiedCredential) -> service_intake.TransportAuthentication:
     """A fresh single-use capability naming the credential the transport verified."""
-    if not isinstance(credential, VerifiedCredential) or not credential.fingerprint:
-        raise BridgeError(401, "unauthorized", "No transport-verified credential")
-    return _transport_minter().authenticated(key_id=intake_key_id(credential))
+    return _transport_minter().authenticated(key_id=verified_key_id(credential))
+
+
+def preflight_admission(
+    credential: VerifiedCredential,
+    *,
+    bot: Any,
+    issuer_id: str,
+    project_id: str,
+    human_id: int,
+) -> None:
+    """Read-only preflight mirroring ``service_intake.admit_service_request`` checks.
+
+    Must run BEFORE the first database write on ``/submit`` so rejected requests
+    (key_id mismatch, cross-service fingerprint, unbound issuer/project/human,
+    missing role policy, or missing session owner) write zero rows anywhere.
+    """
+    from asgiref.sync import async_to_sync
+
+    key_id = verified_key_id(credential)
+    if issuer_id != credential.service_id:
+        raise BridgeError(403, "intake_issuer_credential_mismatch", "Service intake refused the request")
+    issuers = service_intake.live_issuers(bot)
+    if bot is None or not issuers:
+        raise BridgeError(404, "intake_unknown_bot", "Service intake refused the request")
+    issuer = issuers.get(issuer_id)
+    if issuer is None:
+        raise BridgeError(403, "intake_unknown_issuer", "Service intake refused the request")
+    if issuer.transport != TRANSPORT_NAME or not issuer.credential_matches(key_id, ""):
+        raise BridgeError(403, "intake_issuer_credential_mismatch", "Service intake refused the request")
+    project = issuer.projects.get(project_id)
+    if project is None:
+        raise BridgeError(403, "intake_project_not_bound", "Service intake refused the request")
+    human_str = service_intake._platform_id(human_id)
+    if not human_str or (project.humans is not None and human_str not in project.humans):
+        raise BridgeError(403, "intake_human_not_bound", "Service intake refused the request")
+    telegram = bot.plugin("telegram") if callable(getattr(bot, "plugin", None)) else None
+    policy = getattr(telegram, "policy", None)
+    if not isinstance(policy, policy_review.RolePolicy):
+        raise BridgeError(503, "intake_policy_not_configured", "Service intake refused the request")
+    entry_for = getattr(telegram, "user_entry_for", None)
+    entry = entry_for(human_str) if callable(entry_for) else None
+    if entry is None or entry.role not in policy.roles:
+        raise BridgeError(403, "intake_unknown_human", "Service intake refused the request")
+    owner_fn = getattr(telegram, "thread_owner", None)
+    owner = async_to_sync(owner_fn)() if callable(owner_fn) else None
+    if owner is None:
+        raise BridgeError(503, "intake_no_session_owner", "Service intake refused the request")
 
 
 def intake_request_id(job_id: Any) -> str:

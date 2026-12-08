@@ -2423,3 +2423,672 @@ def test_production_adapter_reads_queue_tables_without_tools(tmp_path):
     with pytest.raises(BridgeError) as exc:
         adapter.read_status(SimpleNamespace(table=table), project="p", episode="e", intent_ids=[], job="j")
     assert exc.value.code == "queue_unavailable"
+
+
+# -- Corrective regression tests (P1-1, P1-2, P2-1): SQL writes & sends -------
+
+
+@pytest.mark.django_db(transaction=True)
+def test_rejected_submit_writes_nothing_across_all_rejection_paths(bridge_env, monkeypatch):
+    """Every rejected /submit (and sibling GET) path must execute ZERO SQL writes
+    and ZERO outbound sends, leaving zero rows in StudioBridgeQueueBinding,
+    StudioBridgeJob, StudioBridgeIntent, StudioBridgeNonce, StudioBridgeAuditEvent,
+    and ExternalServiceRequest."""
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.apps.bots.models import (
+        StudioBridgeIntent,
+        StudioBridgeNonce,
+        StudioBridgeQueueBinding,
+    )
+
+    bridge_env.auto_drain = False
+    client = Client()
+
+    def _assert_zero_domain_rows():
+        assert StudioBridgeQueueBinding.objects.count() == 0
+        assert StudioBridgeJob.objects.count() == 0
+        assert StudioBridgeIntent.objects.count() == 0
+        assert StudioBridgeNonce.objects.count() == 0
+        assert StudioBridgeAuditEvent.objects.count() == 0
+        assert ExternalServiceRequest.objects.count() == 0
+        assert bridge_env.dispatched == []
+        assert bridge_env.adapter.enqueue_calls == 0
+        assert bridge_env.bot.plugin("telegram").api.sent() == []
+
+    # 1. bot.yaml key_id mismatch (rotated/revoked key) -> 403, ZERO writes, no key squatting.
+    bridge_env.reload_bot(key_ids=[f"storytime-studio:{compute_token_sha256(TEST_TOKEN_NEXT)[:12]}"])
+    resp, writes = _capture_sql_writes(lambda: _submit(client, idempotency_key="rej-key-mismatch"))
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "intake_issuer_credential_mismatch"
+    assert writes == []
+    _assert_zero_domain_rows()
+
+    # 2. Cross-service fingerprint (valid fingerprint bound only to another service_id) -> 403, ZERO writes.
+    bridge_env.reload_bot(
+        issuer="other-service",
+        key_ids=[f"other-service:{compute_token_sha256(TEST_TOKEN_PRIMARY)[:12]}"],
+    )
+    resp, writes = _capture_sql_writes(lambda: _submit(client, idempotency_key="rej-cross-svc-fp"))
+    assert resp.status_code == 403
+    assert resp.json()["error"]["code"] == "intake_unknown_issuer"
+    assert writes == []
+    _assert_zero_domain_rows()
+
+    # 3. Restore bot.yaml, test 413 intake_request_too_large -> 413, ZERO writes (no queue bindings!).
+    bridge_env.reload_bot()
+    big_intents = [
+        {
+            "intent_id": f"oversize-shot-{i:03d}",
+            "shot": f"S{i:03d}",
+            "revision": 3,
+            "attempt": 1,
+            "prompt": "X" * 400,
+            "aspect_ratio": "16:9",
+            "megapixels": "1",
+            "expand_prompt": False,
+            "seed": i,
+        }
+        for i in range(60)
+    ]
+    resp, writes = _capture_sql_writes(
+        lambda: _submit(client, body=_sample_submit_body(intents=big_intents), idempotency_key="rej-413-intake")
+    )
+    assert resp.status_code == 413
+    assert resp.json()["error"]["code"] == "intake_request_too_large"
+    assert writes == []
+    _assert_zero_domain_rows()
+
+    # 4. 413 payload_too_large (>4 MiB body) -> 413, ZERO writes.
+    resp, writes = _capture_sql_writes(
+        lambda: client.post(
+            "/api/studio-render-bridge/v1/submit",
+            data=b"{" + b" " * (4 * 1024 * 1024 + 8) + b"}",
+            content_type="application/json",
+            **_bridge_headers(idempotency_key="rej-413-body"),
+        )
+    )
+    assert resp.status_code == 413
+    assert resp.json()["error"]["code"] == "payload_too_large"
+    assert writes == []
+    _assert_zero_domain_rows()
+
+    # 5. Auth failures (missing bearer, wrong bearer, revoked bearer) -> 401, ZERO writes.
+    no_auth_hdrs = _bridge_headers(idempotency_key="rej-no-auth")
+    no_auth_hdrs.pop("HTTP_AUTHORIZATION")
+    resp, writes = _capture_sql_writes(
+        lambda: client.post(
+            "/api/studio-render-bridge/v1/submit",
+            data=json.dumps(_sample_submit_body()),
+            content_type="application/json",
+            **no_auth_hdrs,
+        )
+    )
+    assert resp.status_code == 401 and resp.json()["error"]["code"] == "unauthorized"
+    assert writes == []
+
+    resp, writes = _capture_sql_writes(
+        lambda: _submit(client, idempotency_key="rej-bad-token", token="wrong_token_0123456789abcdef012345")
+    )
+    assert resp.status_code == 401 and resp.json()["error"]["code"] == "unauthorized"
+    assert writes == []
+
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_REVOKED_SHA256 = [compute_token_sha256(TEST_TOKEN_PRIMARY)]
+    resp, writes = _capture_sql_writes(lambda: _submit(client, idempotency_key="rej-revoked-token"))
+    assert resp.status_code == 401 and resp.json()["error"]["code"] == "credential_revoked"
+    assert writes == []
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_REVOKED_SHA256 = []
+    _assert_zero_domain_rows()
+
+    # 6. Replay header failures (protocol, bad timestamp, expired timestamp, bad nonce) -> ZERO writes.
+    for hdr_overrides, expected_status in (
+        ({"HTTP_X_BRIDGE_PROTOCOL": "wrong-v0"}, 400),
+        ({"HTTP_X_BRIDGE_TIMESTAMP": "not-an-int"}, 401),
+        ({"HTTP_X_BRIDGE_TIMESTAMP": str(int(time.time()) - 3600)}, 401),
+        ({"HTTP_X_BRIDGE_NONCE": "short"}, 400),
+    ):
+        hdrs = _bridge_headers(idempotency_key="rej-replay-hdr")
+        hdrs.update(hdr_overrides)
+        resp, writes = _capture_sql_writes(
+            lambda h=hdrs: client.post(
+                "/api/studio-render-bridge/v1/submit",
+                data=json.dumps(_sample_submit_body()),
+                content_type="application/json",
+                **h,
+            )
+        )
+        assert resp.status_code == expected_status
+        assert writes == []
+    _assert_zero_domain_rows()
+
+    # 7. Malformed requests (bad JSON, non-object JSON, invalid schema, bad idempotency key) -> 400, ZERO writes.
+    for raw_data, idem in (
+        (b"{not json", "rej-bad-json"),
+        (b"[1, 2, 3]", "rej-array-json"),
+        (json.dumps(_sample_submit_body(role="super_admin")).encode("utf-8"), "rej-spoof-field"),
+        (json.dumps(_sample_submit_body()).encode("utf-8"), "bad key with spaces"),
+    ):
+        resp, writes = _capture_sql_writes(
+            lambda d=raw_data, k=idem: client.post(
+                "/api/studio-render-bridge/v1/submit",
+                data=d,
+                content_type="application/json",
+                **_bridge_headers(idempotency_key=k),
+            )
+        )
+        assert resp.status_code == 400
+        assert writes == []
+    _assert_zero_domain_rows()
+
+    # 8. Scope & binding denials (project, episode, script, authorize_free) -> 403, ZERO writes.
+    for bad_body, expected_code in (
+        (_sample_submit_body(studio_project_id="unapproved-proj"), "project_not_approved"),
+        (_sample_submit_body(episode="ep99"), "episode_not_approved"),
+        (_sample_submit_body(script_content_sha256="f" * 64), "script_not_approved"),
+        (_sample_submit_body(authorize_free=True), "free_authorization_not_permitted"),
+    ):
+        resp, writes = _capture_sql_writes(
+            lambda b=bad_body: _submit(client, body=b, idempotency_key=f"rej-{expected_code}")
+        )
+        assert resp.status_code == 403 and resp.json()["error"]["code"] == expected_code
+        assert writes == []
+    _assert_zero_domain_rows()
+
+    # 9. Closed dispatch paths (disabled, with_issuer=False, submit operation disabled) -> ZERO writes.
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_ENABLED = False
+    resp, writes = _capture_sql_writes(lambda: _submit(client, idempotency_key="rej-disabled"))
+    assert resp.status_code == 503 and resp.json()["error"]["code"] == "bridge_disabled"
+    assert writes == []
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_ENABLED = True
+
+    bridge_env.reload_bot(with_issuer=False)
+    resp, writes = _capture_sql_writes(lambda: _submit(client, idempotency_key="rej-no-issuer"))
+    assert resp.status_code == 403 and resp.json()["error"]["code"] == "intake_unknown_issuer"
+    assert writes == []
+    bridge_env.reload_bot()
+
+    closed_ops_policy = json.loads(bridge_env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON)
+    closed_ops_policy["allowed_operations"] = ["status"]
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON = json.dumps(closed_ops_policy)
+    resp, writes = _capture_sql_writes(lambda: _submit(client, idempotency_key="rej-op-closed"))
+    assert resp.status_code == 403 and resp.json()["error"]["code"] == "operation_not_allowed"
+    assert writes == []
+    bridge_env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON = json.dumps(bridge_env.policy)
+    _assert_zero_domain_rows()
+
+    # 10. Corrected submission with previously-rejected idempotency key now SUCCEEDS 201!
+    fixed_nonce = "reusable_nonce_check_0123456789abcdef"
+    ok_resp = _submit(client, idempotency_key="rej-key-mismatch", nonce=fixed_nonce)
+    assert ok_resp.status_code == 201
+    job_id = ok_resp.json()["job_id"]
+    job = StudioBridgeJob.objects.get(pk=job_id)
+
+    # 11. Post-seed rejection paths: reused nonce, idempotency_conflict, intent_conflict,
+    #     tampered job body, and sibling GET rejections -> ALL execute ZERO SQL writes!
+    resp, writes = _capture_sql_writes(lambda: _submit(client, idempotency_key="rej-reused-nonce", nonce=fixed_nonce))
+    assert resp.status_code == 409 and resp.json()["error"]["code"] == "replay_detected"
+    assert writes == []
+
+    resp, writes = _capture_sql_writes(
+        lambda: _submit(
+            client,
+            body=_sample_submit_body(handoff_id="different-handoff"),
+            idempotency_key="rej-key-mismatch",
+        )
+    )
+    assert resp.status_code == 409 and resp.json()["error"]["code"] == "idempotency_conflict"
+    assert writes == []
+
+    conflict_intent = dict(_sample_submit_body()["intents"][0], prompt="Different prompt same intent_id")
+    resp, writes = _capture_sql_writes(
+        lambda: _submit(
+            client,
+            body=_sample_submit_body(intents=[conflict_intent]),
+            idempotency_key="rej-intent-conflict",
+        )
+    )
+    assert resp.status_code == 409 and resp.json()["error"]["code"] == "intent_conflict"
+    assert writes == []
+
+    # Sibling GET rejections -> ZERO writes.
+    resp, writes = _capture_sql_writes(
+        lambda: client.get(f"/api/studio-render-bridge/v1/jobs/{uuid.uuid4()}", **_bridge_headers())
+    )
+    assert resp.status_code == 404 and resp.json()["error"]["code"] == "job_not_found"
+    assert writes == []
+
+    resp, writes = _capture_sql_writes(
+        lambda: client.get(f"/api/studio-render-bridge/v1/jobs/{job.id}", **_bridge_headers(nonce=fixed_nonce))
+    )
+    assert resp.status_code == 409 and resp.json()["error"]["code"] == "replay_detected"
+    assert writes == []
+
+    bridge_env.reload_bot(key_ids=[f"storytime-studio:{compute_token_sha256(TEST_TOKEN_NEXT)[:12]}"])
+    resp, writes = _capture_sql_writes(
+        lambda: client.get(f"/api/studio-render-bridge/v1/jobs/{job.id}", **_bridge_headers())
+    )
+    assert resp.status_code == 403 and resp.json()["error"]["code"] == "intake_issuer_credential_mismatch"
+    assert writes == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_capability_for_binds_verified_fingerprint_to_credential_digest(bridge_env):
+    """capability_for must verify fingerprint == verified_digest[:12] in constant time,
+    repr(VerifiedCredential) must never leak verified_digest, and admit_job must not
+    mutate StudioBridgeJob on 4xx rejections."""
+    from ergonaut.studio_bridge import intake as bridge_intake
+    from ergonaut.studio_bridge import service as bridge_service
+    from ergonaut.studio_bridge.config import VerifiedCredential
+
+    primary_digest = compute_token_sha256(TEST_TOKEN_PRIMARY)
+    valid_cred = VerifiedCredential(
+        service_id="storytime-studio",
+        slot="primary",
+        fingerprint=primary_digest[:12],
+        verified_digest=primary_digest,
+    )
+    assert primary_digest not in repr(valid_cred)
+
+    # Tampered fingerprint that does not match verified_digest[:12] -> 401 unauthorized.
+    tampered_fp = VerifiedCredential(
+        service_id="storytime-studio",
+        slot="primary",
+        fingerprint="deadbeef1234",
+        verified_digest=primary_digest,
+    )
+    with pytest.raises(BridgeError) as exc:
+        bridge_intake.capability_for(tampered_fp)
+    assert exc.value.status_code == 401
+    assert exc.value.code == "unauthorized"
+
+    # Malformed verified_digest -> 401 unauthorized.
+    bad_digest = VerifiedCredential(
+        service_id="storytime-studio",
+        slot="primary",
+        fingerprint="not-a-sha256"[:12],
+        verified_digest="not-a-sha256",
+    )
+    with pytest.raises(BridgeError) as exc_bad:
+        bridge_intake.capability_for(bad_digest)
+    assert exc_bad.value.status_code == 401
+    assert exc_bad.value.code == "unauthorized"
+
+    # Cross-service credential presenting storytime-studio's fingerprint -> preflight rejects 403 with 0 writes.
+    cross_svc = VerifiedCredential(
+        service_id="other-service",
+        slot="primary",
+        fingerprint=primary_digest[:12],
+        verified_digest=primary_digest,
+    )
+    with pytest.raises(BridgeError) as exc_cross:
+        _, writes = _capture_sql_writes(
+            lambda: bridge_intake.preflight_admission(
+                cross_svc,
+                bot=bridge_env.bot,
+                issuer_id="storytime-studio",
+                project_id="title-e",
+                human_id=LEE_TELEGRAM_ID,
+            )
+        )
+    assert exc_cross.value.status_code == 403
+    assert exc_cross.value.code == "intake_issuer_credential_mismatch"
+
+    # Direct admit_job on a 4xx rejection (revoked bot.yaml key) must execute ZERO SQL writes.
+    bridge_env.auto_drain = False
+    resp = _submit(Client(), idempotency_key="admit-4xx-no-write")
+    assert resp.status_code == 201
+    job = StudioBridgeJob.objects.get(idempotency_key="admit-4xx-no-write")
+    StudioBridgeJob.objects.filter(pk=job.pk).update(intake_status="", last_error_code="admission_pending")
+    job.refresh_from_db()
+    updated_before = job.updated_at
+
+    bridge_env.reload_bot(key_ids=[f"storytime-studio:{compute_token_sha256(TEST_TOKEN_NEXT)[:12]}"])
+
+    def _call_admit():
+        with pytest.raises(BridgeError) as exc_admit:
+            bridge_service.admit_job(job, credential=valid_cred, bot=bridge_env.bot)
+        return exc_admit.value
+
+    err, writes = _capture_sql_writes(_call_admit)
+    assert err.status_code == 403
+    assert err.code == "intake_issuer_credential_mismatch"
+    assert writes == []
+    job.refresh_from_db()
+    assert job.last_error_code == "admission_pending"
+    assert job.updated_at == updated_before
+
+
+@pytest.mark.django_db(transaction=True)
+def test_submit_requires_application_json_content_type_with_zero_writes(bridge_env):
+    """POST /submit must enforce Content-Type: application/json (optional charset=utf-8)
+    and reject all other media types or charsets with 415 and ZERO SQL writes / sends."""
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.apps.bots.models import (
+        StudioBridgeIntent,
+        StudioBridgeNonce,
+        StudioBridgeQueueBinding,
+    )
+
+    bridge_env.auto_drain = False
+    client = Client()
+    raw_payload = json.dumps(_sample_submit_body()).encode("utf-8")
+
+    rejected_content_types = [
+        "",
+        "text/plain",
+        "text/plain; charset=utf-8",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=abc",
+        "application/octet-stream",
+        "application/ld+json",
+        "application/json; charset=latin-1",
+        "application/json; charset=utf-16",
+        "application/json; charset=utf-8; charset=latin-1",
+        "application/json; invalidparam",
+        "application/json; version=1",
+    ]
+    for idx, ct in enumerate(rejected_content_types):
+        resp, writes = _capture_sql_writes(
+            lambda c=ct, i=idx: client.post(
+                "/api/studio-render-bridge/v1/submit",
+                data=raw_payload,
+                content_type=c,
+                **_bridge_headers(idempotency_key=f"ct-rej-{i}"),
+            )
+        )
+        assert resp.status_code == 415, f"Expected 415 for Content-Type={ct!r}, got {resp.status_code}"
+        assert resp.json()["error"]["code"] == "unsupported_media_type"
+        assert writes == [], f"Expected 0 SQL writes for Content-Type={ct!r}, got {writes}"
+
+    assert StudioBridgeQueueBinding.objects.count() == 0
+    assert StudioBridgeJob.objects.count() == 0
+    assert StudioBridgeIntent.objects.count() == 0
+    assert StudioBridgeNonce.objects.count() == 0
+    assert StudioBridgeAuditEvent.objects.count() == 0
+    assert ExternalServiceRequest.objects.count() == 0
+    assert bridge_env.dispatched == []
+
+    # Valid application/json variants (case-insensitive, optional utf-8 charset) succeed.
+    for idx, valid_ct in enumerate(
+        (
+            "application/json",
+            "APPLICATION/JSON",
+            "application/json; charset=utf-8",
+            'application/json; charset="UTF-8"',
+        )
+    ):
+        body = _sample_submit_body(
+            intents=[{**_sample_submit_body()["intents"][0], "intent_id": f"ct-ok-intent-{idx}"}]
+        )
+        resp = client.post(
+            "/api/studio-render-bridge/v1/submit",
+            data=json.dumps(body).encode("utf-8"),
+            content_type=valid_ct,
+            **_bridge_headers(idempotency_key=f"ct-ok-{idx}"),
+        )
+        assert resp.status_code == 201, f"Expected 201 for Content-Type={valid_ct!r}, got {resp.status_code}"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_submit_atomic_commit_and_idempotency_crash_recovery(bridge_env, monkeypatch):
+    """Queue binding, job, intents, and nonce commit atomically in ONE durable
+    transaction: a crash or concurrent idempotency conflict rolls back cleanly
+    with zero orphan bindings, while post-commit crashes recover idempotently."""
+    from django.db import close_old_connections
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.apps.bots.models import StudioBridgeQueueBinding
+    from ergonaut.studio_bridge import intake as bridge_intake
+
+    bridge_env.auto_drain = False
+    client = Client()
+
+    # 1. Crash during StudioBridgeJob.objects.create rolls back StudioBridgeQueueBinding cleanly.
+    real_job_create = StudioBridgeJob.objects.create
+    fail_once = {"armed": True}
+
+    def _crash_on_job_create(*args, **kwargs):
+        if fail_once["armed"]:
+            fail_once["armed"] = False
+            raise RuntimeError("simulated crash during unified commit")
+        return real_job_create(*args, **kwargs)
+
+    monkeypatch.setattr(StudioBridgeJob.objects, "create", _crash_on_job_create)
+    with pytest.raises(RuntimeError, match="unified commit"):
+        _submit(client, idempotency_key="atomic-crash-1")
+    assert StudioBridgeQueueBinding.objects.count() == 0
+    assert StudioBridgeJob.objects.count() == 0
+    assert ExternalServiceRequest.objects.count() == 0
+
+    # Retry succeeds and admits exactly once!
+    r1 = _submit(client, idempotency_key="atomic-crash-1")
+    assert r1.status_code == 201
+    assert StudioBridgeQueueBinding.objects.count() == 1
+    assert ExternalServiceRequest.objects.count() == 1
+    assert len(bridge_env.dispatched) == 1
+
+    # 2. Concurrent IntegrityError race with DIFFERENT payload rolls back StudioBridgeQueueBinding!
+    diff_body = _sample_submit_body(
+        handoff_id="raced-different-handoff",
+        intents=[{**_sample_submit_body()["intents"][0], "intent_id": "raced-conflict-intent"}],
+    )
+    real_filter = StudioBridgeJob.objects.filter
+    skip_first_lookup = {"armed": True}
+
+    def _simulate_race_filter(*args, **kwargs):
+        if skip_first_lookup["armed"] and kwargs.get("idempotency_key") == "atomic-crash-1":
+            skip_first_lookup["armed"] = False
+            return real_filter(pk=uuid.uuid4())
+        return real_filter(*args, **kwargs)
+
+    monkeypatch.setattr(StudioBridgeJob.objects, "filter", _simulate_race_filter)
+    r_conflict = _submit(client, body=diff_body, idempotency_key="atomic-crash-1")
+    assert r_conflict.status_code == 409
+    assert r_conflict.json()["error"]["code"] == "idempotency_conflict"
+    assert not StudioBridgeQueueBinding.objects.filter(original_intent_id="raced-conflict-intent").exists()
+    monkeypatch.undo()
+
+    # 3. Crash after job commit (before admit) & after admit (before _record_admission) admit once.
+    p2 = _sample_submit_body(intents=[{**_sample_submit_body()["intents"][0], "intent_id": "atomic-step2"}])
+    real_admit = bridge_intake.admit
+    crash_admit = {"armed": True}
+
+    def _crash_before_admit(*args, **kwargs):
+        if crash_admit["armed"]:
+            crash_admit["armed"] = False
+            raise RuntimeError("crash before admit")
+        return real_admit(*args, **kwargs)
+
+    monkeypatch.setattr(bridge_intake, "admit", _crash_before_admit)
+    with pytest.raises(RuntimeError, match="crash before admit"):
+        _submit(client, body=p2, idempotency_key="atomic-crash-2")
+    monkeypatch.setattr(bridge_intake, "admit", real_admit)
+    r2 = _submit(client, body=p2, idempotency_key="atomic-crash-2")
+    assert r2.status_code == 200 and r2["X-Idempotent-Replay"] == "true"
+    assert len(bridge_env.dispatched) == 2
+
+    # 4. 6 concurrent threads racing on same Idempotency-Key admit ONCE.
+    p_conc = _sample_submit_body(intents=[{**_sample_submit_body()["intents"][0], "intent_id": "atomic-conc"}])
+    barrier = threading.Barrier(6)
+
+    def _worker(_idx):
+        close_old_connections()
+        try:
+            barrier.wait(timeout=10)
+            r = _submit(Client(), body=p_conc, idempotency_key="atomic-concurrent")
+            return r.status_code, r.json().get("job_id")
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(_worker, range(6)))
+
+    assert all(s in (200, 201) for s, _ in results)
+    assert len({jid for _, jid in results}) == 1
+    assert len(bridge_env.dispatched) == 3
+
+
+@pytest.mark.django_db
+def test_sweep_bridge_jobs_loaded_bot_scope_fair_cursor_and_redis_reset(bridge_env, monkeypatch):
+    """recovery.sweep_bridge_jobs must:
+    1) scope strictly to loaded bots and never mutate rows of unloaded bots;
+    2) paginate fairly with a durable cursor past stuck/unadmitted/tampered rows;
+    3) not count unadmitted no-ops as synced; and
+    4) clear any stale process-local cursor when another worker resets Redis."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from ergonaut.apps.bots import tasks
+    from ergonaut.studio_bridge import intake as bridge_intake
+    from ergonaut.studio_bridge import recovery
+
+    class _FakeRedis:
+        def __init__(self):
+            self.store: dict[str, str] = {}
+
+        def get(self, key: str):
+            return self.store.get(key)
+
+        def set(self, key: str, value: str, ex: int | None = None):
+            self.store[key] = value
+
+        def delete(self, key: str):
+            self.store.pop(key, None)
+
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(tasks, "redis_client", lambda: fake_redis)
+    tasks._RECOVERY_CURSORS.pop(recovery.SWEEP_CURSOR_KEY, None)
+
+    other_session = ConversationSession.objects.create(bot_name="unloaded_bot", user=bridge_env.lee)
+    old_base = timezone.now() - timedelta(hours=6)
+
+    def _seed_job(*, bot_name: str, session, idx: int, tamper_body: bool = False) -> StudioBridgeJob:
+        jid = uuid.uuid4()
+        body = bridge_intake.build_body(
+            issuer="storytime-studio",
+            job_id=jid,
+            intake_project="title-e",
+            human_id=LEE_TELEGRAM_ID,
+            script_revision=3,
+            script_sha256=TEST_SCRIPT_SHA,
+            text=f"seeded job {bot_name} {idx}",
+        )
+        raw_body = body.decode("utf-8")
+        j = StudioBridgeJob.objects.create(
+            id=jid,
+            service_id="storytime-studio",
+            credential_slot="primary",
+            credential_fingerprint=compute_token_sha256(TEST_TOKEN_PRIMARY)[:12],
+            idempotency_key=f"seed-{bot_name}-{idx}",
+            request_sha256="a" * 64,
+            studio_account_id="studio_user:lee",
+            mapped_telegram_user_id=LEE_TELEGRAM_ID,
+            mapped_role="super_admin",
+            policy_version=support.POLICY_VERSION,
+            policy_sha256="b" * 64,
+            owning_user=bridge_env.lee,
+            owning_session=session,
+            bot_name=bot_name,
+            studio_project_id="title-e",
+            storytime_project="title-e",
+            episode="ep01",
+            handoff_id=f"h-{bot_name}-{idx}",
+            script_revision=3,
+            script_content_sha256=TEST_SCRIPT_SHA,
+            source_job_label=f"studio-bridge:{jid}",
+            intake_request_id=f"studio-render-bridge:{jid}",
+            intake_body=(raw_body.replace("seeded", "TAMPERED") if tamper_body else raw_body),
+            intake_body_sha256=bridge_intake.body_sha256(body),
+            status=StudioBridgeJob.Status.UNCERTAIN,
+            last_error_code="admission_pending",
+            is_fixture=True,
+        )
+        StudioBridgeJob.objects.filter(pk=j.pk).update(
+            created_at=old_base + timedelta(seconds=idx),
+            updated_at=old_base + timedelta(seconds=idx),
+        )
+        j.refresh_from_db()
+        return j
+
+    # 1. Seed 8 older open rows belonging to an UNLOADED bot (must never enter scan window or be mutated).
+    unloaded_jobs = [_seed_job(bot_name="unloaded_bot", session=other_session, idx=i) for i in range(8)]
+    unloaded_timestamps = {j.pk: j.updated_at for j in unloaded_jobs}
+
+    # 2. Seed 7 older STUCK rows belonging to the LOADED bot (mix of unadmitted + tampered rows).
+    for i in range(7):
+        _seed_job(bot_name="storytime", session=bridge_env.session, idx=10 + i, tamper_body=(i % 2 == 1))
+
+    # 3. Submit 1 healthy newer storytime job and complete its render artifact.
+    r_ok = _submit(Client(), idempotency_key="fair-healthy-1")
+    assert r_ok.status_code == 201
+    bridge_env.adapter.complete_intent_with_synthetic_png(
+        project="title-e", episode="ep01", intent_id="title-e-ep01-s001"
+    )
+    healthy = StudioBridgeJob.objects.get(idempotency_key="fair-healthy-1")
+    assert healthy.status == StudioBridgeJob.Status.ENQUEUED
+
+    # Tick 1 (limit=3): scans stuck storytime rows 0..2 -> 0 synced, ZERO SQL writes, cursor saved in Redis!
+    synced_1, writes_1 = _capture_sql_writes(lambda: recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=3))
+    assert synced_1 == 0
+    assert writes_1 == []
+    assert recovery.SWEEP_CURSOR_KEY in fake_redis.store
+
+    # Tick 2 (limit=3): scans stuck storytime rows 3..5 -> 0 synced, ZERO SQL writes, cursor advances!
+    cursor_after_1 = fake_redis.store[recovery.SWEEP_CURSOR_KEY]
+    synced_2, writes_2 = _capture_sql_writes(lambda: recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=3))
+    assert synced_2 == 0
+    assert writes_2 == []
+    assert fake_redis.store[recovery.SWEEP_CURSOR_KEY] != cursor_after_1
+
+    # Tick 3 (limit=3): scans 7th stuck row + healthy job -> syncs healthy job to COMPLETED, resets cursor!
+    synced_3 = recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=3)
+    assert synced_3 == 1
+    healthy.refresh_from_db()
+    assert healthy.status == StudioBridgeJob.Status.COMPLETED
+    assert healthy.artifacts.count() == 1
+    assert recovery.SWEEP_CURSOR_KEY not in fake_redis.store
+
+    # Verify ZERO mutations to any unloaded_bot row!
+    for j in unloaded_jobs:
+        j.refresh_from_db()
+        assert j.updated_at == unloaded_timestamps[j.pk]
+        assert j.status == StudioBridgeJob.Status.UNCERTAIN
+
+    # 4. No stale process-local fallback after another worker resets Redis!
+    #    Place healthy2 OLDER than the 7 stuck rows, put Worker A's stale local cursor
+    #    at stuck row 2 (past healthy2), then have Worker B delete the Redis cursor key.
+    #    With limit=3, Worker A reaches healthy2 on Tick 1 ONLY if it honors Redis=None
+    #    and clears its stale local cursor instead of falling back to it!
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    ExternalServiceRequest.objects.first().session.messages.all().delete()
+    body_2 = _sample_submit_body(intents=[{**_sample_submit_body()["intents"][0], "intent_id": "fair-healthy-2-shot"}])
+    r_ok2 = _submit(Client(), body=body_2, idempotency_key="fair-healthy-2")
+    assert r_ok2.status_code == 201
+    bridge_env.adapter.complete_intent_with_synthetic_png(
+        project="title-e", episode="ep01", intent_id="fair-healthy-2-shot"
+    )
+    healthy2 = StudioBridgeJob.objects.get(idempotency_key="fair-healthy-2")
+    StudioBridgeJob.objects.filter(pk=healthy2.pk).update(
+        created_at=old_base - timedelta(minutes=5),
+        updated_at=old_base - timedelta(minutes=5),
+    )
+    healthy2.refresh_from_db()
+    assert healthy2.status == StudioBridgeJob.Status.ENQUEUED
+
+    # Put a stale mid-list cursor (at stuck row 2, strictly after healthy2) into Worker A's
+    # local cache AND Redis, then have Worker B delete the Redis key!
+    stale_mid_cursor = ((old_base + timedelta(seconds=12)).isoformat(), str(uuid.uuid4()))
+    tasks._save_recovery_cursor(recovery.SWEEP_CURSOR_KEY, stale_mid_cursor)
+    assert tasks._RECOVERY_CURSORS[recovery.SWEEP_CURSOR_KEY] == stale_mid_cursor
+    fake_redis.delete(recovery.SWEEP_CURSOR_KEY)
+
+    # Tick 1 with limit=3: if Worker A wrongly fell back to stale_mid_cursor it would scan
+    # stuck rows 3..5 and return 0; honoring Redis=None finds healthy2 immediately!
+    synced_after_reset = recovery.sweep_bridge_jobs(registry=bridge_env.registry, limit=3)
+    assert synced_after_reset == 1
+    healthy2.refresh_from_db()
+    assert healthy2.status == StudioBridgeJob.Status.COMPLETED
+    assert healthy2.artifacts.count() == 1

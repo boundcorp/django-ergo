@@ -9,6 +9,7 @@ are never accepted by any non-bridge Ergonaut endpoint.
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 from django.http import HttpResponse, JsonResponse
@@ -28,11 +29,11 @@ from ergonaut.studio_bridge.service import (
     get_bridge_job_by_idempotency,
     get_bridge_job_status,
     read_bridge_artifact,
-    record_audit,
     submit_bridge_job,
 )
-from ergonaut.studio_bridge.transport import assert_direct_tls_and_host, check_and_record_replay
+from ergonaut.studio_bridge.transport import assert_direct_tls_and_host, validate_replay_headers
 
+log = logging.getLogger(__name__)
 router = Router(tags=["studio-render-bridge"])
 
 
@@ -79,37 +80,86 @@ def _json_error(exc: BridgeError) -> JsonResponse:
     return resp
 
 
+def _require_json_content_type(request) -> None:
+    """Require Content-Type: application/json (optional charset=utf-8 only); reject others with 415."""
+    raw = str(request.headers.get("Content-Type", "") or "").strip()
+    if not raw:
+        raise BridgeError(
+            415,
+            "unsupported_media_type",
+            "Content-Type must be application/json (UTF-8)",
+        )
+    parts = [part.strip() for part in raw.split(";")]
+    media_type = parts[0].lower()
+    if media_type != "application/json":
+        raise BridgeError(
+            415,
+            "unsupported_media_type",
+            "Content-Type must be application/json (UTF-8)",
+        )
+    seen_charset = False
+    for param in parts[1:]:
+        if not param:
+            continue
+        if "=" not in param:
+            raise BridgeError(
+                415,
+                "unsupported_media_type",
+                "Content-Type contains a malformed parameter",
+            )
+        key, value = param.split("=", 1)
+        key = key.strip().lower()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+            value = value[1:-1].strip()
+        if key == "charset":
+            if seen_charset or value.lower() != "utf-8":
+                raise BridgeError(
+                    415,
+                    "unsupported_media_type",
+                    "Content-Type charset must be utf-8",
+                )
+            seen_charset = True
+        else:
+            raise BridgeError(
+                415,
+                "unsupported_media_type",
+                "Content-Type must be application/json (optional charset=utf-8)",
+            )
+
+
 def _authenticate_bridge_request(
     request, *, operation: str
-) -> tuple[BridgeRuntimeConfig, VerifiedCredential, str, Any]:
-    """Enforce kill switch, direct TLS, Host allowlist, digest-only bearer auth, replay check, and bot lookup."""
+) -> tuple[BridgeRuntimeConfig, VerifiedCredential, str, Any, tuple[int, str, Any]]:
+    """Read-only enforcement of kill switch, direct TLS, Host allowlist, digest-only bearer auth,
+    replay headers, account header, and bot freshness. Performs ZERO database writes."""
     config = load_runtime_config()
     assert_direct_tls_and_host(request, config)
 
     auth_header = str(request.headers.get("Authorization", "") or "")
     if not auth_header.startswith("Bearer "):
-        record_audit(operation="auth_denied", outcome="denied", reason_code="missing_bearer")
+        log.warning("Studio bridge %s denied: missing_bearer", operation)
         raise BridgeError(401, "unauthorized", "Authorization: Bearer token is required")
     raw_token = auth_header[7:]
     try:
         credential = verify_bearer_token(raw_token, config)
     except BridgeError as exc:
-        record_audit(operation="auth_denied", outcome="denied", reason_code=exc.code, detail=exc.message)
+        log.warning("Studio bridge %s denied: %s", operation, exc.code)
         raise
 
     try:
-        check_and_record_replay(
+        replay_ctx = validate_replay_headers(
             request,
             service_id=credential.service_id,
             skew_seconds=config.timestamp_skew_seconds,
         )
     except BridgeError as exc:
-        record_audit(
-            operation="replay_denied",
-            outcome="denied",
-            reason_code=exc.code,
-            detail=exc.message,
-            credential=credential,
+        log.warning(
+            "Studio bridge %s replay denied for service=%s fp=%s: %s",
+            operation,
+            credential.service_id,
+            credential.fingerprint,
+            exc.code,
         )
         raise
 
@@ -125,14 +175,17 @@ def _authenticate_bridge_request(
         registry._checked = 0.0
     bot = registry.get(config.policy.bot_name)
     assert_registry_bot_fresh(registry, bot)
-    return config, credential, studio_account_id, bot
+    return config, credential, studio_account_id, bot, replay_ctx
 
 
 @router.post("/submit")
 def submit_render_job(request):
     """Submit 1..500 finite H3 preview intents for a verified Studio account and approved project."""
     try:
-        config, credential, studio_account_id, bot = _authenticate_bridge_request(request, operation="submit")
+        config, credential, studio_account_id, bot, replay_ctx = _authenticate_bridge_request(
+            request, operation="submit"
+        )
+        _require_json_content_type(request)
         try:
             body = request.read(4 * 1024 * 1024 + 1)
             if len(body) > 4 * 1024 * 1024:
@@ -162,6 +215,7 @@ def submit_render_job(request):
             studio_account_id=studio_account_id,
             idempotency_key=idempotency_key,
             payload=validated.model_dump(),
+            replay_nonce=replay_ctx,
         )
         resp = JsonResponse(job_data, status=200 if is_replay else 201)
         resp["Cache-Control"] = "no-store"
@@ -176,7 +230,9 @@ def submit_render_job(request):
 def job_status_by_idempotency(request, idempotency_key: str, studio_project_id: str | None = None):
     """Look up an existing bridge job by Idempotency-Key (for safe unknown-POST reconciliation)."""
     try:
-        config, credential, studio_account_id, bot = _authenticate_bridge_request(request, operation="status")
+        config, credential, studio_account_id, bot, replay_ctx = _authenticate_bridge_request(
+            request, operation="status"
+        )
         data = get_bridge_job_by_idempotency(
             config=config,
             credential=credential,
@@ -184,6 +240,7 @@ def job_status_by_idempotency(request, idempotency_key: str, studio_project_id: 
             studio_account_id=studio_account_id,
             idempotency_key=idempotency_key,
             expected_project_id=studio_project_id.strip() if studio_project_id else None,
+            replay_nonce=replay_ctx,
         )
         resp = JsonResponse(data, status=200)
         resp["Cache-Control"] = "no-store"
@@ -196,7 +253,9 @@ def job_status_by_idempotency(request, idempotency_key: str, studio_project_id: 
 def job_status(request, job_id: str, studio_project_id: str | None = None):
     """Query live status and verified artifact metadata for a bound bridge job."""
     try:
-        config, credential, studio_account_id, bot = _authenticate_bridge_request(request, operation="status")
+        config, credential, studio_account_id, bot, replay_ctx = _authenticate_bridge_request(
+            request, operation="status"
+        )
         data = get_bridge_job_status(
             config=config,
             credential=credential,
@@ -204,6 +263,7 @@ def job_status(request, job_id: str, studio_project_id: str | None = None):
             studio_account_id=studio_account_id,
             job_id=job_id,
             expected_project_id=studio_project_id.strip() if studio_project_id else None,
+            replay_nonce=replay_ctx,
         )
         resp = JsonResponse(data, status=200)
         resp["Cache-Control"] = "no-store"
@@ -216,7 +276,9 @@ def job_status(request, job_id: str, studio_project_id: str | None = None):
 def read_artifact(request, job_id: str, artifact_id: str, studio_project_id: str | None = None):
     """Stream verified bounded bytes for a completed artifact bound to the originating job and project."""
     try:
-        config, credential, studio_account_id, bot = _authenticate_bridge_request(request, operation="artifact_read")
+        config, credential, studio_account_id, bot, replay_ctx = _authenticate_bridge_request(
+            request, operation="artifact_read"
+        )
         artifact, verified = read_bridge_artifact(
             config=config,
             credential=credential,
@@ -225,6 +287,7 @@ def read_artifact(request, job_id: str, artifact_id: str, studio_project_id: str
             job_id=job_id,
             artifact_id=artifact_id,
             expected_project_id=studio_project_id.strip() if studio_project_id else None,
+            replay_nonce=replay_ctx,
         )
         resp = HttpResponse(verified.raw, content_type=verified.content_type, status=200)
         resp["Cache-Control"] = "no-store"

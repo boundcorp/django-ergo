@@ -95,14 +95,17 @@ def assert_direct_tls_and_host(request: Any, config: BridgeRuntimeConfig) -> Non
         raise BridgeError(400, "invalid_host", "Host header is not on the Studio render bridge allowlist")
 
 
-def check_and_record_replay(
+def validate_replay_headers(
     request: Any,
     *,
     service_id: str,
     skew_seconds: int,
     now_epoch: float | None = None,
-) -> tuple[int, str]:
-    """Validate ``X-Bridge-Protocol``, ``X-Bridge-Timestamp``, and unique ``X-Bridge-Nonce``."""
+) -> tuple[int, str, datetime]:
+    """Read-only validation of ``X-Bridge-Protocol``, ``X-Bridge-Timestamp``, and ``X-Bridge-Nonce``.
+
+    Performs zero database writes so rejected requests never mutate ``StudioBridgeNonce``.
+    """
     from ergonaut.apps.bots.models import StudioBridgeNonce
 
     headers = getattr(request, "headers", {}) or {}
@@ -123,21 +126,61 @@ def check_and_record_replay(
         raise BridgeError(400, "invalid_nonce", "X-Bridge-Nonce must be 16-64 URL-safe characters")
 
     now_dt = timezone.now() if now_epoch is None else datetime.fromtimestamp(current, tz=UTC)
-    expires_at = now_dt + timedelta(seconds=skew_seconds * 2 + 60)
+    if StudioBridgeNonce.objects.filter(service_id=service_id, nonce=nonce).exists():
+        raise BridgeError(409, "replay_detected", "X-Bridge-Nonce has already been used")
 
-    # Best-effort prune of expired nonces for this service before inserting.
-    StudioBridgeNonce.objects.filter(service_id=service_id, expires_at__lt=now_dt).delete()
+    return ts, nonce, now_dt
+
+
+def record_replay_nonce(
+    *,
+    service_id: str,
+    nonce: str,
+    request_timestamp: int,
+    skew_seconds: int,
+    now_dt: datetime | None = None,
+) -> None:
+    """Durably record a validated nonce after all request validation has succeeded."""
+    from ergonaut.apps.bots.models import StudioBridgeNonce
+
+    effective_now = timezone.now() if now_dt is None else now_dt
+    expires_at = effective_now + timedelta(seconds=skew_seconds * 2 + 60)
+
     try:
         with transaction.atomic():
+            # Best-effort prune of expired nonces for this service before inserting.
+            StudioBridgeNonce.objects.filter(service_id=service_id, expires_at__lt=effective_now).delete()
             StudioBridgeNonce.objects.create(
                 service_id=service_id,
                 nonce=nonce,
-                request_timestamp=ts,
+                request_timestamp=request_timestamp,
                 expires_at=expires_at,
             )
     except IntegrityError as exc:
         raise BridgeError(409, "replay_detected", "X-Bridge-Nonce has already been used") from exc
 
+
+def check_and_record_replay(
+    request: Any,
+    *,
+    service_id: str,
+    skew_seconds: int,
+    now_epoch: float | None = None,
+) -> tuple[int, str]:
+    """Validate ``X-Bridge-Protocol``, ``X-Bridge-Timestamp``, and record unique ``X-Bridge-Nonce``."""
+    ts, nonce, now_dt = validate_replay_headers(
+        request,
+        service_id=service_id,
+        skew_seconds=skew_seconds,
+        now_epoch=now_epoch,
+    )
+    record_replay_nonce(
+        service_id=service_id,
+        nonce=nonce,
+        request_timestamp=ts,
+        skew_seconds=skew_seconds,
+        now_dt=now_dt,
+    )
     return ts, nonce
 
 

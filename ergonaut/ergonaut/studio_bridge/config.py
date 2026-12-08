@@ -7,7 +7,7 @@ import hmac
 import json
 import re
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -49,7 +49,7 @@ class VerifiedCredential:
     service_id: str
     slot: str  # "primary" | "next"
     fingerprint: str  # first 12 hex chars of verifier SHA-256 (non-secret identifier)
-    verified_digest: str  # exact 64-hex verifier SHA-256 (never logged/serialized)
+    verified_digest: str = field(repr=False)  # exact 64-hex verifier SHA-256 (never logged/serialized)
 
 
 @dataclass(frozen=True)

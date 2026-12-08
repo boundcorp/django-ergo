@@ -1300,6 +1300,7 @@ def _load_recovery_cursor(cursor_key: str) -> tuple[str, str] | None:
                 ts_iso, pk = raw.split("|", 1)
                 if ts_iso and pk:
                     return ts_iso, pk
+            _RECOVERY_CURSORS.pop(cursor_key, None)
             return None
     return _RECOVERY_CURSORS.get(cursor_key)
 
@@ -1336,6 +1337,7 @@ def _scan_with_cursor(  # noqa: PLR0913
     and a durable cursor so >100 skipped or forged rows never starve later rows."""
     from datetime import datetime
 
+    from django.core.exceptions import ValidationError
     from django.db.models import Q
 
     ordered = qs.order_by(ts_field, "pk")
@@ -1353,7 +1355,7 @@ def _scan_with_cursor(  # noqa: PLR0913
                 page_qs = page_qs.filter(
                     Q(**{f"{ts_field}__gt": cursor_ts}) | Q(**{ts_field: cursor_ts, "pk__gt": cursor_pk})
                 )
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, ValidationError):
                 cursor = None
                 page_qs = ordered
         remaining_scan = max_scan - scanned
