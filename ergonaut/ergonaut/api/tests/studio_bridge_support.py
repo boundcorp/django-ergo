@@ -91,7 +91,7 @@ QUEUE_TOOLS = textwrap.dedent(
 
 MEDIA_TOOLS = textwrap.dedent(
     '''
-    """Test stand-ins for the EXPECTED video and speech queue tools (write the fixture queue)."""
+    """Test stand-ins for the video and speech queue tools of ergo-bots #452 (write the fixture queue)."""
     from django_ergo.bots import bot_tool
     from django_ergo.bots.policy_review import is_restricted_actor, verified_actor
 

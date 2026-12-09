@@ -7,9 +7,12 @@ reviewed by the role policy reviewer. ``StorytimeBotQueueAdapter``'s write
 methods therefore still fail closed.
 
 Reads: ``StorytimeBotQueueAdapter.read_status`` is a read-only projection of
-the loaded Storytime bot's queue tables (``ImageJob``, ``ImageJobEvent``,
-``RyanImageApproval``, ``ImageQueueControl``) for the exact globally bound
-queue intent ids of one bridge job. It runs no tool, builds no
+the loaded Storytime bot's queue tables for the exact globally bound queue
+intent ids of one bridge job: image (``ImageJob``, ``ImageJobEvent``,
+``RyanImageApproval``, ``ImageQueueControl``), video (``VideoJob``,
+``VideoJobEvent``, ``VideoQueueControl``) and speech (``SpeechJob``,
+``SpeechQueueControl``), as defined by ergo-bots PR #452's
+``docs/studio-video-speech-adapter-contract.md``. It runs no tool, builds no
 ``ToolContext`` and takes no actor, and changes nothing.
 
 ``FixtureRenderQueueAdapter`` is an in-memory, test-only queue the test bot's
@@ -22,6 +25,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import wave
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -72,6 +76,69 @@ class RenderQueueAdapter(Protocol):
     ) -> dict[str, Any]: ...
 
     def artifact_root(self, bot: Any) -> Path: ...
+
+
+# Bot table names each kind's real projection reads; a bot missing any keeps the kind CLOSED.
+KIND_TABLES: dict[str, tuple[str, ...]] = {
+    IMAGE: ("ImageJob", "ImageJobEvent", "RyanImageApproval", "ImageQueueControl"),
+    VIDEO: ("VideoJob", "VideoJobEvent", "VideoQueueControl"),
+    SPEECH: ("SpeechJob", "SpeechQueueControl"),
+}
+VIDEO_FREE_COST_BASIS = "ryan_hosted_free"  # the bot's cost_basis inside a video free authorization
+VIDEO_LANE = "ryan_minimax"
+SPEECH_WAV_RATE = 24000
+# The bot's own queue states, mapped into the bridge vocabulary. Anything else is "unknown",
+# which the service treats as needing reconciliation (never adopted as progress or success).
+_BOT_STATES = frozenset(
+    {
+        "queued",
+        "submitting",
+        "submitted",
+        "running",
+        "downloading",
+        "done",
+        "failed",
+        "ambiguous",
+        "remote_missing",
+        "download_failed",
+        "cancel_requested",
+        "cancelled",
+    }
+)
+
+
+def map_bot_state(state: Any) -> str:
+    """Bot queue state -> bridge state vocabulary (identity for known states, else ``unknown``)."""
+    text = str(state or "")
+    return text if text in _BOT_STATES else "unknown"
+
+
+def _contained_relpath(root: Path, output: Any) -> str:
+    """Path of a bot output relative to the artifact root, or "" when it is not strictly inside it.
+
+    The bot stores absolute paths. Containment here is lexical only; the follow-up
+    ``verify_artifact_file`` / stream open are the no-follow checks.
+    """
+    text = str(output or "").strip()
+    if not text or "\x00" in text:
+        return ""
+    path = Path(os.path.normpath(text))
+    if path.is_absolute():
+        try:
+            path = path.relative_to(root)
+        except ValueError:
+            return ""
+    if not path.parts or ".." in path.parts:
+        return ""
+    return path.as_posix()
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _int_or_none(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 class StorytimeBotQueueAdapter:
@@ -149,28 +216,53 @@ class StorytimeBotQueueAdapter:
         return False
 
     def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = (), kind: str = IMAGE) -> None:
-        """Read-only check that the loaded Storytime bot exposes required queue tables and tools.
+        """Read-only capability check: the loaded bot must expose the kind's tables and tools.
 
-        Video and speech stay CLOSED here: the real bot's status tables for them are not
-        confirmed, so the read-only projection is unavailable until it is added deliberately.
+        Image needs its four tables plus any ``required_tools``. Video and speech additionally
+        need every tool the kind table lists as ``always_required`` (checked on every call, also
+        for status reads), so a bot without them keeps the kind CLOSED: ``503 kind_unavailable``
+        before any write. Nothing is called and nothing is written.
         """
-        if kind != IMAGE:
+        if kind not in KIND_TABLES:
             raise BridgeError(503, "kind_unavailable", f"Storytime {kind} queue is not available on this bridge")
-        self._resolve_tables(bot)
-        for name in required_tools:
+        tables = self._resolve_kind_tables(bot, kind)
+        if kind != IMAGE and (bot is None or tables is None):
+            raise BridgeError(503, "kind_unavailable", f"Storytime {kind} queue is not available on this bridge")
+        names = tuple(required_tools)
+        if kind != IMAGE:
+            names += tuple(n for n in spec_for(kind).always_required if n not in names)
+        for name in names:
             if name not in ALLOWLISTED_BOT_TOOLS:
                 raise BridgeError(403, "tool_not_allowed", f"Tool {name!r} is not on the bridge allowlist")
             if not self._has_tool(bot, name):
-                raise BridgeError(
-                    503, "queue_unavailable", f"Storytime queue tool {name!r} is not available on loaded bot"
-                )
+                code = "queue_unavailable" if kind == IMAGE else "kind_unavailable"
+                raise BridgeError(503, code, f"Storytime queue tool {name!r} is not available on loaded bot")
+
+    def _resolve_kind_tables(self, bot: Any, kind: str) -> tuple[Any, ...] | None:
+        if kind == IMAGE:
+            return self._resolve_tables(bot)
+        if bot is None or not callable(getattr(bot, "table", None)):
+            return None
+        try:
+            return tuple(bot.table(name) for name in KIND_TABLES[kind])
+        except LookupError:
+            return None
 
     def read_status(
         self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str, kind: str = IMAGE
     ) -> dict[str, Any]:
         """Read-only projection of the bound intents' queue rows (no tool, no actor)."""
+        if kind == VIDEO:
+            return self._read_video_status(bot, project=project, episode=episode, intent_ids=intent_ids, job=job)
+        if kind == SPEECH:
+            return self._read_speech_status(bot, project=project, episode=episode, intent_ids=intent_ids, job=job)
         if kind != IMAGE:
             raise BridgeError(503, "kind_unavailable", f"Storytime {kind} queue is not available on this bridge")
+        return self._read_image_status(bot, project=project, episode=episode, intent_ids=intent_ids, job=job)
+
+    def _read_image_status(
+        self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str
+    ) -> dict[str, Any]:
         jobs_t, events_t, approvals_t, control_t = self._resolve_tables(bot)
         wanted = sorted(set(intent_ids))
         rows = []
@@ -205,6 +297,198 @@ class StorytimeBotQueueAdapter:
                 "authorization_id": str(free[0].pk) if free else "",
                 "cost_basis": FREE_COST_BASIS if free else "",
             },
+        }
+
+    def _kind_tables(self, bot: Any, kind: str) -> tuple[Any, ...]:
+        tables = self._resolve_kind_tables(bot, kind)
+        if tables is None:
+            raise BridgeError(503, "kind_unavailable", f"Storytime {kind} queue is not available on this bridge")
+        return tables
+
+    # -- video -------------------------------------------------------------------------------
+
+    @staticmethod
+    def _video_fingerprint(row: Any) -> str:
+        """Bridge-side drift detector (the video table has no fingerprint column).
+
+        Derived only from fields fixed at enqueue (never provider-run state), so a row that
+        later changes identity is flagged for reconciliation instead of silently adopted.
+        """
+        identity = {
+            "intent_id": row.intent_id,
+            "project": row.project,
+            "episode": row.episode,
+            "revision": row.revision,
+            "attempt": row.attempt,
+            "prompt_sha256": row.prompt_sha256,
+            "first_frame_sha256": row.first_frame_sha256,
+            "route": row.route,
+            "lane": row.lane,
+        }
+        return hashlib.sha256(_canonical(identity).encode("utf-8")).hexdigest()
+
+    def _video_artifact(self, bot: Any, row: Any) -> dict[str, Any]:
+        """Raw MP4 preferred; the trimmed derivative only when no raw output is recorded.
+
+        ``has_audio`` comes only from the bot's stored ffprobe stream list (``probe['audio']``):
+        absent or malformed evidence is ``None`` (unknown), never a guess. A derivative is the
+        bot's ``-an`` cut, so it is reported silent, never as having audio.
+        """
+        raw_sha = str(row.sha256 or "").strip()
+        if row.output and raw_sha:
+            output, sha, variant = row.output, raw_sha, "raw"
+            probe = row.probe if isinstance(row.probe, dict) else {}
+            audio = probe.get("audio")
+            has_audio: bool | None = bool(audio) if isinstance(audio, list) else None
+            size = _int_or_none(row.size_bytes)
+        elif row.derivative and str(row.derivative_sha256 or "").strip():
+            output, sha, variant = row.derivative, str(row.derivative_sha256).strip(), "derivative"
+            has_audio, size = False, None
+        else:
+            return {"output": "", "sha256": "", "has_audio": None}
+        relpath = _contained_relpath(self.artifact_root(bot), output)
+        if not relpath.lower().endswith(".mp4"):
+            return {"output": "", "sha256": "", "has_audio": None}
+        art: dict[str, Any] = {
+            "output": relpath,
+            "sha256": sha,
+            "content_type": "video/mp4",
+            "variant": variant,
+            "has_audio": has_audio,
+        }
+        if size is not None:
+            art["size_bytes"] = size
+        return art
+
+    def _read_video_status(
+        self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str
+    ) -> dict[str, Any]:
+        jobs_t, events_t, control_t = self._kind_tables(bot, VIDEO)
+        wanted = sorted(set(intent_ids))
+        rows, authorized = [], set()
+        auth_event = None
+        for row in jobs_t.objects.filter(project=project, episode=episode, intent_id__in=wanted).order_by("intent_id"):
+            enqueued = events_t.objects.filter(job=row, note="enqueued").order_by("pk").first()
+            ev = enqueued.evidence if enqueued is not None and isinstance(enqueued.evidence, dict) else {}
+            source = ev.get("source") if isinstance(ev.get("source"), dict) else {}
+            row_job = str(source.get("job") or "")
+            state = map_bot_state(row.state)
+            entry = {
+                "intent_id": row.intent_id,
+                "state": state,
+                "fingerprint": self._video_fingerprint(row),
+                "provider_ref": str(row.remote_job_id or ""),
+                "provider": row.route if row.lane == row.route == VIDEO_LANE else f"{row.lane}/{row.route}",
+                "job": row_job,
+                "closed_out": False,
+            }
+            if state == "done":
+                entry.update(self._video_artifact(bot, row))
+            rows.append(entry)
+            if row_job == job and row.approval and self._video_free_authorized(events_t, row, job):
+                authorized.add(row.intent_id)
+                auth_event = auth_event or self._video_approval_event(events_t, row)
+        control = control_t.objects.filter(lane=VIDEO_LANE).first()
+        return {
+            "jobs": rows,
+            "paused": control.paused if control is not None else True,
+            "pause_reason": (control.pause_reason if control is not None else "") or "",
+            "free_authorization": {
+                "authorized": bool(wanted) and set(wanted) <= authorized,
+                "authorization_id": f"video-approval:{auth_event.pk}" if auth_event is not None else "",
+                "cost_basis": VIDEO_FREE_COST_BASIS if authorized else "",
+            },
+        }
+
+    @staticmethod
+    def _video_approval_event(events_t: Any, row: Any) -> Any:
+        return events_t.objects.filter(job=row, note__startswith="approved:").order_by("-pk").first()
+
+    def _video_free_authorized(self, events_t: Any, row: Any, job: str) -> bool:
+        """True only for an unrevoked free authorization bound to this exact source job and intent."""
+        if events_t.objects.filter(job=row, note="free authorization revoked").exists():
+            return False
+        event = self._video_approval_event(events_t, row)
+        evidence = event.evidence if event is not None and isinstance(event.evidence, dict) else {}
+        auth = evidence.get("free_authorization")
+        if not isinstance(auth, dict) or auth.get("job") != job or auth.get("cost_basis") != VIDEO_FREE_COST_BASIS:
+            return False
+        members = auth.get("members")
+        return isinstance(members, dict) and row.intent_id in members
+
+    # -- speech ------------------------------------------------------------------------------
+
+    def _speech_artifact(self, bot: Any, row: Any) -> dict[str, Any]:
+        """Output only when the bot recorded a 24 kHz mono WAV with a hash; the header is re-verified on read."""
+        sha = str(row.sha256 or "").strip()
+        if not row.output or not sha or row.sample_rate != SPEECH_WAV_RATE or row.channels != 1:
+            return {"output": "", "sha256": ""}
+        relpath = _contained_relpath(self.artifact_root(bot), row.output)
+        if not relpath.lower().endswith(".wav"):
+            return {"output": "", "sha256": ""}
+        art: dict[str, Any] = {
+            "output": relpath,
+            "sha256": sha,
+            "content_type": "audio/wav",
+            "sample_rate": row.sample_rate,
+            "channels": row.channels,
+        }
+        size = _int_or_none(row.bytes)
+        if size is not None:
+            art["size_bytes"] = size
+        if isinstance(row.duration_s, int | float) and not isinstance(row.duration_s, bool):
+            art["duration_s"] = float(row.duration_s)
+        return art
+
+    def _read_speech_status(
+        self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str
+    ) -> dict[str, Any]:
+        jobs_t, control_t = self._kind_tables(bot, SPEECH)
+        wanted = sorted(set(intent_ids))
+        rows, authorized, first_pk = [], set(), None
+        for row in jobs_t.objects.filter(project=project, episode=episode, intent_id__in=wanted).order_by("intent_id"):
+            origin = row.origin if isinstance(row.origin, dict) else {}
+            row_job = str(origin.get("job") or "")
+            state = map_bot_state(row.state)
+            entry = {
+                "intent_id": row.intent_id,
+                "state": state,
+                "fingerprint": row.fingerprint,
+                "provider_ref": str(row.provider_ref or ""),
+                "job": row_job,
+                "closed_out": False,
+            }
+            if state == "done":
+                entry.update(self._speech_artifact(bot, row))
+            rows.append(entry)
+            auth = row.authorization if isinstance(row.authorization, dict) else {}
+            members = auth.get("members")
+            if (
+                row_job == job
+                and auth
+                and auth.get("revoked") is False
+                and auth.get("cost_basis") == FREE_COST_BASIS
+                and isinstance(members, dict | list)
+                and row.intent_id in members
+            ):
+                authorized.add(row.intent_id)
+                first_pk = first_pk if first_pk is not None else row.pk
+        control = control_t.objects.filter(project=project, episode=episode).first()
+        enabled = bool(control is not None and control.enabled)
+        reason = (control.reason if control is not None else "") or ""
+        blocked = bool(jobs_t.objects.filter(state__in=["submitting", "ambiguous"]).exists())
+        return {
+            "jobs": rows,
+            "paused": not enabled,
+            "pause_reason": "" if enabled else reason,
+            "free_authorization": {
+                "authorized": bool(wanted) and set(wanted) <= authorized,
+                "authorization_id": f"speech-authorization:{first_pk}" if authorized else "",
+                "cost_basis": FREE_COST_BASIS if authorized else "",
+            },
+            "auto_drain": {"enabled": enabled},
+            "blocked_for_reconciliation": blocked,
+            "max_in_flight": 1,
         }
 
     def artifact_root(self, bot: Any) -> Path:

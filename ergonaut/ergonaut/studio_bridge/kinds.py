@@ -5,7 +5,8 @@ change in the bot's tool names or argument shapes is a one-line edit. Anything t
 loaded bot does not provide keeps that kind CLOSED: ``queue_adapter`` preflights the
 required tools (and, for the real adapter, the status projection) before any write.
 
-Tool names marked EXPECTED are agreed with the ergo-bots owner but not yet live.
+The video and speech names are the ones ergo-bots PR #452 defines
+(``docs/studio-video-speech-adapter-contract.md``); they are PR-only there, not deployed.
 ``video_queue_register_title`` is deliberately absent: registration is approval
 evidence, and the bridge never mints approval or fabricates an actor.
 """
@@ -70,7 +71,7 @@ KIND_SPECS: dict[str, KindSpec] = {
         content_types=("image/png", "image/jpeg", "image/webp"),
         always_required=("ryan_image_queue_enqueue",),
     ),
-    VIDEO: KindSpec(  # EXPECTED names; authorize mirrors image
+    VIDEO: KindSpec(  # ergo-bots #452 names
         kind=VIDEO,
         route_provider="ryan_minimax",
         route_model=VIDEO_MODEL_LABEL,  # the queue row carries this descriptive label; no real model id exists
@@ -84,7 +85,7 @@ KIND_SPECS: dict[str, KindSpec] = {
         content_types=("video/mp4",),
         always_required=("video_queue_enqueue", "video_queue_authorize_free", "video_queue_status"),
     ),
-    SPEECH: KindSpec(  # EXPECTED, pending in ergo-bots
+    SPEECH: KindSpec(  # ergo-bots #452 names
         kind=SPEECH,
         route_provider="ryan-qwen-tts",
         route_model="qwen3-tts",

@@ -1,9 +1,11 @@
 # Studio render bridge: video and speech kinds (final state of PR #461)
 
-Status: implemented and tested offline behind a fixture adapter. **Closed by
-default and closed against the real Storytime bot** until the bot provides the
-tools and tables listed under "What the bot must provide". No provider, queue,
-cluster or secret was touched.
+Status: implemented and tested offline. **Closed by default** (per-project
+opt-in). The real adapter now has read-only video and speech status projections
+and a real capability preflight against the bot tables/tools defined by ergo-bots
+PR #452 (`docs/studio-video-speech-adapter-contract.md`, PR-only there, not
+deployed); a bot lacking them keeps the kind `503 kind_unavailable`. No provider,
+queue, cluster or secret was touched.
 
 ## Contract
 
@@ -57,7 +59,7 @@ cluster or secret was touched.
 Route bindings, tool names, extra enqueue args and content types per kind live in
 `KIND_SPECS`; `queue_adapter.ALLOWLISTED_BOT_TOOLS` and `intake.QUEUE_TOOLS` are
 derived from it, and `build_plan` refuses any tool outside the kind's entry.
-EXPECTED shapes (one-line changes there):
+Shapes as defined by ergo-bots #452 (one-line changes there):
 
 | kind | enqueue | authorize | status | auto |
 |---|---|---|---|---|
@@ -72,12 +74,50 @@ provider, model, text, language, seed, voice[+instruct] | voice_description`.
 
 ## Status and artifacts
 
-- `read_status(kind=...)` is a read-only projection; the fixture adapter
-  implements it for all kinds. Expected row fields: `intent_id, state,
-  fingerprint, provider_ref, output, sha256, job, closed_out`, and for non-image
-  `provider, model`; video optionally `has_audio` (probe evidence). The bridge
-  reports `has_audio: null` unless the row supplies a boolean; it never infers it.
-  Speech artifacts report `duration_ms` from the verified WAV header.
+- `read_status(kind=...)` is a read-only projection by the exact globally bound
+  queue intent ids (no tool run, no `ToolContext`, no actor, no write). Row
+  fields consumed by the service: `intent_id, state, fingerprint, provider_ref,
+  output, sha256, job, closed_out`, optional `provider`, `model`, `content_type`,
+  `size_bytes` (a disagreement with the verified bytes needs reconciliation) and,
+  for video, `has_audio`. The bridge reports `has_audio: null` unless the row
+  supplies a boolean; it never infers it. Speech artifacts report `duration_ms`
+  from the verified WAV header.
+- **Real video projection** (`VideoJob`, `VideoJobEvent`, `VideoQueueControl`):
+  `job` is the enqueue event's `evidence.source.job`; `provider_ref` is
+  `remote_job_id`; `fingerprint` is a bridge-side SHA-256 over enqueue-fixed
+  identity (`intent_id, project, episode, revision, attempt, prompt_sha256,
+  first_frame_sha256, route, lane`; the table has none), so later drift needs
+  reconciliation; a lane/route other than `ryan_minimax` is reported as another
+  provider and never adopted. Free authorization is reported only for a row with
+  `approval` set whose latest `approved:` event carries `free_authorization`
+  with this exact source `job`, `cost_basis == "ryan_hosted_free"` and the
+  intent among its `members`, and with no `free authorization revoked` event.
+  Pause state is the `ryan_minimax` `VideoQueueControl` (absent control = paused).
+  The **raw MP4 is preferred** (`output` + `sha256` + `size_bytes`); the trimmed
+  derivative is used only when no raw output is recorded and is always reported
+  `has_audio: false` (it is the bot's `-an` cut), never with audio. For raw,
+  `has_audio` is `bool(probe["audio"])` only when that is a list, else `null`.
+- **Real speech projection** (`SpeechJob`, `SpeechQueueControl`): `job` is
+  `origin.job`; `provider_ref` the persisted `sj_` reference; `fingerprint` the
+  row's. Free authorization needs `authorization` with `revoked is False`, the
+  Ryan free `cost_basis`, the intent among `members` and a matching origin job.
+  The scope is paused unless its `SpeechQueueControl.enabled` (auto-drain state).
+  The status also carries `blocked_for_reconciliation` (global
+  `submitting`/`ambiguous` rows) and `max_in_flight: 1`. An output is adopted
+  only when the row records `sample_rate == 24000`, `channels == 1`, a hash and a
+  `.wav` path; the WAV header (PCM16 24 kHz mono, exact RIFF extent) is then
+  re-verified from the bytes.
+- **State mapping.** Known bot states (`queued, submitting, submitted, running,
+  downloading, done, failed, ambiguous, remote_missing, download_failed,
+  cancel_requested, cancelled`) map to the same names in the bridge vocabulary
+  (in flight / terminal / reconciliation as for image); any other value maps to
+  `unknown`, which needs reconciliation and is never progress or success.
+- **Output paths.** The bot stores absolute paths. The adapter turns one into a
+  path relative to the `local_shell` artifact root only when it is lexically
+  inside it (no `..`); anything else (including a video queue dir configured
+  outside the root via `STORYTIME_VIDEO_QUEUE_DIR`) yields no output, so the
+  intent needs reconciliation. The later no-follow, spooled-snapshot
+  verification and streaming are the existing shared code, not duplicated.
 - Artifacts: `content_type` and `size_bytes` are stored per artifact (already in
   the model). The artifact type must match the kind (`video/mp4`, `audio/wav`,
   image types) or the intent needs reconciliation.
@@ -96,32 +136,38 @@ provider, model, text, language, seed, voice[+instruct] | voice_description`.
 
 ## What remains closed, and what the bot must provide
 
-Closed today:
+Closed by design:
 
-- **Real adapter.** `StorytimeBotQueueAdapter` refuses video and speech
-  (`503 kind_unavailable`) in `preflight` and `read_status`: the real status
-  tables are unconfirmed. Image is unchanged. Queue writes by the receiver still
-  fail closed as before; writes only happen in the restricted service turn.
-- **Project policy.** No project is opted in. Do not raise `allowed_kinds`
-  until the bot items below are deployed.
-- The video `route_model` is the descriptive constant `kinds.VIDEO_MODEL_LABEL`;
-  the queue row must carry that same label. A mismatch fails safe (job `uncertain`).
+- **Capability preflight.** `StorytimeBotQueueAdapter.preflight` for video and
+  speech requires the kind's tables (`queue_adapter.KIND_TABLES`) and every
+  `always_required` tool (plus the authorize/auto tools when requested) on the
+  loaded bot, on every submit and every status read. Missing anything is `503
+  kind_unavailable` with zero writes. Queue writes by the receiver still fail
+  closed (`service_actor_policy_unsupported`); writes happen only in the
+  restricted service turn through the bot's own tools.
+- **Project policy.** No project is opted in by default (`allowed_kinds`). Do
+  not raise it until ergo-bots #452 is deployed.
+- **No approval minting.** Enqueue grants nothing; free route only; the plan
+  names only enqueue, authorize_free and (speech) auto. `video_queue_register_title`,
+  `video_queue_revoke_free`, `*_approve`, speech revoke/reconcile are never
+  allowlisted. Video has no auto tool.
+- The video `route_model` is the descriptive constant `kinds.VIDEO_MODEL_LABEL`
+  (identical to the bot's `MODEL`).
 
-The bot (ergo-bots) must provide:
+Residual gaps (stated exactly):
 
-1. `video_queue_enqueue(items_json, manifest_path)` accepting `first_frame` +
-   `first_frame_sha256` and `job` per item, rejecting seed/other fields and
-   enforcing the 5 s 9:16 recipe; `video_queue_authorize_free(project, episode,
-   intent_ids_json, job)` free-route only, usable by a service actor; and
-   `video_queue_status`.
-2. `ryan_speech_queue_{enqueue,authorize_free,status,auto}` as above.
-3. Read-only status tables for both kinds, then a table-backed `read_status`
-   branch in `StorytimeBotQueueAdapter` (and removal of the `kind_unavailable`
-   gate), exposing state, fingerprint, `provider_ref`, `output`, `sha256`,
-   origin `job`, `provider`/`model`, pause state and (video) probe-based
-   `has_audio` for the raw MP4. Derivatives strip audio and are not served.
-4. Role policy: the service-turn skills for these tools must be listed in the
-   restricted roles' skills (the test bot lists `media_queue`).
+1. #452 is PR-only and undeployed; nothing here ran against a live bot or provider.
+2. The job-level `authorized_free` flag is latched true by the service once seen
+   (as for image); a later bot-side revocation is reflected by the projection but
+   does not clear it.
+3. The video fingerprint is bridge-derived (no bot column); speech scope pause is
+   the scope-wide `SpeechQueueControl` (the bridge cannot check its origin actor).
+4. Speech drain by Studio's service origin needs the sealed auto-drain call
+   (`enable_auto_drain` and project `auto_drain_enabled`); without it speech rows
+   stay queued by design.
+5. The image leg of the cross-repo pairing is the existing fixture image queue
+   (used as the video first frame), not the bot's real `ImageJob` tools.
+6. Video outputs outside the `local_shell` root are not adopted.
 
 ## Tests
 
@@ -131,6 +177,19 @@ real-adapter closure, end-to-end through the real service turn and policy
 reviewer, streaming reads, corrupt/tampered media, idempotency, kind-bound
 fingerprints, allowlist, image unchanged) and `test_bridge_media_artifacts.py`
 (MP4/WAV verification, chunking, tamper after verify, limits, symlinks).
+`test_bridge_real_video_speech.py` (+ `bridge_table_fakes.py`, a faithful in-repo
+fake of the exact #452 table shapes) drives the real projection through the real
+service: enqueue -> authorize -> status -> verified streamed artifact for video
+and speech, every state mapping, audio evidence, raw/derivative selection, and
+each refusal (outside root, `..`, symlink, bad/wrong hash, size or header
+mismatch, wrong rate, foreign job, wrong route, revoked/foreign authorization,
+fingerprint drift, missing tables/tools with zero writes).
+`test_bridge_crossrepo_bot_tables.py` loads the real #452 `tables.py` and
+`video_queue.py`/`speech_queue.py` from a checkout (`ERGO_BOTS_452_CHECKOUT`,
+default the devbox review checkout; skipped with a reason if absent) and runs
+the real tools under the bridge's sealed service turn, then the bridge reads
+the real tables. Conversely the #452 `storytime/integration/bridge_service_fixture.py`
+runs against this branch (see that repo's contract doc for the command).
 
 ## Sealed plan helper for the bot-side consumer
 

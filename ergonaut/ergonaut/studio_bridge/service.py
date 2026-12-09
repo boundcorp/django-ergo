@@ -919,6 +919,13 @@ def sync_job_from_queue(
                             expected_sha256=output_sha,
                             content_type=content_type,
                         )
+                        claimed_type = qrow.get("content_type")
+                        claimed_size = qrow.get("size_bytes")
+                        if (claimed_type is not None and claimed_type != verified.content_type) or (
+                            claimed_size is not None and claimed_size != verified.size_bytes
+                        ):
+                            verified.close()
+                            raise BridgeError(409, "artifact_verification_failed", "Queue row disagrees with artifact")
                     except BridgeError:
                         intent.reconciliation_required = True
                     else:

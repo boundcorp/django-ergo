@@ -125,7 +125,7 @@ def test_missing_bot_tools_keep_kind_closed(bridge_env):
     assert StudioBridgeJob.objects.count() == 0
 
 
-def test_real_adapter_keeps_video_and_speech_closed():
+def test_real_adapter_closed_for_a_bot_without_the_kind_tables():
     adapter = StorytimeBotQueueAdapter()
     for kind in (kinds.VIDEO, kinds.SPEECH):
         with pytest.raises(BridgeError) as exc:
@@ -604,7 +604,8 @@ def test_sealed_plan_empty_plan_is_an_error(bridge_env):
 
 
 def test_real_adapter_end_to_end_video_and_speech_refused_with_zero_writes(bridge_env, monkeypatch):
-    """Opted-in project, real Storytime adapter (no fixture override): 503 kind_unavailable, no rows, no queue calls."""
+    """Opted-in project, real adapter, a bot without the video/speech tables or tools (the test bot
+    has the tools but no bot tables): 503 kind_unavailable, no rows, no queue calls."""
     from django_ergo.conversation.models import ExternalServiceRequest
 
     from ergonaut.studio_bridge import queue_adapter as qa
