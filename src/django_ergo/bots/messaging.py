@@ -1160,6 +1160,10 @@ def finish_turn(bot: Bot, session: ConversationSession, result: TurnResult) -> N
     on any messages that waited for the session to be free."""
     try:
         _route_reply(bot, session, result)
+        try:
+            route_delegated_reply(bot, result)
+        except Exception:
+            logger.exception("Could not route a delegated reply to its origin room")
     finally:
         if result.reply is not None:
             from django_ergo.conversation.links import record_outputs
@@ -1235,6 +1239,72 @@ def _route_reply(bot: Bot, session: ConversationSession, result: TurnResult) -> 
             registry=bot.registry,
             question=result.reply.is_question,
         )
+
+
+DELEGATED_REPLY_KIND = "delegated_reply"
+
+
+def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:  # noqa: PLR0911
+    """Post a cross-bot delegation's final answer to its original Telegram room.
+
+    A one-way forward (``report``) from a Telegram room's bot to another bot
+    has no reply back to the sender, and the recipient usually has no
+    Telegram plugin of its own, so its answer reached nobody. This posts it,
+    durably and once (``TelegramPlugin.announce``, keyed by the thread
+    message), through the ISSUING bot's plugin to the envelope's immutable
+    ``telegram_reply_target`` (room and topic), and only while the actor
+    still verifies. A turn that ended without a reply posts its honest
+    "(no reply: ...)" text. Nothing is added to the sender's transcript.
+    Same-bot, reply, service, untrusted, failed or approval-waiting turns are
+    left to their usual paths. Returns whether this call posted it.
+    """
+    from django_ergo.bots.policy_review import _issuing_telegram_plugin
+    from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import envelope_refusal
+    from django_ergo.bots.policy_review import has_verified_notice_receipt
+    from django_ergo.conversation.models import TelegramNotice
+
+    call = result.call
+    message_id = (call.metadata or {}).get("thread_message") if call else None
+    if not message_id or result.needs_approval:
+        return False
+    message = ThreadMessage.objects.filter(id=message_id).first()
+    if (
+        message is None
+        or message.status != ThreadMessageStatus.ANSWERED
+        or message.in_reply_to_id is not None
+        or not (message.metadata or {}).get("report")
+    ):
+        return False
+    env = envelope_from_metadata(message.metadata)
+    actor, target = env.get("telegram_actor"), env.get("telegram_reply_target")
+    if (
+        set(env) != {"telegram_actor", "telegram_reply_target"}
+        or not isinstance(target, dict)
+        or target.get("chat_id") is None
+    ):
+        return False
+    issuer = str(actor.get("bot_name") or "")
+    if not issuer or issuer == bot.name or envelope_refusal(env, bot):
+        return False
+    plugin = _issuing_telegram_plugin(bot, issuer)
+    announce = getattr(plugin, "announce", None)
+    if not callable(announce):
+        return False
+    key = f"{DELEGATED_REPLY_KIND}:{message.pk}"
+    if not TelegramNotice.objects.filter(notice_key=key).exists() and (
+        has_verified_notice_receipt(
+            bot_name=issuer,
+            kind=DELEGATED_REPLY_KIND,
+            notice_key=key,
+            event_key="",
+            call_id="",
+            service_request_id="",
+        )
+    ):
+        return False  # posted long ago; its outbox row was pruned
+    text = f"{bot.name} (asked via @{issuer}):\n\n{message.reply_text or ''}"
+    return bool(async_to_sync(announce)(key, target, text, kind=DELEGATED_REPLY_KIND))
 
 
 def _report_worker_result(
