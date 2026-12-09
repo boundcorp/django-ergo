@@ -153,6 +153,12 @@ NOTICE_RETRY_MAX = 6 * 3600  # cap on one notice's backoff
 NOTICE_MAX_ATTEMPTS = 8  # refused posts per phase before giving up (failed)
 NOTICE_SWEEP_BATCH = 50  # rows one sweep step handles (ordered, bounded)
 LEGACY_MEDIA_LEDGER_KEY = "telegram_media_deliveries"  # pre-0069 session ledger
+# Background failure notices (a refused delegation, task or resume; an approval
+# prompt that still could not reach the approver) stay internal for group
+# rooms: they are logged and settled as ``suppressed``, never posted. Partners
+# only see replies and assets they asked for. Private chats are unchanged.
+QUIET_ROOM_NOTICE_PREFIXES = ("refusal:", "escalation-undelivered:")
+SUPPRESSED_NOTICE = "suppressed"
 _current_job: contextvars.ContextVar = contextvars.ContextVar(
     "telegram_update_job", default=None
 )
@@ -250,6 +256,39 @@ def _notice_target(target) -> dict:
         "call_id",
     )
     return {k: target[k] for k in keys if isinstance(target.get(k), str | int | bool)}
+
+
+def quiet_room_notice(key: str, target) -> bool:
+    """Whether runtime notice ``key`` is a background failure bound for a group
+    room (negative chat id), which is never posted (``QUIET_ROOM_NOTICE_PREFIXES``)."""
+    chat_id = target.get("chat_id") if isinstance(target, dict) else None
+    return (
+        isinstance(key, str)
+        and key.startswith(QUIET_ROOM_NOTICE_PREFIXES)
+        and isinstance(chat_id, int)
+        and not isinstance(chat_id, bool)
+        and chat_id < 0
+    )
+
+
+def _suppress_notice(key: str, text: str) -> bool:
+    """Settle a quiet room notice as ``suppressed`` (terminal: never claimed,
+    retried or followed up) and log it. Returns whether this call settled it."""
+    from django.utils import timezone
+
+    from django_ergo.conversation.models import TelegramNotice
+
+    changed = TelegramNotice.objects.filter(
+        notice_key=key, notice__in=["due", "followup_due", "unconfirmed"]
+    ).update(notice=SUPPRESSED_NOTICE, notice_at=timezone.now(), notice_retry_at=None)
+    if changed:
+        logger.warning(
+            "Telegram notice %s kept internal (background failure for a group "
+            "room): %s",
+            key,
+            text[:500],
+        )
+    return bool(changed)
 
 
 def _mark_uncertain(row, reason: str) -> None:
@@ -3023,7 +3062,13 @@ class TelegramPlugin(BotPlugin):
 
             qs = TelegramNotice.objects.filter(
                 bot_name=name,
-                notice__in=["sent", "followup_sent", "followup_unsure", "failed"],
+                notice__in=[
+                    "sent",
+                    "followup_sent",
+                    "followup_unsure",
+                    "failed",
+                    SUPPRESSED_NOTICE,
+                ],
                 updated_at__lt=timezone.now() - KEEP_MEDIA_RECORDS,
             )
             limit = NOTICE_SWEEP_BATCH * 10
@@ -3130,6 +3175,10 @@ class TelegramPlugin(BotPlugin):
         from django_ergo.bots.service_intake import sync_service_notice_state
         from django_ergo.bots.service_intake import verify_service_notice_delivery
         from django_ergo.conversation.models import TelegramNotice
+
+        if quiet_room_notice(key, target):
+            await sync_to_async(_suppress_notice, thread_sensitive=True)(key, text)
+            return False
 
         service_row_pk: list[str | None] = [None]
 

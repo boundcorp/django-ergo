@@ -1,0 +1,119 @@
+"""Retire a stale approval quietly (``manage.py ergo_retire_approval``).
+
+For a call parked in ``awaiting_approval`` whose request was already met
+another way, or is otherwise superseded. Retiring never resumes the bot: no
+tool runs, no model is called and nothing is posted to Telegram or any other
+channel. The call ends ``stopped`` with an audit record in its metadata
+(``approval_retired``: when, why, by whom, and what was pending); its
+undelivered approval prompt stops being retried; open tool uses in the
+transcript get a "not run" result so the chat stays well formed; a delegated
+message waiting on it fails without a reply to its sender.
+
+Service requests (``service_actor``) are refused: they settle through their
+own outbox, so deny those normally.
+"""
+
+from __future__ import annotations
+
+from asgiref.sync import async_to_sync
+from django.db import transaction
+from django.utils import timezone
+
+from django_ergo.conversation.models import StructuredCall
+from django_ergo.conversation.models import StructuredCallStatus
+from django_ergo.conversation.models import ThreadMessage
+from django_ergo.conversation.models import ThreadMessageStatus
+
+RETIRED_KEY = "approval_retired"
+RETIRED_CATEGORY = "approval_retired"
+# ``plugins.telegram.ESCALATION_DELIVERY_KEY`` (bots must not import plugins).
+ESCALATION_DELIVERY_KEY = "telegram_approval_delivery"
+
+
+def retire_approval(
+    call_id: str, reason: str, *, actor: str = "operator", dry_run: bool = False
+) -> dict:
+    """Retire one awaiting-approval call. Returns what was (or would be) done.
+
+    Idempotent: a call no longer awaiting approval is reported and left alone.
+    """
+    from django_ergo.bots import messaging
+    from django_ergo.conversation.messages import add_tool_results
+
+    reason = (reason or "").strip() or "superseded"
+    with transaction.atomic():
+        call = (
+            StructuredCall.objects.select_for_update(of=("self",))
+            .select_related("session")
+            .filter(pk=call_id)
+            .first()
+        )
+        if call is None:
+            return {"call": call_id, "result": "not_found"}
+        report = {"call": str(call.pk), "session": str(call.session_id)}
+        if call.status != StructuredCallStatus.AWAITING_APPROVAL:
+            return {**report, "result": "not_awaiting_approval", "status": call.status}
+        meta = dict(call.metadata or {})
+        if "service_actor" in meta:
+            return {**report, "result": "refused_service_call"}
+        pending = [
+            item.get("id")
+            for item in meta.get("pending_approvals") or []
+            if isinstance(item, dict) and item.get("id")
+        ]
+        close_tool_uses = bool(pending) and not meta.get("deferred_tool_result_closed")
+        delivery = dict(meta.get(ESCALATION_DELIVERY_KEY) or {})
+        report.update(
+            pending_approvals=pending,
+            escalation_delivery=delivery.get("status", ""),
+            close_tool_uses=close_tool_uses,
+            thread_message=meta.get("thread_message") or "",
+        )
+        if dry_run:
+            return {**report, "result": "would_retire"}
+
+        now = timezone.now()
+        meta[RETIRED_KEY] = {
+            "at": now.isoformat(),
+            "reason": reason[:500],
+            "by": actor[:100],
+            "pending_approvals": pending,
+            "escalation_delivery": delivery.get("status", ""),
+        }
+        if delivery:
+            delivery.pop("text", None)  # the prompt text was only kept to retry
+            meta[ESCALATION_DELIVERY_KEY] = {**delivery, "status": "retired"}
+        call.metadata = meta
+        call.status = StructuredCallStatus.STOPPED
+        call.error = f"Approval retired without running: {reason[:300]}"
+        call.error_category = RETIRED_CATEGORY
+        call.save(
+            update_fields=[
+                "metadata",
+                "status",
+                "error",
+                "error_category",
+                "updated_at",
+            ]
+        )
+        message = None
+        if meta.get("thread_message"):
+            message = (
+                ThreadMessage.objects.select_for_update()
+                .filter(pk=meta["thread_message"])
+                .exclude(
+                    status__in=[
+                        ThreadMessageStatus.ANSWERED,
+                        ThreadMessageStatus.FAILED,
+                    ]
+                )
+                .first()
+            )
+        if message is not None:
+            messaging.fail(message, call.error, notify_sender=False)
+    if close_tool_uses:
+        async_to_sync(add_tool_results)(
+            call.session,
+            [(tid, f"Not run: {call.error}", True) for tid in pending],
+        )
+    return {**report, "result": "retired"}
