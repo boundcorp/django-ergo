@@ -4446,3 +4446,38 @@ def test_preflight_accepts_skill_tool_modules():
         adapter.preflight(skill_bot, required_tools=("paid_tool",))
     assert exc_disallowed.value.status_code == 403
     assert exc_disallowed.value.code == "tool_not_allowed"
+
+
+def test_project_kind_policy_defaults_and_hard_limits():
+    from ergonaut.studio_bridge.config import _parse_project_binding
+
+    raw = {"storytime_project": "title-e", "allowed_episodes": ["ep01"], "free_route_only": True}
+    default = _parse_project_binding("title-e", raw)
+    assert default.allowed_kinds == {"image"}
+    assert default.max_intents_by_kind == {"image": 500, "video": 4, "speech": 8}
+    assert default.max_video_seconds == 5
+    assert default.max_speech_chars == 2000
+
+    opted_in = _parse_project_binding(
+        "title-e",
+        {
+            **raw,
+            "allowed_kinds": ["image", "video", "speech"],
+            "max_intents_by_kind": {"video": 2},
+            "max_speech_chars": 500,
+        },
+    )
+    assert opted_in.allowed_kinds == {"image", "video", "speech"}
+    assert opted_in.max_intents_by_kind["video"] == 2
+    assert opted_in.max_speech_chars == 500
+
+    for invalid in (
+        {"allowed_kinds": ["image", "unknown"]},
+        {"allowed_kinds": ["image", "image"]},
+        {"max_intents_by_kind": {"video": 5}},
+        {"max_intents_by_kind": {"speech": True}},
+        {"max_video_seconds": 6},
+        {"max_speech_chars": 2001},
+    ):
+        with pytest.raises(BridgeError):
+            _parse_project_binding("title-e", {**raw, **invalid})

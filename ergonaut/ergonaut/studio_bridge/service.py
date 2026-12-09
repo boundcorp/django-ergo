@@ -976,9 +976,12 @@ def submit_bridge_job(
             f"max_attempts must be between 1 and {min(proj.max_attempts, MAX_ATTEMPTS_HARD_CAP)}",
         )
 
+    if "image" not in proj.allowed_kinds:
+        raise BridgeError(400, "kind_not_allowed", "Image intents are not enabled for this project")
+
     intents = normalize_intents(
         payload["intents"],
-        max_intents=proj.max_intents_per_request,
+        max_intents=min(proj.max_intents_per_request, proj.max_intents_by_kind["image"]),
         max_attempts=req_max_attempts,
     )
     request_sha = _compute_request_sha256(
