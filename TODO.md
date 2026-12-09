@@ -60,8 +60,11 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
 - [x] **Permanent chats**: protect configured and user-selected chats from resolution and idle archival independently of pinning.
 - [x] **Thread inactivity and archival**: beat archives threads idle `sessions.archive_after_days` (default 7); archived threads collapse in the sidebar; messaging one reopens it.
 - [x] **`@bot_task` for custom tools**: run a bot-folder function on a worker and wait for or await its result.
+- [x] **Cross-bot Telegram delegation survives a policy rollover** (incident 2026-12-09, ThreadMessage 5d3874fe): a delegated actor is re-validated against the issuer's current users, roles, rooms and `call_bots` instead of the policy pin; a one-way forward's final reply goes back once to the origin room through the issuer's Telegram plugin. See docs/telegram-room-policy-contract.md.
 
 ### Next
+
+- [ ] **The `bots` process never reloads bot.yaml**: it keeps stamping Telegram envelopes with the policy it loaded at startup while Celery reloads the checkout. Cross-bot delivery no longer cares, but same-bot work started in the bots process and run in Celery still compares pins strictly (worker steps, background tasks, paused-turn resume, a Storytime-to-Storytime event message), as does the Storytime tool-side `deployed_config_drift` refusal (ergo-bots #454). A restart after each policy-changing ergo-bots merge closes the window. Follow-up (not in PR #464): a `bots_serve` watcher that fingerprints the bot folders, preflights `load_registry` on a change, drains in-flight turns and exits so Kubernetes restarts it on the new config.
 
 - [ ] **External service intake + Studio render bridge** (integration PR,
   rebuilt on cleared PR #457 `d2c29043`): Celery `SERVICE_REQUEST_RUNNER`,

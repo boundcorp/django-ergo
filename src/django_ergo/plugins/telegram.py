@@ -3169,10 +3169,10 @@ class TelegramPlugin(BotPlugin):
                     call_id=str(t.get("call_id") or ""),
                     service_request_id=str(t["service_request"]),
                 )
-            elif key.startswith("refusal:"):
+            elif key.startswith(("refusal:", "delegated_reply:")):
                 await sync_to_async(record_notice_receipt, thread_sensitive=True)(
                     bot_name=bot_name,
-                    kind="refusal",
+                    kind=key.split(":", 1)[0],
                     notice_key=key,
                     event_key=str(t.get("event_key") or ""),
                     call_id=str(t.get("call_id") or ""),

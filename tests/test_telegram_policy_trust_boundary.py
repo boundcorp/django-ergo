@@ -72,6 +72,7 @@ def _bot(  # noqa: PLR0913
     approval_chat_id: int | None = None,
     approval_room: str = "",
     registry: BotRegistry | None = None,
+    call_bots: tuple[str, ...] = (),
 ) -> Bot:
     bot_dir = tmp_path / bot_name
     (bot_dir / "tools").mkdir(parents=True, exist_ok=True)
@@ -98,6 +99,8 @@ def sensitive_action(ctx, item: str) -> str:
         f"""
 name: {bot_name}
 description: Storytime trust-boundary test bot
+permissions:
+  call_bots: [{", ".join(call_bots)}]
 tools:
   - tools/dummy_task.py
 plugins:
@@ -376,7 +379,7 @@ def test_p0_rt2_removed_demoted_policy_bumped_and_cross_bot_fail_closed(tmp_path
 @pytest.mark.django_db
 def test_p0_rt2_cross_bot_actor_is_checked_against_the_issuing_bot(tmp_path, lee):
     registry = BotRegistry()
-    storytime = _bot(tmp_path, registry=registry)
+    storytime = _bot(tmp_path, registry=registry, call_bots=("plainbot",))
     plain_dir = tmp_path / "plainbot"
     plain_dir.mkdir()
     (plain_dir / "bot.yaml").write_text("name: plainbot\ndescription: plain\n")

@@ -455,6 +455,8 @@ class VerifiedActor:
     script_revision: str = ""
     script_sha256: str = ""
     service_request_id: str = ""
+    # A Telegram actor issued by another bot (a cross-bot delegation).
+    delegated: bool = False
 
 
 def envelope_from_metadata(metadata: dict | None) -> dict:
@@ -503,14 +505,21 @@ def policy_for_bot(bot: Bot | None) -> RolePolicy | None:
     return policy if isinstance(policy, RolePolicy) else None
 
 
+def _live_registry(bot: Bot | None):
+    """``bot``'s registry, or the newest one that replaced it (a reload while
+    a turn runs), so a cross-bot check reads the issuer's CURRENT config."""
+    registry = getattr(bot, "registry", None)
+    latest = getattr(registry, "latest", None)
+    return latest() if callable(latest) else registry
+
+
 def _issuing_telegram_plugin(bot: Bot | None, bot_name: str):
     """The live telegram plugin of the bot that issued an actor envelope."""
     if bot is None or not bot_name:
         return None
     issuer = bot
     if bot_name != getattr(bot, "name", None):
-        registry = getattr(bot, "registry", None)
-        bots = getattr(registry, "bots", None)
+        bots = getattr(_live_registry(bot), "bots", None)
         issuer = bots.get(bot_name) if isinstance(bots, dict) else None
         if issuer is None:
             return None
@@ -518,9 +527,7 @@ def _issuing_telegram_plugin(bot: Bot | None, bot_name: str):
     return plugin_fn("telegram") if callable(plugin_fn) else None
 
 
-def _verified_telegram_actor(  # noqa: C901, PLR0911
-    raw: Any, bot: Bot | None
-) -> VerifiedActor | None:
+def _verified_telegram_actor(raw: Any, bot: Bot | None) -> VerifiedActor | None:
     """Re-validate a persisted ``telegram_actor`` against the issuing bot's LIVE config.
 
     Checked on every use (not only at intake): the bot that issued it still
@@ -528,11 +535,30 @@ def _verified_telegram_actor(  # noqa: C901, PLR0911
     policy version and hash are the current ones, and a room-bound envelope
     names a configured room and one of its chat IDs. A removed or demoted
     user, a policy change, or an envelope from an unknown bot fails closed.
+
+    On another bot (a cross-bot delegation: ``bot`` is not the issuer) the
+    issuer's policy text is never evaluated, so the version/hash pin is not
+    required; the actor is instead re-validated against the issuer's CURRENT
+    users, policy and rooms and against the delegation itself
+    (``_delegation_refusal``). A policy rollover between send and run (the
+    Ergonaut ``bots`` process stamps with the policy it loaded at startup
+    while Celery delivers with the reloaded checkout) is then not a refusal;
+    a removed or demoted user, a role dropped from the policy, a
+    de-authorized room or a delegation no longer configured still is. The
+    envelope is never rewritten: it keeps the version and hash it was
+    stamped with.
     """
+    return telegram_actor_check(raw, bot)[0]
+
+
+def telegram_actor_check(  # noqa: C901, PLR0911, PLR0912
+    raw: Any, bot: Bot | None
+) -> tuple[VerifiedActor | None, str]:
+    """``_verified_telegram_actor`` with the precise reason it failed ('' if verified)."""
     if not isinstance(raw, dict):
-        return None
+        return None, "malformed actor"
     if raw.get("verified") is not True or raw.get("channel") != "telegram":
-        return None
+        return None, "unverified actor"
     actor_id = str(raw.get("telegram_user_id") or "").strip()
     if (
         not actor_id
@@ -541,40 +567,61 @@ def _verified_telegram_actor(  # noqa: C901, PLR0911
         or actor_id in ANONYMOUS_TELEGRAM_IDS
         or raw.get("is_bot") is True
     ):
-        return None
+        return None, "not a numeric human Telegram user"
     role = str(raw.get("role") or "").strip()
     if not role:
-        return None
+        return None, "no role"
     bot_name = str(raw.get("bot_name") or "")
     plugin = _issuing_telegram_plugin(bot, bot_name)
     if plugin is None:
-        return None
+        return None, f"issuing bot {bot_name!r} is not loaded"
     user_entry_for = getattr(plugin, "user_entry_for", None)
     entry = user_entry_for(actor_id) if callable(user_entry_for) else None
-    if entry is None or entry.role != role:
-        return None
+    if entry is None:
+        return None, "user no longer configured"
+    if entry.role != role:
+        return None, f"role changed ({role} -> {entry.role})"
     policy = getattr(plugin, "policy", None)
+    delegated = bot_name != getattr(bot, "name", None)
+    if delegated and (why := _delegation_refusal(bot, bot_name)):
+        return None, why
     if isinstance(policy, RolePolicy):
         if role not in policy.roles:
-            return None
-        if (
+            return None, f"role {role!r} is not in the current policy"
+        if not delegated and (
             raw.get("policy_version") != policy.version
             or raw.get("policy_sha256") != policy.sha256
         ):
-            return None
+            return None, (
+                f"policy changed ({raw.get('policy_version')} -> {policy.version})"
+            )
+        if (
+            delegated
+            and not plugin.is_super_admin_role(role)
+            and getattr(bot, "name", "") not in policy.non_super_admin_call_bots
+        ):
+            # The issuer's existing send-time rule (allowed_call_bots_for_actor).
+            return None, (
+                f"{bot_name} policy does not allow role {role!r} to message "
+                f"{getattr(bot, 'name', '')}"
+            )
     room_id = raw.get("room_id")
-    if room_id is not None:
+    if room_id is None:
+        if why := _roomless_chat_refusal(plugin, raw.get("chat_id"), actor_id):
+            return None, why
+    else:
         rooms = getattr(plugin, "rooms", None) or {}
         room = rooms.get(room_id)
         if room is None:
-            return None
+            return None, f"room {room_id!r} is no longer configured"
         chats = {
             str(room.chat_id),
             str(plugin.room_active_chat_id(room)),
             *(str(c) for c in room.legacy_chat_ids),
         }
         if str(raw.get("chat_id")) not in chats:
-            return None
+            return None, f"chat is no longer authorized for room {room_id!r}"
+    current = isinstance(policy, RolePolicy) and delegated
     return VerifiedActor(
         kind="telegram_user",
         actor_id=actor_id,
@@ -587,9 +634,60 @@ def _verified_telegram_actor(  # noqa: C901, PLR0911
         message_thread_id=raw.get("message_thread_id"),
         label=str(entry.label or raw.get("label") or actor_id),
         bot_name=bot_name,
-        policy_version=str(raw.get("policy_version") or ""),
-        policy_sha256=str(raw.get("policy_sha256") or ""),
-    )
+        # A delegated actor is evaluated under the issuer's current policy.
+        policy_version=str(
+            (policy.version if current else raw.get("policy_version")) or ""
+        ),
+        policy_sha256=str(
+            (policy.sha256 if current else raw.get("policy_sha256")) or ""
+        ),
+        delegated=delegated,
+    ), ""
+
+
+def _roomless_chat_refusal(plugin: Any, chat_id: Any, actor_id: str) -> str:
+    """Why an actor without a room may not be trusted for its chat ('' if it may).
+
+    Only what Telegram intake itself produces: a private chat is only ever
+    the actor's own (its chat ID is the user's); a configured room's chat
+    always carries its room; and a bot with rooms but no ``target_thread``
+    takes no group message outside a room (``TelegramPlugin.session_for``),
+    so stripping ``room_id`` never skips the room/chat check.
+    """
+    chat = None
+    if not isinstance(chat_id, bool) and str(chat_id).lstrip("-").isdigit():
+        chat = int(str(chat_id))
+    if chat is not None and chat > 0:
+        return "" if str(chat) == actor_id else "private chat is not the actor's own"
+    rooms = getattr(plugin, "rooms", None) or {}
+    governed = getattr(plugin, "policy", None) is not None or bool(rooms)
+    if chat is None:
+        return "no origin chat" if governed else ""
+    room_chats = {str(c) for c in (getattr(plugin, "_chat_to_room", None) or {})}
+    for room in rooms.values():
+        room_chats |= {
+            str(room.chat_id),
+            str(plugin.room_active_chat_id(room)),
+            *(str(c) for c in room.legacy_chat_ids),
+        }
+    if str(chat) in room_chats:
+        return "a room's chat without its room"
+    if rooms and not getattr(plugin, "target_thread", None):
+        return "a group chat outside a configured room"
+    return ""
+
+
+def _delegation_refusal(bot: Bot | None, issuer_name: str) -> str:
+    """Why the issuing bot may no longer hand work to ``bot`` ('' if it may):
+    it is no longer loaded, or may no longer message ``bot``
+    (``permissions.call_bots``, parent or sub-bot; ``BotRegistry.may_call``)."""
+    registry = _live_registry(bot)
+    bots = getattr(registry, "bots", None)
+    issuer = bots.get(issuer_name) if isinstance(bots, dict) else None
+    may_call = getattr(registry, "may_call", None)
+    if issuer is None or not callable(may_call) or not may_call(issuer, bot.name):
+        return f"{issuer_name} may no longer message {getattr(bot, 'name', '')}"
+    return ""
 
 
 def _seal_payload(purpose: str, binding: dict, envelope: dict) -> str:
@@ -702,7 +800,20 @@ def envelope_refusal(env: dict | None, bot: Bot | None) -> str:  # noqa: PLR0911
 
         return service_refusal(env, bot)
     if "telegram_actor" in env:
-        if _verified_telegram_actor(env.get("telegram_actor"), bot) is None:
+        actor, why = telegram_actor_check(env.get("telegram_actor"), bot)
+        if actor is None:
+            raw = env.get("telegram_actor")
+            raw = raw if isinstance(raw, dict) else {}
+            log.warning(
+                "Refusing work of Telegram actor %s (%s, issued by %s, policy %s) "
+                "on %s: %s",
+                raw.get("telegram_user_id"),
+                raw.get("role"),
+                raw.get("bot_name"),
+                raw.get("policy_version"),
+                getattr(bot, "name", ""),
+                why,
+            )
             return STALE_ACTOR_REFUSAL
         return ""
     if "telegram_reply_target" in env and _requires_authenticated_telegram_actor(bot):
