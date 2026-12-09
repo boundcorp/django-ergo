@@ -180,3 +180,211 @@ class RealtimeVoiceDelegation(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["session", "event_id"], name="unique_voice_delegation")]
+
+
+class StudioBridgeNonce(models.Model):
+    """Durable per-service replay protection nonces across Ergonaut web pods."""
+
+    service_id = models.CharField(max_length=100)
+    nonce = models.CharField(max_length=128)
+    request_timestamp = models.BigIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["service_id", "nonce"], name="unique_studio_bridge_nonce")]
+        indexes = [models.Index(fields=["service_id", "expires_at"], name="studio_bridge_nonce_exp")]
+
+
+class StudioBridgeJob(models.Model):
+    """Durable Studio render bridge job bound to verified account, project, script hash, and owner session."""
+
+    class Status(models.TextChoices):
+        ENQUEUED = "enqueued", "Enqueued"
+        AUTHORIZED_FREE = "authorized_free", "Authorized Free"
+        IN_PROGRESS = "in_progress", "In Progress"
+        COMPLETED = "completed", "Completed"
+        PARTIAL = "partial", "Partial"
+        FAILED = "failed", "Failed"
+        PAUSED = "paused", "Paused"
+        REVOKED = "revoked", "Revoked"
+        UNCERTAIN = "uncertain", "Uncertain"
+        ADMITTED = "admitted", "Admitted"
+        AWAITING_APPROVAL = "awaiting_approval", "Awaiting Approval"
+        REFUSED = "refused", "Refused"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    service_id = models.CharField(max_length=100, db_index=True)
+    credential_slot = models.CharField(max_length=16)
+    credential_fingerprint = models.CharField(max_length=16)
+    idempotency_key = models.CharField(max_length=128)
+    request_sha256 = models.CharField(max_length=64)
+
+    studio_account_id = models.CharField(max_length=128, db_index=True)
+    mapped_telegram_user_id = models.BigIntegerField()
+    mapped_role = models.CharField(max_length=64)
+    policy_version = models.CharField(max_length=64)
+    policy_sha256 = models.CharField(max_length=64)
+
+    owning_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="studio_bridge_jobs"
+    )
+    owning_session = models.ForeignKey(
+        "django_ergo.ConversationSession", on_delete=models.PROTECT, related_name="studio_bridge_jobs"
+    )
+    bot_name = models.CharField(max_length=100)
+
+    studio_project_id = models.CharField(max_length=128, db_index=True)
+    storytime_project = models.CharField(max_length=90, db_index=True)
+    episode = models.CharField(max_length=40)
+    handoff_id = models.CharField(max_length=128)
+    script_revision = models.PositiveIntegerField()
+    script_content_sha256 = models.CharField(max_length=64)
+    bible_content_sha256 = models.CharField(max_length=64, blank=True, default="")
+    season_content_sha256 = models.CharField(max_length=64, blank=True, default="")
+    script_approval_ref = models.CharField(max_length=255, blank=True, default="")
+
+    origin_channel = models.CharField(max_length=32, default="studio")
+    origin_request_id = models.CharField(max_length=128, blank=True, default="")
+    source_job_label = models.CharField(max_length=120)
+
+    route_provider = models.CharField(max_length=40, default="ryan-h3")
+    route_model = models.CharField(max_length=64, default="h3")
+    cost_basis = models.CharField(max_length=128, blank=True, default="")
+    authorized_free = models.BooleanField(default=False)
+    free_authorization_id = models.CharField(max_length=64, blank=True, default="")
+    auto_drain_enabled = models.BooleanField(default=False)
+    max_in_flight = models.PositiveSmallIntegerField(default=2)
+    max_attempts = models.PositiveSmallIntegerField(default=1)
+    is_fixture = models.BooleanField(default=False)
+
+    # PR #457 service intake: the exact request bytes and the outbox we last saw.
+    intake_request_id = models.CharField(max_length=128, blank=True, default="")
+    intake_body = models.TextField(blank=True, default="")
+    intake_body_sha256 = models.CharField(max_length=64, blank=True, default="")
+    intake_status = models.CharField(max_length=32, blank=True, default="")
+    intake_response = models.JSONField(default=dict, blank=True)
+
+    status = models.CharField(max_length=32, choices=Status.choices, default=Status.ENQUEUED, db_index=True)
+    paused = models.BooleanField(default=False)
+    pause_reason = models.CharField(max_length=500, blank=True, default="")
+    last_error_code = models.CharField(max_length=64, blank=True, default="")
+    last_error_message = models.CharField(max_length=500, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        constraints = [
+            models.UniqueConstraint(fields=["service_id", "idempotency_key"], name="unique_studio_bridge_idempotency"),
+        ]
+        indexes = [
+            models.Index(fields=["studio_project_id", "episode", "created_at"], name="studio_bridge_proj_ep"),
+            models.Index(fields=["service_id", "status"], name="studio_bridge_svc_status"),
+        ]
+
+
+class StudioBridgeQueueBinding(models.Model):
+    """Persistent collision and fingerprint guard for queue identifiers."""
+
+    storytime_project = models.CharField(max_length=128)
+    episode = models.CharField(max_length=128)
+    queue_intent_id = models.CharField(max_length=56)
+    original_intent_id = models.CharField(max_length=64)
+    fingerprint = models.CharField(max_length=64)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["queue_intent_id"],
+                name="unique_bridge_queue_binding",
+            ),
+        ]
+
+
+class StudioBridgeIntent(models.Model):
+    """One finite executable H3 shot intent bound to a ``StudioBridgeJob``."""
+
+    job = models.ForeignKey(StudioBridgeJob, on_delete=models.CASCADE, related_name="intents")
+    position = models.PositiveSmallIntegerField()
+    intent_id = models.CharField(max_length=64)
+    shot = models.CharField(max_length=80)
+    revision = models.PositiveIntegerField(default=1)
+    attempt = models.PositiveSmallIntegerField(default=1)
+    max_attempts = models.PositiveSmallIntegerField(default=1)
+    prompt = models.TextField()
+    aspect_ratio = models.CharField(max_length=16, default="16:9")
+    megapixels = models.CharField(max_length=16, blank=True, default="")
+    expand_prompt = models.BooleanField(default=False)
+    seed = models.BigIntegerField()
+    fingerprint = models.CharField(max_length=64)
+    queue_fingerprint = models.CharField(max_length=64, blank=True, default="")
+    state = models.CharField(max_length=40, default="queued", db_index=True)
+    provider_ref = models.CharField(max_length=128, blank=True, default="")
+    closed_out = models.BooleanField(default=False)
+    reconciliation_required = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("position",)
+        constraints = [
+            models.UniqueConstraint(fields=["job", "intent_id"], name="unique_studio_bridge_job_intent"),
+            models.UniqueConstraint(fields=["job", "position"], name="unique_studio_bridge_job_pos"),
+        ]
+        indexes = [models.Index(fields=["intent_id", "fingerprint"], name="studio_bridge_intent_fp")]
+
+
+class StudioBridgeArtifact(models.Model):
+    """Verified artifact bound to its originating job, intent, project, script hash, and fixture flag."""
+
+    class Kind(models.TextChoices):
+        VERIFIED_RENDER = "verified_render", "Verified Render"
+        SYNTHETIC_FIXTURE = "synthetic_fixture", "Synthetic Fixture"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    job = models.ForeignKey(StudioBridgeJob, on_delete=models.CASCADE, related_name="artifacts")
+    intent = models.OneToOneField(StudioBridgeIntent, on_delete=models.CASCADE, related_name="artifact")
+    studio_project_id = models.CharField(max_length=128, db_index=True)
+    storytime_project = models.CharField(max_length=90)
+    episode = models.CharField(max_length=40)
+    script_revision = models.PositiveIntegerField()
+    script_content_sha256 = models.CharField(max_length=64)
+    artifact_kind = models.CharField(max_length=32, choices=Kind.choices)
+    is_fixture = models.BooleanField(default=False)
+    content_type = models.CharField(max_length=64)
+    sha256 = models.CharField(max_length=64)
+    size_bytes = models.PositiveIntegerField()
+    width = models.PositiveIntegerField(null=True, blank=True)
+    height = models.PositiveIntegerField(null=True, blank=True)
+    storage_relpath = models.CharField(max_length=500)
+    verified_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("created_at",)
+        indexes = [models.Index(fields=["job", "studio_project_id"], name="studio_bridge_art_job_proj")]
+
+
+class StudioBridgeAuditEvent(models.Model):
+    """Append-only non-secret audit trail of bridge authorizations, operations, and denials."""
+
+    job = models.ForeignKey(
+        StudioBridgeJob, null=True, blank=True, on_delete=models.SET_NULL, related_name="audit_events"
+    )
+    service_id = models.CharField(max_length=100, blank=True, default="")
+    credential_slot = models.CharField(max_length=16, blank=True, default="")
+    credential_fingerprint = models.CharField(max_length=16, blank=True, default="")
+    studio_account_id = models.CharField(max_length=128, blank=True, default="")
+    mapped_telegram_user_id = models.BigIntegerField(null=True, blank=True)
+    mapped_role = models.CharField(max_length=64, blank=True, default="")
+    studio_project_id = models.CharField(max_length=128, blank=True, default="")
+    operation = models.CharField(max_length=32)
+    outcome = models.CharField(max_length=32)
+    reason_code = models.CharField(max_length=64, blank=True, default="")
+    detail = models.CharField(max_length=500, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [models.Index(fields=["service_id", "created_at"], name="studio_bridge_audit_svc")]
