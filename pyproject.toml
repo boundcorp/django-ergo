@@ -264,6 +264,10 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 "src/django_ergo/conversation/images.py" = ["BLE001"]  # Missing or invalid images are non-fatal.
 "src/django_ergo/indexing.py" = ["TRY003", "EM101", "EM102", "C901", "PERF401"]
 "src/django_ergo/repository_index.py" = ["TRY003", "EM101", "EM102", "C901", "PLR0913"]
+# Embed: error messages are short client-safe texts, hooks are host code that must not crash a request, and the worker logs only the exception type.
+"src/django_ergo/embed/*.py" = ["TRY003", "EM101", "N818", "DJ008", "BLE001", "TRY301", "TRY400", "C901"]
+"tests/embed_host.py" = ["TRY003", "EM101"]
+"tests/test_embed*.py" = ["TRY003", "EM101", "N806", "PT011"]
 "src/django_ergo/bots/tables.py" = ["SLF001"]  # Django model _meta
 # Observability: messages are model-facing text carried by ObservabilityError; tool signatures mirror their JSON schemas.
 "src/django_ergo/observability/*.py" = ["TRY003", "EM101", "EM102", "C901", "PLR0911", "PLR0912", "PLR0913", "PLR0915"]

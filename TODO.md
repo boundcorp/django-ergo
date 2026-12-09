@@ -6,6 +6,8 @@ The bots and Ergonaut backlog. Older 2025 tasks are in [docs/archive/TODO-2025.m
 
 Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`. Updated by whoever works the branch.
 
+- [ ] **Embed foundation** (`django_ergo.embed`, [docs/embed.md](docs/embed.md)): draft boundary landed; open gate: split conversation storage out of the pgvector-bound `django_ergo` app so real engines install without it (stage 2).
+
 ### Now (2026-10-02, refreshed 2026-10-03)
 
 - [x] **PR #31 review and merge**: two review passes (22 findings) fixed in 2e54508/e3a2345; CI green; merged b1bd99c.
