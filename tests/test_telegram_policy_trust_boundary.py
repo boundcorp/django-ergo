@@ -840,3 +840,211 @@ def test_p2_rt7_context_builder_restricts_without_skillset(tmp_path, lee):
     text = skills.render(4000).body
     assert "introspection" not in text
     assert "workers" not in text
+
+
+# -- P1-4 (bots-454 review): dispatch/escalation failures are visible ----------
+
+
+@pytest.mark.django_db
+def test_unopened_dm_notice_names_the_reason(tmp_path, lee):
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    qa = ConversationSession.objects.create(
+        user=lee,
+        bot_name=bot.name,
+        metadata={"telegram_room": "qa", "telegram_chat_id": QA_CHAT_ID},
+    )
+    sent = []
+
+    async def fake_call(method, **params):
+        sent.append((method, params))
+        if method == "sendMessage" and str(params.get("chat_id")) == LEE_ID:
+            msg = "Telegram HTTP 403: Forbidden: bot can't initiate conversation"
+            raise RuntimeError(msg)
+        return {"message_id": 700 + len(sent)}
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=fake_call)
+    _call, result, target = _escalation(bot, lee, qa)
+    async_to_sync(tg.send_result)(QA_CHAT_ID, result, reply_target=target)
+    (text,) = [
+        p["text"] for m, p in sent if m == "sendMessage" and p["chat_id"] == QA_CHAT_ID
+    ]
+    assert "/start" in text and "web app" in text and "nothing has run" in text
+
+
+def test_escalation_failure_text_distinguishes_reasons():
+    from django_ergo.plugins.telegram import escalation_failure_text
+
+    assert "/start" in escalation_failure_text("dm_not_opened")
+    assert "No approver destination" in escalation_failure_text(
+        "no_super_admin_destination"
+    )
+    assert "failed to deliver" in escalation_failure_text("send_failed")
+    assert (
+        len(
+            {
+                escalation_failure_text(r)
+                for r in ("dm_not_opened", "no_super_admin_destination", "send_failed")
+            }
+        )
+        == 3
+    )
+
+
+@pytest.mark.django_db
+def test_persistently_undelivered_escalation_tells_the_room_once(tmp_path, lee, caplog):
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    qa = ConversationSession.objects.create(
+        user=lee,
+        bot_name=bot.name,
+        metadata={"telegram_room": "qa", "telegram_chat_id": QA_CHAT_ID},
+    )
+    sent = []
+
+    async def fake_call(method, **params):
+        sent.append((method, params))
+        if method == "sendMessage" and str(params.get("chat_id")) == LEE_ID:
+            msg = "Telegram HTTP 403: Forbidden: bot can't initiate conversation"
+            raise RuntimeError(msg)
+        return {"message_id": 800 + len(sent)}
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=fake_call)
+    call, result, target = _escalation(bot, lee, qa)
+    async_to_sync(tg.send_result)(QA_CHAT_ID, result, reply_target=target)
+
+    def room_texts():
+        return [
+            p["text"]
+            for m, p in sent
+            if m == "sendMessage" and p["chat_id"] == QA_CHAT_ID
+        ]
+
+    sent.clear()
+    # Attempt 2: still below the threshold, the room is not re-notified.
+    assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 0
+    assert room_texts() == []
+    # Attempt 3: one follow-up naming why, and one error log for ops.
+    with caplog.at_level("ERROR"):
+        assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 0
+    (followup,) = room_texts()
+    assert "Still waiting on super_admin approval" in followup
+    assert "/start" in followup and "Nothing has run" in followup
+    assert "INTERNAL PREVIEW" not in followup
+    assert sum("still undelivered" in r.getMessage() for r in caplog.records) == 1
+    call.refresh_from_db()
+    record = call.metadata[ESCALATION_DELIVERY_KEY]
+    assert record["status"] == "undelivered" and record["attempts"] == 3
+    assert record["persistent_notice"]
+    # Later attempts never repeat it.
+    sent.clear()
+    assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 0
+    assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 0
+    assert room_texts() == []
+
+
+def _refusal_pair(lee, bot_name):
+    sender = ConversationSession.objects.create(user=lee, bot_name=bot_name)
+    recipient = ConversationSession.objects.create(user=lee, bot_name=bot_name)
+    message = ThreadMessage.objects.create(
+        sender_session=sender, recipient_session=recipient, text="please run x"
+    )
+    return sender, recipient, message
+
+
+def _ergo_notes(session):
+    return [
+        m
+        for m in session.messages.filter(role="user").order_by("sequence")
+        if (m.author or {}).get("kind") == "system" and not m.provenance
+    ]
+
+
+@pytest.mark.django_db
+def test_refusal_is_noted_for_an_idle_sender_once_without_a_turn(tmp_path, lee):
+    bot = _bot(tmp_path)
+    sender, _recipient, message = _refusal_pair(lee, bot.name)
+    messaging.fail(
+        message, "Stopped before running: policy changed.", notify_sender=False
+    )
+    before = ThreadMessage.objects.count()
+    messaging.note_refusal_for_sender(
+        message, "Stopped before running: policy changed."
+    )
+    notes = _ergo_notes(sender)
+    assert len(notes) == 1
+    text = notes[0].content_blocks.get().text
+    assert "did not run" in text and "policy changed" in text
+    assert ThreadMessage.objects.count() == before  # no message, no dispatch
+    assert not StructuredCall.objects.filter(session=sender).exists()  # no turn
+    assert messaging.flush_sender_refusal_notes(sender) == 0  # nothing pending
+    assert len(_ergo_notes(sender)) == 1
+
+
+@pytest.mark.django_db
+def test_refusal_for_a_busy_sender_waits_for_its_turn_to_end(tmp_path, lee):
+    bot = _bot(tmp_path)
+    sender, _recipient, message = _refusal_pair(lee, bot.name)
+    running = StructuredCall.objects.create(
+        session=sender,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="x",
+    )
+    messaging.fail(message, "Stopped before running: demoted.", notify_sender=False)
+    messaging.note_refusal_for_sender(message, "Stopped before running: demoted.")
+    assert _ergo_notes(sender) == []  # never written into a running turn
+    message.refresh_from_db()
+    assert message.metadata[messaging.SENDER_REFUSAL_PENDING] is True
+
+    running.status = StructuredCallStatus.COMPLETED
+    running.save(update_fields=["status"])
+    messaging.finish_turn(bot, sender, TurnResult(session=sender, call=None))
+    assert len(_ergo_notes(sender)) == 1
+    message.refresh_from_db()
+    assert messaging.SENDER_REFUSAL_PENDING not in message.metadata
+    messaging.finish_turn(bot, sender, TurnResult(session=sender, call=None))
+    assert len(_ergo_notes(sender)) == 1  # written once
+
+
+@pytest.mark.django_db
+def test_refusal_note_never_breaks_a_partner_turn_authorization(tmp_path, lee):
+    bot = _bot(tmp_path)
+    qa = ConversationSession.objects.create(
+        user=lee,
+        bot_name=bot.name,
+        metadata={"telegram_room": "qa", "telegram_chat_id": QA_CHAT_ID},
+    )
+    gabe_env = _env(bot, GABE_ID)
+    m0 = async_to_sync(add_message)(
+        qa,
+        "user",
+        [{"block_type": "text", "text": "Gabe request"}],
+        author={"kind": "telegram_user", "ref": GABE_ID},
+    )
+    call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        first_sequence=m0.sequence,
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="Gabe request",
+        metadata=gabe_env,
+    )
+    other = ConversationSession.objects.create(user=lee, bot_name=bot.name)
+    message = ThreadMessage.objects.create(
+        sender_session=qa, recipient_session=other, text="hand off"
+    )
+    # Even a note that lands inside the turn (a race) is skipped as Ergo's own.
+    messaging._write_sender_note(
+        qa, messaging._sender_refusal_text(message, "refused.")
+    )
+    ctx = ToolContext(bot=bot, session=qa, user=lee, turn=gabe_env)
+    tok = current_call.set(call)
+    try:
+        auth, reason = policy_turn_authorization(ctx, verified_actor(ctx))
+    finally:
+        current_call.reset(tok)
+    assert reason == ""
+    assert auth.user_messages == ("Gabe request",)

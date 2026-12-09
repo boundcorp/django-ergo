@@ -115,6 +115,8 @@ VIDEO_TRANSCODE_TIMEOUT = 120
 MAX_APPROVAL_PREVIEW_CHARS = 3_000
 ESCALATION_RETRY_EVERY = 60  # seconds between looks for undelivered escalations
 ESCALATION_RETRY_MAX = 6 * 3600  # cap on one undelivered escalation's backoff
+# After this many failed attempts the origin room gets ONE follow-up notice.
+ESCALATION_PERSISTENT_ATTEMPTS = 3
 ADMIN_CHAT_CHECK_TTL = 600  # seconds a verified super_admin-only group stays verified
 DELIVERIES_KEY = "telegram_deliveries"  # StructuredCall.metadata: per-call send ledger
 ESCALATION_DELIVERY_KEY = "telegram_approval_delivery"
@@ -210,6 +212,25 @@ class TelegramDeliveryUncertainError(RuntimeError):
 
 class _ServiceNoticeRevokedError(RuntimeError):
     """Raised when a queued service notice fails its live recheck before send."""
+
+
+def escalation_failure_text(reason: str) -> str:
+    """Why an approval prompt did not reach the approver, for the origin room."""
+    if reason == "dm_not_opened":
+        return (
+            "I couldn't reach the approver: they have not opened a private chat with "
+            "this bot on Telegram yet (they need to send it /start). A super_admin "
+            "can still approve it in the web app."
+        )
+    if reason == "no_super_admin_destination":
+        return (
+            "No approver destination is configured for this bot on Telegram, so the "
+            "approval prompt could not be sent there. A super_admin can still "
+            "approve it in the web app."
+        )
+    return (
+        "Telegram failed to deliver the approval prompt to the approver; I'm retrying."
+    )
 
 
 def _notice_target(target) -> dict:
@@ -1606,6 +1627,10 @@ class TelegramPlugin(BotPlugin):
                         "stamp": stamp,
                         "text": admin_text,
                         "origin_chat_id": chat_id,
+                        "origin_target": _notice_target(reply_target)
+                        if isinstance(reply_target, dict)
+                        and reply_target.get("chat_id") is not None
+                        else {"chat_id": chat_id},
                         "reason": failure,
                         "attempts": 1,
                         **room_extra,
@@ -1621,9 +1646,9 @@ class TelegramPlugin(BotPlugin):
                 if sent is not None
                 else (
                     "This request requires super_admin approval before it can run. "
-                    "I couldn't reach the approver on Telegram yet, so it is queued "
-                    "and nothing has run; I'll keep trying and follow up here once "
-                    "it's decided."
+                    + escalation_failure_text(failure)
+                    + " It is queued and nothing has run; I'll keep trying and "
+                    "follow up here once it's decided."
                 )
             )
             await self.send_text(chat_id, notice, **target_extra)
@@ -1736,9 +1761,11 @@ class TelegramPlugin(BotPlugin):
     async def retry_undelivered_escalations(self, *, force: bool = False) -> int:  # noqa: C901, PLR0915
         """Deliver parked escalations no super_admin destination accepted yet.
 
-        Backs off per escalation (doubling, capped) and never re-notifies the
-        partner room, which was already told the request is queued. Returns how
-        many prompts were delivered.
+        Backs off per escalation (doubling, capped). The partner room was already
+        told the request is queued; once an escalation has still not been
+        delivered after ``ESCALATION_PERSISTENT_ATTEMPTS`` attempts, the room gets
+        ONE durable follow-up naming why (``persistent_notice``, posted once per
+        call) and ops get one error log. Returns how many prompts were delivered.
         """
         from asgiref.sync import sync_to_async
         from django.db import transaction
@@ -1796,6 +1823,12 @@ class TelegramPlugin(BotPlugin):
                         reason=failure,
                         next_attempt_at=(now + timedelta(seconds=backoff)).isoformat(),
                     )
+                    if attempts >= ESCALATION_PERSISTENT_ATTEMPTS and not record.get(
+                        "persistent_notice"
+                    ):
+                        # Claimed here, under the row lock, so it is posted once.
+                        record["persistent_notice"] = "due"
+                        persistent.append((str(saved.pk), dict(record)))
                 record["last_attempt_at"] = now.isoformat()
                 if record["status"] != "undelivered":
                     record.pop("text", None)  # the prompt text is only kept to retry
@@ -1810,6 +1843,7 @@ class TelegramPlugin(BotPlugin):
         from django_ergo.bots.policy_review import envelope_refusal
 
         delivered = 0
+        persistent: list[tuple[str, dict]] = []
         for call in await sync_to_async(due, thread_sensitive=True)():
             integrity_ok, service_row = await sync_to_async(
                 service_intake.verify_call_service_envelope, thread_sensitive=True
@@ -1856,7 +1890,43 @@ class TelegramPlugin(BotPlugin):
                 }
                 delivered += 1
             await sync_to_async(update, thread_sensitive=True)(call, prompt, failure)
+        for call_pk, record in persistent:
+            await self._announce_persistent_escalation_failure(call_pk, record)
         return delivered
+
+    async def _announce_persistent_escalation_failure(
+        self, call_pk: str, record: dict
+    ) -> None:
+        """One durable follow-up to the origin room (and one error log) for an
+        approval prompt that still could not be delivered."""
+        reason = str(record.get("reason") or "send_failed")
+        attempts = int(record.get("attempts") or 0)
+        logger.error(
+            "Approval prompt for call %s still undelivered after %s attempts (%s)",
+            call_pk,
+            attempts,
+            reason,
+        )
+        target = record.get("origin_target")
+        if not isinstance(target, dict) or target.get("chat_id") is None:
+            if record.get("origin_chat_id") is None:
+                return
+            target = {
+                "chat_id": record["origin_chat_id"],
+                **({"room_id": record["room_id"]} if record.get("room_id") else {}),
+            }
+        text = (
+            "Still waiting on super_admin approval for an earlier request: "
+            + escalation_failure_text(reason)
+            + f" (tried {attempts} times). Nothing has run. Ask the approver to "
+            "approve it in the web app, or to open a private chat with this bot."
+        )
+        try:
+            await self.announce(
+                f"escalation-undelivered:{call_pk}", target, text, kind="escalation"
+            )
+        except Exception:  # noqa: BLE001 - the retry itself carries on
+            logger.warning("Could not post the persistent escalation notice")
 
     @staticmethod
     async def _save_approval_prompt(call, prompt: dict, *, bot=None) -> bool:

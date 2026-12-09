@@ -909,7 +909,96 @@ def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
         f"Delegated request: {refusal}",
         key=f"thread_message:{message.pk}",
     )
+    note_refusal_for_sender(message, refusal)
     return True
+
+
+SENDER_REFUSAL_PENDING = "sender_refusal_note_pending"
+
+
+def _sender_refusal_text(message: ThreadMessage, refusal: str) -> str:
+    return (
+        f"(Ergo: your message to {label(message.recipient_session)} did not run: "
+        f"{refusal} Nothing was started; the requester's room was told. Do not say "
+        "it was sent or is being worked on.)"
+    )
+
+
+def _write_sender_note(session: ConversationSession, text: str) -> None:
+    """A non-waking note in ``session``: authored by Ergo with no provenance (so
+    turn authorization skips it like Ergo's own nudges), never a ThreadMessage,
+    never a dispatch or a turn, so it cannot loop."""
+    from django_ergo.conversation.messages import add_message
+
+    async_to_sync(add_message)(
+        session,
+        "user",
+        [{"block_type": "text", "text": text}],
+        author=system_identity(),
+    )
+
+
+def note_refusal_for_sender(message: ThreadMessage, refusal: str) -> None:
+    """Tell the sending chat that its message was refused before it ran.
+
+    A refused message fails without a reply (no sender turn, no loop), so without
+    this the sender only ever saw the send's ``dispatched``/``queued`` result. The
+    note is written now when the sender is idle; while the sender has a turn
+    running or waiting for approval it is left pending on the message and written
+    when that turn ends (``finish_turn``), never into a running turn.
+    """
+    sender_id = message.sender_session_id
+    if (
+        not sender_id
+        or sender_id == message.recipient_session_id
+        or message.in_reply_to_id is not None
+    ):
+        return
+    sender = ConversationSession.objects.filter(pk=sender_id).first()
+    if sender is None:
+        return
+    if busy(sender):
+        metadata = dict(message.metadata or {})
+        metadata[SENDER_REFUSAL_PENDING] = True
+        ThreadMessage.objects.filter(pk=message.pk).update(metadata=metadata)
+        message.metadata = metadata
+        return
+    try:
+        _write_sender_note(sender, _sender_refusal_text(message, refusal))
+    except Exception:
+        logger.exception("Could not note refused message %s for its sender", message.pk)
+
+
+def flush_sender_refusal_notes(session: ConversationSession) -> int:
+    """Write the refusal notes left pending while ``session`` had a turn running
+    (each once: the flag is cleared under a row lock before the note is written).
+    Returns how many were written."""
+    with transaction.atomic():
+        pending = list(
+            ThreadMessage.objects.select_for_update()
+            .select_related("recipient_session")
+            .filter(
+                sender_session=session,
+                status=ThreadMessageStatus.FAILED,
+                **{f"metadata__{SENDER_REFUSAL_PENDING}": True},
+            )
+            .order_by("created_at", "id")
+        )
+        for message in pending:
+            metadata = dict(message.metadata or {})
+            metadata.pop(SENDER_REFUSAL_PENDING, None)
+            message.metadata = metadata
+            message.save(update_fields=["metadata"])
+    written = 0
+    for message in pending:
+        try:
+            _write_sender_note(session, _sender_refusal_text(message, message.error))
+            written += 1
+        except Exception:
+            logger.exception(
+                "Could not note refused message %s for its sender", message.pk
+            )
+    return written
 
 
 def refuse_resume(bot: Bot, call, envelope: dict, refusal: str) -> bool:
@@ -956,15 +1045,19 @@ def refuse_resume(bot: Bot, call, envelope: dict, refusal: str) -> bool:
             if message_id
             else None
         )
+        refused_message = None
         if message is not None and message.status not in (
             ThreadMessageStatus.ANSWERED,
             ThreadMessageStatus.FAILED,
         ):
             fail(message, refusal, notify_sender=False)
+            refused_message = message
     call.refresh_from_db()
     announce_refusal(
         bot, envelope, f"Approval not resumed: {refusal}", key=f"resume:{call.pk}"
     )
+    if refused_message is not None:
+        note_refusal_for_sender(refused_message, refusal)
     redispatch_waiting(call.session_id, registry=getattr(bot, "registry", None))
     return True
 
@@ -1073,6 +1166,10 @@ def finish_turn(bot: Bot, session: ConversationSession, result: TurnResult) -> N
 
             record_outputs(session, result.reply.as_message())
         if not result.needs_approval:
+            try:
+                flush_sender_refusal_notes(session)
+            except Exception:
+                logger.exception("Could not write pending refusal notes")
             redispatch_waiting(session, registry=bot.registry)
 
 
