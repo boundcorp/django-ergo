@@ -89,6 +89,99 @@ QUEUE_TOOLS = textwrap.dedent(
 )
 
 
+MEDIA_TOOLS = textwrap.dedent(
+    '''
+    """Test stand-ins for the video and speech queue tools of ergo-bots #452 (write the fixture queue)."""
+    from django_ergo.bots import bot_tool
+    from django_ergo.bots.policy_review import is_restricted_actor, verified_actor
+
+    SEEN = []
+
+
+    def _adapter():
+        from ergonaut.studio_bridge.queue_adapter import get_queue_adapter
+
+        return get_queue_adapter(allow_fixture=True)
+
+
+    def _record(ctx, name, arguments):
+        actor = verified_actor(ctx)
+        SEEN.append({
+            "tool": name,
+            "arguments": arguments,
+            "kind": actor.kind if actor else None,
+            "restricted": is_restricted_actor(ctx),
+            "is_super_admin": actor.is_super_admin if actor else None,
+        })
+        if actor is None or actor.kind != "service":
+            raise PermissionError("service actor required")
+
+
+    @bot_tool(takes_context=True, requires_approval=False)
+    def video_queue_enqueue(ctx, items_json: str = "", manifest_path: str = "") -> dict:
+        """Record video shot intents; never dispatch or approve."""
+        _record(ctx, "video_queue_enqueue", {"items_json": items_json, "manifest_path": manifest_path})
+        job = ""
+        import json as _json
+        items = _json.loads(items_json)
+        job = items[0].get("job", "") if items else ""
+        return _adapter().enqueue(ctx, items_json=items_json, job=job, kind="video")
+
+
+    @bot_tool(takes_context=True, requires_approval=False)
+    def video_queue_authorize_free(ctx, project: str, episode: str, intent_ids_json: str, job: str) -> dict:
+        """Per-shot free-route authorization (no human actor)."""
+        _record(ctx, "video_queue_authorize_free", {"project": project, "episode": episode,
+                                                    "intent_ids_json": intent_ids_json, "job": job})
+        return _adapter().authorize_free(ctx, project=project, episode=episode,
+                                         intent_ids_json=intent_ids_json, job=job, kind="video")
+
+
+    @bot_tool(takes_context=True, requires_approval=False)
+    def video_queue_status(ctx, project: str = "", intent_id: str = "", limit: int = 50) -> dict:
+        """Read-only status (the bridge reads tables, not this tool)."""
+        return {}
+
+
+    @bot_tool(takes_context=True, requires_approval=True)
+    def video_queue_register_title(ctx, slug: str, aliases_json: str, chapters_json: str, approval: str) -> dict:
+        """Registration is approval evidence: never part of the bridge plan."""
+        _record(ctx, "video_queue_register_title", {"slug": slug})
+        raise PermissionError("registration is not part of the bridge")
+
+
+    @bot_tool(takes_context=True, requires_approval=False)
+    def ryan_speech_queue_enqueue(ctx, items_json: str, job: str) -> dict:
+        """Record speech line intents."""
+        _record(ctx, "ryan_speech_queue_enqueue", {"items_json": items_json, "job": job})
+        return _adapter().enqueue(ctx, items_json=items_json, job=job, kind="speech")
+
+
+    @bot_tool(takes_context=True, requires_approval=False)
+    def ryan_speech_queue_authorize_free(ctx, project: str, episode: str, intent_ids_json: str, job: str) -> dict:
+        """Free-route authorization for speech lines."""
+        _record(ctx, "ryan_speech_queue_authorize_free", {"project": project, "episode": episode,
+                                                          "intent_ids_json": intent_ids_json, "job": job})
+        return _adapter().authorize_free(ctx, project=project, episode=episode,
+                                         intent_ids_json=intent_ids_json, job=job, kind="speech")
+
+
+    @bot_tool(takes_context=True, requires_approval=False)
+    def ryan_speech_queue_status(ctx, project: str, episode: str) -> dict:
+        """Read-only status."""
+        return {}
+
+
+    @bot_tool(takes_context=True, requires_approval=False)
+    def ryan_speech_queue_auto(ctx, project: str, episode: str, enabled: bool, reason: str) -> dict:
+        """Speech auto-drain toggle."""
+        _record(ctx, "ryan_speech_queue_auto", {"project": project, "episode": episode,
+                                                "enabled": enabled, "reason": reason})
+        return _adapter().set_auto(ctx, project=project, episode=episode, enabled=enabled, reason=reason, kind="speech")
+    '''
+)
+
+
 def bot_yaml(
     *,
     lee_id: int,
@@ -101,6 +194,7 @@ def bot_yaml(
     with_issuer: bool = True,
     policy_version: str = POLICY_VERSION,
     outbox_room: bool = False,
+    media_tools: bool = True,
 ) -> str:
     keys = ", ".join(json.dumps(k) for k in key_ids)
     issuers = (
@@ -113,11 +207,13 @@ def bot_yaml(
         if with_issuer
         else ""
     )
+    media_list = ", tools/media_queue.py" if media_tools else ""
+    media_skill = ", media_queue" if media_tools else ""
     return f"""
 name: {bot_name}
 description: {bot_name} (bridge test)
 engine: {{type: claude, config: {{model: claude-test}}}}
-tools: [tools/image_queue.py]
+tools: [tools/image_queue.py{media_list}]
 plugins:
   - name: telegram
     token_env: TEST_TELEGRAM_TOKEN
@@ -134,7 +230,7 @@ plugins:
     policy:
       version: "{policy_version}"
       reviewer: {{model: claude/small, timeout: 15}}
-      non_super_admin_skills: [attachments, telegram, image_queue]
+      non_super_admin_skills: [attachments, telegram, image_queue{media_skill}]
       roles:
         super_admin: Full authority.
         writer: Drafts and QA notes only. Free preview renders allowed; deny spend.
@@ -152,6 +248,8 @@ def write_bot(folder: Path, yaml_text: str) -> Path:
     (folder / "tools").mkdir(parents=True, exist_ok=True)
     (folder / "agents.md").write_text("You run Storytime.")
     (folder / "tools" / "image_queue.py").write_text(QUEUE_TOOLS)
+    if "media_queue.py" in yaml_text:
+        (folder / "tools" / "media_queue.py").write_text(MEDIA_TOOLS)
     (folder / "bot.yaml").write_text(textwrap.dedent(yaml_text))
     return folder
 
@@ -186,16 +284,18 @@ class PlanFollowingClient:
         self.calls.append(json.loads(json.dumps(kwargs, default=str)))
         messages = kwargs.get("messages") or []
         plan: list[dict] = []
-        for message in messages:
+        start = 0
+        # The service session is shared by jobs: follow the LAST plan and count only calls after it.
+        for index, message in enumerate(messages):
             if message.get("role") == "user":
-                plan = parse_plan(_text_of(message.get("content")))
-                if plan:
-                    break
+                found = parse_plan(_text_of(message.get("content")))
+                if found:
+                    plan, start = found, index
         if self.deviate is not None:
             plan = [self.deviate]
         done = sum(
             1
-            for message in messages
+            for message in messages[start:]
             if message.get("role") == "assistant"
             for block in (message.get("content") or [])
             if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("name") != "send_reply"
@@ -263,3 +363,26 @@ class FakeTelegramApi:
 
     def sent(self):
         return [p for m, p in self.calls if m == "sendMessage"]
+
+
+def actor_for_row(row, **overrides):
+    """A ``VerifiedActor`` shaped like the one a real service turn gets for an admitted
+    ``ExternalServiceRequest`` row (reusable by other repos' tests for ``sealed_plan_for_actor``)."""
+    from django_ergo.bots.policy_review import VerifiedActor
+
+    fields = {
+        "kind": "service",
+        "actor_id": row.human_platform_id,
+        "role": row.human_role,
+        "is_super_admin": False,
+        "basis": "service",
+        "bot_name": row.bot_name,
+        "issuer_id": row.issuer_id,
+        "transport": row.transport,
+        "project_id": row.project_id,
+        "script_revision": str(row.script_revision),
+        "script_sha256": row.script_sha256,
+        "service_request_id": str(row.pk),
+    }
+    fields.update(overrides)
+    return VerifiedActor(**fields)

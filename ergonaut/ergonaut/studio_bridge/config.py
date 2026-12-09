@@ -67,6 +67,10 @@ class ProjectBinding:
     max_intents_per_request: int
     max_in_flight: int
     max_attempts: int
+    allowed_kinds: frozenset[str]
+    max_intents_by_kind: dict[str, int]
+    max_video_seconds: int
+    max_speech_chars: int
 
 
 @dataclass(frozen=True)
@@ -155,6 +159,10 @@ def _parse_project_binding(studio_project_id: str, raw: Any) -> ProjectBinding:
         "max_intents_per_request",
         "max_in_flight",
         "max_attempts",
+        "allowed_kinds",
+        "max_intents_by_kind",
+        "max_video_seconds",
+        "max_speech_chars",
     }
     unknown = set(raw) - allowed_keys
     if unknown:
@@ -232,6 +240,30 @@ def _parse_project_binding(studio_project_id: str, raw: Any) -> ProjectBinding:
         minimum=1,
         maximum=MAX_ATTEMPTS_HARD_CAP,
     )
+    raw_kinds = raw.get("allowed_kinds", ["image"])
+    if (
+        not isinstance(raw_kinds, list)
+        or not raw_kinds
+        or any(not isinstance(kind, str) or kind not in {"image", "video", "speech"} for kind in raw_kinds)
+        or len(set(raw_kinds)) != len(raw_kinds)
+    ):
+        raise BridgeError(503, "bridge_misconfigured", "allowed_kinds must list unique supported kinds")
+    raw_kind_caps = raw.get("max_intents_by_kind", {})
+    if not isinstance(raw_kind_caps, dict) or set(raw_kind_caps) - {"image", "video", "speech"}:
+        raise BridgeError(503, "bridge_misconfigured", "max_intents_by_kind must map supported kinds to limits")
+    kind_hard_caps = {"image": MAX_INTENTS_HARD_CAP, "video": 4, "speech": 8}
+    kind_caps = {
+        kind: _parse_bounded_int(
+            raw_kind_caps.get(kind, hard_cap), field=f"max_intents_by_kind.{kind}", minimum=1, maximum=hard_cap
+        )
+        for kind, hard_cap in kind_hard_caps.items()
+    }
+    max_video_seconds = _parse_bounded_int(
+        raw.get("max_video_seconds", 5), field="max_video_seconds", minimum=1, maximum=5
+    )
+    max_speech_chars = _parse_bounded_int(
+        raw.get("max_speech_chars", 2000), field="max_speech_chars", minimum=1, maximum=2000
+    )
     return ProjectBinding(
         studio_project_id=studio_project_id,
         storytime_project=storytime_project,
@@ -244,6 +276,10 @@ def _parse_project_binding(studio_project_id: str, raw: Any) -> ProjectBinding:
         max_intents_per_request=max_intents,
         max_in_flight=max_in_flight,
         max_attempts=max_attempts,
+        allowed_kinds=frozenset(raw_kinds),
+        max_intents_by_kind=kind_caps,
+        max_video_seconds=max_video_seconds,
+        max_speech_chars=max_speech_chars,
     )
 
 

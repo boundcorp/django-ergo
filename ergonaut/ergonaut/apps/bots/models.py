@@ -248,6 +248,7 @@ class StudioBridgeJob(models.Model):
     origin_request_id = models.CharField(max_length=128, blank=True, default="")
     source_job_label = models.CharField(max_length=120)
 
+    kind = models.CharField(max_length=16, default="image")
     route_provider = models.CharField(max_length=40, default="ryan-h3")
     route_model = models.CharField(max_length=64, default="h3")
     cost_basis = models.CharField(max_length=128, blank=True, default="")
@@ -317,6 +318,8 @@ class StudioBridgeIntent(models.Model):
     megapixels = models.CharField(max_length=16, blank=True, default="")
     expand_prompt = models.BooleanField(default=False)
     seed = models.BigIntegerField()
+    # Kind-specific normalized parameters (video: speed/first frame; speech: voice/language). Empty for image.
+    spec = models.JSONField(default=dict, blank=True)
     fingerprint = models.CharField(max_length=64)
     queue_fingerprint = models.CharField(max_length=64, blank=True, default="")
     state = models.CharField(max_length=40, default="queued", db_index=True)
