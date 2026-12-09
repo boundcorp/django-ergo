@@ -363,3 +363,26 @@ class FakeTelegramApi:
 
     def sent(self):
         return [p for m, p in self.calls if m == "sendMessage"]
+
+
+def actor_for_row(row, **overrides):
+    """A ``VerifiedActor`` shaped like the one a real service turn gets for an admitted
+    ``ExternalServiceRequest`` row (reusable by other repos' tests for ``sealed_plan_for_actor``)."""
+    from django_ergo.bots.policy_review import VerifiedActor
+
+    fields = {
+        "kind": "service",
+        "actor_id": row.human_platform_id,
+        "role": row.human_role,
+        "is_super_admin": False,
+        "basis": "service",
+        "bot_name": row.bot_name,
+        "issuer_id": row.issuer_id,
+        "transport": row.transport,
+        "project_id": row.project_id,
+        "script_revision": str(row.script_revision),
+        "script_sha256": row.script_sha256,
+        "service_request_id": str(row.pk),
+    }
+    fields.update(overrides)
+    return VerifiedActor(**fields)

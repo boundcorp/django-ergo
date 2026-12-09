@@ -307,6 +307,90 @@ def parse_stored_body(body_text: str, expected_sha256: str) -> dict[str, Any] | 
     return parsed
 
 
+class SealedPlanError(PermissionError):
+    """The sealed plan of a service turn could not be established; ``reason`` is a short non-secret code."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def sealed_plan_for_actor(actor: Any) -> list[dict[str, Any]]:
+    """The exact ordered tool calls a verified bridge service turn was admitted to make.
+
+    For a bot-side consumer (ergo-bots) to check a queue call against what the bridge sealed.
+    Pure read: no writes, no tool execution. Any failure raises ``SealedPlanError`` with a short
+    reason code; a partial or empty plan is never returned.
+    """
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    if (
+        getattr(actor, "kind", None) != "service"
+        or getattr(actor, "basis", None) != "service"
+        or getattr(actor, "is_super_admin", True) is not False
+    ):
+        raise SealedPlanError("not_service_actor")
+    fields = ("service_request_id", "issuer_id", "project_id", "script_revision", "script_sha256", "bot_name")
+    values = {name: getattr(actor, name, "") for name in fields}
+    if any(not isinstance(v, str) or not v for v in values.values()):
+        raise SealedPlanError("incomplete_actor")
+    try:
+        row = ExternalServiceRequest.objects.filter(pk=values["service_request_id"]).first()
+    except Exception:  # malformed pk or ORM failure
+        raise SealedPlanError("lookup_failed") from None
+    if row is None:
+        raise SealedPlanError("unknown_request")
+    if (
+        row.bot_name != values["bot_name"]
+        or row.issuer_id != values["issuer_id"]
+        or row.project_id != values["project_id"]
+        or str(row.script_revision) != values["script_revision"]
+        or row.script_sha256 != values["script_sha256"]
+    ):
+        raise SealedPlanError("binding_mismatch")
+    try:
+        sealed = is_valid_intake_row(row)
+    except Exception:
+        sealed = False
+    if not sealed:
+        raise SealedPlanError("seal_invalid")
+    # Revocation: the issuer, its credential and the project binding must still be live in bot.yaml.
+    try:
+        from django_ergo.bots import webhooks
+
+        registry = webhooks.get_registry()
+        bot = registry.get(row.bot_name) if registry is not None and row.bot_name in registry else None
+        issuer = (service_intake.live_issuers(bot) or {}).get(row.issuer_id) if bot is not None else None
+    except Exception:
+        issuer = None
+    if (
+        issuer is None
+        or row.project_id not in issuer.projects
+        or not issuer.credential_matches(row.auth_key_id or "", row.auth_cert_fingerprint or "")
+    ):
+        raise SealedPlanError("issuer_revoked")
+    if not isinstance(row.body, dict):
+        raise SealedPlanError("body_invalid")
+    parsed = parse_stored_body(canonical_json(row.body), row.body_sha256)
+    if parsed is None:
+        raise SealedPlanError("body_hash_mismatch")
+    text = parsed.get("text")
+    plan = parse_plan(text) if isinstance(text, str) else []
+    if not plan or any(not isinstance(call, dict) or not isinstance(call.get("tool"), str) for call in plan):
+        raise SealedPlanError("plan_invalid")
+    from ergonaut.apps.bots.models import StudioBridgeJob
+
+    job = StudioBridgeJob.objects.filter(intake_request_id=row.request_id, service_id=row.issuer_id).first()
+    if job is not None and (
+        job.intake_body_sha256 != row.body_sha256
+        or job.studio_project_id != row.project_id
+        or job.script_content_sha256 != row.script_sha256
+        or str(job.script_revision) != str(row.script_revision)
+    ):
+        raise SealedPlanError("job_mismatch")
+    return [dict(call) for call in plan]
+
+
 def is_valid_intake_row(row: Any) -> bool:
     """Verify an ``ExternalServiceRequest`` row's HMAC seal, body hash, live session bot, and bindings."""
     if row is None:

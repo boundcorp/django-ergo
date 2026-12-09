@@ -468,3 +468,129 @@ def test_image_path_unchanged(bridge_env):
     text = json.loads(job.intake_body)["text"]
     assert "items_sha256" not in text and "image queue" in text
     assert "spec" not in data["intents"][0]
+
+
+# -- sealed plan for the bot-side consumer ------------------------------------
+
+
+def _admitted_row(env, key="idem-sealed", body=None):
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    env.auto_drain = False
+    assert _post(body or _sample_submit_body(), key).status_code == 201
+    return ExternalServiceRequest.objects.order_by("-received_at").first()
+
+
+def test_sealed_plan_for_actor_returns_exact_ordered_calls(bridge_env):
+    from ergonaut.api.tests.studio_bridge_support import actor_for_row
+
+    _policy(bridge_env, auto_authorize_free=True, auto_drain_enabled=True)
+    body = _sample_submit_body(authorize_free=True, enable_auto_drain=True)
+    row = _admitted_row(bridge_env, body=body)
+    plan = intake.sealed_plan_for_actor(actor_for_row(row))
+    assert [c["tool"] for c in plan] == [
+        "ryan_image_queue_enqueue",
+        "ryan_image_queue_authorize_free",
+        "ryan_image_queue_auto",
+    ]
+    assert plan == intake.parse_plan(row.body["text"])
+    before = StudioBridgeJob.objects.count()
+    _, writes = _capture_sql_writes(lambda: intake.sealed_plan_for_actor(actor_for_row(row)))
+    assert writes == [] and StudioBridgeJob.objects.count() == before
+
+
+def test_sealed_plan_for_video_and_speech(bridge_env):
+    from ergonaut.api.tests.studio_bridge_support import actor_for_row
+
+    _opt_in(bridge_env)
+    row = _admitted_row(bridge_env, "idem-sealed-sp", _speech_body())
+    plan = intake.sealed_plan_for_actor(actor_for_row(row))
+    assert [c["tool"] for c in plan] == ["ryan_speech_queue_enqueue", "ryan_speech_queue_authorize_free"]
+
+
+@pytest.mark.parametrize(
+    ("override", "reason"),
+    [
+        ({"kind": "telegram_user"}, "not_service_actor"),
+        ({"basis": "telegram"}, "not_service_actor"),
+        ({"is_super_admin": True}, "not_service_actor"),
+        ({"service_request_id": ""}, "incomplete_actor"),
+        ({"issuer_id": ""}, "incomplete_actor"),
+        ({"script_sha256": ""}, "incomplete_actor"),
+        ({"service_request_id": "not-a-uuid"}, "lookup_failed"),
+        ({"service_request_id": "00000000-0000-0000-0000-000000000000"}, "unknown_request"),
+        ({"project_id": "other-project"}, "binding_mismatch"),
+        ({"issuer_id": "other-service"}, "binding_mismatch"),
+        ({"script_revision": "99"}, "binding_mismatch"),
+        ({"script_sha256": "1" * 64}, "binding_mismatch"),
+        ({"bot_name": "other-bot"}, "binding_mismatch"),
+    ],
+)
+def test_sealed_plan_actor_negatives(bridge_env, override, reason):
+    from ergonaut.api.tests.studio_bridge_support import actor_for_row
+
+    row = _admitted_row(bridge_env)
+    with pytest.raises(intake.SealedPlanError) as exc:
+        intake.sealed_plan_for_actor(actor_for_row(row, **override))
+    assert exc.value.reason == reason and isinstance(exc.value, PermissionError)
+
+
+def test_sealed_plan_refuses_forged_changed_or_revoked_rows(bridge_env):
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.api.tests.studio_bridge_support import actor_for_row
+
+    row = _admitted_row(bridge_env)
+    actor = actor_for_row(row)
+    # Forged text with the stored hash left alone: seal/hash must fail.
+    forged = json.loads(json.dumps(row.body))
+    forged["text"] = forged["text"].replace("ryan_image_queue_enqueue", "ryan_image_queue_approve")
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(body=forged)
+    with pytest.raises(intake.SealedPlanError) as exc:
+        intake.sealed_plan_for_actor(actor)
+    assert exc.value.reason in {"seal_invalid", "body_hash_mismatch"}
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(body=row.body)
+    assert intake.sealed_plan_for_actor(actor)
+    # Changed stored hash.
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(body_sha256="2" * 64)
+    with pytest.raises(intake.SealedPlanError):
+        intake.sealed_plan_for_actor(actor)
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(body_sha256=row.body_sha256)
+    # Mismatching bridge job body hash.
+    StudioBridgeJob.objects.update(intake_body_sha256="3" * 64)
+    with pytest.raises(intake.SealedPlanError) as exc:
+        intake.sealed_plan_for_actor(actor)
+    assert exc.value.reason == "job_mismatch"
+
+
+def test_sealed_plan_revoked_issuer_credential(bridge_env):
+    from ergonaut.api.tests.studio_bridge_support import actor_for_row
+
+    row = _admitted_row(bridge_env)
+    actor = actor_for_row(row)
+    assert intake.sealed_plan_for_actor(actor)
+    bridge_env.reload_bot(with_issuer=False)
+    with pytest.raises(intake.SealedPlanError) as exc:
+        intake.sealed_plan_for_actor(actor)
+    assert exc.value.reason == "issuer_revoked"
+    # A rotated-out credential is revoked too.
+    bridge_env.reload_bot(key_ids=["storytime-studio:000000000000"])
+    with pytest.raises(intake.SealedPlanError) as exc:
+        intake.sealed_plan_for_actor(actor)
+    assert exc.value.reason == "issuer_revoked"
+
+
+def test_sealed_plan_empty_plan_is_an_error(bridge_env):
+    from ergonaut.api.tests.studio_bridge_support import actor_for_row
+
+    row = _admitted_row(bridge_env)
+    row.body = {**row.body, "text": "no plan here"}
+    with pytest.raises(intake.SealedPlanError):
+        # Even if the row somehow verified, an absent plan is never returned silently.
+        from unittest import mock
+
+        with (
+            mock.patch.object(intake, "is_valid_intake_row", return_value=True),
+            mock.patch.object(intake, "parse_stored_body", return_value={"text": "no plan here"}),
+        ):
+            intake.sealed_plan_for_actor(actor_for_row(row))

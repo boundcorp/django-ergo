@@ -126,3 +126,28 @@ real-adapter closure, end-to-end through the real service turn and policy
 reviewer, streaming reads, corrupt/tampered media, idempotency, kind-bound
 fingerprints, allowlist, image unchanged) and `test_bridge_media_artifacts.py`
 (MP4/WAV verification, chunking, tamper after verify, limits, symlinks).
+
+## Sealed plan helper for the bot-side consumer
+
+`ergonaut.studio_bridge.intake.sealed_plan_for_actor(actor) -> list[dict]` returns
+the exact ordered calls (`{"tool", "arguments"}`) the bridge sealed into an
+admitted service request, for a bot tool to compare against the call it is about
+to make. Pure read. It requires a `VerifiedActor` with `kind == basis ==
+"service"`, `is_super_admin` false and non-empty `service_request_id`,
+`issuer_id`, `project_id`, `script_revision`, `script_sha256`, `bot_name`; loads
+the `ExternalServiceRequest`; checks the bindings, the runtime seal
+(`is_valid_intake_row`), that the issuer, its credential and the project are
+still live in `bot.yaml` (revocation), the stored canonical body hash, and, when
+present, the matching `StudioBridgeJob`. Any failure raises
+`intake.SealedPlanError(PermissionError)` with a short `reason` code
+(`not_service_actor, incomplete_actor, lookup_failed, unknown_request,
+binding_mismatch, seal_invalid, issuer_revoked, body_invalid, body_hash_mismatch,
+plan_invalid, job_mismatch`); a partial or empty plan is never returned.
+
+Reproducing the real admission fixture elsewhere: copy `bridge_env` from
+`api/tests/test_studio_render_bridge.py` with `api/tests/studio_bridge_support.py`
+(real bot, telegram role policy, service intake; only provider, reviewer and
+Telegram API are faked), submit with `_submit(...)` and `bridge_env.auto_drain =
+False`, take the `ExternalServiceRequest`, and build the actor with
+`studio_bridge_support.actor_for_row(row, **overrides)`. The tests are the
+`test_sealed_plan_*` cases in `api/tests/test_studio_bridge_kinds.py`.
