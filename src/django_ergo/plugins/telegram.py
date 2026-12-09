@@ -63,6 +63,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import contextvars
+import functools
 import hashlib
 import hmac
 import http.client
@@ -76,6 +77,7 @@ import shutil
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -84,6 +86,7 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -108,7 +111,7 @@ logger = logging.getLogger(__name__)
 # How often the plugin re-checks bot.yaml for new users/policy/rooms
 # (``TelegramPlugin.refresh_protected_config``), and what it swaps.
 PROTECTED_REFRESH_SECONDS = 2.0
-PROTECTED_CONFIG_KEYS = ("users", "policy", "rooms", "respond_to")
+PROTECTED_CONFIG_KEYS = ("users", "policy", "rooms", "respond_to", "history_redirect")
 PROTECTED_ATTRS = (
     "user_entries",
     "users",
@@ -119,7 +122,79 @@ PROTECTED_ATTRS = (
     "messages",
     "rooms",
     "_chat_to_room",
+    "_room_active_chat",
+    "config",
 )
+
+
+# Snapshots pinned for the decision running in this context (task or
+# thread): id(plugin) -> (plugin, snapshot). See ``TelegramPlugin.one_snapshot``.
+_PINNED_SNAPSHOTS: contextvars.ContextVar[MappingProxyType] = contextvars.ContextVar(
+    "telegram_pinned_snapshots", default=MappingProxyType({})
+)
+
+
+def _pinned_snapshot(obj: Any) -> MappingProxyType | None:
+    entry = _PINNED_SNAPSHOTS.get().get(id(obj))
+    return entry[1] if entry is not None and entry[0] is obj else None
+
+
+class _ProtectedSetting:
+    """One of a TelegramPlugin's protected access settings (``PROTECTED_ATTRS``).
+
+    They live together in ONE immutable snapshot (``plugin._protected``), so a
+    bot.yaml reload publishes every new setting in a single reference store
+    and no reader ever sees new users with an old policy, or old rooms with a
+    new config. A decision that reads several settings runs inside
+    ``plugin.one_snapshot()``: every read in it, through any helper, comes
+    from the snapshot pinned when it started. Outside a decision a read is
+    of the current snapshot. Assigning one setting (``on_load``, tests)
+    copies the current snapshot with that one value replaced.
+    """
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        self.name = name
+
+    def __get__(self, obj: Any, objtype: type | None = None) -> Any:
+        if obj is None:
+            return self
+        snapshot = _pinned_snapshot(obj)
+        if snapshot is None:
+            snapshot = obj.__dict__.get("_protected") or {}
+        try:
+            return snapshot[self.name]
+        except KeyError:
+            raise AttributeError(self.name) from None
+
+    def __set__(self, obj: Any, value: Any) -> None:
+        with _protected_lock(obj):
+            current = obj.__dict__.get("_protected") or {}
+            obj.__dict__["_protected"] = MappingProxyType({**current, self.name: value})
+
+
+def _protected_lock(obj: Any) -> threading.RLock:
+    """The plugin's reload lock (created on first use; dict.setdefault is atomic)."""
+    return obj.__dict__.setdefault("_protected_lock", threading.RLock())
+
+
+def _one_snapshot(fn):
+    """Run a TelegramPlugin method as one decision on one protected snapshot."""
+    if asyncio.iscoroutinefunction(fn):
+
+        @functools.wraps(fn)
+        async def run_async(self, *args, **kwargs):
+            with self.one_snapshot():
+                return await fn(self, *args, **kwargs)
+
+        return run_async
+
+    @functools.wraps(fn)
+    def run(self, *args, **kwargs):
+        with self.one_snapshot():
+            return fn(self, *args, **kwargs)
+
+    return run
+
 
 API_BASE = "https://api.telegram.org"
 MAX_MESSAGE = 4096
@@ -624,13 +699,79 @@ class TelegramPlugin(BotPlugin):
     name = "telegram"
     description = "Send messages to the Telegram chat this conversation is with"
 
+    # Protected access settings: one snapshot, swapped whole on reload.
+    user_entries = _ProtectedSetting()
+    users = _ProtectedSetting()
+    policy = _ProtectedSetting()
+    allowed_roles = _ProtectedSetting()
+    all_users = _ProtectedSetting()
+    allowed_users = _ProtectedSetting()
+    messages = _ProtectedSetting()
+    rooms = _ProtectedSetting()
+    _chat_to_room = _ProtectedSetting()
+    _room_active_chat = _ProtectedSetting()
+    config = _ProtectedSetting()
+
+    def protected_snapshot(self) -> MappingProxyType:
+        """Every protected setting from ONE published bot.yaml load (read-only).
+
+        The snapshot pinned by the running decision (``one_snapshot``), else
+        the current one. Separate attribute reads outside a decision may
+        straddle a concurrent reload; read this once instead.
+        """
+        return _pinned_snapshot(self) or self.__dict__["_protected"]
+
+    def snapshot_pinned(self) -> bool:
+        """Whether a decision in this context has pinned a snapshot."""
+        return _pinned_snapshot(self) is not None
+
+    @contextlib.contextmanager
+    def one_snapshot(self):
+        """Pin ONE protected snapshot for the decision run inside this block.
+
+        Every protected setting read in the block (directly or through
+        ``user_entry_for``, ``room_active_chat_id``, ``is_super_admin_role``
+        ...), in this task or thread, comes from the snapshot current when
+        the outermost block started, even if a reload publishes a new one
+        meanwhile. Keep blocks to a decision: never a whole model turn, which
+        must see a revocation published while it runs. Yields the snapshot.
+        """
+        pinned = _pinned_snapshot(self)
+        if pinned is not None:
+            yield pinned
+            return
+        snapshot = self.__dict__["_protected"]
+        token = _PINNED_SNAPSHOTS.set(
+            MappingProxyType({**_PINNED_SNAPSHOTS.get(), id(self): (self, snapshot)})
+        )
+        try:
+            yield snapshot
+        finally:
+            _PINNED_SNAPSHOTS.reset(token)
+
+    def _remember_chat_alias(self, room_key: str, old: str, new: str) -> bool:
+        """Map supergroup ``new`` to the room ``old`` belongs to, in the CURRENT
+        snapshot (not a decision's pinned one), under the reload lock so a
+        concurrent reload carries it over (``_merged_protected``). Returns
+        whether ``new`` was already mapped to that room."""
+        with _protected_lock(self):
+            live = self.__dict__["_protected"]
+            room = live["rooms"].get(room_key)
+            if room is None or live["_chat_to_room"].get(old) is not room:
+                return False
+            already = live["_chat_to_room"].get(new) is room
+            live["_chat_to_room"][new] = room
+            if str(live["_room_active_chat"].get(room.key, room.chat_id)) == old:
+                live["_room_active_chat"][room.key] = int(new)
+            return already
+
     def on_load(self) -> None:  # noqa: C901, PLR0912, PLR0915
         raw_users = self.config.get("users") or {}
         if not isinstance(raw_users, dict):
             msg = "Telegram users must be a mapping of numeric Telegram IDs"
             raise ValueError(msg)  # noqa: TRY004
-        self.user_entries: dict[str, TelegramUserConfig] = {}
-        self.users: dict[str, str] = {}
+        user_entries: dict[str, TelegramUserConfig] = {}
+        users: dict[str, str] = {}
         for raw_id, entry in raw_users.items():
             tid = str(raw_id).strip()
             if isinstance(raw_id, bool) or not tid.lstrip("-").isdigit():
@@ -638,11 +779,11 @@ class TelegramPlugin(BotPlugin):
                 raise ValueError(msg)
             if isinstance(entry, str):
                 username = entry.strip()
-                self.user_entries[tid] = TelegramUserConfig(
+                user_entries[tid] = TelegramUserConfig(
                     telegram_id=tid, username=username
                 )
                 if username:
-                    self.users[tid] = username
+                    users[tid] = username
             elif isinstance(entry, dict):
                 unknown = sorted(set(entry) - {"username", "role", "label"})
                 if unknown:
@@ -651,14 +792,16 @@ class TelegramPlugin(BotPlugin):
                 username = str(entry.get("username") or "").strip()
                 role = str(entry.get("role") or "").strip()
                 label = str(entry.get("label") or "").strip()
-                self.user_entries[tid] = TelegramUserConfig(
+                user_entries[tid] = TelegramUserConfig(
                     telegram_id=tid, username=username, role=role, label=label
                 )
                 if username:
-                    self.users[tid] = username
+                    users[tid] = username
             else:
                 msg = f"Telegram users.{tid} must be a username string or mapping"
                 raise ValueError(msg)  # noqa: TRY004
+        self.user_entries = user_entries
+        self.users = users
         raw_policy = self.config.get("policy")
         self.policy: RolePolicy | None = (
             RolePolicy.parse(raw_policy) if raw_policy is not None else None
@@ -793,16 +936,38 @@ class TelegramPlugin(BotPlugin):
         (a stat of bot.yaml) from intake, polling and actor verification.
 
         Only the protected access settings are swapped (``users``, ``policy``,
-        ``rooms``, ``respond_to``); the token, mode and other plugin settings
-        still need a restart. A bot.yaml that does not load keeps the last
-        good settings and is logged, like the registry reload. Returns True
-        when new settings were applied. ``force`` skips the throttle and
-        re-reads bot.yaml even when its stamp is unchanged (a caller that has
-        seen the live settings differ from the file).
+        ``rooms``, ``respond_to``, ``history_redirect``); the token, mode and
+        other plugin settings still need a restart. The new settings are built
+        completely from a fresh plugin first and then published in ONE step
+        (see ``_ProtectedSetting``), under a lock so two reloads never
+        interleave; readers never wait and never see a partial load. A
+        bot.yaml that does not load keeps the last good settings (fail
+        closed), is logged once per file version with likely secrets
+        redacted, and is retried on the next check. Returns True when new
+        settings were applied. ``force`` skips the throttle and re-reads
+        bot.yaml even when its stamp is unchanged (a caller that has seen the
+        live settings differ from the file); it waits for a reload already
+        running in another thread, while an unforced check skips instead.
         """
+        if not force and (
+            time.monotonic() - getattr(self, "_protected_checked", float("-inf"))
+            < PROTECTED_REFRESH_SECONDS
+        ):
+            return False
+        lock = _protected_lock(self)
+        if not lock.acquire(blocking=force):
+            return False  # another thread is reloading right now
+        try:
+            return self._reload_protected(force=force)
+        finally:
+            lock.release()
+
+    def _reload_protected(self, *, force: bool) -> bool:
+        """``refresh_protected_config`` under the lock."""
         now = time.monotonic()
-        checked = getattr(self, "_protected_checked", float("-inf"))
-        if not force and now - checked < PROTECTED_REFRESH_SECONDS:
+        if not force and now - getattr(self, "_protected_checked", float("-inf")) < (
+            PROTECTED_REFRESH_SECONDS
+        ):
             return False
         self._protected_checked = now
         stamp = self._bot_yaml_stamp()
@@ -810,8 +975,8 @@ class TelegramPlugin(BotPlugin):
             not force and stamp == getattr(self, "_protected_stamp", None)
         ):
             return False
-        self._protected_stamp = stamp
         from django_ergo.bots.definition import BotDefinition
+        from django_ergo.bots.policy_review import redact
 
         try:
             definition = BotDefinition.load(self._bot_yaml_path())
@@ -824,39 +989,65 @@ class TelegramPlugin(BotPlugin):
                 raise ValueError(msg)  # noqa: TRY301
             fresh = type(self)(self.bot, spec.config)
             fresh.on_load()
-        except Exception:
-            logger.exception(
-                "%s: bot.yaml changed but its telegram settings did not load; "
-                "keeping the last good users/policy/rooms",
-                getattr(self.bot, "name", ""),
-            )
+        except Exception as exc:  # noqa: BLE001 - any bad bot.yaml keeps the last good settings
+            # The stamp is NOT advanced: the next check retries this file.
+            if stamp != getattr(self, "_protected_failed_stamp", None):
+                self._protected_failed_stamp = stamp
+                logger.error(  # noqa: TRY400 - no traceback: it may quote bot.yaml
+                    "%s: bot.yaml changed but its telegram settings did not load "
+                    "(%s); keeping the last good users/policy/rooms",
+                    getattr(self.bot, "name", ""),
+                    redact(f"{type(exc).__name__}: {exc}")[:500],
+                )
             return False
-        old_rooms = self.rooms
-        active = {}
-        for key, room in fresh.rooms.items():
+        current = self.protected_snapshot()
+        new = self._merged_protected(current, fresh.protected_snapshot())
+        self.__dict__["_protected"] = new  # the one publishing step
+        self._protected_stamp = stamp
+        self._protected_failed_stamp = None
+        logger.info(
+            "%s: reloaded Telegram users/policy/rooms from bot.yaml (policy %s)",
+            getattr(self.bot, "name", ""),
+            getattr(new["policy"], "version", "-"),
+        )
+        return True
+
+    @staticmethod
+    def _merged_protected(current: Any, fresh: Any) -> MappingProxyType:
+        """The snapshot to publish: ``fresh``'s settings, keeping runtime state.
+
+        A room whose configured chats did not change keeps its active chat and
+        any group-to-supergroup alias learned at runtime (``follow_migration``),
+        re-pointed at the new room object.
+        """
+        old_rooms = current["rooms"]
+        active: dict[str, int] = {}
+        chat_to_room = dict(fresh["_chat_to_room"])
+        for key, room in fresh["rooms"].items():
             before = old_rooms.get(key)
             same_chats = before is not None and (
                 before.chat_id,
                 before.legacy_chat_ids,
             ) == (room.chat_id, room.legacy_chat_ids)
-            active[key] = (
-                self._room_active_chat.get(key, room.chat_id)
-                if same_chats
-                else fresh._room_active_chat[key]  # noqa: SLF001
-            )
-        for attr in PROTECTED_ATTRS:
-            setattr(self, attr, getattr(fresh, attr))
-        self._room_active_chat = active
-        self.config = {
-            **self.config,
-            **{k: fresh.config.get(k) for k in PROTECTED_CONFIG_KEYS},
+            if not same_chats:
+                active[key] = fresh["_room_active_chat"][key]
+                continue
+            active[key] = current["_room_active_chat"].get(key, room.chat_id)
+            for chat, mapped in current["_chat_to_room"].items():
+                if mapped is before:
+                    chat_to_room.setdefault(chat, room)
+        config = {
+            **current["config"],
+            **{k: fresh["config"].get(k) for k in PROTECTED_CONFIG_KEYS},
         }
-        logger.info(
-            "%s: reloaded Telegram users/policy/rooms from bot.yaml (policy %s)",
-            getattr(self.bot, "name", ""),
-            getattr(self.policy, "version", "-"),
+        return MappingProxyType(
+            {
+                **{attr: fresh[attr] for attr in PROTECTED_ATTRS},
+                "_room_active_chat": active,
+                "_chat_to_room": chat_to_room,
+                "config": config,
+            }
         )
-        return True
 
     def _load_rooms(self, raw_rooms: Any) -> None:  # noqa: C901, PLR0912, PLR0915
         if raw_rooms is None:
@@ -995,6 +1186,7 @@ class TelegramPlugin(BotPlugin):
             return self.policy.is_super_admin(role)
         return role == "super_admin"
 
+    @_one_snapshot
     def actor_envelope_for(
         self,
         message: dict,
@@ -1057,6 +1249,7 @@ class TelegramPlugin(BotPlugin):
             "policy_sha256": self.policy.sha256 if self.policy else "",
         }
 
+    @_one_snapshot
     def reply_target_for_message(
         self,
         message: dict,
@@ -1196,6 +1389,7 @@ class TelegramPlugin(BotPlugin):
         await self.send_text(chat_id, text)
         return True
 
+    @_one_snapshot
     async def after_turn(  # noqa: C901, PLR0911, PLR0912
         self, session, message: str, result: TurnResult
     ) -> None:
@@ -1332,6 +1526,7 @@ class TelegramPlugin(BotPlugin):
             return actor is None or not actor.is_super_admin
         return False
 
+    @_one_snapshot
     async def _super_admin_only_chat(self, chat_id: int) -> bool:
         """Whether every participant of ``chat_id`` is a configured super_admin.
 
@@ -1373,6 +1568,7 @@ class TelegramPlugin(BotPlugin):
         )
         return False
 
+    @_one_snapshot
     async def _approval_route_candidates(self) -> list[int]:
         """Verified super_admin-only approval destinations, preferred first.
 
@@ -1589,6 +1785,7 @@ class TelegramPlugin(BotPlugin):
 
         await sync_to_async(mark, thread_sensitive=True)()
 
+    @_one_snapshot
     async def deliver(
         self, chat_id, result: TurnResult, *, reply_target: dict | None = None
     ) -> None:
@@ -1642,6 +1839,7 @@ class TelegramPlugin(BotPlugin):
             raise
         await self._settle_delivery(result.call, key, "sent")
 
+    @_one_snapshot
     async def _send_result(  # noqa: C901, PLR0912
         self, chat_id, result: TurnResult, *, reply_target: dict | None = None
     ) -> None:
@@ -1873,6 +2071,7 @@ class TelegramPlugin(BotPlugin):
 
         self._spawn(run())
 
+    @_one_snapshot
     async def retry_undelivered_escalations(self, *, force: bool = False) -> int:  # noqa: C901, PLR0915
         """Deliver parked escalations no super_admin destination accepted yet.
 
@@ -2166,6 +2365,7 @@ class TelegramPlugin(BotPlugin):
             )
         )
 
+    @_one_snapshot
     def link_for_context(self, ctx: ToolContext) -> dict:
         """Resolve the immutable delivery target for this turn, never hijacked by
         another room's or later turn's mutable ``chat_link``.
@@ -2617,6 +2817,7 @@ class TelegramPlugin(BotPlugin):
         data, preview_name = transcoded
         return data, preview_name, "video/mp4", source_sha256, True
 
+    @_one_snapshot
     async def deliver_media(  # noqa: C901, PLR0912, PLR0913, PLR0915
         self,
         ctx: ToolContext,
@@ -3345,6 +3546,7 @@ class TelegramPlugin(BotPlugin):
             )
         return await self.notify_reply_target(target, text)
 
+    @_one_snapshot
     async def notify_reply_target(self, reply_target: dict, text: str) -> bool:
         """Post a runtime notice (no model turn) to a bound room/topic.
 
@@ -3379,6 +3581,7 @@ class TelegramPlugin(BotPlugin):
         )
         return True
 
+    @_one_snapshot
     def _group_chat_configured(self, chat_id: int) -> bool:
         """Whether a group chat (no room on the target) may get a runtime notice.
 
@@ -3505,6 +3708,7 @@ class TelegramPlugin(BotPlugin):
                 )
         return None
 
+    @_one_snapshot
     def allowed(self, sender: dict, chat: dict | None = None) -> bool:  # noqa: PLR0911
         """Whether ``respond_to.users``/``roles`` lets this sender (or chat) talk."""
         if self.policy is not None:
@@ -3543,7 +3747,7 @@ class TelegramPlugin(BotPlugin):
     # service messages name both ids; remember the new one in the shared
     # thread's metadata so it survives restarts.
 
-    async def load_chat_migrations(self) -> None:  # noqa: C901
+    async def load_chat_migrations(self) -> None:
         """Add supergroups that listed passive groups/rooms became (once per process)."""
         if self._migrations_loaded or not (self.passive_group_chats or self.rooms):
             self._migrations_loaded = True
@@ -3570,11 +3774,7 @@ class TelegramPlugin(BotPlugin):
                 if room is None:
                     continue
                 for old, new in ((meta or {}).get(MIGRATIONS_KEY) or {}).items():
-                    old_str, new_str = str(old), str(new)
-                    if self._chat_to_room.get(old_str) is room:
-                        self._chat_to_room[new_str] = room
-                        if str(self.room_active_chat_id(room)) == old_str:
-                            self._room_active_chat[room.key] = int(new_str)
+                    self._remember_chat_alias(room.key, str(old), str(new))
         self._migrations_loaded = True
 
     async def follow_migration(self, message: dict) -> bool:
@@ -3588,11 +3788,8 @@ class TelegramPlugin(BotPlugin):
             return False
         from asgiref.sync import sync_to_async
 
-        if room := self._chat_to_room.get(old):
-            already = self._chat_to_room.get(new) is room
-            self._chat_to_room[new] = room
-            if str(self.room_active_chat_id(room)) == old:
-                self._room_active_chat[room.key] = int(new)
+        if room := self.protected_snapshot()["_chat_to_room"].get(old):
+            already = self._remember_chat_alias(room.key, old, new)
             if not already:
                 logger.warning(
                     "Telegram room %r group %s became supergroup %s; mapping alias.",
@@ -3650,6 +3847,7 @@ class TelegramPlugin(BotPlugin):
             return room.passive_capture
         return str(chat.get("id")) in self.passive_group_chats
 
+    @_one_snapshot
     def message_allowed(self, message: dict) -> bool:  # noqa: C901, PLR0911
         chat = message.get("chat") or {}
         sender = message.get("from") or {}
@@ -3717,6 +3915,7 @@ class TelegramPlugin(BotPlugin):
                 return ""
         return self._username
 
+    @_one_snapshot
     async def wanted(self, message: dict) -> bool:
         """Whether ``respond_to.messages`` answers this message."""
         chat = message.get("chat") or {}
@@ -3855,6 +4054,7 @@ class TelegramPlugin(BotPlugin):
                 timer.cancel()
             await self._flush_album(key)
 
+    @_one_snapshot
     async def session_for(self, sender: dict, chat: dict):  # noqa: PLR0911
         """The chat a message goes to: a permanent room session, shared thread, or main chat."""
         if room := self.room_for_chat(chat):
@@ -3920,6 +4120,7 @@ class TelegramPlugin(BotPlugin):
 
         return await sync_to_async(get_or_create, thread_sensitive=True)()
 
+    @_one_snapshot
     async def _room_session(self, room: TelegramRoomConfig):  # noqa: C901
         """Resolve or atomically create the one permanent session for ``room``."""
         from asgiref.sync import async_to_sync
@@ -4036,6 +4237,7 @@ class TelegramPlugin(BotPlugin):
             .afirst()
         )
 
+    @_one_snapshot
     async def link_chat(self, session, message: dict) -> None:
         """Remember the chat (and message) a session last heard from, for the tool."""
         from asgiref.sync import sync_to_async
@@ -4317,9 +4519,21 @@ class TelegramPlugin(BotPlugin):
         # or dispatch queued work when it exits. Observations must do neither.
         await sync_to_async(save, thread_sensitive=True)()
 
-    async def handle_messages(self, messages: list[dict]) -> None:  # noqa: C901, PLR0915
+    async def handle_messages(self, messages: list[dict]) -> None:
         """Answer one or more messages (an album) as a single turn."""
         await self.load_chat_migrations()
+        # Who may talk, the room, the reply target and the actor envelope are
+        # one decision on one snapshot; the turn itself is not pinned, so it
+        # sees a revocation published while it runs.
+        with self.one_snapshot():
+            prepared = await self._prepare_messages_turn(messages)
+        if prepared is not None:
+            await self.run_turn(*prepared)
+
+    async def _prepare_messages_turn(  # noqa: C901, PLR0915
+        self, messages: list[dict]
+    ) -> tuple | None:
+        """``handle_messages``' intake decision: (session, run) to run as a turn, or None."""
         first = messages[0]
         chat = first["chat"]
         chat_id = chat["id"]
@@ -4337,11 +4551,11 @@ class TelegramPlugin(BotPlugin):
                     first.get("message_id"),
                     chat_id,
                 )
-            return
+            return None
         session = await self.session_for(sender, chat)
         if session is None:
             logger.info("Ignoring Telegram chat %s: no chat for it", chat_id)
-            return
+            return None
         from asgiref.sync import sync_to_async
 
         from django_ergo.bots.service_intake import verify_call_service_envelope
@@ -4351,7 +4565,7 @@ class TelegramPlugin(BotPlugin):
                 verify_call_service_envelope, thread_sensitive=True
             )(self.bot, early_pending)
             if not early_ok:
-                return
+                return None
         texts = [m.get("text") or m.get("caption") or "" for m in messages]
         replied = first.get("reply_to_message") or {}
         if (
@@ -4368,7 +4582,7 @@ class TelegramPlugin(BotPlugin):
         texts.extend(note for _, missing in media for note in missing)
         text = "\n\n".join(t for t in texts if t)
         if not text and not attachments:
-            return
+            return None
         await self.track(sender)
         author = self.author_for(sender)
         room = self.room_for_chat(chat)
@@ -4384,7 +4598,7 @@ class TelegramPlugin(BotPlugin):
                 first.get("message_id"),
                 chat_id,
             )
-            return
+            return None
         turn_metadata: dict[str, Any] = {"telegram_reply_target": reply_target}
         if actor_envelope is not None:
             turn_metadata["telegram_actor"] = actor_envelope
@@ -4434,9 +4648,23 @@ class TelegramPlugin(BotPlugin):
                 reply_target["chat_id"], result, reply_target=reply_target
             )
 
-        await self.run_turn(session, run)
+        return session, run
 
-    async def handle_callback(self, query: dict) -> None:  # noqa: C901, PLR0911, PLR0912, PLR0915
+    async def handle_callback(self, query: dict) -> None:
+        """An approval button: decide on one snapshot, then resume unpinned."""
+        await self.load_chat_migrations()
+        # Approve/deny buttons check the clicker against bot.yaml as it is now,
+        # also when a caller reaches this outside ``process``.
+        self.refresh_protected_config()
+        with self.one_snapshot():
+            prepared = await self._prepare_callback_turn(query)
+        if prepared is not None:
+            await self.run_turn(*prepared)
+
+    async def _prepare_callback_turn(  # noqa: C901, PLR0911, PLR0912, PLR0915
+        self, query: dict
+    ) -> tuple | None:
+        """``handle_callback``'s decision: (session, run) to run as a turn, or None."""
         from asgiref.sync import sync_to_async
         from django.db import transaction
         from django.utils import timezone
@@ -4447,7 +4675,6 @@ class TelegramPlugin(BotPlugin):
         from django_ergo.conversation.toolkit import approval_pending_digest
         from django_ergo.conversation.toolkit import authenticated_approval_batch
 
-        await self.load_chat_migrations()
         action, _, rest = (query.get("data") or "").partition(":")
         call_id, _, stamp = rest.partition(":")
         if action in {"ok", "no"} and _is_uuid(call_id):
@@ -4459,7 +4686,7 @@ class TelegramPlugin(BotPlugin):
                     verify_call_service_envelope, thread_sensitive=True
                 )(self.bot, early_call)
                 if not early_ok:
-                    return
+                    return None
         # A saved update can outlive Telegram's callback-query acknowledgement
         # window. Clearing the spinner must not gate the authorized decision.
         await self._acknowledge(query)
@@ -4470,20 +4697,20 @@ class TelegramPlugin(BotPlugin):
         )
         sender = query.get("from") or {}
         if not sender.get("id") or sender.get("is_bot"):
-            return
+            return None
         entry = None
         if self.rooms or self.policy:
             # Only verified super_admin may approve/deny pending approvals in
             # policy/room-governed bots; never let other allowed users approve Lee's call.
             entry = self.user_entry_for(sender.get("id"))
             if entry is None or not self.is_super_admin_role(entry.role):
-                return
+                return None
         # Approval is an explicit decision, not a new message: tags do not apply,
         # but the configured sender policy still does, including in private chats.
         elif not self.allowed(sender, None if self.target_thread else chat):
-            return
+            return None
         if action not in {"ok", "no"} or not _is_uuid(call_id):
-            return
+            return None
         calls = StructuredCall.objects.filter(
             id=call_id, session__bot_name=self.bot.name
         )
@@ -4496,26 +4723,26 @@ class TelegramPlugin(BotPlugin):
                 # Only the person themselves can answer, never anyone else in a group chat.
                 user = await self.user_for(sender.get("id"))
                 if user is None:
-                    return
+                    return None
                 calls = calls.filter(session__user=user)
         call = await calls.select_related("session__user").afirst()
         if call is None:
-            return
+            return None
         prompt = (call.metadata or {}).get("telegram_approval_prompt") or {}
         if prompt.get("chat_id") is not None:
             if str(prompt["chat_id"]) not in {str(active_chat_id), str(chat["id"])}:
-                return
+                return None
         elif room is not None:
             session_meta = call.session.metadata or {}
             if room.session_id and str(call.session_id) != room.session_id:
-                return
+                return None
             if not room.session_id and session_meta.get("telegram_room") != room.key:
-                return
+                return None
         elif self.rooms or self.policy:
             # No saved prompt binding on a policy bot: require a matching user session.
             approver_check = await self.user_for(sender.get("id"))
             if approver_check is None or call.session.user_id != approver_check.pk:
-                return
+                return None
         session = call.session
         reply_target = (call.metadata or {}).get("telegram_reply_target")
         if not isinstance(reply_target, dict) or reply_target.get("chat_id") is None:
@@ -4702,14 +4929,16 @@ class TelegramPlugin(BotPlugin):
                         text = f"{verb} — update sent to {where}."
                     await self.send_text(chat["id"], text)
 
-        await self.run_turn(session, run)
+        return session, run
 
     async def dispatch(self, update: dict) -> None:
         if "callback_query" in update:
             await self.handle_callback(update["callback_query"])
         elif message := update.get("message"):
             await self.handle_message(message)
-            if self.policy is not None:
+            with self.one_snapshot():
+                if self.policy is None:
+                    return
                 # A super_admin writing privately (e.g. opening the DM) is the
                 # moment an undelivered escalation can reach them.
                 sender = message.get("from") or {}
@@ -4718,9 +4947,8 @@ class TelegramPlugin(BotPlugin):
                     if (message.get("chat") or {}).get("type") == "private"
                     else None
                 )
-                self._retry_escalations_soon(
-                    force=bool(entry and self.is_super_admin_role(entry.role))
-                )
+                force = bool(entry and self.is_super_admin_role(entry.role))
+            self._retry_escalations_soon(force=force)
 
     async def handle_update(self, update: dict) -> None:
         self._offset = max(self._offset, update["update_id"] + 1)
@@ -4839,6 +5067,7 @@ class TelegramPlugin(BotPlugin):
             return await self.session_for(message.get("from") or {}, message["chat"])
         return None
 
+    @_one_snapshot
     async def _recover_interrupted(self, job) -> None:
         """Never re-run an uncertain tool side effect; surface it under its lock."""
         from django.utils import timezone
@@ -4898,6 +5127,7 @@ class TelegramPlugin(BotPlugin):
         with contextlib.suppress(Exception):
             await sync_to_async(close_old_connections)()
 
+    @_one_snapshot
     async def _failed(self, update: dict, error: Exception) -> None:
         """Tell the chat its message was not handled, so it is not lost silently."""
         message = update.get("message") or (update.get("callback_query") or {}).get(

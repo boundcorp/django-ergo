@@ -437,19 +437,55 @@ def _restricted_own_bot_refusal(ctx: ToolContext, target: Bot, thread: str) -> s
     """
     from django_ergo.bots.policy_review import allowed_call_bots_for_actor
     from django_ergo.bots.policy_review import is_restricted_actor
+    from django_ergo.bots.policy_review import one_protected_snapshot
 
-    if (
-        target is not ctx.bot
-        or str(thread) == str(ctx.session.pk)
-        or not is_restricted_actor(ctx)
-    ):
+    if target is not ctx.bot or str(thread) == str(ctx.session.pk):
         return ""
-    allowed = allowed_call_bots_for_actor(ctx)
+    with one_protected_snapshot(ctx.bot):  # one decision, one policy
+        if not is_restricted_actor(ctx):
+            return ""
+        allowed = allowed_call_bots_for_actor(ctx)
     if allowed is not None and ctx.bot.name in allowed and str(thread) != "new":
         return ""
     if allowed is not None and ctx.bot.name in allowed:
         return "Restricted actor turns may message existing chats of this bot, not create threads."
     return "Restricted actor turns cannot message other chats or threads of this bot."
+
+
+def _restricted_room_refusal(
+    ctx: ToolContext, target: Bot, recipient: ConversationSession
+) -> str:
+    """Why a restricted actor's turn may not message ``recipient``, a Telegram room ('' if it may).
+
+    An own-bot handoff (``_restricted_own_bot_refusal``) reaches this owner's
+    work chats and threads, and the actor's OWN origin room, never another
+    Telegram room's session: that would put one room's text in another room's
+    room-local context (review of #466: QA -> admin). The origin room is the
+    verified actor's room, else this session's room; an actor with neither
+    reaches no room session.
+    """
+    from django_ergo.bots.policy_review import is_restricted_actor
+    from django_ergo.bots.policy_review import one_protected_snapshot
+    from django_ergo.bots.policy_review import verified_actor
+
+    room = str((recipient.metadata or {}).get("telegram_room") or "")
+    if target is not ctx.bot or not room:
+        return ""
+    with one_protected_snapshot(ctx.bot):  # one decision, one policy
+        if not is_restricted_actor(ctx):
+            return ""
+        actor = verified_actor(ctx)
+    origin = str(
+        (actor.room_id if actor is not None else "")
+        or (ctx.session.metadata or {}).get("telegram_room")
+        or ""
+    )
+    if origin and room == origin:
+        return ""
+    return (
+        "Restricted actor turns may hand work to this bot's work chats and "
+        "threads, not to another Telegram room."
+    )
 
 
 def _session(target: Bot, ctx: ToolContext, thread_id: str) -> ConversationSession:
@@ -1073,6 +1109,10 @@ def _recipient(
         )
     else:
         recipient = _session(target, ctx, thread)
+    if why := _restricted_room_refusal(ctx, target, recipient):
+        raise routing_denials.mark(
+            ValueError(why), "permission_denied", target_session=recipient
+        )
     if recipient.id == ctx.session.id:
         msg = "That is this chat; send it somewhere else."
         raise routing_denials.mark(
