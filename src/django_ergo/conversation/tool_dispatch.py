@@ -127,7 +127,12 @@ def _execute(toolkit: Toolkit, name: str, args: dict) -> tuple[Any, bool]:
             next_action="Do not retry; finish without this action.",
             limit=e.limit,
         )
-    except PermissionError:
+    except PermissionError as e:
+        if isinstance(e, ValueError):
+            # An input-validation error that also subclasses PermissionError
+            # for legacy callers (e.g. an indexed batch rejection) is a
+            # validation error: the model gets its message, codes and entries.
+            return str(e), True
         error = ToolError(
             "Permission denied",
             category="permission_denied",

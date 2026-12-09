@@ -426,14 +426,35 @@ def _refusal(session: ConversationSession, action: str) -> str:
     )
 
 
-def _session(target: Bot, ctx: ToolContext, thread_id: str) -> ConversationSession:
+def _restricted_own_bot_refusal(ctx: ToolContext, target: Bot, thread: str) -> str:
+    """Why a restricted actor's turn may not message ``thread`` of this same bot ('' if it may).
+
+    Restricted (non-``super_admin``) actors stay in their own chat unless the
+    bot's role policy lists the bot's OWN name in ``non_super_admin_call_bots``
+    (the existing rule for which bots they may message): then they may send to
+    this owner's existing chats and threads of the bot, never create one.
+    Messages still go through the policy reviewer, privacy and file gates.
+    """
+    from django_ergo.bots.policy_review import allowed_call_bots_for_actor
     from django_ergo.bots.policy_review import is_restricted_actor
 
-    if is_restricted_actor(ctx) and (
-        target is ctx.bot and str(thread_id) != str(ctx.session.pk)
+    if (
+        target is not ctx.bot
+        or str(thread) == str(ctx.session.pk)
+        or not is_restricted_actor(ctx)
     ):
-        msg = "Restricted actor turns cannot access other threads of this bot."
-        raise routing_denials.mark(ValueError(msg), "permission_denied")
+        return ""
+    allowed = allowed_call_bots_for_actor(ctx)
+    if allowed is not None and ctx.bot.name in allowed and str(thread) != "new":
+        return ""
+    if allowed is not None and ctx.bot.name in allowed:
+        return "Restricted actor turns may message existing chats of this bot, not create threads."
+    return "Restricted actor turns cannot message other chats or threads of this bot."
+
+
+def _session(target: Bot, ctx: ToolContext, thread_id: str) -> ConversationSession:
+    if why := _restricted_own_bot_refusal(ctx, target, thread_id):
+        raise routing_denials.mark(ValueError(why), "permission_denied")
     try:
         return target.sessions().filter(user_id=ctx.session.user_id).get(id=thread_id)
     except (ConversationSession.DoesNotExist, ValidationError, ValueError):
@@ -1013,18 +1034,9 @@ def _recipient(
     ctx: ToolContext, target: Bot, thread: str, title: str, *, top_level: bool = False
 ) -> ConversationSession:
     """The chat ``thread`` names on ``target``: main, a named chat, "new" or an id."""
-    from django_ergo.bots.policy_review import is_restricted_actor
-
     forbid("send a thread message")  # before it can create a thread to send to
-    if (
-        is_restricted_actor(ctx)
-        and target is ctx.bot
-        and str(thread) != str(ctx.session.id)
-    ):
-        msg = (
-            "Restricted actor turns cannot message other chats or threads of this bot."
-        )
-        raise routing_denials.mark(ValueError(msg), "permission_denied")
+    if why := _restricted_own_bot_refusal(ctx, target, thread):
+        raise routing_denials.mark(ValueError(why), "permission_denied")
     user = ctx.session.user
     if thread in roles.MAIN_NAMES or thread in target.definition.chats:
         recipient = async_to_sync(target.chat_session)(user, thread)

@@ -105,6 +105,22 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# How often the plugin re-checks bot.yaml for new users/policy/rooms
+# (``TelegramPlugin.refresh_protected_config``), and what it swaps.
+PROTECTED_REFRESH_SECONDS = 2.0
+PROTECTED_CONFIG_KEYS = ("users", "policy", "rooms", "respond_to")
+PROTECTED_ATTRS = (
+    "user_entries",
+    "users",
+    "policy",
+    "allowed_roles",
+    "all_users",
+    "allowed_users",
+    "messages",
+    "rooms",
+    "_chat_to_room",
+)
+
 API_BASE = "https://api.telegram.org"
 MAX_MESSAGE = 4096
 REQUEST_TIMEOUT = 60
@@ -742,6 +758,105 @@ class TelegramPlugin(BotPlugin):
         self._username: str | None = None
         self.notify_delegations = bool(self.config.get("notify_delegations", True))
         self._migrations_loaded = False
+        self._protected_stamp = self._bot_yaml_stamp()
+        self._protected_checked = time.monotonic()
+
+    # -- protected access config refresh -----------------------------------
+
+    def _bot_yaml_path(self) -> Path | None:
+        from django_ergo.bots.definition import CONFIG_FILE
+
+        definition = getattr(getattr(self, "bot", None), "definition", None)
+        root = getattr(definition, "root_dir", None)
+        return Path(root) / CONFIG_FILE if root else None
+
+    def _bot_yaml_stamp(self) -> tuple | None:
+        path = self._bot_yaml_path()
+        if path is None:
+            return None
+        try:
+            stat = path.stat()
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def refresh_protected_config(self, *, force: bool = False) -> bool:
+        """Re-read this plugin's users, role policy and rooms when bot.yaml changed.
+
+        The web app and Celery reload whole bots when their files change
+        (Ergonaut's ``ReloadingRegistry``), but the long-running ``bots``
+        process keeps the plugin it started with. Without this, a merged
+        policy change left that process verifying actors, choosing skills and
+        reviewing tool calls under the OLD users/policy/rooms until a restart
+        (Storytime 2026-12-09: refusals after the checkout moved to a new
+        policy version). Checked at most every ``PROTECTED_REFRESH_SECONDS``
+        (a stat of bot.yaml) from intake, polling and actor verification.
+
+        Only the protected access settings are swapped (``users``, ``policy``,
+        ``rooms``, ``respond_to``); the token, mode and other plugin settings
+        still need a restart. A bot.yaml that does not load keeps the last
+        good settings and is logged, like the registry reload. Returns True
+        when new settings were applied. ``force`` skips the throttle and
+        re-reads bot.yaml even when its stamp is unchanged (a caller that has
+        seen the live settings differ from the file).
+        """
+        now = time.monotonic()
+        checked = getattr(self, "_protected_checked", float("-inf"))
+        if not force and now - checked < PROTECTED_REFRESH_SECONDS:
+            return False
+        self._protected_checked = now
+        stamp = self._bot_yaml_stamp()
+        if stamp is None or (
+            not force and stamp == getattr(self, "_protected_stamp", None)
+        ):
+            return False
+        self._protected_stamp = stamp
+        from django_ergo.bots.definition import BotDefinition
+
+        try:
+            definition = BotDefinition.load(self._bot_yaml_path())
+            spec = next(
+                (p for p in definition.plugins if p.name == self.name),
+                None,
+            )
+            if spec is None:
+                msg = f"bot.yaml no longer configures the {self.name} plugin"
+                raise ValueError(msg)  # noqa: TRY301
+            fresh = type(self)(self.bot, spec.config)
+            fresh.on_load()
+        except Exception:
+            logger.exception(
+                "%s: bot.yaml changed but its telegram settings did not load; "
+                "keeping the last good users/policy/rooms",
+                getattr(self.bot, "name", ""),
+            )
+            return False
+        old_rooms = self.rooms
+        active = {}
+        for key, room in fresh.rooms.items():
+            before = old_rooms.get(key)
+            same_chats = before is not None and (
+                before.chat_id,
+                before.legacy_chat_ids,
+            ) == (room.chat_id, room.legacy_chat_ids)
+            active[key] = (
+                self._room_active_chat.get(key, room.chat_id)
+                if same_chats
+                else fresh._room_active_chat[key]  # noqa: SLF001
+            )
+        for attr in PROTECTED_ATTRS:
+            setattr(self, attr, getattr(fresh, attr))
+        self._room_active_chat = active
+        self.config = {
+            **self.config,
+            **{k: fresh.config.get(k) for k in PROTECTED_CONFIG_KEYS},
+        }
+        logger.info(
+            "%s: reloaded Telegram users/policy/rooms from bot.yaml (policy %s)",
+            getattr(self.bot, "name", ""),
+            getattr(self.policy, "version", "-"),
+        )
+        return True
 
     def _load_rooms(self, raw_rooms: Any) -> None:  # noqa: C901, PLR0912, PLR0915
         if raw_rooms is None:
@@ -4652,6 +4767,7 @@ class TelegramPlugin(BotPlugin):
 
         from django_ergo.conversation.models import BotJob
 
+        self.refresh_protected_config()
         await job.arefresh_from_db()
         if job.status == "in_progress":
             await self._recover_interrupted(job)
@@ -5015,6 +5131,7 @@ class TelegramPlugin(BotPlugin):
                 self._queued_jobs.discard(job.pk)
 
     async def poll_once(self) -> int:
+        self.refresh_protected_config()
         updates = await self.api.call(
             "getUpdates",
             offset=self._offset,

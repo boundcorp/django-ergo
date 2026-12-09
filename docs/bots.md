@@ -2561,6 +2561,8 @@ outbox and, only with `outbox_room`, that room. Adds no tools. See
   mode: auto # webhook, polling, or auto
   secret_env: KITCHEN_TELEGRAM_SECRET # optional webhook secret
   notify_delegations: true # pass delegated replies in the main chat on to Telegram
+  history_redirect: "" # optional: told to restricted (non-super_admin) actors when
+  # ergo_chat_history_* cannot open another chat, e.g. which bot tool to use instead
   # Multi-room permanent sessions & plain-text role policy (optional; see
   # docs/telegram-room-policy-contract.md for full schema and envelopes):
   # rooms:

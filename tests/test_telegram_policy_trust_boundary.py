@@ -359,13 +359,22 @@ def test_p0_rt2_removed_demoted_policy_bumped_and_cross_bot_fail_closed(tmp_path
     )
     assert removed.plugin("telegram").user_entry_for(RYAN_ID) is None
     assert verified_actor(ctx_for(removed, ryan_v1)) is None
-    # Policy version bumped: every older envelope (even Lee's) is refused, not rewritten.
+    # Policy version bumped with the same users: an older envelope is not a
+    # revocation. It is re-validated and evaluated under the CURRENT policy;
+    # the envelope itself is not rewritten.
     bumped = _bot(
         tmp_path / "bumped", users_yaml=promoted_ryan, policy_version="2026-12-08.1"
     )
-    assert verified_actor(ctx_for(bumped, ryan_v1)) is None
-    assert verified_actor(ctx_for(bumped, lee_v1)) is None
-    assert is_restricted_actor(ctx_for(bumped, lee_v1)) is True
+    for stale in (ryan_v1, lee_v1):
+        live = verified_actor(ctx_for(bumped, stale))
+        assert live is not None and live.is_super_admin is True
+        assert live.policy_version == "2026-12-08.1"
+        assert live.policy_sha256 == bumped.plugin("telegram").policy.sha256
+        assert stale["policy_version"] == "2026-12-07.1"
+    assert is_restricted_actor(ctx_for(bumped, lee_v1)) is False
+    # Bumped AND Ryan demoted: the demotion still refuses.
+    bumped_demoted = _bot(tmp_path / "bumped_demoted", policy_version="2026-12-08.1")
+    assert verified_actor(ctx_for(bumped_demoted, ryan_v1)) is None
     # A fresh Lee envelope under the new policy keeps full capability.
     assert verified_actor(
         ctx_for(bumped, _env(bumped, LEE_ID)["telegram_actor"])
