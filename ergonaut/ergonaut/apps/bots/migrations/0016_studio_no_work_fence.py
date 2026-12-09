@@ -92,6 +92,14 @@ ON ergonaut_bots_studiobridgequeuebinding FOR EACH ROW EXECUTE FUNCTION studio_b
 
 CREATE FUNCTION studio_artifact_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+  -- A stale snapshot could miss a closure committed while this writer waited.
+  IF current_setting('transaction_isolation') <> 'read committed' THEN
+    RAISE EXCEPTION 'Studio artifact fencing requires read committed isolation';
+  END IF;
+  -- Serialize with closure on the parent job, which closure holds FOR UPDATE from before it
+  -- counts artifacts until it commits. The foreign key is deferred, so it locks only at commit.
+  -- FOR SHARE (not FOR KEY SHARE) also conflicts with the status update closure must make.
+  PERFORM 1 FROM ergonaut_bots_studiobridgejob WHERE id = NEW.job_id FOR SHARE;
   IF EXISTS (SELECT 1 FROM ergonaut_bots_studiobridgeclosure WHERE job_id = NEW.job_id) THEN
     RAISE EXCEPTION 'Studio job is permanently closed' USING ERRCODE = 'check_violation';
   END IF;

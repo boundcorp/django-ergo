@@ -69,7 +69,8 @@ BOT_TABLES = (
     "VideoJob",
 )
 TERMINAL_REQUEST = ("completed", "failed", "refused")
-OPEN_CALL = ("in_progress", "awaiting_approval")
+# An allowlist: a blank, unknown or newer status is not evidence that a call ended.
+TERMINAL_CALL = ("completed", "failed", "turn_limited", "stopped")
 
 
 class ClosureRefused(Exception):
@@ -314,7 +315,7 @@ def _call_evidence(row, calls) -> list[dict[str, Any]]:
     out = []
     for call, sealed in calls:
         _refuse_if(not sealed, "call_integrity", f"call {call.pk} does not carry this request's seal")
-        _refuse_if(call.status in OPEN_CALL, "work_in_flight", f"call {call.pk} is {call.status}")
+        _refuse_if(call.status not in TERMINAL_CALL, "work_in_flight", f"call {call.pk} is {call.status!r}")
         _refuse_if((call.metadata or {}).get("pending_approvals"), "approval_pending", str(call.pk))
         tools, digest = _tool_log(call, results)
         out.append(
@@ -340,9 +341,9 @@ def _delegation_check(row, intents) -> None:
         "the service session has an unsettled request",
     )
     _refuse_if(
-        StructuredCall.objects.filter(session_id=session_id, status__in=OPEN_CALL).exists(),
+        StructuredCall.objects.filter(session_id=session_id).exclude(status__in=TERMINAL_CALL).exists(),
         "work_in_flight",
-        "the service session has an open call",
+        "the service session has a call without a terminal status",
     )
     spawned = {
         "thread_message": ThreadMessage.objects.filter(

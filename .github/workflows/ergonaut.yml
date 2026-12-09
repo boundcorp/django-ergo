@@ -20,6 +20,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  studio-fence:
+    uses: ./.github/workflows/studio-fence.yml
+    secrets: inherit
+
   # Tests run on GitHub-hosted runners (free for this public repo, and several
   # times faster than the self-hosted ones), on pushes to main, nightly and by
   # hand, not on pull requests (pr.yml). They run beside the image job and do
@@ -48,8 +52,11 @@ jobs:
           uv venv -p 3.12 .venv
           uv pip install -e "..[legacy,bots,images,observability]" -e . pytest-xdist
       # -n auto: one pytest-xdist worker per CPU, each with its own test database.
+      # The studio-fence job above runs the ignored files; they need ergo-bots.
       - name: Run tests on embedded PostgreSQL
-        run: env -u DATABASE_URL .venv/bin/python -m pytest -q -n auto --durations=25
+        run: >-
+          env -u DATABASE_URL .venv/bin/python -m pytest -q -n auto --durations=25
+          --ignore-glob='*/test_studio_no_work_*.py'
       - name: Check migrations
         run: env -u DATABASE_URL .venv/bin/python manage.py makemigrations --check --dry-run
 

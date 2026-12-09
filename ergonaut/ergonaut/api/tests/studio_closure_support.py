@@ -124,10 +124,24 @@ def no_network(monkeypatch):
     return attempts
 
 
+def fence_migrations(root: Path) -> list[Path]:
+    """The Storytime fence migration, whatever number it carries on the checkout's branch."""
+    return sorted((root / "migrations").glob("*_closed_queue_intent.py"))
+
+
+def require_checkout() -> None:
+    """Skip on a machine without a checkout; in CI, or given a wrong one, fail."""
+    if CHECKOUT and fence_migrations(Path(CHECKOUT) / "storytime"):
+        return
+    problem = "set ERGO_BOTS_CHECKOUT to an ergo-bots checkout with the Storytime closed_queue_intent migration"
+    if CHECKOUT or os.environ.get("CI"):
+        pytest.fail(problem, pytrace=False)
+    pytest.skip(problem)
+
+
 @pytest.fixture
 def studio(transactional_db, settings, tmp_path, monkeypatch, no_network):
-    if not CHECKOUT:
-        pytest.skip("set ERGO_BOTS_CHECKOUT to an ergo-bots checkout with Storytime migration 0027")
+    require_checkout()
     from ergonaut.apps.bots.tasks import _run_service_request_now
     from ergonaut.studio_bridge import intake as bridge_intake
 

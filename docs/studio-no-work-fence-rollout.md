@@ -19,6 +19,21 @@ in the lazy `image_queue` skill, so the model was never offered `ryan_image_queu
 names, in its own dedicated session only. It widens no permission: the skill must already be
 allowed for the actor, and every call still passes the plan guard and the role policy reviewer.
 
+## CI
+
+The closure, race and refusal suites need the real Storytime bot from the private `ergo-bots`
+repository. They run in two places, and both fail rather than skip when they cannot run:
+
+| Where | Tests which code | Needs |
+|---|---|---|
+| `ergo-bots` `studio-fence.yml`: its pull requests and main, nightly, and by hand | that `ergo-bots` revision against `django-ergo` main (or a named ref) | nothing: `django-ergo` is public |
+| `django-ergo` `studio-fence.yml`: pull requests touching the closure, main and nightly | that `django-ergo` revision against `ergo-bots` main | secret `ERGO_BOTS_READ_TOKEN` |
+
+`ERGO_BOTS_READ_TOKEN` must be able to read `boundcorp/ergo-bots` contents and nothing else.
+Until it is added the `django-ergo` job is red, and the only CI evidence for a `django-ergo`
+change is a manual `ergo-bots` run: `gh workflow run studio-fence.yml -R boundcorp/ergo-bots
+-f django_ergo_ref=<commit>`. Neither job gates the image deploy.
+
 ## Release order
 
 1. Coordinate a quiet merge window with the runtime owner. Merges of Ergonaut and ergo-bots
@@ -90,7 +105,7 @@ A refusal writes nothing. Do not edit rows to get past one.
 |---|---|
 | `closure_busy` | A writer holds a row or intent id. Retry later. |
 | `stale_digest` | The evidence changed since the dry run. Run and review a new one. |
-| `work_in_flight`, `approval_pending` | A request or call is admitted, running or waiting for approval. |
+| `work_in_flight`, `approval_pending` | A request or call is admitted, running or waiting for approval, or a call has no recognised terminal status (`completed`, `failed`, `turn_limited`, `stopped`). |
 | `work_recorded` | A queue row, approval, enabled drain, artifact or provider reference exists. |
 | `work_tool_called`, `tool_unfinished`, `delegated_work` | The turn did, started or handed off something. |
 | `binding_mismatch`, `intent_shared`, `fingerprint_mismatch`, `plan_mismatch` | The identity records disagree. |
@@ -146,5 +161,8 @@ Roll back **code only**. Keep both migrations, the tables, the records and every
   enqueueing by hand) is allowed.
 - Only the image, video and speech queues and image approvals are fenced. Work outside them
   (shell, direct provider calls, other tools' own stores) is neither detected nor blocked.
-- Closure writers use read committed isolation; the queue triggers reject other levels.
+- Closure writers use read committed isolation; the queue, intent and artifact triggers reject other
+  levels.
+- The artifact trigger locks the parent job row, so an artifact write and a closure of that job
+  never overlap: the closure answers `closure_busy`, or the write waits and is refused.
 - Video and speech bridge jobs cannot be closed with this.

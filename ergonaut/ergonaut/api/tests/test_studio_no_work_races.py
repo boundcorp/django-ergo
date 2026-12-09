@@ -15,12 +15,18 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from django.db import DatabaseError, connection, connections, transaction
+from django.utils import timezone
 from django_ergo.bots import service_intake
 from django_ergo.bots.tools import ToolContext
 from django_ergo.conversation.models import ExternalServiceRequest
 
 from ergonaut.api.tests.studio_closure_support import EPISODE, INTENT, PROJECT, no_network, studio  # noqa: F401
-from ergonaut.apps.bots.models import StudioBridgeClosure, StudioBridgeJob, StudioBridgeQueueBinding
+from ergonaut.apps.bots.models import (
+    StudioBridgeArtifact,
+    StudioBridgeClosure,
+    StudioBridgeJob,
+    StudioBridgeQueueBinding,
+)
 from ergonaut.studio_bridge import closure as closure_module
 from ergonaut.studio_bridge import recovery
 from ergonaut.studio_bridge import service as service_module
@@ -180,6 +186,103 @@ def test_closure_first_queue_writer_waits_then_is_rejected(studio, monkeypatch, 
     assert "permanently closed" in str(error)
     assert not studio.table("ImageJob").objects.exists()
     assert not studio.table("RyanImageApproval").objects.exists()
+
+
+# -- artifact writers ----------------------------------------------------------
+
+
+def _artifact_fields(job):
+    return {
+        "id": uuid.uuid4(),
+        "job_id": job.pk,
+        "intent_id": job.intents.get().pk,
+        "studio_project_id": PROJECT,
+        "storytime_project": PROJECT,
+        "episode": EPISODE,
+        "script_revision": 3,
+        "script_content_sha256": "a" * 64,
+        "artifact_kind": "verified_render",
+        "is_fixture": False,
+        "content_type": "image/png",
+        "sha256": "a" * 64,
+        "size_bytes": 1,
+        "storage_relpath": "x.png",
+        "verified_at": timezone.now(),
+        "created_at": timezone.now(),
+    }
+
+
+def _orm_artifact(fields):
+    return StudioBridgeArtifact.objects.create(**fields)
+
+
+def _raw_artifact(fields):
+    """Code from before this change: plain SQL that takes no lock and knows no closure."""
+    table = StudioBridgeArtifact._meta.db_table
+    columns, marks = ", ".join(fields), ", ".join(["%s"] * len(fields))
+    with connection.cursor() as cursor:
+        cursor.execute(f"INSERT INTO {table} ({columns}) VALUES ({marks})", list(fields.values()))  # noqa: S608
+
+
+ARTIFACT_WRITERS = pytest.mark.parametrize("writer", [_orm_artifact, _raw_artifact], ids=["orm", "raw_sql"])
+
+
+@ARTIFACT_WRITERS
+def test_artifact_writer_first_closure_is_busy_then_refuses(studio, writer):  # noqa: F811
+    """The insert has passed its trigger and is not committed: closure must not read zero artifacts."""
+    job = studio.stalled()
+    digest = _dry(studio, job)
+    fields = _artifact_fields(job)
+    done, gate = threading.Event(), Held()
+
+    def write():
+        with transaction.atomic():
+            writer(fields)
+            done.set()
+            gate.pause()
+
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="held") as pool:
+        future = pool.submit(_on_own_connection, write)
+        try:
+            assert done.wait(30), future.done() and future.result()
+            _refused(lambda: _apply(studio, job, digest), "closure_busy")
+            _no_closure(studio)
+        finally:
+            gate.release.set()
+        future.result(timeout=30)
+    _refused(lambda: _apply(studio, job, digest), "work_recorded")
+    _no_closure(studio)
+    assert StudioBridgeArtifact.objects.filter(job=job).count() == 1
+
+
+@ARTIFACT_WRITERS
+@pytest.mark.parametrize("seam", ["_queue_evidence", "_write"], ids=["artifacts_counted", "closure_written"])
+def test_closure_first_artifact_writer_waits_then_is_rejected(studio, monkeypatch, writer, seam):  # noqa: F811
+    """After closure counted zero artifacts, before and after it wrote its record."""
+    job = studio.stalled()
+    digest = _dry(studio, job)
+    fields = _artifact_fields(job)
+
+    def write():
+        with transaction.atomic():
+            writer(fields)
+
+    with held(monkeypatch, closure_module, seam, lambda: _apply(studio, job, digest)) as (future, gate):
+        kind, error = _contend(gate, write)
+        assert future.result(timeout=30)["status"] == "closed"
+    assert kind == "raised" and isinstance(error, DatabaseError), error
+    assert "permanently closed" in str(error)
+    assert not StudioBridgeArtifact.objects.exists()
+
+
+def test_artifact_writers_must_read_committed(studio):  # noqa: F811
+    """A stale snapshot could miss a closure, so other isolation levels are refused outright."""
+    fields = _artifact_fields(studio.stalled())
+    with pytest.raises(DatabaseError, match="read committed"), transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        _raw_artifact(fields)
+    assert not StudioBridgeArtifact.objects.exists()
 
 
 def test_two_queue_writers_do_not_block_each_other(studio):  # noqa: F811

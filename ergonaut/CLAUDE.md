@@ -84,5 +84,7 @@ Fixtures in `conftest.py`:
 User factory: `from ergonaut.apps.users.factories import UserFactory`
 
 The Studio closure tests (`api/tests/test_studio_no_work_*.py`) load the real
-Storytime bot and skip unless `ERGO_BOTS_CHECKOUT` points at an ergo-bots
-checkout, so CI does not run them. Run them with `ERGO_TEST_ISOLATED=1`.
+Storytime bot and need `ERGO_BOTS_CHECKOUT` to point at an ergo-bots checkout.
+Without one they skip locally and fail when `CI` is set. Run them with
+`ERGO_TEST_ISOLATED=1`. CI runs them in `studio-fence.yml` (needs the secret
+`ERGO_BOTS_READ_TOKEN`) and in ergo-bots' `studio-fence.yml` (needs none).

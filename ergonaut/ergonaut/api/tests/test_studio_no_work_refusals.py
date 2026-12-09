@@ -8,6 +8,7 @@ import uuid
 import pytest
 from django.db import DatabaseError, connection, transaction
 from django.utils import timezone
+from django_ergo.bots import service_intake
 from django_ergo.conversation.models import (
     ConversationSession,
     ExternalServiceRequest,
@@ -19,7 +20,14 @@ from django_ergo.conversation.models import (
     Worker,
 )
 
-from ergonaut.api.tests.studio_closure_support import EPISODE, INTENT, PROJECT, no_network, studio  # noqa: F401
+from ergonaut.api.tests.studio_closure_support import (  # noqa: F401
+    EPISODE,
+    INTENT,
+    PROJECT,
+    fence_migrations,
+    no_network,
+    studio,
+)
 from ergonaut.apps.bots.models import (
     StudioBridgeArtifact,
     StudioBridgeClosure,
@@ -74,13 +82,25 @@ def _edit(queryset, **values):
 
 
 def _extra_call(job, **fields):
-    call = _call(job)
+    call = StructuredCall.objects.filter(session_id=_row(job).session_id).order_by("created_at", "pk").first()
     call.pk = uuid.uuid4()
     call._state.adding = True
     for name, value in fields.items():
         setattr(call, name, value)
     call.save()
     return call
+
+
+def _open_call_behind_five_newer(job, status):
+    """The open call is the sixth newest, outside the five that ``_find_call`` reads.
+
+    The request names no single call, so all six carry a valid seal and only the status is wrong.
+    """
+    _edit(ExternalServiceRequest.objects.filter(pk=_row(job).pk), call=None)
+    for _ in range(5):
+        _extra_call(job, status="completed")
+    oldest = StructuredCall.objects.filter(session_id=_row(job).session_id).order_by("created_at", "pk").first()
+    _edit(StructuredCall.objects.filter(pk=oldest.pk), status=status)
 
 
 def _forge_seal(job):
@@ -110,6 +130,10 @@ CASES = {
     ),
     "call in progress": ("work_in_flight", lambda s, j: _edit(StructuredCall.objects, status="in_progress")),
     "call parked": ("work_in_flight", lambda s, j: _edit(StructuredCall.objects, status="awaiting_approval")),
+    "call status unknown": ("work_in_flight", lambda s, j: _edit(StructuredCall.objects, status="superseded")),
+    "call status blank": ("work_in_flight", lambda s, j: _edit(StructuredCall.objects, status="")),
+    "sixth-oldest call open": ("work_in_flight", lambda s, j: _open_call_behind_five_newer(j, "in_progress")),
+    "sixth-oldest call unknown": ("work_in_flight", lambda s, j: _open_call_behind_five_newer(j, "superseded")),
     "request seal forged": ("intake_request_integrity_error", lambda s, j: _forge_seal(j)),
     "call seal forged": ("call_integrity", lambda s, j: _forge_call_seal(j)),
     "second call without the seal": (
@@ -238,6 +262,52 @@ def test_refuses_and_writes_nothing(studio, name):  # noqa: F811
     assert not studio.table("ClosedQueueIntent").objects.exists()
 
 
+@pytest.mark.parametrize("status", ["in_progress", "awaiting_approval", "superseded", ""])
+def test_each_call_check_alone_requires_a_terminal_status(studio, status):  # noqa: F811
+    """C4 (every call naming the request) and the session-wide check each fail closed on their own."""
+    job = studio.stalled()
+    _open_call_behind_five_newer(job, status)
+    row, intents = _row(job), list(job.intents.all())
+    calls = service_intake.request_calls(row)
+    assert len(calls) == 6 and all(sealed for _call_, sealed in calls)
+    assert calls[0][0].status == status
+    for check in (
+        lambda: closure_module._call_evidence(row, calls),
+        lambda: closure_module._delegation_check(row, intents),
+    ):
+        with pytest.raises(ClosureRefused) as refused:
+            check()
+        assert refused.value.code == "work_in_flight"
+
+
+def test_six_sealed_terminal_calls_can_close(studio):  # noqa: F811
+    """The control for the sixth-oldest cases: the extra calls alone refuse nothing."""
+    job = studio.stalled()
+    _open_call_behind_five_newer(job, "completed")
+    result = close_no_work(job_id=str(job.pk), bot=studio.bot)
+    assert [c["status"] for c in result["evidence"]["calls"]] == ["completed"] * 6
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "turn_limited", "stopped"])
+def test_every_terminal_call_status_can_close(studio, status):  # noqa: F811
+    job = studio.stalled()
+    _edit(StructuredCall.objects, status=status)
+    assert close_no_work(job_id=str(job.pk), bot=studio.bot)["status"] == "dry_run"
+
+
+def test_refuses_when_the_calls_cannot_be_read(studio, monkeypatch):  # noqa: F811
+    job = studio.stalled()
+
+    def unreadable(_row_):
+        raise DatabaseError("calls unavailable")
+
+    monkeypatch.setattr(service_intake, "request_calls", unreadable)
+    with pytest.raises(ClosureRefused) as refused:
+        close_no_work(job_id=str(job.pk), bot=studio.bot)
+    assert refused.value.code == "evidence_unreadable"
+    assert not StudioBridgeClosure.objects.exists()
+
+
 def test_refuses_without_the_database_guards(studio):  # noqa: F811
     job = studio.stalled()
     with connection.cursor() as cursor:
@@ -348,7 +418,7 @@ def test_rollback_of_either_migration_is_refused_after_closure(studio):  # noqa:
     ergonaut_migration = importlib.import_module("ergonaut.apps.bots.migrations.0016_studio_no_work_fence")
     with pytest.raises(DatabaseError), transaction.atomic(), connection.cursor() as cursor:
         cursor.execute(ergonaut_migration.REVERSE)
-    path = studio.bot.definition.root_dir / "migrations" / "0027_closed_queue_intent.py"
+    [path] = fence_migrations(studio.bot.definition.root_dir)
     spec = importlib.util.spec_from_file_location("closed_queue_intent_migration", path)
     bot_migration = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(bot_migration)

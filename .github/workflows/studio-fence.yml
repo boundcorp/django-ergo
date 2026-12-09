@@ -1,0 +1,94 @@
+name: Studio fence
+
+# The Studio no-work closure, race and refusal suites. They load the real
+# Storytime bot from the private boundcorp/ergo-bots repository, so this job
+# needs the repository secret ERGO_BOTS_READ_TOKEN: a token that can only read
+# the contents of boundcorp/ergo-bots. Without it the job fails; it never skips.
+#
+# This repository is public and so are its logs. The test step prints test ids
+# and results only: no tracebacks, warnings or captured output, which would
+# quote the private bot. To debug, run the suite locally (ergonaut/CLAUDE.md).
+#
+# The same suite also runs in ergo-bots' own CI, where it needs no secret.
+on:
+  workflow_call:
+    secrets:
+      ERGO_BOTS_READ_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  studio-fence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Pushes, nightly and manual runs always test; pull requests only when
+      # they touch the closure or what it depends on.
+      - name: Is the Studio closure affected?
+        id: affected
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = pull_request ] && git diff --quiet "origin/$BASE...HEAD" -- \
+            .github/workflows/studio-fence.yml \
+            ergonaut/ergonaut/studio_bridge \
+            ergonaut/ergonaut/apps/bots/models.py \
+            ergonaut/ergonaut/apps/bots/migrations \
+            ergonaut/ergonaut/apps/bots/management/commands/studio_close_no_work.py \
+            ergonaut/ergonaut/api/studio_render_bridge.py \
+            'ergonaut/ergonaut/api/tests/*studio*' \
+            src/django_ergo/bots/service_intake.py \
+            src/django_ergo/bots/runtime.py \
+            src/django_ergo/bots/skillset.py; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Require the ergo-bots read token
+        if: steps.affected.outputs.run == 'true'
+        env:
+          TOKEN: ${{ secrets.ERGO_BOTS_READ_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Missing secret ERGO_BOTS_READ_TOKEN (read-only contents access to boundcorp/ergo-bots). The Studio closure suite cannot run, so this check fails."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.affected.outputs.run == 'true'
+        with:
+          repository: boundcorp/ergo-bots
+          token: ${{ secrets.ERGO_BOTS_READ_TOKEN }}
+          ref: ${{ vars.ERGO_BOTS_REF || 'main' }}
+          path: .ergo-bots
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        if: steps.affected.outputs.run == 'true'
+        with:
+          python-version: "3.12"
+      - name: Install Ergonaut with Ergo from this checkout
+        if: steps.affected.outputs.run == 'true'
+        working-directory: ergonaut
+        run: |
+          python -m pip install --upgrade pip uv
+          uv venv -p 3.12 .venv
+          uv pip install -e "..[legacy,bots,images,observability]" -e . pytest-xdist
+      - name: Run the closure, race and refusal suites on private PostgreSQL
+        if: steps.affected.outputs.run == 'true'
+        working-directory: ergonaut
+        env:
+          ERGO_BOTS_CHECKOUT: ${{ github.workspace }}/.ergo-bots
+          ERGO_TEST_ISOLATED: "1"
+        run: >-
+          env -u DATABASE_URL .venv/bin/python -m pytest -n auto
+          -v -rN --tb=no --show-capture=no -p no:warnings
+          ergonaut/api/tests/test_studio_no_work_*.py
