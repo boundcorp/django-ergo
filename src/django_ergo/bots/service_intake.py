@@ -2273,6 +2273,25 @@ def post_outbox(request_pk, bot) -> None:  # noqa: C901, PLR0911, PLR0912, PLR09
             sync_service_notice_state(row_pk, notice_key, latest)
 
 
+def request_calls(row) -> list[tuple[Any, bool]]:
+    """Every ``StructuredCall`` naming ``row``, oldest first, each with whether its
+    sealed ``service_actor`` verifies against the stored request (pure read)."""
+    from django.db.models import Q
+
+    from django_ergo.conversation.models import StructuredCall
+
+    ref = str(row.pk)
+    named = Q(metadata__service_actor__handoff__service_request=ref) | Q(
+        metadata__message_provenance__service_request=ref
+    )
+    if row.call_id is not None:
+        named |= Q(pk=row.call_id)
+    return [
+        (call, _call_matches_row(call, row))
+        for call in StructuredCall.objects.filter(named).order_by("created_at", "pk")
+    ]
+
+
 def _find_call(row):
     from django_ergo.conversation.models import StructuredCall
 

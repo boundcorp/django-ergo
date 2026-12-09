@@ -82,3 +82,7 @@ Fixtures in `conftest.py`:
 - `strong_pass` → "B0undC0rp!!"
 
 User factory: `from ergonaut.apps.users.factories import UserFactory`
+
+The Studio closure tests (`api/tests/test_studio_no_work_*.py`) load the real
+Storytime bot and skip unless `ERGO_BOTS_CHECKOUT` points at an ergo-bots
+checkout, so CI does not run them. Run them with `ERGO_TEST_ISOLATED=1`.

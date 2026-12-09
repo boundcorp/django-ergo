@@ -24,7 +24,9 @@ its dedicated session. A Celery worker runs it: real `Bot.ask` →
 `StructuredCall` → each queue tool call reviewed by the role policy reviewer
 and audited in `StructuredCall.metadata["policy_reviews"]` → the bot's own
 `ryan_image_queue_enqueue`, then (when the project allows it and the request
-asks) `ryan_image_queue_authorize_free` and `ryan_image_queue_auto`. The turn
+asks) `ryan_image_queue_authorize_free` and `ryan_image_queue_auto`. The model
+is offered exactly those planned tools without loading a skill
+(`DJANGO_ERGO["SERVICE_TURN_TOOLS"]`). The turn
 is free-only; an escalation goes to the super_admin Telegram route, never to
 Studio.
 
@@ -341,6 +343,27 @@ After independent code/PR reviews for `django-ergo` (PR #453 + this receiver PR)
 2. Provision scoped internal TLS certificate/key for Ergonaut bridge listener (`:8443`) + CA trust bundle for `audiographic` backend web.
 3. Generate high-entropy bridge token in a protected non-logging environment, encrypt raw token into `infra-octo` `kubernetes/apps/audiographic/app/storytime-studio-render-bridge.sops.yaml` (web container ONLY) and SHA-256 digest into `kubernetes/apps/ergonaut/app/storytime-studio-render-bridge.sops.yaml` (web container ONLY, NEVER `ergonaut-runtime`).
 4. Announce quiet rollout window for load-bearing Ergonaut and coordinate `audiographic` `Recreate` rollout with rollback owner and non-purchase health checks (see `docs/studio-render-bridge-runbook.md`).
+
+### Closed jobs and successors
+
+An operator can close a stalled image job that never reached the queue
+([runbook](studio-no-work-fence-rollout.md)); the bridge has no route for it.
+
+- `status: "closed_no_work"` is terminal. `reconciliation_required` is `false`,
+  intents read `state: "closed_no_work"` and `closed_out: true`, and the job
+  carries `closure: {closure_id, label, evidence_sha256, closed_at}` with
+  `label: "no_queue_work_recorded_and_blocked"`. That is a statement about the
+  receiver's records, not about any provider.
+- Re-posting the original key and body returns the closed job (`200`) and runs
+  nothing. Any other key with a closed intent id answers `409 intent_closed`.
+- `POST /submit` accepts an optional `successor_of: "<closed job id>"` (part of
+  `request_sha256` only when present) for one linked retry: new key, new intent
+  ids, the same account, user, project, episode, script revision and hash and
+  kind, each intent once, `max_attempts: 1`. The new job reports
+  `successor_of`; the closed one reports `successor_job_id`.
+- Errors: `404 predecessor_not_found`; `409 predecessor_not_closed`,
+  `successor_mismatch`, `successor_reuses_intent`,
+  `successor_not_single_attempt`, `successor_exists`.
 
 ### Receiver-owned queue identifiers
 

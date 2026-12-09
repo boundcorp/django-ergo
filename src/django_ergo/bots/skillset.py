@@ -115,7 +115,10 @@ class SkillSet(Toolkit):
         turn: int = 0,
         save: Callable[[dict], None] | None = None,
         state: dict | None = None,
+        offered: set[str] | None = None,
     ):
+        # Single tools offered without loading their skill (a service turn's plan).
+        self.offered = frozenset(offered or ())
         self.ctx = ctx
         self.skills = {s.name: s for s in skills}
         self.turn = turn
@@ -333,7 +336,28 @@ class SkillSet(Toolkit):
         for name in self.active:
             for toolkit in self.toolkits_of(name):
                 schemas.extend(toolkit.get_tools_schema(adapter))
+        if self.offered:
+            schemas.extend(self._offered_schemas(adapter))
         return schemas
+
+    def _offered_schemas(self, adapter: ToolAdapter) -> list[dict]:
+        """The offered tools of skills that aren't loaded (``self.skills`` holds
+        only the skills this actor may use)."""
+        from django_ergo.conversation.adapters import ClaudeToolAdapter
+
+        names = ClaudeToolAdapter()
+        return [
+            schema
+            for skill in self.skills
+            if not self.is_loaded(skill)
+            for toolkit in self.toolkits_of(skill)
+            for named, schema in zip(
+                toolkit.get_tools_schema(names),
+                toolkit.get_tools_schema(adapter),
+                strict=True,
+            )
+            if named["name"] in self.offered
+        ]
 
     def execute_tool(self, tool_name: str, arguments: dict) -> Any:
         if tool_name == LIST_TOOL:
@@ -347,8 +371,9 @@ class SkillSet(Toolkit):
             msg = f"Unknown tool: {tool_name}"
             raise ValueError(msg)
         name, toolkit = found
-        if name not in self.always:
-            # Using a tool keeps its skill loaded (and loads it if it wasn't).
+        if name not in self.always and tool_name not in self.offered:
+            # Using a tool keeps its skill loaded (and loads it if it wasn't);
+            # an offered tool stays the only one offered.
             self.loaded[name] = self.turn
             self.persist()
         return toolkit.execute_tool(tool_name, arguments)

@@ -74,6 +74,12 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
   (ergo-bots), the `service_intake` issuer in bot.yaml, and
   credential/certificate/listener provisioning (runbook §0). Nothing is
   live or reports renderer connected.
+- [ ] **Studio terminal no-work closure** (code and tests in; not released):
+  `studio_close_no_work`, database fences in Ergonaut and Storytime, one linked
+  successor, and the planned queue tools offered to service turns. Open: review,
+  backup, merge and deploy, then each closure and successor under its own
+  approval ([runbook](docs/studio-no-work-fence-rollout.md)). Video and speech
+  jobs cannot be closed yet.
 - [ ] **Tooling recommendations, phase 1** (R1-R4, audit 2026-11-27): R3 (guarded
   `ergo_attachments_edit`/`_append`) and R4 (`ergo_bot_cost`) have landed with
   tests; R1 still needs plugin error-path migration and R2 still needs the

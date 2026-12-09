@@ -212,8 +212,12 @@ class StudioBridgeJob(models.Model):
         ADMITTED = "admitted", "Admitted"
         AWAITING_APPROVAL = "awaiting_approval", "Awaiting Approval"
         REFUSED = "refused", "Refused"
+        CLOSED_NO_WORK = "closed_no_work", "Closed with no queue work recorded"
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    successor_of = models.OneToOneField(
+        "self", null=True, blank=True, on_delete=models.PROTECT, related_name="successor"
+    )
     service_id = models.CharField(max_length=100, db_index=True)
     credential_slot = models.CharField(max_length=16)
     credential_fingerprint = models.CharField(max_length=16)
@@ -283,6 +287,24 @@ class StudioBridgeJob(models.Model):
             models.Index(fields=["studio_project_id", "episode", "created_at"], name="studio_bridge_proj_ep"),
             models.Index(fields=["service_id", "status"], name="studio_bridge_svc_status"),
         ]
+
+
+class StudioBridgeClosure(models.Model):
+    """Immutable evidence that a stalled job was closed with no queue work recorded.
+
+    Written only by ``studio_bridge.closure`` (an operator command). Database triggers make this
+    row, the closed job, its intents and their queue bindings unchangeable. It records what the
+    receiver could read; it does not assert that no provider ever saw the work.
+    """
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    job = models.OneToOneField(StudioBridgeJob, on_delete=models.PROTECT, related_name="closure")
+    criterion = models.CharField(max_length=80)
+    evidence = models.JSONField()
+    evidence_sha256 = models.CharField(max_length=64)
+    authorization_ref = models.CharField(max_length=255)
+    operator = models.CharField(max_length=255)
+    created_at = models.DateTimeField(auto_now_add=True)
 
 
 class StudioBridgeQueueBinding(models.Model):

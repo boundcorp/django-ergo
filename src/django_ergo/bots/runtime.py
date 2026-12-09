@@ -1726,6 +1726,7 @@ class Bot:
         return SkillSet(
             ctx,
             skill_defs,
+            offered=_service_turn_tools(ctx),
             always=always,
             unload_after_turns=self.definition.unload_after_turns,
             turn=turn_count,
@@ -2952,3 +2953,19 @@ def _as_list(made) -> list:
     if made is None:
         return []
     return list(made) if isinstance(made, list | tuple) else [made]
+
+
+def _service_turn_tools(ctx: ToolContext) -> set[str]:
+    """The tools a service turn is offered without loading their skill."""
+    if "service_actor" not in (ctx.turn or {}):
+        return set()
+    from django_ergo.settings import api_settings
+
+    provider = api_settings.SERVICE_TURN_TOOLS
+    if provider is None:
+        return set()
+    try:
+        return {str(name) for name in provider(ctx)}
+    except Exception:
+        logger.exception("Could not read the service turn's tools; offering none")
+        return set()

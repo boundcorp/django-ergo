@@ -386,6 +386,8 @@ def _plan_for_row(row: Any) -> list[dict[str, Any]]:
     job = StudioBridgeJob.objects.filter(intake_request_id=row.request_id, service_id=row.issuer_id).first()
     if job is None:
         raise SealedPlanError("no_bridge_job")
+    if job.status == StudioBridgeJob.Status.CLOSED_NO_WORK:
+        raise SealedPlanError("job_closed")
     if (
         job.bot_name != row.bot_name
         or job.intake_body_sha256 != row.body_sha256
@@ -396,6 +398,26 @@ def _plan_for_row(row: Any) -> list[dict[str, Any]]:
         raise SealedPlanError("job_mismatch")
     validate_plan_shape(plan, job.kind)
     return [dict(call) for call in plan]
+
+
+def service_turn_tools(ctx: Any) -> list[str]:
+    """``DJANGO_ERGO["SERVICE_TURN_TOOLS"]``: the planned queue tools of this service turn.
+
+    A service turn loads no skills, so its sealed plan's tools are offered to the model directly.
+    Only in the request's own dedicated session, only the tools the validated plan names; every
+    call is still checked against the plan and the role policy when it runs. Empty on any doubt.
+    """
+    envelope = (getattr(ctx, "turn", None) or {}).get("service_actor")
+    session_id = getattr(getattr(ctx, "session", None), "pk", None)
+    if not isinstance(envelope, dict) or session_id is None:
+        return []
+    row = service_intake.verified_envelope_request({"service_actor": envelope})
+    if row is None or row.session_id != session_id or row.bot_name != getattr(ctx.bot, "name", None):
+        return []
+    try:
+        return [call["tool"] for call in _plan_for_row(row)]
+    except SealedPlanError:
+        return []
 
 
 def revalidate_service_request(service_request_id: str, *, bot: Any) -> tuple[Any, list[dict[str, Any]]]:

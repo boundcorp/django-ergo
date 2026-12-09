@@ -823,6 +823,11 @@ ones whose turn ended without settling (a killed worker, a refused resume),
 never re-runs a request that started a turn, and refreshes the Studio render
 bridge jobs that follow those requests.
 
+A Studio image job whose turn ended without queueing anything stays
+`uncertain`. An operator can close it for good with `ergonaut manage
+studio_close_no_work --job <id>` (a dry run unless `--apply`); see
+[the no-work closure runbook](studio-no-work-fence-rollout.md).
+
 With Celery a restart is gentler on workers than that suggests: each worker
 is a database row plus one short Celery step at a time, a step in flight
 finishes during Celery's warm shutdown, and beat's `resume_workers`
