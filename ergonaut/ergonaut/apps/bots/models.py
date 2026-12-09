@@ -248,6 +248,7 @@ class StudioBridgeJob(models.Model):
     origin_request_id = models.CharField(max_length=128, blank=True, default="")
     source_job_label = models.CharField(max_length=120)
 
+    kind = models.CharField(max_length=16, default="image")
     route_provider = models.CharField(max_length=40, default="ryan-h3")
     route_model = models.CharField(max_length=64, default="h3")
     cost_basis = models.CharField(max_length=128, blank=True, default="")

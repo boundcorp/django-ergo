@@ -47,3 +47,21 @@ The bridge must not infer that raw output has audio when evidence is absent.
 These interfaces are not yet integrated or faked in this branch; no bot calls are
 made here. The exact free-authorization and registration provenance still need
 binding to the existing intake and its reviewed role policy.
+
+## Additional partial work
+
+The job now has an additive `kind` field defaulting to image. Artifact verification
+recognizes MP4 and PCM16 24 kHz mono WAV, enforcing 100 MiB and 20 MiB limits
+and checking the digest while reading chunks. The current return interface still
+materializes the bounded artifact bytes in memory; it is not end-to-end streamed.
+The pre-existing artifact fields already include content type and size.
+
+Video and speech remain closed even when listed in policy: the public schema,
+normalization, fingerprints, route and project/source-frame bindings, caps,
+queue adapters and trusted intake authorization are still image-only. In
+particular, video needs a per-shot authorization hook usable by the trusted
+service receiver without a human Telegram actor; `video_queue_approve` as
+currently documented does not establish such a hook. Speech needs the pending
+queue tools and their trusted authorize-free integration and verified status
+projection. No queue enqueue grants approval, and no new lane is authorized by
+this partial work.

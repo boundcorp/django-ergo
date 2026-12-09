@@ -7,6 +7,7 @@ import hmac
 import io
 import os
 import stat
+import wave
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -31,6 +32,8 @@ EXT_TO_CONTENT_TYPE: dict[str, str] = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".mp4": "video/mp4",
+    ".wav": "audio/wav",
 }
 
 
@@ -177,15 +180,44 @@ def read_and_verify_artifact_file(
         descriptors.append(fd)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError("artifact is not a regular file")
+        limit = {"video/mp4": 100 * 1024 * 1024, "audio/wav": 20 * 1024 * 1024}.get(content_type, MAX_ARTIFACT_BYTES)
+        digest = hashlib.sha256()
+        chunks = []
+        size = 0
         with os.fdopen(os.dup(fd), "rb") as fh:
-            raw = fh.read(MAX_ARTIFACT_BYTES + 1)
+            while chunk := fh.read(64 * 1024):
+                size += len(chunk)
+                if size > limit:
+                    raise BridgeError(409, "artifact_verification_failed", "Artifact exceeds maximum byte limit")
+                digest.update(chunk)
+                chunks.append(chunk)
+        raw = b"".join(chunks)
     except OSError as exc:
         raise BridgeError(409, "artifact_verification_failed", "Artifact file could not be read") from exc
     finally:
         for fd in reversed(descriptors):
             os.close(fd)
-    if len(raw) > MAX_ARTIFACT_BYTES:
-        raise BridgeError(409, "artifact_verification_failed", "Artifact exceeds maximum byte limit")
+    if content_type in {"video/mp4", "audio/wav"}:
+        if not is_valid_sha256(expected_sha256) or not hmac.compare_digest(digest.hexdigest(), expected_sha256):
+            raise BridgeError(409, "artifact_verification_failed", "Artifact SHA-256 verification failed")
+        if not size or (expected_size is not None and size != expected_size):
+            raise BridgeError(409, "artifact_verification_failed", "Artifact byte length does not match recorded size")
+        if content_type == "video/mp4":
+            if len(raw) < 16 or raw[4:8] != b"ftyp" or not 16 <= int.from_bytes(raw[:4], "big") <= len(raw):
+                raise BridgeError(409, "artifact_verification_failed", "Artifact lacks an MP4 ftyp box")
+        else:
+            try:
+                with wave.open(io.BytesIO(raw), "rb") as wav:
+                    if (
+                        (wav.getnchannels(), wav.getsampwidth(), wav.getframerate(), wav.getcomptype())
+                        != (1, 2, 24000, "NONE")
+                        or not wav.getnframes()
+                        or len(wav.readframes(wav.getnframes())) != wav.getnframes() * 2
+                    ):
+                        raise ValueError("unsupported or truncated WAV")
+            except (wave.Error, EOFError, ValueError) as exc:
+                raise BridgeError(409, "artifact_verification_failed", "Artifact is not PCM16 24kHz mono WAV") from exc
+        return VerifiedArtifactBytes(raw, digest.hexdigest(), size, content_type, 0, 0)
     return validate_image_bytes(
         raw,
         expected_sha256=expected_sha256,
