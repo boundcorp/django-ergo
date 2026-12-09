@@ -1,67 +1,128 @@
-# Studio render bridge: video and speech follow-up (incomplete)
+# Studio render bridge: video and speech kinds (final state of PR #461)
 
-This branch currently implements only policy parsing and enforcement for image
-intents. `allowed_kinds` defaults to `["image"]`; `max_intents_by_kind` defaults
-to image 500, video 4, speech 8, and cannot exceed these limits.
-`max_video_seconds` defaults to 5 and `max_speech_chars` to 2000. The image
-limit and image opt-in are enforced, while the existing API schema continues to
-reject video and speech fields. Setting a new kind in policy does not enable it.
-`free_route_only` remains mandatory.
+Status: implemented and tested offline behind a fixture adapter. **Closed by
+default and closed against the real Storytime bot** until the bot provides the
+tools and tables listed under "What the bot must provide". No provider, queue,
+cluster or secret was touched.
 
-The remaining extension is not implemented: kind-bound request fingerprints,
-video/speech validation and admission, source-image binding, queue projection,
-streamed MP4/WAV verification, model migration, and end-to-end tests. A job-level
-kind alone cannot represent a mixed-kind submit; the contract needs a decision
-on homogeneous jobs or per-intent persisted kind before implementing that part.
-The current artifact model already has `content_type` and `size_bytes`.
+## Contract
 
-## Interface and approval gaps
+- **Jobs are homogeneous.** One `kind` per submit (`image` default, `video`,
+  `speech`), stored in `StudioBridgeJob.kind`. A submit whose body kind is
+  unknown, whose intents carry fields of another kind, or whose intents declare a
+  different `kind`, is rejected 400 with zero writes (`invalid_payload`,
+  `mixed_kinds_rejected`). Image requests, hashes, intake text and responses are
+  byte-identical to before (`kind` is omitted from image responses).
+- **Opt-in gate.** Project policy `allowed_kinds` (default `["image"]`) is
+  checked first: a kind not listed is `400 kind_not_allowed`, before any other
+  check. Per-kind caps: `max_intents_by_kind` (hard caps image 500, video 4,
+  speech 8), `max_video_seconds` (fixed recipe is 5), `max_speech_chars` (<=2000).
+  `free_route_only` stays mandatory.
+- **Fixed route bindings** (server side, never client-supplied; a client
+  `provider`/`model`/`route` key is a 400): image `ryan-h3/h3`, video
+  `ryan_minimax/<VIDEO route_model in kinds.py>`, speech `ryan-qwen-tts/qwen3-tts`.
+  A queue row that reports another provider/model is never adopted
+  (`reconciliation_required`, job `uncertain`).
+- **Video intent**: `intent_id, shot, revision, attempt, prompt (<=2000), speed
+  (quality|balanced|fast|turbo, default turbo), first_frame_artifact_id,
+  first_frame_sha256`. The recipe is fixed at 5 s, 9:16; `seed`, `seconds`,
+  `aspect_ratio`, `megapixels` and anything else are rejected. The first frame
+  must be a done, verified **image** artifact of the same bridge project,
+  account, service and bot (same fixture mode) whose SHA-256 equals
+  `first_frame_sha256`; every failure returns one uniform
+  `400 source_artifact_invalid`. The queue item carries the artifact's contained
+  relpath as `first_frame` plus `first_frame_sha256`; the bot uploads, Studio
+  never does.
+- **Speech intent**: `intent_id, shot, revision, attempt, text (<=2000 and <=
+  policy), language ("auto" or a code), seed (derived from intent_id if absent)`
+  and exactly one voice mode: `voice` (preset, optional `instruct` <=500) or
+  `voice_description` (<=500); `instruct` without `voice` is rejected.
+- **Fingerprints.** Per-intent fingerprints hash the kind, fixed route and
+  normalized parameters (video: first-frame artifact id and sha); the request
+  SHA-256 adds `kind` and route for non-image kinds, so the same body under
+  another kind never replays. Idempotency is exact-body (409
+  `idempotency_conflict` otherwise). The service turn text pins the canonical
+  items by `items_sha256` and the bridge script hash is part of the intake body.
+- **No approval minted.** Authorization for video/speech goes only through the
+  bot's own authorize tools inside the restricted service turn (no human actor,
+  `is_super_admin` false), exactly like image `authorize_free`, reviewed by the
+  role policy. `video_queue_register_title`, `*_approve` and any paid tool are
+  not allowlisted. Auto-drain: image and speech only; video has no auto tool and
+  `enable_auto_drain` is `403 auto_drain_not_permitted`.
 
-The existing read-only audited video tool source inspected in ergo-bots exposes
-`video_queue_enqueue(ctx, items_json="", manifest_path="")`,
-`video_queue_status(ctx, project="", intent_id="", limit=50)`, and
-`video_queue_register_title(ctx, slug, aliases_json, chapters_json, approval)`.
-Registration's `approval` is evidence identifying who approved the title,
-when and where; registration itself does not approve any shot. The audited
-`_check_request` enforces its fixed frame recipe and disallows seed, so the
-proposed broader aspect, seconds, and seed contract requires a compatible bot
-revision. The inspected Storytime pipeline documentation says each video shot
-also needs `video_queue_approve`; do not manufacture that approval or a Lee
-actor. The bot owner supplied these pending, not-yet-live speech interfaces:
+## Single constants table (`studio_bridge/kinds.py`)
 
-- `ryan_speech_queue_enqueue(items_json: str, job: str)`; items carry
-  `intent_id`, `project`, `episode`, `revision`, `attempt`, `provider`, `model`,
-  `text`, `language`, `seed`, and exactly one voice mode.
-- `ryan_speech_queue_authorize_free(project, episode, intent_ids_json: str, job)`.
-- `ryan_speech_queue_status(project, episode)` and
-  `ryan_speech_queue_auto(project, episode, enabled: bool, reason: str)`.
+Route bindings, tool names, extra enqueue args and content types per kind live in
+`KIND_SPECS`; `queue_adapter.ALLOWLISTED_BOT_TOOLS` and `intake.QUEUE_TOOLS` are
+derived from it, and `build_plan` refuses any tool outside the kind's entry.
+EXPECTED shapes (one-line changes there):
 
-Enqueue does not grant authorization. Status is expected to expose state,
-fingerprint, original `sj_` reference, verified WAV path/hash/duration/format,
-origin job and pause/recovery state; global concurrency is one and an unknown
-POST is not resubmitted. Final field names and table schemas remain unconfirmed.
-The bot owner states video enqueue takes `first_frame` and optional
-`first_frame_sha256`, and that status will expose raw and derivative paths and
-hashes. The raw audio flag requires probe evidence; derivatives strip audio.
-The bridge must not infer that raw output has audio when evidence is absent.
-These interfaces are not yet integrated or faked in this branch; no bot calls are
-made here. The exact free-authorization and registration provenance still need
-binding to the existing intake and its reviewed role policy.
+| kind | enqueue | authorize | status | auto |
+|---|---|---|---|---|
+| image | `ryan_image_queue_enqueue(items_json, job)` | `ryan_image_queue_authorize_free(project, episode, intent_ids_json, job)` | `ryan_image_queue_status` | `ryan_image_queue_auto` |
+| video | `video_queue_enqueue(items_json, manifest_path="")`; the job label rides in each item as `job` | `video_queue_authorize_free(project, episode, intent_ids_json, job)` | `video_queue_status` | none |
+| speech | `ryan_speech_queue_enqueue(items_json, job)` | `ryan_speech_queue_authorize_free(...)` | `ryan_speech_queue_status` | `ryan_speech_queue_auto` |
 
-## Additional partial work
+Items: video `intent_id, project, episode, shot, revision, attempt, provider,
+model, prompt, seconds=5, aspect_ratio=9:16, speed, first_frame,
+first_frame_sha256, job`; speech `intent_id, project, episode, revision, attempt,
+provider, model, text, language, seed, voice[+instruct] | voice_description`.
 
-The job now has an additive `kind` field defaulting to image. Artifact verification
-recognizes MP4 and PCM16 24 kHz mono WAV, enforcing 100 MiB and 20 MiB limits
-and checking the digest while reading chunks. The current return interface still
-materializes the bounded artifact bytes in memory; it is not end-to-end streamed.
-The pre-existing artifact fields already include content type and size.
+## Status and artifacts
 
-Video and speech remain closed even when listed in policy: the public schema,
-normalization, fingerprints, route and project/source-frame bindings, caps,
-queue adapters and trusted intake authorization are still image-only. In
-particular, video needs a per-shot authorization hook usable by the trusted
-service receiver without a human Telegram actor; `video_queue_approve` as
-currently documented does not establish such a hook. Speech needs the pending
-queue tools and their trusted authorize-free integration and verified status
-projection. No queue enqueue grants approval, and no new lane is authorized by
-this partial work.
+- `read_status(kind=...)` is a read-only projection; the fixture adapter
+  implements it for all kinds. Expected row fields: `intent_id, state,
+  fingerprint, provider_ref, output, sha256, job, closed_out`, and for non-image
+  `provider, model`; video optionally `has_audio` (probe evidence). The bridge
+  reports `has_audio: null` unless the row supplies a boolean; it never infers it.
+  Speech artifacts report `duration_ms` from the verified WAV header.
+- Artifacts: `content_type` and `size_bytes` are stored per artifact (already in
+  the model). The artifact type must match the kind (`video/mp4`, `audio/wav`,
+  image types) or the intent needs reconciliation.
+- **Streaming.** MP4 (100 MiB, `ftyp` box) and WAV (20 MiB, RIFF/WAVE PCM16
+  24 kHz mono, whole data chunk present) are verified in 64 KiB chunks with an
+  incremental SHA-256 and never materialized. Reads are served with a
+  `StreamingHttpResponse` (`Content-Length`, `X-Artifact-SHA256`); the stream is
+  re-hashed on the way out and aborted if the file changed after verification.
+  Images keep the bounded in-memory path (10 MiB, decoded for validation).
+- Migration `0015_studio_bridge_intent_spec` adds `StudioBridgeIntent.spec`
+  (JSON, kind-specific normalized parameters; empty for image). `0014` added
+  `StudioBridgeJob.kind`.
+
+## What remains closed, and what the bot must provide
+
+Closed today:
+
+- **Real adapter.** `StorytimeBotQueueAdapter` refuses video and speech
+  (`503 kind_unavailable`) in `preflight` and `read_status`: the real status
+  tables are unconfirmed. Image is unchanged. Queue writes by the receiver still
+  fail closed as before; writes only happen in the restricted service turn.
+- **Project policy.** No project is opted in. Do not raise `allowed_kinds`
+  until the bot items below are deployed.
+- The video `route_model` label (`minimax-video`) is a placeholder: set it to the
+  queue's own label. A mismatch fails safe (job `uncertain`).
+
+The bot (ergo-bots) must provide:
+
+1. `video_queue_enqueue(items_json, manifest_path)` accepting `first_frame` +
+   `first_frame_sha256` and `job` per item, rejecting seed/other fields and
+   enforcing the 5 s 9:16 recipe; `video_queue_authorize_free(project, episode,
+   intent_ids_json, job)` free-route only, usable by a service actor; and
+   `video_queue_status`.
+2. `ryan_speech_queue_{enqueue,authorize_free,status,auto}` as above.
+3. Read-only status tables for both kinds, then a table-backed `read_status`
+   branch in `StorytimeBotQueueAdapter` (and removal of the `kind_unavailable`
+   gate), exposing state, fingerprint, `provider_ref`, `output`, `sha256`,
+   origin `job`, `provider`/`model`, pause state and (video) probe-based
+   `has_audio` for the raw MP4. Derivatives strip audio and are not served.
+4. Role policy: the service-turn skills for these tools must be listed in the
+   restricted roles' skills (the test bot lists `media_queue`).
+
+## Tests
+
+`api/tests/test_studio_bridge_kinds.py` (video/speech caps, schema, forged
+routes, mixed kinds, opt-in gate, source-image binding, missing tools,
+real-adapter closure, end-to-end through the real service turn and policy
+reviewer, streaming reads, corrupt/tampered media, idempotency, kind-bound
+fingerprints, allowlist, image unchanged) and `test_bridge_media_artifacts.py`
+(MP4/WAV verification, chunking, tamper after verify, limits, symlinks).
