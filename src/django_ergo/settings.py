@@ -122,6 +122,9 @@ DEFAULTS = {
     # Callable(request_pk) that runs an admitted external service request's
     # turn (bots.service_intake). None = run it in a background thread.
     "SERVICE_REQUEST_RUNNER": None,
+    # Callable(ToolContext) -> tool names a service turn is offered without loading
+    # their skill (only within the skills its actor may use). None = none.
+    "SERVICE_TURN_TOOLS": None,
     "THREAD_REPORTS_RECORD": True,
     # Finite per-thread recurring wakes (active, paused and blocked all count).
     "RECURRING_WAKE_MIN_INTERVAL_SECONDS": 60,
@@ -204,6 +207,7 @@ IMPORT_STRINGS = [
     "AUDIO_TRANSCRIBER",
     "THREAD_MESSAGE_RUNNER",
     "SERVICE_REQUEST_RUNNER",
+    "SERVICE_TURN_TOOLS",
     "BOT_TASK_RUNNER",
     "SCHEDULE_RUNNER",
     "WORKER_RUNNER",

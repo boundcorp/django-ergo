@@ -18,6 +18,7 @@ from django.utils import timezone
 from ergonaut.apps.bots.models import (
     StudioBridgeArtifact,
     StudioBridgeAuditEvent,
+    StudioBridgeClosure,
     StudioBridgeIntent,
     StudioBridgeJob,
     StudioBridgeQueueBinding,
@@ -542,6 +543,7 @@ def _compute_request_sha256(
     max_attempts: int,
     intents: list[NormalizedIntent],
     kind: str = kinds.IMAGE,
+    successor_of: str = "",
 ) -> str:
     payload: dict[str, Any] = {
         "studio_account_id": studio_account_id,
@@ -572,6 +574,8 @@ def _compute_request_sha256(
         # Image hashes stay byte-identical to pre-kind jobs; other kinds are kind-bound.
         payload["kind"] = kind
         payload["route"] = [kinds.spec_for(kind).route_provider, kinds.spec_for(kind).route_model]
+    if successor_of:
+        payload["successor_of"] = successor_of
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
@@ -721,13 +725,30 @@ def _intake_row(job: StudioBridgeJob):
     )
 
 
+def is_closed(job: StudioBridgeJob) -> bool:
+    """Read the database, never the (possibly stale) object."""
+    return StudioBridgeClosure.objects.filter(job_id=job.pk).exists()
+
+
+def _save_unless_closed(job: StudioBridgeJob, update_fields: list[str]) -> None:
+    """Save admission fields under the job lock; a closure that won the race stays untouched."""
+    with transaction.atomic():
+        StudioBridgeJob.objects.select_for_update().filter(pk=job.pk).first()
+        if is_closed(job):
+            job.refresh_from_db()
+            return
+        job.save(update_fields=update_fields)
+
+
 def _record_admission(job: StudioBridgeJob, result) -> None:
     row = result.request
     job.intake_status = str(getattr(row, "status", "") or "")[:32]
     job.intake_response = dict(getattr(row, "response", None) or {})
     job.last_error_code = ""
     job.last_error_message = ""
-    job.save(update_fields=["intake_status", "intake_response", "last_error_code", "last_error_message", "updated_at"])
+    _save_unless_closed(
+        job, ["intake_status", "intake_response", "last_error_code", "last_error_message", "updated_at"]
+    )
 
 
 def _commit_replay_nonce(
@@ -758,6 +779,9 @@ def admit_job(job: StudioBridgeJob, *, credential: VerifiedCredential, bot: Any)
     issuer/policy rejections fail closed with zero writes and zero sends.
     """
     _verify_job_intake_integrity(job, bot=bot, credential=credential)
+    if is_closed(job):
+        job.refresh_from_db()
+        return job
     body = job.intake_body.encode("utf-8")
     result = intake.admit(credential, bot=bot, body=body)
     if result.status in (200, 201) and result.request is not None:
@@ -770,7 +794,7 @@ def admit_job(job: StudioBridgeJob, *, credential: VerifiedCredential, bot: Any)
     if job.last_error_code != "admission_pending" or job.last_error_message != error.message[:500]:
         job.last_error_code = "admission_pending"
         job.last_error_message = error.message[:500]
-        job.save(update_fields=["last_error_code", "last_error_message", "updated_at"])
+        _save_unless_closed(job, ["last_error_code", "last_error_message", "updated_at"])
     raise error
 
 
@@ -795,7 +819,6 @@ def sync_job_from_queue(
     so ``503`` / ``409`` failures write nothing.
     """
     _verify_job_intake_integrity(job, bot=bot)
-    _preflight_adapter(adapter, bot, kind=job.kind)
     if open_only and job.status not in OPEN_STATUSES:
         return None
 
@@ -805,9 +828,14 @@ def sync_job_from_queue(
             if skip_locked:
                 return None
             raise BridgeError(404, "job_not_found", "Bridge job not found")
+        if locked_job.status == StudioBridgeJob.Status.CLOSED_NO_WORK:
+            if not hasattr(locked_job, "closure"):
+                raise BridgeError(409, "closure_integrity_error", "Closed job has no closure record")
+            return None if (open_only or changed_only) else locked_job
         if open_only and locked_job.status not in OPEN_STATUSES:
             return None
         _verify_job_intake_integrity(locked_job, bot=bot)
+        _preflight_adapter(adapter, bot, kind=locked_job.kind)
 
         row = _intake_row(locked_job)
         if row is None and outbox is not None and getattr(outbox, "pk", None) is None:
@@ -1081,7 +1109,9 @@ def _sync_with_outbox(
 ) -> StudioBridgeJob:
     """Status for an authenticated read: the intake re-checks the live issuer credential."""
     _verify_job_intake_integrity(job, bot=bot, credential=credential)
-    _preflight_adapter(adapter, bot, kind=job.kind)
+    closed = is_closed(job)
+    if not closed:
+        _preflight_adapter(adapter, bot, kind=job.kind)
     result = intake.outbox_status(credential, bot=bot, issuer=job.service_id, request_id=job.intake_request_id)
     if result.status == 404 and result.code == "unknown_request":
         if _is_unadmitted_uncertain(job):
@@ -1095,6 +1125,10 @@ def _sync_with_outbox(
     if result.status != 200:
         raise intake.admission_error(result)
     _verify_intake_row_matches_job(result.request, job, bot=bot)
+    if closed:
+        _commit_replay_nonce(config=config, credential=credential, replay_nonce=replay_nonce)
+        job.refresh_from_db()
+        return job
     refreshed = sync_job_from_queue(
         job=job,
         bot=bot,
@@ -1157,7 +1191,23 @@ def serialize_job(job: StudioBridgeJob) -> dict[str, Any]:
                 **({"spec": intent.spec} if job.kind != kinds.IMAGE else {}),
             }
         )
+    links: dict[str, Any] = {}
+    reconcile = job.status == StudioBridgeJob.Status.UNCERTAIN or any(i["reconciliation_required"] for i in intents_out)
+    if job.successor_of_id:
+        links["successor_of"] = str(job.successor_of_id)
+    if job.status == StudioBridgeJob.Status.CLOSED_NO_WORK:
+        closure = StudioBridgeClosure.objects.get(job_id=job.pk)
+        links["closure"] = {
+            "closure_id": str(closure.pk),
+            "label": closure.criterion,
+            "evidence_sha256": closure.evidence_sha256,
+            "closed_at": closure.created_at.isoformat(),
+        }
+        successor = StudioBridgeJob.objects.filter(successor_of_id=job.pk).values_list("pk", flat=True).first()
+        if successor:
+            links["successor_job_id"] = str(successor)
     return {
+        **links,
         "job_id": str(job.id),
         "idempotency_key": job.idempotency_key,
         "request_sha256": job.request_sha256,
@@ -1189,13 +1239,58 @@ def serialize_job(job: StudioBridgeJob) -> dict[str, Any]:
         "status": job.status,
         "paused": job.paused,
         "pause_reason": job.pause_reason,
-        "reconciliation_required": job.status == StudioBridgeJob.Status.UNCERTAIN
-        or any(i["reconciliation_required"] for i in intents_out),
+        "reconciliation_required": reconcile,
         "intents": intents_out,
         "artifacts": artifacts_out,
         "created_at": job.created_at.isoformat(),
         "updated_at": job.updated_at.isoformat(),
     }
+
+
+def _refuse_closed_intents(intents: list[NormalizedIntent]) -> None:
+    """A closed intent id is never admitted again, under any key."""
+    closed = StudioBridgeIntent.objects.filter(intent_id__in=[i.intent_id for i in intents], job__closure__isnull=False)
+    if closed.exists():
+        raise BridgeError(409, "intent_closed", "This intent id belongs to a closed job; use a new intent id")
+
+
+def _refuse_second_successor(predecessor: StudioBridgeJob) -> None:
+    if StudioBridgeJob.objects.filter(successor_of_id=predecessor.pk).exists():
+        raise BridgeError(409, "successor_exists", "The closed job already has its one successor")
+
+
+def _check_successor(
+    successor_of: str,
+    *,
+    config: BridgeRuntimeConfig,
+    credential: VerifiedCredential,
+    intents: list[NormalizedIntent],
+    max_attempts: int,
+    expected: dict[str, Any],
+) -> StudioBridgeJob:
+    """One linked retry of a closed job: same author, scope and script; new ids; one attempt each.
+
+    Nothing is copied from the predecessor: authorization and auto-drain are this request's own.
+    """
+    predecessor = StudioBridgeJob.objects.filter(
+        pk=successor_of, service_id=credential.service_id, bot_name=config.policy.bot_name
+    ).first()
+    if predecessor is None or predecessor.studio_account_id != expected["studio_account_id"]:
+        raise BridgeError(404, "predecessor_not_found", "No such predecessor job")
+    if not is_closed(predecessor):
+        raise BridgeError(409, "predecessor_not_closed", "Only a closed job can have a successor")
+    differing = sorted(name for name, value in expected.items() if getattr(predecessor, name) != value)
+    if differing:
+        raise BridgeError(409, "successor_mismatch", f"A successor must keep: {', '.join(differing)}")
+    new_ids = [i.intent_id for i in intents]
+    if StudioBridgeQueueBinding.objects.filter(queue_intent_id__in=[queue_intent_id(i) for i in new_ids]).exists():
+        raise BridgeError(409, "successor_reuses_intent", "A successor needs new intent ids")
+    if len(intents) != predecessor.intents.count() or max_attempts != 1 or any(i.attempt != 1 for i in intents):
+        raise BridgeError(
+            409, "successor_not_single_attempt", "A successor repeats each intent once, with max_attempts 1"
+        )
+    _refuse_second_successor(predecessor)
+    return predecessor
 
 
 def submit_bridge_job(
@@ -1244,6 +1339,12 @@ def submit_bridge_job(
     if kind not in kinds.KINDS:
         raise BridgeError(400, "invalid_payload", "Request payload failed strict schema validation")
     kind_spec = kinds.spec_for(kind)
+    successor_of = str(payload.get("successor_of") or "").strip()
+    if successor_of:
+        try:
+            successor_of = str(uuid.UUID(successor_of))
+        except ValueError:
+            raise BridgeError(400, "invalid_input", "successor_of must be a bridge job id") from None
 
     try:
         actor = resolve_verified_actor(
@@ -1350,6 +1451,7 @@ def submit_bridge_job(
         max_attempts=req_max_attempts,
         intents=intents,
         kind=kind,
+        successor_of=successor_of,
     )
 
     # Read-only preflight against live bot.yaml service_intake issuer/key_id/project/human/policy
@@ -1484,6 +1586,26 @@ def submit_bridge_job(
 
     # Read-only pre-check for queue-binding collisions before issuing any SQL write.
     qids = [queue_intent_id(item.intent_id) for item in intents]
+    _refuse_closed_intents(intents)
+    predecessor = None
+    if successor_of:
+        predecessor = _check_successor(
+            successor_of,
+            credential=credential,
+            config=config,
+            intents=intents,
+            max_attempts=req_max_attempts,
+            expected={
+                "studio_account_id": studio_account_id,
+                "mapped_telegram_user_id": actor.account_binding.telegram_user_id,
+                "studio_project_id": studio_project_id,
+                "storytime_project": proj.storytime_project,
+                "episode": episode,
+                "script_revision": script_revision,
+                "script_content_sha256": script_sha,
+                "kind": kind,
+            },
+        )
     existing_bindings = {
         b.queue_intent_id: b for b in StudioBridgeQueueBinding.objects.filter(queue_intent_id__in=qids)
     }
@@ -1501,6 +1623,10 @@ def submit_bridge_job(
     # No queue writes occur during /submit; any race or error rolls back all rows atomically.
     try:
         with transaction.atomic(durable=True):
+            if predecessor is not None:
+                # One successor: serialize on the predecessor row (unique constraint as backstop).
+                StudioBridgeJob.objects.select_for_update().get(pk=predecessor.pk)
+                _refuse_second_successor(predecessor)
             for item in intents:
                 binding, _ = StudioBridgeQueueBinding.objects.get_or_create(
                     queue_intent_id=queue_intent_id(item.intent_id),
@@ -1520,8 +1646,16 @@ def submit_bridge_job(
                     raise BridgeError(
                         409, "intent_conflict", "Queue intent ID or fingerprint conflicts with a prior binding"
                     )
+            # Lock every binding in one order, then re-check under the lock a closure also takes.
+            list(
+                StudioBridgeQueueBinding.objects.select_for_update()
+                .filter(queue_intent_id__in=qids)
+                .order_by("queue_intent_id")
+            )
+            _refuse_closed_intents(intents)
             job = StudioBridgeJob.objects.create(
                 id=job_id,
+                successor_of=predecessor,
                 intake_request_id=intake.intake_request_id(job_id),
                 intake_body=intake_body.decode("utf-8"),
                 intake_body_sha256=intake.body_sha256(intake_body),
@@ -1623,6 +1757,8 @@ def submit_bridge_job(
                     replay_nonce=replay_nonce,
                 )
             return serialize_job(refreshed), True
+        if predecessor is not None:
+            _refuse_second_successor(predecessor)
         raise BridgeError(
             409,
             "idempotency_conflict",

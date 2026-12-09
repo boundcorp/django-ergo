@@ -250,6 +250,8 @@ DJANGO_ERGO = {
     "WORKER_RUNNER": "ergonaut.apps.bots.tasks.queue_worker",
     # External service intake (PR #457): each admitted request's restricted turn is a task.
     "SERVICE_REQUEST_RUNNER": "ergonaut.apps.bots.tasks.queue_service_request",
+    # A service turn is offered its sealed plan's queue tools without loading a skill.
+    "SERVICE_TURN_TOOLS": "ergonaut.studio_bridge.intake.service_turn_tools",
     # Turns another bot or a finished worker starts can be steered and stopped like the user's own.
     "TURN_CONTROL": "ergonaut.apps.bots.tasks.InboxControl",
     "TURN_STOPPER": "ergonaut.apps.bots.tasks.request_stop",

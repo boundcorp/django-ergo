@@ -142,3 +142,19 @@ Execute ONLY after explicit Lee approval for exact source→target, approved pro
 ### Rollback
 - Revert `infra-octo` bridge manifests/env refs via Git and reconcile Flux while keeping unrelated commerce, sign-in, and Ergonaut settings intact.
 - If rollback was triggered by suspected credential compromise, **never** restore the compromised token/digest; keep `STORYTIME_RENDER_BRIDGE_ENABLED=false` until fresh credentials are issued under a new approval.
+
+## 6. Terminal no-work fence (separate release, not executed)
+
+Closes one stalled Studio image job as having no recorded queue work, and blocks any later one.
+
+- **Pull requests:** `boundcorp/django-ergo` #465 and `boundcorp/ergo-bots` #456. They merge before
+  `ergo-bots` #459.
+- **Criterion (A0, `a0-2026-12-09`):** exactly one retained queue binding per intent, matching
+  project, episode, intent id and fingerprint. It replaces the earlier "no binding" rule, which no
+  admitted job could meet.
+- **Label:** `no_queue_work_recorded_and_blocked`. It is about the receiver's records, not about
+  any provider.
+- **CI gate (2026-12-09):** the private `ergo-bots` `Studio fence` run at the exact two commits is
+  the required evidence. Public CI here does not run the closure suites.
+- **Release, rollback and restore:** [fence runbook](studio-no-work-fence-rollout.md). Roll back
+  code only; keep the migrations, records and triggers.

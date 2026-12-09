@@ -107,6 +107,15 @@ _BOT_STATES = frozenset(
 )
 
 
+def _is_free_decision(decision: Any) -> bool:
+    """The bot's free image grant: the cost basis, plus who authorized it when the bot recorded that."""
+    return (
+        isinstance(decision, dict)
+        and decision.get("cost_basis") == FREE_COST_BASIS
+        and set(decision) <= {"cost_basis", "actor_evidence"}
+    )
+
+
 def map_bot_state(state: Any) -> str:
     """Bot queue state -> bridge state vocabulary (identity for known states, else ``unknown``)."""
     text = str(state or "")
@@ -284,7 +293,7 @@ class StorytimeBotQueueAdapter:
         free = [
             grant
             for grant in approvals_t.objects.filter(project=project, episode=episode, job=job, revoked=False)
-            if grant.approval_decision == {"cost_basis": FREE_COST_BASIS} and grant.card == FREE_COST_BASIS
+            if grant.card == FREE_COST_BASIS and _is_free_decision(grant.approval_decision)
         ]
         covered = {intent for grant in free for intent in (grant.members or {})}
         control = control_t.objects.filter(project=project, episode=episode).first()

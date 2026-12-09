@@ -108,6 +108,8 @@ class BridgeSubmitIn(Schema):
     enable_auto_drain: bool = False
     max_in_flight: int = Field(default=2, ge=1, le=2)
     max_attempts: int = Field(default=1, ge=1, le=4)
+    # A closed job this submit retries (see docs/studio-no-work-fence-rollout.md).
+    successor_of: str = Field(default="", max_length=36)
     intents: list[BridgeIntentIn] = Field(..., min_length=1, max_length=500)
 
 

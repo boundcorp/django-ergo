@@ -362,6 +362,13 @@ tool keeps it loaded, and one unused for `skills.unload_after_turns` turns
 `history` and the skills a chat lists under `chats.<name>.skills` (or
 `threads.skills`) are always loaded there.
 
+A host can offer an external service turn single tools without loading their
+skill: `DJANGO_ERGO["SERVICE_TURN_TOOLS"]` takes the `ToolContext` and returns
+tool names. Only tools of skills the turn's actor may already use are offered,
+no skill is marked loaded, and the usual call checks still apply. Ergonaut uses
+it for the planned queue tools of a Studio render turn
+([contract](studio-render-bridge-contract.md)).
+
 A plugin's `context_sources` are part of its skill (in context while it's
 loaded); `always_context_sources` stay on regardless (the KB's root article
 and prefetch).
