@@ -760,3 +760,100 @@ def test_sealed_plan_malformed_admitted_plan_is_refused(bridge_env, monkeypatch)
     _zero_write_plan_error(lambda: intake.sealed_plan_for_actor(actor), "plan_invalid")
     monkeypatch.setattr(intake, "parse_plan", lambda _t: [])
     _zero_write_plan_error(lambda: intake.sealed_plan_for_actor(actor), "plan_invalid")
+
+
+# -- revalidate_service_request (scheduled ticks) --------------------------------
+
+
+def test_revalidate_service_request_returns_exact_ordered_calls(bridge_env):
+    _policy(bridge_env, auto_authorize_free=True, auto_drain_enabled=True)
+    row = _admitted_row(bridge_env, body=_sample_submit_body(authorize_free=True, enable_auto_drain=True))
+    actor, plan = intake.revalidate_service_request(str(row.pk), bot=bridge_env.bot)
+    assert plan == intake.parse_plan(row.body["text"])
+    assert [c["tool"] for c in plan] == [
+        "ryan_image_queue_enqueue",
+        "ryan_image_queue_authorize_free",
+        "ryan_image_queue_auto",
+    ]
+    assert (actor.kind, actor.basis, actor.is_super_admin) == ("service", "service", False)
+    assert actor.service_request_id == str(row.pk) and actor.issuer_id == row.issuer_id
+    assert actor.project_id == row.project_id and actor.script_sha256 == row.script_sha256
+    assert actor.policy_version and actor.policy_sha256
+    before = StudioBridgeJob.objects.count()
+    _, writes = _capture_sql_writes(lambda: intake.revalidate_service_request(str(row.pk), bot=bridge_env.bot))
+    assert writes == [] and StudioBridgeJob.objects.count() == before
+
+
+def _revalidate_reason(env, request_id):
+    with pytest.raises(intake.SealedPlanError) as exc:
+        intake.revalidate_service_request(request_id, bot=env.bot)
+    assert isinstance(exc.value, PermissionError)
+    return exc.value.reason
+
+
+@pytest.mark.parametrize(
+    "reload_kw",
+    [{"with_issuer": False}, {"lee_role": "writer"}, {"policy_version": "2099-changed"}],
+    ids=["issuer_revoked", "role_changed", "policy_changed"],
+)
+def test_revalidate_refuses_live_config_changes(bridge_env, reload_kw):
+    row = _admitted_row(bridge_env)
+    assert intake.revalidate_service_request(str(row.pk), bot=bridge_env.bot)
+    bridge_env.reload_bot(**reload_kw)
+    assert _revalidate_reason(bridge_env, str(row.pk)) in {"issuer_revoked", "seal_invalid"}
+
+
+def test_revalidate_refuses_credential_rotation(bridge_env):
+    row = _admitted_row(bridge_env)
+    bridge_env.reload_bot(key_ids=["storytime-studio:000000000000"])
+    assert _revalidate_reason(bridge_env, str(row.pk)) == "issuer_revoked"
+
+
+def test_revalidate_refuses_forged_rows_and_bad_ids(bridge_env):
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    row = _admitted_row(bridge_env)
+    forged = json.loads(json.dumps(row.body))
+    forged["text"] = forged["text"].replace("ryan_image_queue_enqueue", "ryan_image_queue_approve")
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(body=forged)
+    assert _revalidate_reason(bridge_env, str(row.pk)) in {"seal_invalid", "body_hash_mismatch"}
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(body=row.body)
+    forged_env = json.loads(json.dumps(row.envelope))
+    forged_env["handoff"]["project_id"] = "other-project"
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(envelope=forged_env)
+    assert _revalidate_reason(bridge_env, str(row.pk)) in {"seal_invalid", "issuer_revoked"}
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(envelope=row.envelope)
+    assert intake.revalidate_service_request(str(row.pk), bot=bridge_env.bot)
+    assert _revalidate_reason(bridge_env, "00000000-0000-0000-0000-000000000000") == "unknown_request"
+    assert _revalidate_reason(bridge_env, "not-a-uuid") == "lookup_failed"
+    assert _revalidate_reason(bridge_env, "") == "incomplete_actor"
+
+
+def test_revalidate_refuses_wrong_bot(bridge_env):
+    from types import SimpleNamespace
+
+    row = _admitted_row(bridge_env)
+    with pytest.raises(intake.SealedPlanError) as exc:
+        intake.revalidate_service_request(str(row.pk), bot=SimpleNamespace(name="other-bot"))
+    assert exc.value.reason == "binding_mismatch"
+
+
+def test_revalidate_refuses_super_admin_actor(bridge_env, monkeypatch):
+    from django_ergo.bots import policy_review
+
+    row = _admitted_row(bridge_env)
+    real = policy_review.VerifiedActor
+    monkeypatch.setattr(policy_review, "VerifiedActor", lambda **kw: real(**{**kw, "is_super_admin": True}))
+    assert _revalidate_reason(bridge_env, str(row.pk)) == "binding_mismatch"
+
+
+def test_revalidate_refuses_malformed_plan_and_missing_job(bridge_env):
+    from unittest import mock
+
+    row = _admitted_row(bridge_env)
+    with mock.patch.object(intake, "parse_plan", return_value=[{"tool": "ryan_image_queue_approve", "arguments": {}}]):
+        assert _revalidate_reason(bridge_env, str(row.pk)) == "plan_invalid"
+    with mock.patch.object(intake, "parse_plan", return_value=[]):
+        assert _revalidate_reason(bridge_env, str(row.pk)) == "plan_invalid"
+    StudioBridgeJob.objects.all().delete()
+    assert _revalidate_reason(bridge_env, str(row.pk)) == "no_bridge_job"

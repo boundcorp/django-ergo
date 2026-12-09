@@ -153,6 +153,26 @@ with exactly the expected string arguments (`enabled` is `true`). Any failure ra
 binding_mismatch, seal_invalid, issuer_revoked, body_invalid, body_hash_mismatch,
 plan_invalid, job_mismatch`); a partial or empty plan is never returned.
 
+### Scheduled ticks: `revalidate_service_request`
+
+`intake.revalidate_service_request(service_request_id: str, *, bot) -> tuple[VerifiedActor, list[dict]]`
+is for scheduled ticks (ergo-bots) that hold only a stored request id and their bot.
+It loads the `ExternalServiceRequest` by pk, requires the runtime seal
+(`is_valid_intake_row`) and `row.bot_name == bot.name`, and rebuilds the actor
+only through the runtime (`service_intake.envelope_for_request(row)` then
+`service_intake.verified_service_actor(env["service_actor"], bot)`), so the live
+issuer, transport, credential reference, project, human role and policy
+version/hash are re-checked at call time; a stored actor dict is never trusted.
+The result must be a `kind == basis == "service"`, non-super-admin actor whose
+`service_request_id`, `issuer_id`, `project_id`, `script_revision` and
+`script_sha256` match the row. The plan comes from the same validator as
+`sealed_plan_for_actor` (stored body hash, strict plan parse, required matching
+`StudioBridgeJob`, kind allowlist shape). Pure read: no writes, no tool execution.
+Any failure raises `intake.SealedPlanError(PermissionError)` with a short reason
+code (the codes above; `issuer_revoked` also covers a changed role, policy
+version/hash or credential, `seal_invalid` a forged or mutated row, and
+`binding_mismatch` a wrong bot or actor/row disagreement).
+
 Reproducing the real admission fixture elsewhere: copy `bridge_env` from
 `api/tests/test_studio_render_bridge.py` with `api/tests/studio_bridge_support.py`
 (real bot, telegram role policy, service intake; only provider, reviewer and

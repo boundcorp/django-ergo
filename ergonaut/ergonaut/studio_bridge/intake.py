@@ -369,6 +369,11 @@ def sealed_plan_for_actor(actor: Any) -> list[dict[str, Any]]:
         or not issuer.credential_matches(row.auth_key_id or "", row.auth_cert_fingerprint or "")
     ):
         raise SealedPlanError("issuer_revoked")
+    return _plan_for_row(row)
+
+
+def _plan_for_row(row: Any) -> list[dict[str, Any]]:
+    """The one plan validator: stored body hash, strict plan parse, matching bridge job, allowlist shape."""
     if not isinstance(row.body, dict):
         raise SealedPlanError("body_invalid")
     parsed = parse_stored_body(canonical_json(row.body), row.body_sha256)
@@ -391,6 +396,71 @@ def sealed_plan_for_actor(actor: Any) -> list[dict[str, Any]]:
         raise SealedPlanError("job_mismatch")
     validate_plan_shape(plan, job.kind)
     return [dict(call) for call in plan]
+
+
+def revalidate_service_request(service_request_id: str, *, bot: Any) -> tuple[Any, list[dict[str, Any]]]:
+    """Re-verify a stored service request from its id alone, for scheduled bot ticks.
+
+    Loads the ``ExternalServiceRequest``, requires its runtime seal and ``row.bot_name == bot.name``,
+    rebuilds the actor ONLY via ``service_intake.envelope_for_request`` +
+    ``service_intake.verified_service_actor`` (live issuer, transport, credential, project, human role,
+    policy version and hash are re-checked now; a stored actor dict is never trusted), and returns
+    ``(VerifiedActor, plan calls)`` using the same plan validation as ``sealed_plan_for_actor``.
+    Pure read; any failure raises ``SealedPlanError`` with a short non-secret reason code.
+    """
+    from django_ergo.bots.policy_review import VerifiedActor
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    if not isinstance(service_request_id, str) or not service_request_id or bot is None:
+        raise SealedPlanError("incomplete_actor")
+    try:
+        row = ExternalServiceRequest.objects.filter(pk=service_request_id).first()
+    except Exception:  # malformed pk or ORM failure
+        raise SealedPlanError("lookup_failed") from None
+    if row is None:
+        raise SealedPlanError("unknown_request")
+    if row.bot_name != getattr(bot, "name", None):
+        raise SealedPlanError("binding_mismatch")
+    try:
+        sealed = is_valid_intake_row(row)
+        env = service_intake.envelope_for_request(row) if sealed else {}
+        check = service_intake.verified_service_actor(env.get("service_actor"), bot) if sealed else None
+    except Exception:
+        sealed, check = False, None
+    if not sealed:
+        raise SealedPlanError("seal_invalid")
+    if check is None:
+        raise SealedPlanError("issuer_revoked")
+    actor = VerifiedActor(
+        kind="service",
+        actor_id=check.human_id,
+        role=check.role,
+        is_super_admin=False,
+        basis="service",
+        bot_name=check.bot_name,
+        issuer_id=check.issuer_id,
+        transport=check.transport,
+        project_id=check.project_id,
+        script_revision=check.script_revision,
+        script_sha256=check.script_sha256,
+        service_request_id=check.service_request_id,
+        label=check.label,
+        policy_version=check.policy_version,
+        policy_sha256=check.policy_sha256,
+    )
+    # A service turn is never a super admin (the runtime builds it restricted, whatever the human's role).
+    if (
+        actor.is_super_admin is not False
+        or actor.kind != "service"
+        or actor.basis != "service"
+        or check.service_request_id != str(row.pk)
+        or check.issuer_id != row.issuer_id
+        or check.project_id != row.project_id
+        or check.script_revision != str(row.script_revision)
+        or check.script_sha256 != row.script_sha256
+    ):
+        raise SealedPlanError("binding_mismatch")
+    return actor, _plan_for_row(row)
 
 
 def _expected_arg_keys(kind: str, tool: str) -> tuple[frozenset[str], frozenset[str]]:
