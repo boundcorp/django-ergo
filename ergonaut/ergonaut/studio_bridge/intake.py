@@ -28,14 +28,17 @@ from typing import Any
 
 from django_ergo.bots import policy_review, service_intake
 
+from ergonaut.studio_bridge import kinds as _kinds
 from ergonaut.studio_bridge.config import BridgeError, VerifiedCredential, is_valid_sha256
 
 TRANSPORT_NAME = "direct_tls"
 REQUEST_ID_PREFIX = "studio-render-bridge:"
-QUEUE_TOOLS = (
-    "ryan_image_queue_enqueue",
-    "ryan_image_queue_authorize_free",
-    "ryan_image_queue_auto",
+# Tools a service turn may be asked to call (never status: reads need no tool; never approve).
+QUEUE_TOOLS = tuple(
+    name
+    for spec in _kinds.KIND_SPECS.values()
+    for name in (spec.enqueue_tool, spec.authorize_tool, spec.auto_tool)
+    if name
 )
 PLAN_OPEN = "<studio_render_bridge_plan>"
 PLAN_CLOSE = "</studio_render_bridge_plan>"
@@ -154,21 +157,18 @@ def build_plan(
     authorize_free: bool,
     enable_auto_drain: bool,
     auto_reason: str,
+    kind: str = _kinds.IMAGE,
 ) -> list[dict[str, Any]]:
-    """The exact queue calls the service turn is asked to make, in order."""
-    calls: list[dict[str, Any]] = [
-        {
-            "tool": "ryan_image_queue_enqueue",
-            "arguments": {
-                "items_json": canonical_json(queue_items),
-                "job": source_job_label,
-            },
-        }
-    ]
+    """The exact queue calls the service turn is asked to make, in order (tools from the kind table)."""
+    spec = _kinds.spec_for(kind)
+    enqueue_args: dict[str, Any] = {"items_json": canonical_json(queue_items), **spec.enqueue_fixed_args}
+    if spec.enqueue_takes_job:
+        enqueue_args["job"] = source_job_label
+    calls: list[dict[str, Any]] = [{"tool": spec.enqueue_tool, "arguments": enqueue_args}]
     if authorize_free:
         calls.append(
             {
-                "tool": "ryan_image_queue_authorize_free",
+                "tool": spec.authorize_tool,
                 "arguments": {
                     "project": storytime_project,
                     "episode": episode,
@@ -178,9 +178,11 @@ def build_plan(
             }
         )
         if enable_auto_drain:
+            if not spec.auto_tool:
+                raise BridgeError(403, "auto_drain_not_permitted", f"Auto-drain is not available for {kind} jobs")
             calls.append(
                 {
-                    "tool": "ryan_image_queue_auto",
+                    "tool": spec.auto_tool,
                     "arguments": {
                         "project": storytime_project,
                         "episode": episode,
@@ -189,6 +191,9 @@ def build_plan(
                     },
                 }
             )
+    allowed = {spec.enqueue_tool, spec.authorize_tool, spec.auto_tool}
+    if any(call["tool"] not in allowed for call in calls):
+        raise BridgeError(403, "tool_not_allowed", "Plan names a tool outside the kind's allowlist")
     return calls
 
 
@@ -196,8 +201,32 @@ def canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def build_text(*, job_id: Any, studio_project_id: str, episode: str, handoff_id: str, plan: list[dict]) -> str:
-    """The service turn's request text: a fixed instruction plus the exact plan."""
+def build_text(
+    *,
+    job_id: Any,
+    studio_project_id: str,
+    episode: str,
+    handoff_id: str,
+    plan: list[dict],
+    kind: str = _kinds.IMAGE,
+    items_sha256: str = "",
+) -> str:
+    """The service turn's request text: a fixed instruction plus the exact plan.
+
+    Image text is byte-identical to the original. Video and speech name their own queue and pin
+    the canonical item list by SHA-256 inside the plan.
+    """
+    if kind != _kinds.IMAGE:
+        label = {"video": "Ryan video shot", "speech": "Ryan speech line"}[kind]
+        return (
+            f"Studio render bridge job {job_id} (Studio project {studio_project_id}, "
+            f"episode {episode}, handoff {handoff_id}).\n"
+            f"Record these free {label} intents in the Storytime {kind} queue by calling "
+            "exactly the tools below, in order, with exactly these arguments. Do not change, "
+            "add or drop intents or calls, do not approve paid work, do not register titles "
+            "and do not call any other tool. Reply with each tool's result.\n"
+            f"{PLAN_OPEN}{canonical_json({'calls': plan, 'kind': kind, 'items_sha256': items_sha256})}{PLAN_CLOSE}"
+        )
     return (
         f"Studio render bridge job {job_id} (Studio project {studio_project_id}, "
         f"episode {episode}, handoff {handoff_id}).\n"

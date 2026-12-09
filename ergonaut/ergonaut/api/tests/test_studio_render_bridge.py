@@ -416,6 +416,7 @@ def bridge_env(db, settings, tmp_path, monkeypatch):
 
     adapter = FixtureRenderQueueAdapter(tmp_path / "fixture-artifacts")
     tools_module = bot.tool_modules[0].module if bot.tool_modules else None
+    media_module = bot.tool_modules[1].module if len(bot.tool_modules) > 1 else None
     env = SimpleNamespace()
     try:
         with override_queue_adapter(adapter):
@@ -431,6 +432,7 @@ def bridge_env(db, settings, tmp_path, monkeypatch):
                 drain=drain,
                 reload_bot=reload_bot,
                 seen=getattr(tools_module, "SEEN", None),
+                media_seen=getattr(media_module, "SEEN", None),
                 adapter=adapter,
                 settings=settings,
                 policy=policy,

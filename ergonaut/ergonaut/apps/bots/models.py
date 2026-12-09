@@ -318,6 +318,8 @@ class StudioBridgeIntent(models.Model):
     megapixels = models.CharField(max_length=16, blank=True, default="")
     expand_prompt = models.BooleanField(default=False)
     seed = models.BigIntegerField()
+    # Kind-specific normalized parameters (video: speed/first frame; speech: voice/language). Empty for image.
+    spec = models.JSONField(default=dict, blank=True)
     fingerprint = models.CharField(max_length=64)
     queue_fingerprint = models.CharField(max_length=64, blank=True, default="")
     state = models.CharField(max_length=40, default="queued", db_index=True)

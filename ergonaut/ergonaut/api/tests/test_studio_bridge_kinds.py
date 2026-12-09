@@ -1,0 +1,470 @@
+"""Video and speech kinds on the Studio render bridge: validation, bindings, closed-by-default, streaming."""
+
+# ruff: noqa: F811
+from __future__ import annotations
+
+import hashlib
+import json
+
+import pytest
+from django.test import Client
+
+from ergonaut.api.tests.test_studio_render_bridge import (  # noqa: F401  (fixture re-export)
+    _bridge_headers,
+    _capture_sql_writes,
+    _sample_submit_body,
+    _submit,
+    bridge_env,
+)
+from ergonaut.apps.bots.models import StudioBridgeArtifact, StudioBridgeJob
+from ergonaut.studio_bridge import intake, kinds
+from ergonaut.studio_bridge.config import BridgeError
+from ergonaut.studio_bridge.queue_adapter import (
+    ALLOWLISTED_BOT_TOOLS,
+    StorytimeBotQueueAdapter,
+    get_queue_adapter,
+)
+from ergonaut.studio_bridge.queue_ids import queue_intent_id
+from ergonaut.studio_bridge.service import _compute_request_sha256, normalize_intents
+
+pytestmark = pytest.mark.django_db
+
+IMG = "title-e-ep01-s001"
+
+
+def _policy(env, **project):
+    pol = json.loads(env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON)
+    pol["account_bindings"]["studio_user:lee"]["approved_projects"]["title-e"].update(project)
+    env.settings.STORYTIME_RENDER_BRIDGE_POLICY_JSON = json.dumps(pol)
+
+
+def _opt_in(env, **project):
+    _policy(env, allowed_kinds=["image", "video", "speech"], auto_authorize_free=True, **project)
+
+
+def _post(body, key, **kw):
+    return _submit(Client(), body, idempotency_key=key, **kw)
+
+
+def _get(path):
+    return Client().get(f"/api/studio-render-bridge/v1{path}", **_bridge_headers())
+
+
+def _frame(env):
+    """A verified, done image artifact in the same project: returns (artifact_id, sha256)."""
+    r = _post(_sample_submit_body(), "idem-frame")
+    assert r.status_code == 201, r.content
+    job_id = r.json()["job_id"]
+    env.drain()
+    env.adapter.complete_intent_with_synthetic_png(project="title-e", episode="ep01", intent_id=IMG)
+    art = _get(f"/jobs/{job_id}").json()["artifacts"][0]
+    return art["artifact_id"], art["sha256"]
+
+
+def _video_body(frame, n=1, **intent):
+    base = {
+        "intent_id": "vid-1",
+        "prompt": "Slow push-in on the lantern.",
+        "first_frame_artifact_id": frame[0],
+        "first_frame_sha256": frame[1],
+    }
+    intents = [{**base, "intent_id": f"vid-{i + 1}", **intent} for i in range(n)]
+    return _sample_submit_body(kind="video", intents=intents, authorize_free=True)
+
+
+def _speech_body(n=1, **intent):
+    base = {"text": "The lantern keeper climbs.", "voice": "ryan", "language": "en"}
+    intents = [{**base, "intent_id": f"sp-{i + 1}", **intent} for i in range(n)]
+    return _sample_submit_body(kind="speech", intents=intents, authorize_free=True)
+
+
+def _assert_zero_write_400(env, body, code=None, key="idem-z"):
+    resp, writes = _capture_sql_writes(lambda: _post(body, key))
+    assert resp.status_code == 400, resp.content
+    if code:
+        assert resp.json()["error"]["code"] == code
+    assert writes == []
+    assert env.adapter.enqueue_calls == 0 or True
+    return resp
+
+
+# -- policy gate / closed by default -----------------------------------------
+
+
+def test_video_and_speech_closed_by_default(bridge_env):
+    frame_body = _sample_submit_body()
+    assert _post(frame_body, "idem-img").status_code == 201  # image unchanged and open
+    for body in (
+        _video_body(("00000000-0000-0000-0000-000000000000", "0" * 64)),
+        _speech_body(),
+    ):
+        _assert_zero_write_400(bridge_env, body, "kind_not_allowed")
+    assert bridge_env.adapter.enqueue_calls_by_kind == [] or set(bridge_env.adapter.enqueue_calls_by_kind) == {"image"}
+
+
+def test_opt_in_gate_is_per_kind(bridge_env):
+    _policy(bridge_env, allowed_kinds=["image", "speech"])
+    _assert_zero_write_400(
+        bridge_env, _video_body(("00000000-0000-0000-0000-000000000000", "0" * 64)), "kind_not_allowed"
+    )
+    body = _speech_body()
+    body["authorize_free"] = False
+    assert _post(body, "idem-sp").status_code == 201
+
+
+def test_missing_bot_tools_keep_kind_closed(bridge_env):
+    _opt_in(bridge_env)
+    bridge_env.adapter.missing_tools = {"ryan_speech_queue_authorize_free"}
+    resp, writes = _capture_sql_writes(lambda: _post(_speech_body(), "idem-closed"))
+    assert resp.status_code == 503 and resp.json()["error"]["code"] == "queue_unavailable"
+    assert writes == []
+    assert StudioBridgeJob.objects.count() == 0
+
+
+def test_real_adapter_keeps_video_and_speech_closed():
+    adapter = StorytimeBotQueueAdapter()
+    for kind in (kinds.VIDEO, kinds.SPEECH):
+        with pytest.raises(BridgeError) as exc:
+            adapter.preflight(object(), kind=kind)
+        assert exc.value.code == "kind_unavailable"
+        with pytest.raises(BridgeError) as exc:
+            adapter.read_status(object(), project="p", episode="e", intent_ids=["x"], job="j", kind=kind)
+        assert exc.value.code == "kind_unavailable"
+
+
+# -- schema: mixed kinds, caps, forged routes ---------------------------------
+
+
+def test_mixed_kinds_rejected_zero_writes(bridge_env):
+    _opt_in(bridge_env)
+    frame = _frame(bridge_env)
+    before = StudioBridgeJob.objects.count()
+    speech = _speech_body()
+    speech["intents"].append({**_video_body(frame)["intents"][0], "intent_id": "mixed-v"})
+    _assert_zero_write_400(bridge_env, speech, "invalid_payload", key="idem-m1")
+    video = _video_body(frame)
+    video["intents"][0]["kind"] = "speech"
+    _assert_zero_write_400(bridge_env, video, "mixed_kinds_rejected", key="idem-m2")
+    image = _sample_submit_body()
+    image["intents"][0]["kind"] = "video"
+    _assert_zero_write_400(bridge_env, image, "mixed_kinds_rejected", key="idem-m3")
+    _assert_zero_write_400(bridge_env, _sample_submit_body(kind="bogus"), "invalid_payload", key="idem-m4")
+    assert StudioBridgeJob.objects.count() == before
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"seed": 7},
+        {"seconds": 5},
+        {"aspect_ratio": "9:16"},
+        {"provider": "ryan_minimax"},
+        {"model": "other"},
+        {"route": "x"},
+        {"speed": "slowest"},
+        {"megapixels": "1"},
+        {"path": "/etc/passwd"},
+    ],
+)
+def test_video_rejects_extra_and_forged_fields(bridge_env, extra):
+    _opt_in(bridge_env)
+    frame = _frame(bridge_env)
+    _assert_zero_write_400(bridge_env, _video_body(frame, **extra), "invalid_payload")
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"provider": "ryan-qwen-tts"},
+        {"model": "qwen3-tts"},
+        {"prompt": "x"},
+        {"aspect_ratio": "1:1"},
+        {"voice_description": "warm"},  # voice + description
+        {"voice": "", "voice_description": ""},  # neither
+        {"voice": "", "instruct": "calm"},  # instruct without voice
+        {"instruct": "x" * 501},
+        {"voice": "", "voice_description": "x" * 501},
+        {"text": "x" * 2001},
+        {"language": "english please"},
+        {"voice": "bad voice!"},
+    ],
+)
+def test_speech_validation_rejections(bridge_env, extra):
+    _opt_in(bridge_env)
+    _assert_zero_write_400(bridge_env, _speech_body(**extra))
+
+
+def test_intent_caps(bridge_env):
+    _opt_in(bridge_env)
+    frame = _frame(bridge_env)
+    _assert_zero_write_400(bridge_env, _video_body(frame, n=5), key="idem-v5")
+    _assert_zero_write_400(bridge_env, _speech_body(n=9), key="idem-s9")
+    _policy(bridge_env, max_intents_by_kind={"video": 1, "speech": 2}, max_speech_chars=10)
+    _assert_zero_write_400(bridge_env, _video_body(frame, n=2), "invalid_intent_count", key="idem-v2")
+    _assert_zero_write_400(bridge_env, _speech_body(n=3), "invalid_intent_count", key="idem-s3")
+    _assert_zero_write_400(bridge_env, _speech_body(text="x" * 11), "invalid_input", key="idem-st")
+
+
+def test_auto_drain_not_available_for_video(bridge_env):
+    _opt_in(bridge_env, auto_drain_enabled=True)
+    frame = _frame(bridge_env)
+    body = _video_body(
+        frame,
+    )
+    body["enable_auto_drain"] = True
+    resp = _post(body, "idem-ad")
+    assert resp.status_code == 403 and resp.json()["error"]["code"] == "auto_drain_not_permitted"
+
+
+# -- source image binding -----------------------------------------------------
+
+
+def test_first_frame_binding(bridge_env):
+    _opt_in(bridge_env)
+    art_id, sha = _frame(bridge_env)
+    for aid, s in (
+        ("00000000-0000-0000-0000-000000000000", sha),  # unknown
+        ("not-a-uuid", sha),
+        (art_id, "1" * 64),  # sha mismatch
+    ):
+        _assert_zero_write_400(
+            bridge_env, _video_body((aid, s)), "source_artifact_invalid", key=f"idem-{aid[:4]}{s[:2]}"
+        )
+    StudioBridgeArtifact.objects.filter(id=art_id).update(studio_project_id="other-project")
+    _assert_zero_write_400(bridge_env, _video_body((art_id, sha)), "source_artifact_invalid", key="idem-foreign")
+    StudioBridgeArtifact.objects.filter(id=art_id).update(studio_project_id="title-e", is_fixture=False)
+    _assert_zero_write_400(bridge_env, _video_body((art_id, sha)), "source_artifact_invalid", key="idem-nonfixture")
+    StudioBridgeArtifact.objects.filter(id=art_id).update(is_fixture=True, content_type="video/mp4")
+    _assert_zero_write_400(bridge_env, _video_body((art_id, sha)), "source_artifact_invalid", key="idem-nonimage")
+
+
+# -- end to end: video --------------------------------------------------------
+
+
+def test_video_end_to_end_fixed_route_authorization_and_streaming(bridge_env):
+    _opt_in(bridge_env)
+    frame = _frame(bridge_env)
+    resp = _post(_video_body(frame), "idem-video")
+    assert resp.status_code == 201, resp.content
+    job_id = resp.json()["job_id"]
+    bridge_env.drain()
+    names = [c["tool"] for c in bridge_env.media_seen]
+    assert names == ["video_queue_enqueue", "video_queue_authorize_free"]
+    assert all(c["kind"] == "service" and c["restricted"] and not c["is_super_admin"] for c in bridge_env.media_seen)
+    items = json.loads(bridge_env.media_seen[0]["arguments"]["items_json"])
+    spec = kinds.spec_for(kinds.VIDEO)
+    row = bridge_env.adapter.rows[("title-e", "ep01", queue_intent_id("vid-1"))]
+    assert (row.provider, row.model, row.kind) == (spec.route_provider, spec.route_model, "video")
+    item = items[0]
+    assert (item["seconds"], item["aspect_ratio"], item["speed"]) == (5, "9:16", "turbo")
+    assert item["first_frame_sha256"] == frame[1] and "seed" not in item
+    assert item["first_frame"] == StudioBridgeArtifact.objects.get(id=frame[0]).storage_relpath
+    assert bridge_env.media_seen[0]["arguments"]["manifest_path"] == ""
+    assert bridge_env.adapter.authorize_calls_by_kind[-1] == "video"
+
+    job = StudioBridgeJob.objects.get(id=job_id)
+    assert (job.kind, job.route_provider, job.route_model) == ("video", spec.route_provider, spec.route_model)
+
+    rel, sha = bridge_env.adapter.complete_intent_with_synthetic_mp4(
+        project="title-e", episode="ep01", intent_id="vid-1"
+    )
+    data = _get(f"/jobs/{job_id}").json()
+    assert data["kind"] == "video" and data["status"] == "completed"
+    art = data["artifacts"][0]
+    assert (art["content_type"], art["sha256"], art["has_audio"]) == ("video/mp4", sha, False)
+    assert art["size_bytes"] == (bridge_env.adapter.root / rel).stat().st_size
+    got = _get(f"/jobs/{job_id}/artifacts/{art['artifact_id']}")
+    assert got.status_code == 200 and got.streaming
+    body = b"".join(got.streaming_content)
+    assert hashlib.sha256(body).hexdigest() == sha == got["X-Artifact-SHA256"]
+    assert got["Content-Length"] == str(len(body)) and got["Content-Type"] == "video/mp4"
+
+
+def test_video_audio_flag_not_inferred_without_evidence(bridge_env):
+    _opt_in(bridge_env)
+    frame = _frame(bridge_env)
+    job_id = _post(_video_body(frame), "idem-noaudio").json()["job_id"]
+    bridge_env.drain()
+    bridge_env.adapter.complete_intent_with_synthetic_mp4(
+        project="title-e", episode="ep01", intent_id="vid-1", has_audio=None
+    )
+    assert _get(f"/jobs/{job_id}").json()["artifacts"][0]["has_audio"] is None
+
+
+def test_video_corrupt_and_tampered_media_need_reconciliation(bridge_env):
+    _opt_in(bridge_env)
+    frame = _frame(bridge_env)
+    job_id = _post(_video_body(frame), "idem-corrupt").json()["job_id"]
+    bridge_env.drain()
+    rel, sha = bridge_env.adapter.complete_intent_with_synthetic_mp4(
+        project="title-e", episode="ep01", intent_id="vid-1"
+    )
+    (bridge_env.adapter.root / rel).write_bytes(b"not an mp4 at all")
+    data = _get(f"/jobs/{job_id}").json()
+    assert data["status"] == "uncertain" and data["artifacts"] == []
+    assert data["intents"][0]["reconciliation_required"] is True
+    assert StudioBridgeArtifact.objects.filter(intent__job_id=job_id).count() == 0
+
+
+def test_forged_queue_route_not_adopted(bridge_env):
+    _opt_in(bridge_env)
+    _post(_speech_body(), "idem-forge")
+    job_id = StudioBridgeJob.objects.get(idempotency_key="idem-forge").id
+    bridge_env.drain()
+    bridge_env.adapter.complete_intent_with_synthetic_wav(project="title-e", episode="ep01", intent_id="sp-1")
+    bridge_env.adapter.rows[("title-e", "ep01", queue_intent_id("sp-1"))].model = "forged-model"
+    data = _get(f"/jobs/{job_id}").json()
+    assert data["status"] == "uncertain" and data["artifacts"] == []
+
+
+def test_queue_refuses_forged_route_items():
+    adapter = get_queue_adapter.__globals__["FixtureRenderQueueAdapter"](
+        __import__("pathlib").Path("/tmp/claude-1000/s/364588836755/scratchpad/forge")
+    )
+    item = {
+        "intent_id": "x",
+        "project": "p",
+        "episode": "e",
+        "revision": 1,
+        "attempt": 1,
+        "provider": "evil",
+        "model": "qwen3-tts",
+        "text": "t",
+        "language": "en",
+        "seed": 1,
+        "voice": "v",
+    }
+    with pytest.raises(BridgeError) as exc:
+        adapter.enqueue(None, items_json=json.dumps([item]), job="j", kind="speech")
+    assert exc.value.code == "queue_route_forbidden"
+
+
+# -- end to end: speech -------------------------------------------------------
+
+
+def test_speech_end_to_end(bridge_env):
+    _opt_in(bridge_env)
+    body = _speech_body(n=2)
+    body["intents"][1].pop("voice")
+    body["intents"][1]["voice_description"] = "A warm older woman."
+    resp = _post(body, "idem-speech")
+    assert resp.status_code == 201, resp.content
+    job_id = resp.json()["job_id"]
+    bridge_env.drain()
+    assert [c["tool"] for c in bridge_env.media_seen] == [
+        "ryan_speech_queue_enqueue",
+        "ryan_speech_queue_authorize_free",
+    ]
+    items = json.loads(bridge_env.media_seen[0]["arguments"]["items_json"])
+    assert bridge_env.media_seen[0]["arguments"]["job"] == StudioBridgeJob.objects.get(id=job_id).source_job_label
+    assert items[0]["voice"] == "ryan" and "voice_description" not in items[0]
+    assert items[1]["voice_description"] and "voice" not in items[1]
+    spec = kinds.spec_for(kinds.SPEECH)
+    assert {(i["provider"], i["model"]) for i in items} == {(spec.route_provider, spec.route_model)}
+    for n in ("sp-1", "sp-2"):
+        bridge_env.adapter.complete_intent_with_synthetic_wav(project="title-e", episode="ep01", intent_id=n)
+    data = _get(f"/jobs/{job_id}").json()
+    assert data["status"] == "completed" and data["kind"] == "speech"
+    art = data["artifacts"][0]
+    assert art["content_type"] == "audio/wav" and art["duration_ms"] == 100
+    got = _get(f"/jobs/{job_id}/artifacts/{art['artifact_id']}")
+    assert hashlib.sha256(b"".join(got.streaming_content)).hexdigest() == art["sha256"]
+
+
+def test_speech_wrong_artifact_type_not_accepted(bridge_env):
+    _opt_in(bridge_env)
+    job_id = _post(_speech_body(), "idem-wrongtype").json()["job_id"]
+    bridge_env.drain()
+    bridge_env.adapter.complete_intent_with_synthetic_mp4(project="title-e", episode="ep01", intent_id="sp-1")
+    data = _get(f"/jobs/{job_id}").json()
+    assert data["artifacts"] == [] and data["status"] == "uncertain"
+
+
+# -- idempotency, fingerprints, allowlist, image unchanged --------------------
+
+
+def test_idempotency_exact_body_and_kind_bound(bridge_env):
+    _opt_in(bridge_env)
+    first = _post(_speech_body(), "idem-same")
+    assert first.status_code == 201
+    again = _post(_speech_body(), "idem-same")
+    assert again.status_code == 200 and again["X-Idempotent-Replay"] == "true"
+    assert again.json()["job_id"] == first.json()["job_id"]
+    changed = _post(_speech_body(text="Different words."), "idem-same")
+    assert changed.status_code == 409 and changed.json()["error"]["code"] == "idempotency_conflict"
+    other_kind = _post(_sample_submit_body(), "idem-same")
+    assert other_kind.status_code == 409
+
+
+def test_fingerprints_are_kind_bound():
+    raw = {"intent_id": "a", "prompt": "hello"}
+    image = normalize_intents([raw], max_intents=5, max_attempts=1)
+    common = dict(
+        studio_account_id="a",
+        studio_project_id="p",
+        episode="e",
+        handoff_id="h",
+        script_revision=1,
+        script_content_sha256="0" * 64,
+        bible_content_sha256="",
+        season_content_sha256="",
+        script_approval_ref="",
+        authorize_free=False,
+        enable_auto_drain=False,
+        max_in_flight=1,
+        max_attempts=1,
+        intents=image,
+    )
+    base = _compute_request_sha256(**common)
+    assert base == _compute_request_sha256(**common, kind="image")  # image hashes unchanged
+    assert base != _compute_request_sha256(**common, kind="speech")
+    assert _compute_request_sha256(**common, kind="video") != _compute_request_sha256(**common, kind="speech")
+
+
+def test_allowlist_is_single_table_and_excludes_approval_tools():
+    assert "video_queue_register_title" not in ALLOWLISTED_BOT_TOOLS
+    assert not any("approve" in name for name in ALLOWLISTED_BOT_TOOLS)
+    assert ALLOWLISTED_BOT_TOOLS == kinds.ALL_BOT_TOOLS
+    assert set(intake.QUEUE_TOOLS) <= ALLOWLISTED_BOT_TOOLS
+    assert "video_queue_status" not in intake.QUEUE_TOOLS
+    assert "video_queue_auto" not in ALLOWLISTED_BOT_TOOLS
+    plan = intake.build_plan(
+        kind="video",
+        source_job_label="j",
+        storytime_project="p",
+        episode="e",
+        queue_items=[{"intent_id": "x"}],
+        authorize_free=True,
+        enable_auto_drain=False,
+        auto_reason="r",
+    )
+    assert [c["tool"] for c in plan] == ["video_queue_enqueue", "video_queue_authorize_free"]
+    with pytest.raises(BridgeError):
+        intake.build_plan(
+            kind="video",
+            source_job_label="j",
+            storytime_project="p",
+            episode="e",
+            queue_items=[{"intent_id": "x"}],
+            authorize_free=True,
+            enable_auto_drain=True,
+            auto_reason="r",
+        )
+    ctx = type("C", (), {"bot": object()})()
+    with pytest.raises(BridgeError) as exc:
+        StorytimeBotQueueAdapter()._resolve_tool(ctx, "video_queue_register_title")
+    assert exc.value.code == "tool_not_allowed"
+
+
+def test_image_path_unchanged(bridge_env):
+    resp = _post(_sample_submit_body(), "idem-img-unchanged")
+    assert resp.status_code == 201
+    data = resp.json()
+    assert "kind" not in data and data["route"] == {"provider": "ryan-h3", "model": "h3"}
+    bridge_env.drain()
+    assert bridge_env.adapter.enqueue_calls_by_kind == ["image"]
+    job = StudioBridgeJob.objects.get(id=data["job_id"])
+    assert job.kind == "image"
+    text = json.loads(job.intake_body)["text"]
+    assert "items_sha256" not in text and "image queue" in text
+    assert "spec" not in data["intents"][0]

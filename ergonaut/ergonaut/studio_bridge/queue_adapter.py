@@ -22,6 +22,7 @@ import contextlib
 import hashlib
 import io
 import json
+import wave
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -30,17 +31,11 @@ from typing import Any, Protocol
 from PIL import Image
 
 from ergonaut.studio_bridge.config import BridgeError
+from ergonaut.studio_bridge.kinds import ALL_BOT_TOOLS, IMAGE, SPEECH, VIDEO, spec_for
 from ergonaut.studio_bridge.queue_ids import queue_intent_id
 
 FREE_COST_BASIS = "lee_2026-11-30_1824_utc_ryan_hosted_free_v1"
-ALLOWLISTED_BOT_TOOLS = frozenset(
-    {
-        "ryan_image_queue_enqueue",
-        "ryan_image_queue_authorize_free",
-        "ryan_image_queue_status",
-        "ryan_image_queue_auto",
-    }
-)
+ALLOWLISTED_BOT_TOOLS = ALL_BOT_TOOLS  # derived from the single kinds table
 RECONCILIATION_STATES = frozenset(
     {
         "ambiguous",
@@ -60,18 +55,20 @@ class RenderQueueAdapter(Protocol):
 
     is_fixture: bool
 
-    def enqueue(self, ctx: Any, *, items_json: str, job: str) -> dict[str, Any]: ...
+    def enqueue(self, ctx: Any, *, items_json: str, job: str, kind: str = IMAGE) -> dict[str, Any]: ...
 
     def authorize_free(
-        self, ctx: Any, *, project: str, episode: str, intent_ids_json: str, job: str
+        self, ctx: Any, *, project: str, episode: str, intent_ids_json: str, job: str, kind: str = IMAGE
     ) -> dict[str, Any]: ...
 
-    def set_auto(self, ctx: Any, *, project: str, episode: str, enabled: bool, reason: str) -> dict[str, Any]: ...
+    def set_auto(
+        self, ctx: Any, *, project: str, episode: str, enabled: bool, reason: str, kind: str = IMAGE
+    ) -> dict[str, Any]: ...
 
-    def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = ()) -> None: ...
+    def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = (), kind: str = IMAGE) -> None: ...
 
     def read_status(
-        self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str
+        self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str, kind: str = IMAGE
     ) -> dict[str, Any]: ...
 
     def artifact_root(self, bot: Any) -> Path: ...
@@ -108,28 +105,28 @@ class StorytimeBotQueueAdapter:
             "Service actor queue dispatch requires an integrated runtime policy gate",
         )
 
-    def enqueue(self, ctx: Any, *, items_json: str, job: str) -> dict[str, Any]:
-        return self._call(ctx, "ryan_image_queue_enqueue", items_json=items_json, job=job)
+    def enqueue(self, ctx: Any, *, items_json: str, job: str, kind: str = IMAGE) -> dict[str, Any]:
+        return self._call(ctx, spec_for(kind).enqueue_tool, items_json=items_json, job=job)
 
-    def authorize_free(self, ctx: Any, *, project: str, episode: str, intent_ids_json: str, job: str) -> dict[str, Any]:
+    def authorize_free(
+        self, ctx: Any, *, project: str, episode: str, intent_ids_json: str, job: str, kind: str = IMAGE
+    ) -> dict[str, Any]:
         return self._call(
             ctx,
-            "ryan_image_queue_authorize_free",
+            spec_for(kind).authorize_tool,
             project=project,
             episode=episode,
             intent_ids_json=intent_ids_json,
             job=job,
         )
 
-    def set_auto(self, ctx: Any, *, project: str, episode: str, enabled: bool, reason: str) -> dict[str, Any]:
-        return self._call(
-            ctx,
-            "ryan_image_queue_auto",
-            project=project,
-            episode=episode,
-            enabled=enabled,
-            reason=reason,
-        )
+    def set_auto(
+        self, ctx: Any, *, project: str, episode: str, enabled: bool, reason: str, kind: str = IMAGE
+    ) -> dict[str, Any]:
+        tool = spec_for(kind).auto_tool
+        if not tool:
+            raise BridgeError(403, "tool_not_allowed", f"No auto-drain tool exists for {kind} jobs")
+        return self._call(ctx, tool, project=project, episode=episode, enabled=enabled, reason=reason)
 
     def _resolve_tables(self, bot: Any) -> tuple[Any, Any, Any, Any]:
         if bot is None or not callable(getattr(bot, "table", None)):
@@ -151,8 +148,14 @@ class StorytimeBotQueueAdapter:
                     return True
         return False
 
-    def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = ()) -> None:
-        """Read-only check that the loaded Storytime bot exposes required queue tables and tools."""
+    def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = (), kind: str = IMAGE) -> None:
+        """Read-only check that the loaded Storytime bot exposes required queue tables and tools.
+
+        Video and speech stay CLOSED here: the real bot's status tables for them are not
+        confirmed, so the read-only projection is unavailable until it is added deliberately.
+        """
+        if kind != IMAGE:
+            raise BridgeError(503, "kind_unavailable", f"Storytime {kind} queue is not available on this bridge")
         self._resolve_tables(bot)
         for name in required_tools:
             if name not in ALLOWLISTED_BOT_TOOLS:
@@ -162,8 +165,12 @@ class StorytimeBotQueueAdapter:
                     503, "queue_unavailable", f"Storytime queue tool {name!r} is not available on loaded bot"
                 )
 
-    def read_status(self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str) -> dict[str, Any]:
+    def read_status(
+        self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str, kind: str = IMAGE
+    ) -> dict[str, Any]:
         """Read-only projection of the bound intents' queue rows (no tool, no actor)."""
+        if kind != IMAGE:
+            raise BridgeError(503, "kind_unavailable", f"Storytime {kind} queue is not available on this bridge")
         jobs_t, events_t, approvals_t, control_t = self._resolve_tables(bot)
         wanted = sorted(set(intent_ids))
         rows = []
@@ -223,6 +230,66 @@ class _FixtureRow:
     output: str = ""
     sha256: str = ""
     closed_out: bool = False
+    kind: str = IMAGE
+    provider: str = ""
+    model: str = ""
+    has_audio: bool | None = None
+
+
+# Item keys the fixture (a thin fake of the expected bot tools) accepts per kind.
+FIXTURE_ITEM_KEYS: dict[str, frozenset[str]] = {
+    IMAGE: frozenset(
+        {
+            "intent_id",
+            "project",
+            "episode",
+            "shot",
+            "revision",
+            "attempt",
+            "provider",
+            "model",
+            "prompt",
+            "params",
+            "references",
+        }
+    ),
+    VIDEO: frozenset(
+        {
+            "intent_id",
+            "project",
+            "episode",
+            "shot",
+            "revision",
+            "attempt",
+            "provider",
+            "model",
+            "prompt",
+            "seconds",
+            "aspect_ratio",
+            "speed",
+            "first_frame",
+            "first_frame_sha256",
+            "job",
+        }
+    ),
+    SPEECH: frozenset(
+        {
+            "intent_id",
+            "project",
+            "episode",
+            "revision",
+            "attempt",
+            "provider",
+            "model",
+            "text",
+            "language",
+            "seed",
+            "voice",
+            "instruct",
+            "voice_description",
+        }
+    ),
+}
 
 
 class FixtureRenderQueueAdapter:
@@ -245,49 +312,49 @@ class FixtureRenderQueueAdapter:
         self.paused_scopes: dict[tuple[str, str], tuple[bool, str]] = {}
         self._next_auth_id = 1
         self.enqueue_calls: int = 0
+        self.enqueue_calls_by_kind: list[str] = []
+        self.authorize_calls_by_kind: list[str] = []
+        self.missing_tools: set[str] = set()
         self.authorize_calls: int = 0
         self.auto_calls: int = 0
         self.last_ctx: Any = None
         self.status_reads: int = 0
 
-    def enqueue(self, ctx: Any, *, items_json: str, job: str) -> dict[str, Any]:
+    def enqueue(self, ctx: Any, *, items_json: str, job: str, kind: str = IMAGE) -> dict[str, Any]:
         self.enqueue_calls += 1
         self.last_ctx = ctx
-        allowed_keys = {
-            "intent_id",
-            "project",
-            "episode",
-            "shot",
-            "revision",
-            "attempt",
-            "provider",
-            "model",
-            "prompt",
-            "params",
-            "references",
-        }
+        spec = spec_for(kind)
+        allowed_keys = FIXTURE_ITEM_KEYS[kind]
         items = json.loads(items_json)
         created, existing = [], []
         for item in items:
             if set(item) - allowed_keys:
-                raise BridgeError(400, "queue_validation_failed", "Unsupported H3 intent keys in enqueue payload")
+                raise BridgeError(400, "queue_validation_failed", f"Unsupported {kind} intent keys in enqueue payload")
+            if (item.get("provider"), item.get("model")) != (spec.route_provider, spec.route_model):
+                raise BridgeError(403, "queue_route_forbidden", "Queue refuses a route other than the fixed binding")
+            if kind == VIDEO and (item.get("seconds"), item.get("aspect_ratio")) != (5, "9:16"):
+                raise BridgeError(400, "queue_validation_failed", "Video recipe is fixed at 5s 9:16")
+            row_job = str(item.get("job") or job) if kind == VIDEO else job
             project = item["project"]
             episode = item["episode"]
             intent_id = item["intent_id"]
-            req_body = {
-                "provider": item["provider"],
-                "model": item["model"],
-                "prompt": item["prompt"],
-                "params": item["params"],
-                "references": item["references"],
-            }
+            if kind == IMAGE:
+                req_body = {
+                    "provider": item["provider"],
+                    "model": item["model"],
+                    "prompt": item["prompt"],
+                    "params": item["params"],
+                    "references": item["references"],
+                }
+            else:
+                req_body = {k: v for k, v in item.items() if k != "job"}
             fingerprint = hashlib.sha256(
                 json.dumps(req_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
             ).hexdigest()
             key = (project, episode, intent_id)
             if key in self.rows:
                 row = self.rows[key]
-                if row.fingerprint != fingerprint or row.job != job:
+                if row.fingerprint != fingerprint or row.job != row_job or row.kind != kind:
                     raise BridgeError(409, "intent_conflict", "Intent already exists with different fingerprint or job")
                 existing.append(intent_id)
                 continue
@@ -296,19 +363,26 @@ class FixtureRenderQueueAdapter:
                 project=project,
                 episode=episode,
                 fingerprint=fingerprint,
-                job=job,
+                job=row_job,
+                kind=kind,
+                provider=item["provider"],
+                model=item["model"],
             )
             self.paused_scopes.setdefault((project, episode), (True, ""))
             created.append(intent_id)
+        self.enqueue_calls_by_kind.append(kind)
         return {"created": created, "existing": existing, "job": job}
 
-    def authorize_free(self, ctx: Any, *, project: str, episode: str, intent_ids_json: str, job: str) -> dict[str, Any]:
+    def authorize_free(
+        self, ctx: Any, *, project: str, episode: str, intent_ids_json: str, job: str, kind: str = IMAGE
+    ) -> dict[str, Any]:
         self.authorize_calls += 1
+        self.authorize_calls_by_kind.append(kind)
         self.last_ctx = ctx
         ids = json.loads(intent_ids_json)
         for intent_id in ids:
             row = self.rows.get((project, episode, intent_id))
-            if row is None or row.job != job or row.state != "queued":
+            if row is None or row.job != job or row.state != "queued" or row.kind != kind:
                 raise BridgeError(403, "queue_permission_denied", "Free authorization requires exact queued intents")
         auth_id = self._next_auth_id
         self._next_auth_id += 1
@@ -316,6 +390,7 @@ class FixtureRenderQueueAdapter:
             "project": project,
             "episode": episode,
             "intents": list(ids),
+            "kind": kind,
             "job": job,
             "cost_basis": FREE_COST_BASIS,
             "revoked": False,
@@ -325,9 +400,13 @@ class FixtureRenderQueueAdapter:
             self.paused_scopes[(project, episode)] = (False, "")
         return {"authorization_id": auth_id, "intents": ids, "cost_basis": FREE_COST_BASIS}
 
-    def set_auto(self, ctx: Any, *, project: str, episode: str, enabled: bool, reason: str) -> dict[str, Any]:
+    def set_auto(
+        self, ctx: Any, *, project: str, episode: str, enabled: bool, reason: str, kind: str = IMAGE
+    ) -> dict[str, Any]:
         self.auto_calls += 1
         self.last_ctx = ctx
+        if not spec_for(kind).auto_tool:
+            raise BridgeError(403, "tool_not_allowed", f"No auto-drain tool exists for {kind} jobs")
         self.auto_scopes[(project, episode)] = {"enabled": enabled, "reason": reason}
         paused, _ = self.paused_scopes.get((project, episode), (False, ""))
         return {"project": project, "episode": episode, "auto": enabled, "paused": paused, "max_in_flight": 2}
@@ -359,6 +438,53 @@ class FixtureRenderQueueAdapter:
         row.sha256 = digest
         return relpath, digest
 
+    def _complete_media(
+        self, *, project: str, episode: str, intent_id: str, raw: bytes, suffix: str, provider_ref: str
+    ) -> tuple[str, str]:
+        row = self.rows[(project, episode, queue_intent_id(intent_id))]
+        digest = hashlib.sha256(raw).hexdigest()
+        relpath = f"fixtures/{project}/{episode}/{intent_id}{suffix}"
+        target = self.root / relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(raw)
+        row.state = "done"
+        row.provider_ref = provider_ref
+        row.output = relpath
+        row.sha256 = digest
+        return relpath, digest
+
+    def complete_intent_with_synthetic_mp4(
+        self,
+        *,
+        project: str,
+        episode: str,
+        intent_id: str,
+        has_audio: bool | None = False,
+        provider_ref: str = "sj_fixture_0001",
+    ) -> tuple[str, str]:
+        raw = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x00" * 256
+        out = self._complete_media(
+            project=project, episode=episode, intent_id=intent_id, raw=raw, suffix=".mp4", provider_ref=provider_ref
+        )
+        self.rows[(project, episode, queue_intent_id(intent_id))].has_audio = has_audio
+        return out
+
+    def complete_intent_with_synthetic_wav(
+        self, *, project: str, episode: str, intent_id: str, frames: int = 2400, provider_ref: str = "sp_fixture_0001"
+    ) -> tuple[str, str]:
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setparams((1, 2, 24000, 0, "NONE", "not compressed"))
+            w.writeframes(b"\0\0" * frames)
+        return self._complete_media(
+            project=project,
+            episode=episode,
+            intent_id=intent_id,
+            raw=buf.getvalue(),
+            suffix=".wav",
+            provider_ref=provider_ref,
+        )
+
     def mark_intent_state(
         self,
         *,
@@ -381,10 +507,16 @@ class FixtureRenderQueueAdapter:
     def pause_scope(self, *, project: str, episode: str, reason: str) -> None:
         self.paused_scopes[(project, episode)] = (True, reason)
 
-    def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = ()) -> None:
-        return None
+    def preflight(self, bot: Any, *, required_tools: tuple[str, ...] = (), kind: str = IMAGE) -> None:
+        for name in required_tools:
+            if name not in ALLOWLISTED_BOT_TOOLS:
+                raise BridgeError(403, "tool_not_allowed", f"Tool {name!r} is not on the bridge allowlist")
+            if name in self.missing_tools:
+                raise BridgeError(503, "queue_unavailable", f"Storytime queue tool {name!r} is not available")
 
-    def read_status(self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str) -> dict[str, Any]:
+    def read_status(
+        self, bot: Any, *, project: str, episode: str, intent_ids: list[str], job: str, kind: str = IMAGE
+    ) -> dict[str, Any]:
         self.status_reads += 1
         wanted = set(intent_ids)
         rows = [
@@ -397,16 +529,22 @@ class FixtureRenderQueueAdapter:
                 "sha256": row.sha256,
                 "job": row.job,
                 "closed_out": row.closed_out,
+                **({"provider": row.provider, "model": row.model} if kind != IMAGE else {}),
+                **({"has_audio": row.has_audio} if kind == VIDEO and row.has_audio is not None else {}),
             }
             for (proj, ep, intent), row in sorted(self.rows.items())
-            if proj == project and ep == episode and intent in wanted
+            if proj == project and ep == episode and intent in wanted and row.kind == kind
         ]
         paused, pause_reason = self.paused_scopes.get((project, episode), (True, ""))
         auth = next(
             (
                 (auth_id, a)
                 for auth_id, a in self.authorizations.items()
-                if a["project"] == project and a["episode"] == episode and a["job"] == job and not a["revoked"]
+                if a["project"] == project
+                and a["episode"] == episode
+                and a["job"] == job
+                and a.get("kind", IMAGE) == kind
+                and not a["revoked"]
             ),
             None,
         )

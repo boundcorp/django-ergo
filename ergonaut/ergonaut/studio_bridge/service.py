@@ -8,7 +8,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,13 +22,13 @@ from ergonaut.apps.bots.models import (
     StudioBridgeJob,
     StudioBridgeQueueBinding,
 )
-from ergonaut.studio_bridge import intake
+from ergonaut.studio_bridge import intake, kinds
 from ergonaut.studio_bridge.artifacts import (
     ARTIFACT_KIND_SYNTHETIC_FIXTURE,
     ARTIFACT_KIND_VERIFIED_RENDER,
     VerifiedArtifactBytes,
     infer_content_type,
-    read_and_verify_artifact_file,
+    verify_artifact_file,
 )
 from ergonaut.studio_bridge.config import (
     MAX_ATTEMPTS_HARD_CAP,
@@ -54,8 +54,8 @@ from ergonaut.studio_bridge.transport import record_replay_nonce
 
 log = logging.getLogger(__name__)
 
-ROUTE_PROVIDER = "ryan-h3"
-ROUTE_MODEL = "h3"
+ROUTE_PROVIDER = kinds.KIND_SPECS[kinds.IMAGE].route_provider
+ROUTE_MODEL = kinds.KIND_SPECS[kinds.IMAGE].route_model
 ALLOWED_ASPECTS = frozenset({"1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"})
 ALLOWED_MEGAPIXELS = frozenset({"", "1", "2"})
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -91,8 +91,52 @@ class NormalizedIntent:
     expand_prompt: bool
     seed: int
     fingerprint: str
+    kind: str = kinds.IMAGE
+    spec: dict[str, Any] = field(default_factory=dict)
 
-    def queue_item(self, *, storytime_project: str, episode: str) -> dict[str, Any]:
+    def queue_item(
+        self, *, storytime_project: str, episode: str, job_label: str = "", first_frame: str = ""
+    ) -> dict[str, Any]:
+        if self.kind == kinds.VIDEO:
+            route = kinds.spec_for(kinds.VIDEO)
+            return {
+                "intent_id": queue_intent_id(self.intent_id),
+                "project": storytime_project,
+                "episode": episode,
+                "shot": self.shot,
+                "revision": self.revision,
+                "attempt": self.attempt,
+                "provider": route.route_provider,
+                "model": route.route_model,
+                "prompt": self.prompt,
+                "seconds": kinds.VIDEO_SECONDS,
+                "aspect_ratio": kinds.VIDEO_ASPECT,
+                "speed": self.spec["speed"],
+                "first_frame": first_frame,
+                "first_frame_sha256": self.spec["first_frame_sha256"],
+                "job": job_label,
+            }
+        if self.kind == kinds.SPEECH:
+            route = kinds.spec_for(kinds.SPEECH)
+            item = {
+                "intent_id": queue_intent_id(self.intent_id),
+                "project": storytime_project,
+                "episode": episode,
+                "revision": self.revision,
+                "attempt": self.attempt,
+                "provider": route.route_provider,
+                "model": route.route_model,
+                "text": self.prompt,
+                "language": self.spec["language"],
+                "seed": self.seed,
+            }
+            if self.spec["voice"]:
+                item["voice"] = self.spec["voice"]
+                if self.spec["instruct"]:
+                    item["instruct"] = self.spec["instruct"]
+            else:
+                item["voice_description"] = self.spec["voice_description"]
+            return item
         params: dict[str, Any] = {
             "aspect_ratio": self.aspect_ratio,
             "expand_prompt": self.expand_prompt,
@@ -171,6 +215,8 @@ def normalize_intents(
     seen_ids: set[str] = set()
     normalized: list[NormalizedIntent] = []
     for pos, raw in enumerate(raw_intents):
+        if raw.get("kind") not in (None, kinds.IMAGE):
+            raise BridgeError(400, "mixed_kinds_rejected", "A submit must contain exactly one kind of intent")
         intent_id = _validate_id(raw["intent_id"], field="intent_id", max_len=64)
         if intent_id in seen_ids:
             raise BridgeError(400, "duplicate_intent_id", f"Duplicate intent_id {intent_id!r} in submit batch")
@@ -239,6 +285,246 @@ def normalize_intents(
     return normalized
 
 
+_VOICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+_LANG_RE = re.compile(r"^(auto|[a-z]{2,3}(-[A-Za-z]{2,4})?)$")
+
+
+def _kind_fingerprint(kind: str, canonical_req: dict[str, Any]) -> str:
+    """Kind-bound request fingerprint: the kind and fixed route are part of the hashed bytes."""
+    return hashlib.sha256(canonical_json({"kind": kind, **canonical_req}).encode("utf-8")).hexdigest()
+
+
+def _common_intent_fields(raw: dict[str, Any], *, kind: str, seen_ids: set[str], max_attempts: int):
+    declared = raw.get("kind")
+    if declared is not None and declared != kind:
+        raise BridgeError(400, "mixed_kinds_rejected", "A submit must contain exactly one kind of intent")
+    intent_id = _validate_id(raw["intent_id"], field="intent_id", max_len=64)
+    if intent_id in seen_ids:
+        raise BridgeError(400, "duplicate_intent_id", f"Duplicate intent_id {intent_id!r} in submit batch")
+    seen_ids.add(intent_id)
+    shot = _validate_id(raw.get("shot") or intent_id, field="shot", max_len=80)
+    revision = raw.get("revision", 1)
+    attempt = raw.get("attempt", 1)
+    if isinstance(revision, bool) or not isinstance(revision, int) or revision < 1:
+        raise BridgeError(400, "invalid_input", "intent revision must be a positive integer")
+    if isinstance(attempt, bool) or not isinstance(attempt, int) or not 1 <= attempt <= max_attempts:
+        raise BridgeError(400, "invalid_input", f"intent attempt must be between 1 and {max_attempts}")
+    return intent_id, shot, revision, attempt
+
+
+def _derived_seed(intent_id: str, raw_seed: Any) -> int:
+    if raw_seed is None:
+        return int(hashlib.sha256(intent_id.encode("utf-8")).hexdigest()[:8], 16)
+    if isinstance(raw_seed, bool) or not isinstance(raw_seed, int) or not 0 <= raw_seed <= 0xFFFFFFFF:
+        raise BridgeError(400, "invalid_input", "seed must be an integer between 0 and 4294967295")
+    return raw_seed
+
+
+def normalize_video_intents(
+    raw_intents: list[dict[str, Any]], *, max_intents: int, max_attempts: int, max_seconds: int = kinds.VIDEO_SECONDS
+) -> list[NormalizedIntent]:
+    """Video: fixed 5s 9:16 recipe, speed enum (default turbo), no seed, source first frame required."""
+    cap = min(max_intents, kinds.MAX_INTENTS_HARD[kinds.VIDEO])
+    if not isinstance(raw_intents, list) or not 1 <= len(raw_intents) <= cap:
+        raise BridgeError(400, "invalid_intent_count", f"Video submit must contain between 1 and {cap} intents")
+    if max_seconds < kinds.VIDEO_SECONDS:
+        raise BridgeError(400, "invalid_input", "Project policy max_video_seconds is below the fixed 5s video recipe")
+    route = kinds.spec_for(kinds.VIDEO)
+    seen: set[str] = set()
+    out: list[NormalizedIntent] = []
+    for pos, raw in enumerate(raw_intents):
+        if set(raw) - {
+            "kind",
+            "intent_id",
+            "shot",
+            "revision",
+            "attempt",
+            "prompt",
+            "speed",
+            "first_frame_artifact_id",
+            "first_frame_sha256",
+        }:
+            raise BridgeError(400, "invalid_input", "Video intents accept only the fixed video recipe fields")
+        intent_id, shot, revision, attempt = _common_intent_fields(
+            raw, kind=kinds.VIDEO, seen_ids=seen, max_attempts=max_attempts
+        )
+        prompt = str(raw.get("prompt") or "").strip()
+        if not prompt or len(prompt) > kinds.VIDEO_MAX_PROMPT_CHARS:
+            raise BridgeError(400, "invalid_input", f"video prompt must be 1-{kinds.VIDEO_MAX_PROMPT_CHARS} characters")
+        speed = raw.get("speed") or kinds.VIDEO_DEFAULT_SPEED
+        if speed not in kinds.VIDEO_SPEEDS:
+            raise BridgeError(400, "invalid_input", f"Unsupported video speed {speed!r}")
+        try:
+            frame_id = str(uuid.UUID(str(raw.get("first_frame_artifact_id") or "")))
+        except ValueError:
+            raise BridgeError(
+                400, "source_artifact_invalid", "first_frame_artifact_id must be a bridge artifact id"
+            ) from None
+        frame_sha = str(raw.get("first_frame_sha256") or "").strip()
+        if not is_valid_sha256(frame_sha):
+            raise BridgeError(400, "invalid_input", "first_frame_sha256 must be a 64-character lowercase hex SHA-256")
+        spec = {"speed": speed, "first_frame_artifact_id": frame_id, "first_frame_sha256": frame_sha}
+        fingerprint = _kind_fingerprint(
+            kinds.VIDEO,
+            {
+                "provider": route.route_provider,
+                "model": route.route_model,
+                "prompt": prompt,
+                "params": {"seconds": kinds.VIDEO_SECONDS, "aspect_ratio": kinds.VIDEO_ASPECT, "speed": speed},
+                "first_frame": {"artifact_id": frame_id, "sha256": frame_sha},
+            },
+        )
+        out.append(
+            NormalizedIntent(
+                position=pos,
+                intent_id=intent_id,
+                shot=shot,
+                revision=revision,
+                attempt=attempt,
+                prompt=prompt,
+                aspect_ratio=kinds.VIDEO_ASPECT,
+                megapixels="",
+                expand_prompt=False,
+                seed=0,
+                fingerprint=fingerprint,
+                kind=kinds.VIDEO,
+                spec=spec,
+            )
+        )
+    return out
+
+
+def normalize_speech_intents(
+    raw_intents: list[dict[str, Any]], *, max_intents: int, max_attempts: int, max_chars: int = 2000
+) -> list[NormalizedIntent]:
+    """Speech: text, exactly one voice mode, language and seed."""
+    cap = min(max_intents, kinds.MAX_INTENTS_HARD[kinds.SPEECH])
+    if not isinstance(raw_intents, list) or not 1 <= len(raw_intents) <= cap:
+        raise BridgeError(400, "invalid_intent_count", f"Speech submit must contain between 1 and {cap} intents")
+    route = kinds.spec_for(kinds.SPEECH)
+    text_cap = min(max_chars, kinds.SPEECH_MAX_TEXT_CHARS)
+    seen: set[str] = set()
+    out: list[NormalizedIntent] = []
+    for pos, raw in enumerate(raw_intents):
+        if set(raw) - {
+            "kind",
+            "intent_id",
+            "shot",
+            "revision",
+            "attempt",
+            "text",
+            "voice",
+            "instruct",
+            "voice_description",
+            "language",
+            "seed",
+        }:
+            raise BridgeError(400, "invalid_input", "Speech intents accept only text, voice, language and seed fields")
+        intent_id, shot, revision, attempt = _common_intent_fields(
+            raw, kind=kinds.SPEECH, seen_ids=seen, max_attempts=max_attempts
+        )
+        text = str(raw.get("text") or "").strip()
+        if not text or len(text) > text_cap:
+            raise BridgeError(400, "invalid_input", f"speech text must be 1-{text_cap} characters")
+        voice = str(raw.get("voice") or "").strip()
+        instruct = str(raw.get("instruct") or "").strip()
+        description = str(raw.get("voice_description") or "").strip()
+        if bool(voice) == bool(description) or (instruct and not voice):
+            raise BridgeError(
+                400,
+                "invalid_voice_mode",
+                "Exactly one voice mode is required: voice (with optional instruct) or voice_description",
+            )
+        if voice and not _VOICE_RE.fullmatch(voice):
+            raise BridgeError(400, "invalid_input", "voice must be a preset name")
+        if (
+            len(instruct) > kinds.SPEECH_MAX_INSTRUCT_CHARS
+            or len(description) > kinds.SPEECH_MAX_VOICE_DESCRIPTION_CHARS
+        ):
+            raise BridgeError(400, "invalid_input", "voice instruct/description is too long")
+        language = str(raw.get("language") or "auto").strip()
+        if not _LANG_RE.fullmatch(language):
+            raise BridgeError(400, "invalid_input", "language must be 'auto' or a language code")
+        seed = _derived_seed(intent_id, raw.get("seed"))
+        spec = {"voice": voice, "instruct": instruct, "voice_description": description, "language": language}
+        fingerprint = _kind_fingerprint(
+            kinds.SPEECH,
+            {
+                "provider": route.route_provider,
+                "model": route.route_model,
+                "text": text,
+                "params": {**spec, "seed": seed},
+            },
+        )
+        out.append(
+            NormalizedIntent(
+                position=pos,
+                intent_id=intent_id,
+                shot=shot,
+                revision=revision,
+                attempt=attempt,
+                prompt=text,
+                aspect_ratio="",
+                megapixels="",
+                expand_prompt=False,
+                seed=seed,
+                fingerprint=fingerprint,
+                kind=kinds.SPEECH,
+                spec=spec,
+            )
+        )
+    return out
+
+
+def resolve_video_sources(
+    intents: list[NormalizedIntent],
+    *,
+    credential: VerifiedCredential,
+    config: BridgeRuntimeConfig,
+    studio_account_id: str,
+    studio_project_id: str,
+    storytime_project: str,
+    is_fixture: bool,
+) -> dict[str, str]:
+    """Read-only: each first frame must be a verified, done IMAGE artifact of the same bridge project.
+
+    Returns ``artifact_id -> storage_relpath``. One uniform error for every failure so ids of
+    other projects/accounts cannot be probed.
+    """
+    ids = {item.spec["first_frame_artifact_id"] for item in intents}
+    found = {
+        str(a.id): a
+        for a in StudioBridgeArtifact.objects.select_related("intent__job").filter(id__in=[uuid.UUID(i) for i in ids])
+    }
+    image_types = set(kinds.spec_for(kinds.IMAGE).content_types)
+    out: dict[str, str] = {}
+    for item in intents:
+        art = found.get(item.spec["first_frame_artifact_id"])
+        job = art.intent.job if art is not None else None
+        if (
+            art is None
+            or job is None
+            or art.studio_project_id != studio_project_id
+            or art.storytime_project != storytime_project
+            or job.service_id != credential.service_id
+            or job.studio_account_id != studio_account_id
+            or job.bot_name != config.policy.bot_name
+            or job.kind != kinds.IMAGE
+            or art.content_type not in image_types
+            or art.is_fixture != is_fixture
+            or art.intent.state != "done"
+            or art.intent.reconciliation_required
+            or art.sha256 != item.spec["first_frame_sha256"]
+        ):
+            raise BridgeError(
+                400,
+                "source_artifact_invalid",
+                "First frame must be a verified image artifact of this bridge project",
+            )
+        out[str(art.id)] = art.storage_relpath
+    return out
+
+
 def _compute_request_sha256(
     *,
     studio_account_id: str,
@@ -255,8 +541,9 @@ def _compute_request_sha256(
     max_in_flight: int,
     max_attempts: int,
     intents: list[NormalizedIntent],
+    kind: str = kinds.IMAGE,
 ) -> str:
-    payload = {
+    payload: dict[str, Any] = {
         "studio_account_id": studio_account_id,
         "studio_project_id": studio_project_id,
         "episode": episode,
@@ -281,6 +568,10 @@ def _compute_request_sha256(
             for item in intents
         ],
     }
+    if kind != kinds.IMAGE:
+        # Image hashes stay byte-identical to pre-kind jobs; other kinds are kind-bound.
+        payload["kind"] = kind
+        payload["route"] = [kinds.spec_for(kind).route_provider, kinds.spec_for(kind).route_model]
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
@@ -298,14 +589,17 @@ OPEN_STATUSES = (
 )
 
 
-def _preflight_adapter(adapter: RenderQueueAdapter, bot: Any, *, required_tools: tuple[str, ...] = ()) -> None:
+def _preflight_adapter(
+    adapter: RenderQueueAdapter, bot: Any, *, required_tools: tuple[str, ...] = (), kind: str = kinds.IMAGE
+) -> None:
     preflight = getattr(adapter, "preflight", None)
     if not callable(preflight):
         return
+    extra = {"kind": kind} if kind != kinds.IMAGE else {}
     if required_tools:
-        preflight(bot, required_tools=required_tools)
+        preflight(bot, required_tools=required_tools, **extra)
     else:
-        preflight(bot)
+        preflight(bot, **extra)
 
 
 def _derive_job_status(
@@ -501,7 +795,7 @@ def sync_job_from_queue(
     so ``503`` / ``409`` failures write nothing.
     """
     _verify_job_intake_integrity(job, bot=bot)
-    _preflight_adapter(adapter, bot)
+    _preflight_adapter(adapter, bot, kind=job.kind)
     if open_only and job.status not in OPEN_STATUSES:
         return None
 
@@ -535,13 +829,16 @@ def sync_job_from_queue(
         )
         existing_artifacts = {art.intent_id: art for art in StudioBridgeArtifact.objects.filter(job=locked_job)}
 
+        kind_extra = {"kind": locked_job.kind} if locked_job.kind != kinds.IMAGE else {}
         queue_status = adapter.read_status(
             bot,
             project=locked_job.storytime_project,
             episode=locked_job.episode,
             intent_ids=[queue_intent_id(i.intent_id) for i in locked_intents],
             job=locked_job.source_job_label,
+            **kind_extra,
         )
+        job_route = kinds.spec_for(locked_job.kind)
 
         rows_by_id: dict[str, dict[str, Any]] = {}
         for qrow in queue_status.get("jobs") or []:
@@ -565,6 +862,7 @@ def sync_job_from_queue(
                 intent.provider_ref,
                 intent.closed_out,
                 intent.reconciliation_required,
+                json.dumps(intent.spec, sort_keys=True),
             )
             qid = queue_intent_id(intent.intent_id)
             qrow = rows_by_id.get(qid)
@@ -589,6 +887,16 @@ def sync_job_from_queue(
                         pending_intent_saves.append((intent, ["reconciliation_required", "updated_at"]))
                     continue
 
+            if locked_job.kind != kinds.IMAGE and (
+                qrow.get("provider") not in (None, job_route.route_provider)
+                or qrow.get("model") not in (None, job_route.route_model)
+            ):
+                # The queue reports a route other than the fixed server-side binding: never adopt it.
+                if not intent.reconciliation_required:
+                    intent.reconciliation_required = True
+                    pending_intent_saves.append((intent, ["reconciliation_required", "updated_at"]))
+                continue
+
             state = str(qrow.get("state") or intent.state)[:40]
             intent.state = state
             intent.provider_ref = str(qrow.get("provider_ref") or "")[:128]
@@ -603,7 +911,9 @@ def sync_job_from_queue(
                         artifact_root = adapter.artifact_root(bot)
                     try:
                         content_type = infer_content_type(output_rel)
-                        verified = read_and_verify_artifact_file(
+                        if content_type not in job_route.content_types:
+                            raise BridgeError(409, "artifact_verification_failed", "Artifact type does not match kind")
+                        verified = verify_artifact_file(
                             artifact_root,
                             output_rel,
                             expected_sha256=output_sha,
@@ -627,10 +937,19 @@ def sync_job_from_queue(
                             "content_type": verified.content_type,
                             "sha256": verified.sha256,
                             "size_bytes": verified.size_bytes,
-                            "width": verified.width,
-                            "height": verified.height,
+                            "width": verified.width or None,
+                            "height": verified.height or None,
                             "storage_relpath": output_rel,
                         }
+                        if locked_job.kind == kinds.VIDEO:
+                            # Audio is reported only from probe evidence; absent evidence stays None.
+                            has_audio = qrow.get("has_audio")
+                            intent.spec = {
+                                **intent.spec,
+                                "has_audio": has_audio if isinstance(has_audio, bool) else None,
+                            }
+                        elif locked_job.kind == kinds.SPEECH and verified.duration_ms is not None:
+                            intent.spec = {**intent.spec, "duration_ms": verified.duration_ms}
                         existing_art = existing_artifacts.get(intent.pk)
                         art_unchanged = existing_art is not None and all(
                             getattr(existing_art, key) == val for key, val in artifact_fields.items()
@@ -647,6 +966,7 @@ def sync_job_from_queue(
                 intent.provider_ref,
                 intent.closed_out,
                 intent.reconciliation_required,
+                json.dumps(intent.spec, sort_keys=True),
             )
             if new_intent != orig_intent:
                 pending_intent_saves.append(
@@ -658,6 +978,7 @@ def sync_job_from_queue(
                             "provider_ref",
                             "closed_out",
                             "reconciliation_required",
+                            "spec",
                             "updated_at",
                         ],
                     )
@@ -752,7 +1073,7 @@ def _sync_with_outbox(
 ) -> StudioBridgeJob:
     """Status for an authenticated read: the intake re-checks the live issuer credential."""
     _verify_job_intake_integrity(job, bot=bot, credential=credential)
-    _preflight_adapter(adapter, bot)
+    _preflight_adapter(adapter, bot, kind=job.kind)
     result = intake.outbox_status(credential, bot=bot, issuer=job.service_id, request_id=job.intake_request_id)
     if result.status == 404 and result.code == "unknown_request":
         if _is_unadmitted_uncertain(job):
@@ -777,6 +1098,14 @@ def _sync_with_outbox(
     return refreshed
 
 
+def _media_summary(kind: str, intent: StudioBridgeIntent) -> dict[str, Any]:
+    if kind == kinds.VIDEO:
+        return {"has_audio": (intent.spec or {}).get("has_audio")}
+    if kind == kinds.SPEECH:
+        return {"duration_ms": (intent.spec or {}).get("duration_ms")}
+    return {}
+
+
 def serialize_job(job: StudioBridgeJob) -> dict[str, Any]:
     intents = list(job.intents.select_related("artifact").order_by("position"))
     intents_out = []
@@ -795,6 +1124,7 @@ def serialize_job(job: StudioBridgeJob) -> dict[str, Any]:
                 "size_bytes": artifact.size_bytes,
                 "width": artifact.width,
                 "height": artifact.height,
+                **_media_summary(job.kind, intent),
                 "script_revision": artifact.script_revision,
                 "script_content_sha256": artifact.script_content_sha256,
                 "download_path": f"/api/studio-render-bridge/v1/jobs/{job.id}/artifacts/{artifact.id}",
@@ -816,6 +1146,7 @@ def serialize_job(job: StudioBridgeJob) -> dict[str, Any]:
                 "closed_out": intent.closed_out,
                 "reconciliation_required": intent.reconciliation_required,
                 "artifact": artifact_summary,
+                **({"spec": intent.spec} if job.kind != kinds.IMAGE else {}),
             }
         )
     return {
@@ -838,6 +1169,7 @@ def serialize_job(job: StudioBridgeJob) -> dict[str, Any]:
         "script_approval_ref": job.script_approval_ref,
         "origin_channel": job.origin_channel,
         "origin_request_id": job.origin_request_id,
+        **({"kind": job.kind} if job.kind != kinds.IMAGE else {}),
         "route": {"provider": job.route_provider, "model": job.route_model},
         "cost_basis": job.cost_basis,
         "authorized_free": job.authorized_free,
@@ -900,6 +1232,10 @@ def submit_bridge_job(
     origin_request_id = str(payload.get("origin_request_id") or "").strip()[:128]
     authorize_free = bool(payload.get("authorize_free", False))
     enable_auto_drain = bool(payload.get("enable_auto_drain", False))
+    kind = payload.get("kind") or kinds.DEFAULT_KIND
+    if kind not in kinds.KINDS:
+        raise BridgeError(400, "invalid_payload", "Request payload failed strict schema validation")
+    kind_spec = kinds.spec_for(kind)
 
     try:
         actor = resolve_verified_actor(
@@ -940,6 +1276,9 @@ def submit_bridge_job(
         )
         raise BridgeError(403, "script_not_approved", "Script hash is not on the approved project allowlist")
 
+    if kind not in proj.allowed_kinds:
+        raise BridgeError(400, "kind_not_allowed", f"{kind.capitalize()} intents are not enabled for this project")
+
     if proj.require_script_approval_ref and not script_approval_ref:
         raise BridgeError(400, "script_approval_ref_required", "script_approval_ref is required for approved scripts")
 
@@ -954,7 +1293,7 @@ def submit_bridge_job(
             "free_authorization_not_permitted",
             "Authenticated enqueue does not grant execution approval; auto_authorize_free is disabled for this project",
         )
-    if enable_auto_drain and not (authorize_free and proj.auto_drain_enabled):
+    if enable_auto_drain and not (authorize_free and proj.auto_drain_enabled and kind_spec.auto_tool):
         raise BridgeError(
             403,
             "auto_drain_not_permitted",
@@ -976,14 +1315,17 @@ def submit_bridge_job(
             f"max_attempts must be between 1 and {min(proj.max_attempts, MAX_ATTEMPTS_HARD_CAP)}",
         )
 
-    if "image" not in proj.allowed_kinds:
-        raise BridgeError(400, "kind_not_allowed", "Image intents are not enabled for this project")
-
-    intents = normalize_intents(
-        payload["intents"],
-        max_intents=min(proj.max_intents_per_request, proj.max_intents_by_kind["image"]),
-        max_attempts=req_max_attempts,
-    )
+    kind_cap = min(proj.max_intents_per_request, proj.max_intents_by_kind[kind])
+    if kind == kinds.VIDEO:
+        intents = normalize_video_intents(
+            payload["intents"], max_intents=kind_cap, max_attempts=req_max_attempts, max_seconds=proj.max_video_seconds
+        )
+    elif kind == kinds.SPEECH:
+        intents = normalize_speech_intents(
+            payload["intents"], max_intents=kind_cap, max_attempts=req_max_attempts, max_chars=proj.max_speech_chars
+        )
+    else:
+        intents = normalize_intents(payload["intents"], max_intents=kind_cap, max_attempts=req_max_attempts)
     request_sha = _compute_request_sha256(
         studio_account_id=studio_account_id,
         studio_project_id=studio_project_id,
@@ -999,6 +1341,7 @@ def submit_bridge_job(
         max_in_flight=req_max_in_flight,
         max_attempts=req_max_attempts,
         intents=intents,
+        kind=kind,
     )
 
     # Read-only preflight against live bot.yaml service_intake issuer/key_id/project/human/policy
@@ -1012,12 +1355,24 @@ def submit_bridge_job(
     )
 
     adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
-    required_tools = ["ryan_image_queue_enqueue"]
+    required_tools = list(kind_spec.always_required)
     if authorize_free and proj.auto_authorize_free and proj.free_route_only:
-        required_tools.append("ryan_image_queue_authorize_free")
-        if enable_auto_drain and proj.auto_drain_enabled:
-            required_tools.append("ryan_image_queue_auto")
-    _preflight_adapter(adapter, bot, required_tools=tuple(required_tools))
+        if kind_spec.authorize_tool not in required_tools:
+            required_tools.append(kind_spec.authorize_tool)
+        if enable_auto_drain and proj.auto_drain_enabled and kind_spec.auto_tool:
+            required_tools.append(kind_spec.auto_tool)
+    _preflight_adapter(adapter, bot, required_tools=tuple(required_tools), kind=kind)
+    first_frames: dict[str, str] = {}
+    if kind == kinds.VIDEO:
+        first_frames = resolve_video_sources(
+            intents,
+            credential=credential,
+            config=config,
+            studio_account_id=studio_account_id,
+            studio_project_id=studio_project_id,
+            storytime_project=proj.storytime_project,
+            is_fixture=bool(adapter.is_fixture),
+        )
 
     # Atomic idempotency check & durable creation (handles concurrent races cleanly).
     existing = StudioBridgeJob.objects.filter(
@@ -1082,8 +1437,17 @@ def submit_bridge_job(
     # Build and size-check the canonical intake body BEFORE any database write (enforces 413).
     job_id = uuid.uuid4()
     source_job_label = f"studio-bridge:{job_id}"
-    queue_items = [item.queue_item(storytime_project=proj.storytime_project, episode=episode) for item in intents]
+    queue_items = [
+        item.queue_item(
+            storytime_project=proj.storytime_project,
+            episode=episode,
+            job_label=source_job_label,
+            first_frame=first_frames.get(str(item.spec.get("first_frame_artifact_id", "")), ""),
+        )
+        for item in intents
+    ]
     plan = intake.build_plan(
+        kind=kind,
         source_job_label=source_job_label,
         storytime_project=proj.storytime_project,
         episode=episode,
@@ -1105,6 +1469,8 @@ def submit_bridge_job(
             episode=episode,
             handoff_id=handoff_id,
             plan=plan,
+            kind=kind,
+            items_sha256=hashlib.sha256(canonical_json(queue_items).encode("utf-8")).hexdigest(),
         ),
     )
 
@@ -1176,8 +1542,9 @@ def submit_bridge_job(
                 origin_channel="studio",
                 origin_request_id=origin_request_id,
                 source_job_label=source_job_label,
-                route_provider=ROUTE_PROVIDER,
-                route_model=ROUTE_MODEL,
+                kind=kind,
+                route_provider=kind_spec.route_provider,
+                route_model=kind_spec.route_model,
                 cost_basis="",
                 authorized_free=False,
                 auto_drain_enabled=False,
@@ -1202,6 +1569,7 @@ def submit_bridge_job(
                         megapixels=item.megapixels,
                         expand_prompt=item.expand_prompt,
                         seed=item.seed,
+                        spec=item.spec,
                         fingerprint=item.fingerprint,
                         state="unknown",
                         reconciliation_required=True,
@@ -1486,10 +1854,10 @@ def read_bridge_artifact(
         raise BridgeError(409, "artifact_not_verified", "Artifact intent is not in a verified completed state")
 
     adapter = get_queue_adapter(allow_fixture=config.allow_fixture_adapter)
-    _preflight_adapter(adapter, bot)
+    _preflight_adapter(adapter, bot, kind=job.kind)
     root = adapter.artifact_root(bot)
 
-    verified = read_and_verify_artifact_file(
+    verified = verify_artifact_file(
         root,
         artifact.storage_relpath,
         expected_sha256=artifact.sha256,

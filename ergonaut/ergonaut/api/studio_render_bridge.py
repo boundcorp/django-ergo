@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django_ergo.bots import webhooks
 from ninja import Router, Schema
 from pydantic import ConfigDict, Field, ValidationError
 
+from ergonaut.studio_bridge import kinds
 from ergonaut.studio_bridge.config import (
     BridgeError,
     BridgeRuntimeConfig,
@@ -42,6 +43,7 @@ class BridgeIntentIn(Schema):
 
     model_config = ConfigDict(extra="forbid")
 
+    kind: str | None = Field(default=None, max_length=16)  # optional echo; a mismatch is a mixed-kind 400
     intent_id: str = Field(..., min_length=1, max_length=64)
     shot: str = Field(default="", max_length=80)
     revision: int = Field(default=1, ge=1)
@@ -53,11 +55,46 @@ class BridgeIntentIn(Schema):
     seed: int | None = Field(default=None, ge=0, le=0xFFFFFFFF)
 
 
+class BridgeVideoIntentIn(Schema):
+    """Video shot on the queue's fixed recipe (5s, 9:16). seed, seconds, aspect and routes are rejected."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str | None = Field(default=None, max_length=16)
+    intent_id: str = Field(..., min_length=1, max_length=64)
+    shot: str = Field(default="", max_length=80)
+    revision: int = Field(default=1, ge=1)
+    attempt: int = Field(default=1, ge=1, le=4)
+    prompt: str = Field(..., min_length=1, max_length=kinds.VIDEO_MAX_PROMPT_CHARS)
+    speed: Literal["quality", "balanced", "fast", "turbo"] = kinds.VIDEO_DEFAULT_SPEED
+    first_frame_artifact_id: str = Field(..., min_length=1, max_length=64)
+    first_frame_sha256: str = Field(..., min_length=64, max_length=64)
+
+
+class BridgeSpeechIntentIn(Schema):
+    """Speech line: exactly one voice mode (voice [+ instruct] or voice_description)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    kind: str | None = Field(default=None, max_length=16)
+    intent_id: str = Field(..., min_length=1, max_length=64)
+    shot: str = Field(default="", max_length=80)
+    revision: int = Field(default=1, ge=1)
+    attempt: int = Field(default=1, ge=1, le=4)
+    text: str = Field(..., min_length=1, max_length=kinds.SPEECH_MAX_TEXT_CHARS)
+    voice: str = Field(default="", max_length=64)
+    instruct: str = Field(default="", max_length=kinds.SPEECH_MAX_INSTRUCT_CHARS)
+    voice_description: str = Field(default="", max_length=kinds.SPEECH_MAX_VOICE_DESCRIPTION_CHARS)
+    language: str = Field(default="auto", min_length=2, max_length=16)
+    seed: int | None = Field(default=None, ge=0, le=0xFFFFFFFF)
+
+
 class BridgeSubmitIn(Schema):
     """Strict submit payload; caller cannot declare actor, role, session, provider, paid mode, or URLs."""
 
     model_config = ConfigDict(extra="forbid")
 
+    kind: Literal["image"] = "image"
     studio_project_id: str = Field(..., min_length=1, max_length=128)
     episode: str = Field(..., min_length=1, max_length=40)
     handoff_id: str = Field(..., min_length=1, max_length=128)
@@ -72,6 +109,23 @@ class BridgeSubmitIn(Schema):
     max_in_flight: int = Field(default=2, ge=1, le=2)
     max_attempts: int = Field(default=1, ge=1, le=4)
     intents: list[BridgeIntentIn] = Field(..., min_length=1, max_length=500)
+
+
+class BridgeVideoSubmitIn(BridgeSubmitIn):
+    kind: Literal["video"]  # type: ignore[assignment]
+    intents: list[BridgeVideoIntentIn] = Field(..., min_length=1, max_length=kinds.MAX_INTENTS_HARD["video"])  # type: ignore[assignment]
+
+
+class BridgeSpeechSubmitIn(BridgeSubmitIn):
+    kind: Literal["speech"]  # type: ignore[assignment]
+    intents: list[BridgeSpeechIntentIn] = Field(..., min_length=1, max_length=kinds.MAX_INTENTS_HARD["speech"])  # type: ignore[assignment]
+
+
+SUBMIT_MODELS: dict[str, type[BridgeSubmitIn]] = {
+    kinds.IMAGE: BridgeSubmitIn,
+    kinds.VIDEO: BridgeVideoSubmitIn,
+    kinds.SPEECH: BridgeSpeechSubmitIn,
+}
 
 
 def _json_error(exc: BridgeError) -> JsonResponse:
@@ -197,8 +251,13 @@ def submit_render_job(request):
             raise BridgeError(400, "invalid_json", "Request body must be valid UTF-8 JSON") from exc
         if not isinstance(raw_body, dict):
             raise BridgeError(400, "invalid_json", "Request body must be a JSON object")
+        raw_kind = raw_body.get("kind", kinds.DEFAULT_KIND)
+        if not isinstance(raw_kind, str) or raw_kind not in SUBMIT_MODELS:
+            raise BridgeError(
+                400, "invalid_payload", "Request payload failed strict schema validation", extra={"fields": ["kind"]}
+            )
         try:
-            validated = BridgeSubmitIn.model_validate(raw_body)
+            validated = SUBMIT_MODELS[raw_kind].model_validate(raw_body)
         except ValidationError as exc:
             # Never echo raw values that could contain sensitive caller input.
             fields = sorted({".".join(str(p) for p in err.get("loc", ())) for err in exc.errors()})
