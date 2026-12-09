@@ -19,31 +19,45 @@ in the lazy `image_queue` skill, so the model was never offered `ryan_image_queu
 names, in its own dedicated session only. It widens no permission: the skill must already be
 allowed for the actor, and every call still passes the plan guard and the role policy reviewer.
 
-## CI
+## CI: what counts as evidence
 
-The closure, race and refusal suites need the real Storytime bot from the private `ergo-bots`
-repository. They run in two places, and both fail rather than skip when they cannot run:
+The closure, race, refusal and restore suites need the real Storytime bot from the private
+`ergo-bots` repository. **They run in one place: the `Studio fence` workflow in `ergo-bots`.** It
+fails, never skips, when a suite is missing, skipped or red.
 
-| Where | Tests which code | Needs |
-|---|---|---|
-| `ergo-bots` `studio-fence.yml`: its pull requests and main, nightly, and by hand | that `ergo-bots` revision against `django-ergo` main (or a named ref) | nothing: `django-ergo` is public |
-| `django-ergo` `studio-fence.yml`: pull requests touching the closure, main and nightly | that `django-ergo` revision against `ergo-bots` main | secret `ERGO_BOTS_READ_TOKEN` |
+This repository's CI does not run them. It is public, and no token that can read `ergo-bots` is
+put in it (decided 2026-12-09). Its `test` job excludes `test_studio_no_work_*.py` and says so in
+the run summary, so **a green pull request or `main` here is no evidence about the closure.**
 
-`ERGO_BOTS_READ_TOKEN` must be able to read `boundcorp/ergo-bots` contents and nothing else.
-Until it is added the `django-ergo` job is red, and the only CI evidence for a `django-ergo`
-change is a manual `ergo-bots` run: `gh workflow run studio-fence.yml -R boundcorp/ergo-bots
--f django_ergo_ref=<commit>`. Neither job gates the image deploy.
+Nothing automatic stops a merge or an image deploy: neither `main` is protected. The gate is the
+release step below, run and read by a person.
 
 ## Release order
 
 1. Coordinate a quiet merge window with the runtime owner. Merges of Ergonaut and ergo-bots
    deploy on their own.
-2. Back up first (below).
-3. Merge `ergo-bots`. The bot pull runs `ergo_bot_migrate`; the new triggers do not change what
+2. Bring both pull request branches up to date with their `main`, and let nothing else merge to
+   either until the window ends.
+3. **Run the private suite at the exact commits** (full 40-character SHA for `django-ergo`):
+
+   ```sh
+   gh workflow run studio-fence.yml -R boundcorp/ergo-bots \
+     --ref <ergo-bots branch> -f django_ergo_sha=<django-ergo head sha>
+   ```
+
+   The run's summary lists the `ergo-bots` and `django-ergo` commits it tested. Release needs a
+   **green run whose two SHAs are the ones being merged**. Record its URL. A pull request or
+   nightly run does not count unless its summary shows those same two SHAs.
+4. Back up (below).
+5. Merge `ergo-bots`. The bot pull runs `ergo_bot_migrate`; the new triggers do not change what
    current code may do, because no tombstone exists yet.
-4. Merge `django-ergo`. The web start script runs `manage.py migrate`.
-5. Wait until web, worker, beat and bots all run the new revision.
-6. Verify the migrations and all ten triggers:
+6. Run step 3 again with `--ref main` and the same `django-ergo` SHA: it must be green, and its
+   `ergo-bots` SHA is the bot revision that deploys.
+7. Merge `django-ergo`. The web start script runs `manage.py migrate`. Check that what merged is
+   what was tested: `git diff <tested sha> origin/main` must print nothing. If it prints
+   anything, run step 3 against the merged commit and close nothing until it is green.
+8. Wait until web, worker, beat and bots all run the new revision.
+9. Rollout check: the migrations and all ten triggers.
 
    ```sh
    ergonaut manage showmigrations ergonaut_bots ergo_bot_storytime
@@ -56,8 +70,14 @@ change is a manual `ergo-bots` run: `gh workflow run studio-fence.yml -R boundco
    -- Expect 5 studio_*_guard and 5 storytime_*_fence rows, all tgenabled = 'O'.
    ```
 
-The other merge order is also safe: the closure refuses (`queue_fence_unavailable` or
-`guard_missing`) until both sides are in place.
+10. Only then, and under its own approval, close a job: a dry run, then apply with the digest
+    from that dry run (below). Take a new digest if anything changed or time has passed.
+
+The `django-ergo` and `ergo-bots` changes for this fence (#465 and #456) merge before
+`ergo-bots` #459, which then renumbers its Storytime migration to `0028` on top of `0027` here.
+
+Merging the other way round is also safe for data: the closure refuses (`queue_fence_unavailable`
+or `guard_missing`) until both sides are in place.
 
 ## Backup, before either merge
 
@@ -148,10 +168,51 @@ Roll back **code only**. Keep both migrations, the tables, the records and every
   reads or submits, which is the intended failure.
 - Rolling back `django-ergo` also removes the tool fix, so service turns stall again. Hold new
   submits.
-- Restoring a backup taken before a closure **loses the fence**. Keep such a restore isolated
-  until the closure records and tombstones are re-established and checked. Export
-  `ergonaut_bots_studiobridgeclosure` and `ergo_bot_storytime_closedqueueintent` after applying
-  a closure.
+- Restoring a backup taken before a closure **loses the fence**. Follow the next section.
+
+## Restoring a backup without losing the fence
+
+A closure is only as durable as the newest backup that holds it.
+
+**After every closure, and after every successor submission:**
+
+1. Take a new whole-database backup, as above. This is the one to restore from.
+2. Also export the fences, and keep the file with the backups:
+
+   ```sh
+   psql -X -At "$LIVE_URL" -f docs/studio-no-work-fence-export.sql > studio-fence-replay.sql
+   ```
+
+**When restoring**, restore the whole database, never single tables, and prefer the newest backup
+that holds every closure. If the one you must use is older than a closure:
+
+1. Restore it to an isolated database. No web, worker, beat or bots may point at it, and it gets
+   no provider credentials and no traffic.
+2. If it predates the fence migrations, apply them there (`ergonaut manage migrate` and
+   `ergonaut manage ergo_bot_migrate`).
+3. Replay the newest export:
+
+   ```sh
+   psql -X -v ON_ERROR_STOP=1 "$ISOLATED_RESTORE_URL" -f studio-fence-replay.sql
+   ```
+
+4. It must end by printing `studio_fence_verified` with the closure and tombstone counts you
+   expect. Then run `studio_close_no_work --job <id>` for each closed job: it answers
+   `already_closed` with the recorded digest. Running it writes nothing.
+5. Reconnect only after both checks pass.
+
+If the replay stops with an error, **leave the restore isolated** and do not edit rows to get past
+it. The tombstones are committed first, so they stay in place unless the error was in them (the
+restored database holds queue work under a closed id, which needs a person to explain). A
+`not in a closable state` error means the backup predates the job itself.
+
+Anything recorded after the backup is gone, including a successor job and whatever it queued or
+generated. A restored closed job then looks as if it never had a successor. Keep
+`STORYTIME_RENDER_BRIDGE_ENABLED` off and queue drains stopped, and submit no successor, until
+that work has been accounted for by hand.
+
+The replay is tested with the closure suites against a simulated loss of the closure and
+tombstone rows. A whole-database restore of production has not been rehearsed.
 
 ## What the guards do not cover
 
@@ -166,3 +227,10 @@ Roll back **code only**. Keep both migrations, the tables, the records and every
 - The artifact trigger locks the parent job row, so an artifact write and a closure of that job
   never overlap: the closure answers `closure_busy`, or the write waits and is refused.
 - Video and speech bridge jobs cannot be closed with this.
+
+## Follow-up (not a release stop)
+
+An earlier, since-replaced commit of this change (`39656783`) is still reachable by SHA in this
+public repository. It contains a non-credential fingerprint prefix and a project slug that belong
+in the private bot configuration. They are not credentials and grant no access. Removing them
+from public history is left for a separately approved cleanup.

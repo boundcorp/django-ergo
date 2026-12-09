@@ -86,5 +86,7 @@ User factory: `from ergonaut.apps.users.factories import UserFactory`
 The Studio closure tests (`api/tests/test_studio_no_work_*.py`) load the real
 Storytime bot and need `ERGO_BOTS_CHECKOUT` to point at an ergo-bots checkout.
 Without one they skip locally and fail when `CI` is set. Run them with
-`ERGO_TEST_ISOLATED=1`. CI runs them in `studio-fence.yml` (needs the secret
-`ERGO_BOTS_READ_TOKEN`) and in ergo-bots' `studio-fence.yml` (needs none).
+`ERGO_TEST_ISOLATED=1`. This repository's CI does not run them (it is public,
+the bot is private, and it gets no credential for it): only the private
+ergo-bots `studio-fence.yml` does, and a release needs its green run at the
+exact commits.

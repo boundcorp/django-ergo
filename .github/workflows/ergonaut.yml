@@ -20,10 +20,6 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  studio-fence:
-    uses: ./.github/workflows/studio-fence.yml
-    secrets: inherit
-
   # Tests run on GitHub-hosted runners (free for this public repo, and several
   # times faster than the self-hosted ones), on pushes to main, nightly and by
   # hand, not on pull requests (pr.yml). They run beside the image job and do
@@ -51,9 +47,17 @@ jobs:
           python -m pip install --upgrade pip uv
           uv venv -p 3.12 .venv
           uv pip install -e "..[legacy,bots,images,observability]" -e . pytest-xdist
+      # The Studio closure, race and refusal suites load the real bot from the
+      # private ergo-bots repository, and no credential for it belongs in this
+      # public one. They are excluded here on purpose and run only in ergo-bots'
+      # studio-fence.yml. This job is not closure evidence.
+      - name: Note that the Studio closure suites are not run here
+        run: |
+          note="Studio closure suites (test_studio_no_work_*.py) were NOT run here. Release evidence is the private ergo-bots studio-fence run at the exact commits: docs/studio-no-work-fence-rollout.md."
+          echo "::notice title=Studio closure not tested here::$note"
+          echo "$note" >> "$GITHUB_STEP_SUMMARY"
       # -n auto: one pytest-xdist worker per CPU, each with its own test database.
-      # The studio-fence job above runs the ignored files; they need ergo-bots.
-      - name: Run tests on embedded PostgreSQL
+      - name: Run tests on embedded PostgreSQL (without the Studio closure suites)
         run: >-
           env -u DATABASE_URL .venv/bin/python -m pytest -q -n auto --durations=25
           --ignore-glob='*/test_studio_no_work_*.py'
