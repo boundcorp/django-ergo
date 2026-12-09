@@ -43,7 +43,7 @@ def test_chunked_streaming_uses_incremental_digest(tmp_path, monkeypatch):
     assert len(chunks) > 1 and max(map(len, chunks)) <= 7 and b"".join(chunks) == MP4
 
 
-def test_hash_size_and_tamper_after_verification(tmp_path):
+def test_hash_size_checked_and_post_verification_change_not_served(tmp_path):
     (tmp_path / "a.mp4").write_bytes(MP4)
     with pytest.raises(BridgeError):
         verify_artifact_file(tmp_path, "a.mp4", expected_sha256="0" * 64, content_type="video/mp4")
@@ -51,8 +51,8 @@ def test_hash_size_and_tamper_after_verification(tmp_path):
         _check(tmp_path, "a.mp4", MP4, "video/mp4", expected_size=len(MP4) + 1)
     v = _check(tmp_path, "a.mp4", MP4, "video/mp4")
     (tmp_path / "a.mp4").write_bytes(MP4[:-1] + b"\x01")
-    with pytest.raises(BridgeError):
-        list(v.iter_chunks())
+    # The served bytes are the verified snapshot, not the changed source.
+    assert b"".join(v.iter_chunks()) == MP4
 
 
 @pytest.mark.parametrize(

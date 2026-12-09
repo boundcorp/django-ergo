@@ -14,13 +14,15 @@ cluster or secret was touched.
   `mixed_kinds_rejected`). Image requests, hashes, intake text and responses are
   byte-identical to before (`kind` is omitted from image responses).
 - **Opt-in gate.** Project policy `allowed_kinds` (default `["image"]`) is
-  checked first: a kind not listed is `400 kind_not_allowed`, before any other
-  check. Per-kind caps: `max_intents_by_kind` (hard caps image 500, video 4,
+  checked first: a kind not listed is `503 kind_unavailable` (the same code the
+  real adapter returns), before any other check and with zero writes. Per-kind caps: `max_intents_by_kind` (hard caps image 500, video 4,
   speech 8), `max_video_seconds` (fixed recipe is 5), `max_speech_chars` (<=2000).
   `free_route_only` stays mandatory.
 - **Fixed route bindings** (server side, never client-supplied; a client
   `provider`/`model`/`route` key is a 400): image `ryan-h3/h3`, video
-  `ryan_minimax/<VIDEO route_model in kinds.py>`, speech `ryan-qwen-tts/qwen3-tts`.
+  `ryan_minimax` with model `i2v graph via Ryan API (graph=i2v; model name not
+  reported)` (descriptive provider label `MiniMax (Ryan API)`; the Ryan API reports
+  no real model id, 59 chars, within the 64-char `route_model` column), speech `ryan-qwen-tts/qwen3-tts`.
   A queue row that reports another provider/model is never adopted
   (`reconciliation_required`, job `uncertain`).
 - **Video intent**: `intent_id, shot, revision, attempt, prompt (<=2000), speed
@@ -80,10 +82,13 @@ provider, model, text, language, seed, voice[+instruct] | voice_description`.
   the model). The artifact type must match the kind (`video/mp4`, `audio/wav`,
   image types) or the intent needs reconciliation.
 - **Streaming.** MP4 (100 MiB, `ftyp` box) and WAV (20 MiB, RIFF/WAVE PCM16
-  24 kHz mono, whole data chunk present) are verified in 64 KiB chunks with an
-  incremental SHA-256 and never materialized. Reads are served with a
-  `StreamingHttpResponse` (`Content-Length`, `X-Artifact-SHA256`); the stream is
-  re-hashed on the way out and aborted if the file changed after verification.
+  24 kHz mono; the RIFF declared size must equal the file, every chunk must fit
+  inside it, exactly one `fmt ` before one `data`) are copied in 64 KiB chunks into a
+  private anonymous spool while the SHA-256 is computed incrementally, then
+  verified from that copy. Reads are served with a `StreamingHttpResponse`
+  (`Content-Length`, `X-Artifact-SHA256`) **from the spool**, so the bytes sent are
+  exactly the verified snapshot; a later change to the source file never reaches
+  the client. The spool is closed when the response ends.
   Images keep the bounded in-memory path (10 MiB, decoded for validation).
 - Migration `0015_studio_bridge_intent_spec` adds `StudioBridgeIntent.spec`
   (JSON, kind-specific normalized parameters; empty for image). `0014` added
@@ -99,8 +104,8 @@ Closed today:
   fail closed as before; writes only happen in the restricted service turn.
 - **Project policy.** No project is opted in. Do not raise `allowed_kinds`
   until the bot items below are deployed.
-- The video `route_model` label (`minimax-video`) is a placeholder: set it to the
-  queue's own label. A mismatch fails safe (job `uncertain`).
+- The video `route_model` is the descriptive constant `kinds.VIDEO_MODEL_LABEL`;
+  the queue row must carry that same label. A mismatch fails safe (job `uncertain`).
 
 The bot (ergo-bots) must provide:
 
@@ -137,10 +142,14 @@ to make. Pure read. It requires a `VerifiedActor` with `kind == basis ==
 `issuer_id`, `project_id`, `script_revision`, `script_sha256`, `bot_name`; loads
 the `ExternalServiceRequest`; checks the bindings, the runtime seal
 (`is_valid_intake_row`), that the issuer, its credential and the project are
-still live in `bot.yaml` (revocation), the stored canonical body hash, and, when
-present, the matching `StudioBridgeJob`. Any failure raises
+still live in `bot.yaml` (revocation), the stored canonical body hash, and the
+**required** matching `StudioBridgeJob` (`intake_request_id`, bot, issuer, Studio
+project, script). The whole plan is then validated against the job kind's
+allowlisted tools: a non-empty list of `{tool, arguments}` dicts (no extra keys),
+each tool in the kind's enqueue/authorize/auto set, in that order without repeats,
+with exactly the expected string arguments (`enabled` is `true`). Any failure raises
 `intake.SealedPlanError(PermissionError)` with a short `reason` code
-(`not_service_actor, incomplete_actor, lookup_failed, unknown_request,
+(`not_service_actor, incomplete_actor, no_bridge_job, lookup_failed, unknown_request,
 binding_mismatch, seal_invalid, issuer_revoked, body_invalid, body_hash_mismatch,
 plan_invalid, job_mismatch`); a partial or empty plan is never returned.
 

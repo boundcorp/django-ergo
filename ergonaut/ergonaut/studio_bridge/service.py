@@ -922,6 +922,7 @@ def sync_job_from_queue(
                     except BridgeError:
                         intent.reconciliation_required = True
                     else:
+                        verified.close()  # only the verified metadata is recorded here; bytes are served later
                         artifact_kind = (
                             ARTIFACT_KIND_SYNTHETIC_FIXTURE if locked_job.is_fixture else ARTIFACT_KIND_VERIFIED_RENDER
                         )
@@ -1277,7 +1278,7 @@ def submit_bridge_job(
         raise BridgeError(403, "script_not_approved", "Script hash is not on the approved project allowlist")
 
     if kind not in proj.allowed_kinds:
-        raise BridgeError(400, "kind_not_allowed", f"{kind.capitalize()} intents are not enabled for this project")
+        raise BridgeError(503, "kind_unavailable", f"{kind.capitalize()} intents are not available for this project")
 
     if proj.require_script_approval_ref and not script_approval_ref:
         raise BridgeError(400, "script_approval_ref_required", "script_approval_ref is required for approved scripts")

@@ -28,6 +28,9 @@ VIDEO_MAX_PROMPT_CHARS = 2000
 SPEECH_MAX_TEXT_CHARS = 2000
 SPEECH_MAX_INSTRUCT_CHARS = 500
 SPEECH_MAX_VOICE_DESCRIPTION_CHARS = 500
+# The Ryan API reports no model name for the i2v graph; the queue row's model is this descriptive
+# constant (59 chars; StudioBridgeJob.route_model allows 64).
+VIDEO_MODEL_LABEL = "i2v graph via Ryan API (graph=i2v; model name not reported)"
 MAX_INTENTS_HARD = {IMAGE: 500, VIDEO: 4, SPEECH: 8}
 
 
@@ -45,6 +48,7 @@ class KindSpec:
     content_types: tuple[str, ...] = ()
     always_required: tuple[str, ...] = ()  # tools the bot must expose before the kind opens at all
     plan_text_label: str = ""
+    provider_label: str = ""  # descriptive only; never used for routing
 
     @property
     def tools(self) -> frozenset[str]:
@@ -69,7 +73,8 @@ KIND_SPECS: dict[str, KindSpec] = {
     VIDEO: KindSpec(  # EXPECTED names; authorize mirrors image
         kind=VIDEO,
         route_provider="ryan_minimax",
-        route_model="minimax-video",  # EXPECTED: confirm against the queue row's model label
+        route_model=VIDEO_MODEL_LABEL,  # the queue row carries this descriptive label; no real model id exists
+        provider_label="MiniMax (Ryan API)",
         enqueue_tool="video_queue_enqueue",
         authorize_tool="video_queue_authorize_free",
         status_tool="video_queue_status",

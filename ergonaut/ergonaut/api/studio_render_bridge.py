@@ -351,8 +351,10 @@ def read_artifact(request, job_id: str, artifact_id: str, studio_project_id: str
             replay_nonce=replay_ctx,
         )
         if verified.is_streaming:
-            # MP4/WAV are streamed in chunks; the bytes are re-hashed on the way out.
-            resp = StreamingHttpResponse(verified.iter_chunks(), content_type=verified.content_type, status=200)
+            # MP4/WAV stream from the private verified snapshot (never the source path).
+            resp = StreamingHttpResponse(
+                verified.iter_chunks(close=True), content_type=verified.content_type, status=200
+            )
             resp["Content-Length"] = str(verified.size_bytes)
         else:
             resp = HttpResponse(verified.raw, content_type=verified.content_type, status=200)

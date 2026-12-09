@@ -78,9 +78,9 @@ def _speech_body(n=1, **intent):
     return _sample_submit_body(kind="speech", intents=intents, authorize_free=True)
 
 
-def _assert_zero_write_400(env, body, code=None, key="idem-z"):
+def _assert_zero_write_400(env, body, code=None, key="idem-z", status=400):
     resp, writes = _capture_sql_writes(lambda: _post(body, key))
-    assert resp.status_code == 400, resp.content
+    assert resp.status_code == status, resp.content
     if code:
         assert resp.json()["error"]["code"] == code
     assert writes == []
@@ -98,14 +98,18 @@ def test_video_and_speech_closed_by_default(bridge_env):
         _video_body(("00000000-0000-0000-0000-000000000000", "0" * 64)),
         _speech_body(),
     ):
-        _assert_zero_write_400(bridge_env, body, "kind_not_allowed")
+        _assert_zero_write_400(bridge_env, body, "kind_unavailable", status=503)
+    assert StudioBridgeJob.objects.count() == 1  # the image job only
     assert bridge_env.adapter.enqueue_calls_by_kind == [] or set(bridge_env.adapter.enqueue_calls_by_kind) == {"image"}
 
 
 def test_opt_in_gate_is_per_kind(bridge_env):
     _policy(bridge_env, allowed_kinds=["image", "speech"])
     _assert_zero_write_400(
-        bridge_env, _video_body(("00000000-0000-0000-0000-000000000000", "0" * 64)), "kind_not_allowed"
+        bridge_env,
+        _video_body(("00000000-0000-0000-0000-000000000000", "0" * 64)),
+        "kind_unavailable",
+        status=503,
     )
     body = _speech_body()
     body["authorize_free"] = False
@@ -594,3 +598,165 @@ def test_sealed_plan_empty_plan_is_an_error(bridge_env):
             mock.patch.object(intake, "parse_stored_body", return_value={"text": "no plan here"}),
         ):
             intake.sealed_plan_for_actor(actor_for_row(row))
+
+
+# -- review-461 fixes ---------------------------------------------------------
+
+
+def test_real_adapter_end_to_end_video_and_speech_refused_with_zero_writes(bridge_env, monkeypatch):
+    """Opted-in project, real Storytime adapter (no fixture override): 503 kind_unavailable, no rows, no queue calls."""
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.studio_bridge import queue_adapter as qa
+
+    _opt_in(bridge_env)
+    calls: list[str] = []
+    for name in ("enqueue", "authorize_free", "set_auto"):
+        monkeypatch.setattr(qa.StorytimeBotQueueAdapter, name, lambda *a, _n=name, **k: calls.append(_n))
+    monkeypatch.setattr(qa, "_ADAPTER_OVERRIDE", None)
+    for i, body in enumerate((_video_body(("00000000-0000-0000-0000-000000000000", "0" * 64)), _speech_body())):
+        resp, writes = _capture_sql_writes(lambda b=body, i=i: _post(b, f"idem-real-{i}"))
+        assert resp.status_code == 503, resp.content
+        assert resp.json()["error"]["code"] == "kind_unavailable"
+        assert writes == []
+    assert calls == []
+    assert StudioBridgeJob.objects.count() == 0
+    assert ExternalServiceRequest.objects.count() == 0
+
+
+def test_video_route_strings_are_pinned():
+    video = kinds.spec_for(kinds.VIDEO)
+    assert video.route_provider == "ryan_minimax"
+    assert video.provider_label == "MiniMax (Ryan API)"
+    assert video.route_model == "i2v graph via Ryan API (graph=i2v; model name not reported)"
+    assert len(video.route_model) <= StudioBridgeJob._meta.get_field("route_model").max_length
+    assert len(video.route_provider) <= StudioBridgeJob._meta.get_field("route_provider").max_length
+    speech = kinds.spec_for(kinds.SPEECH)
+    assert (speech.route_provider, speech.route_model) == ("ryan-qwen-tts", "qwen3-tts")
+    assert "minimax-video" not in {s.route_model for s in kinds.KIND_SPECS.values()}
+
+
+def _zero_write_plan_error(fn, reason):
+    from django.db import connection
+
+    writes: list[str] = []
+
+    def _wrapper(execute, sql, params, many, context):
+        if (sql or "").lstrip().split(None, 1)[0].upper() in {"INSERT", "UPDATE", "DELETE"}:
+            writes.append(sql)
+        return execute(sql, params, many, context)
+
+    with connection.execute_wrapper(_wrapper), pytest.raises(intake.SealedPlanError) as exc:
+        fn()
+    assert exc.value.reason == reason
+    assert writes == []
+
+
+def test_sealed_plan_requires_matching_bridge_job(bridge_env):
+    from ergonaut.api.tests.studio_bridge_support import actor_for_row
+
+    row = _admitted_row(bridge_env)
+    actor = actor_for_row(row)
+    assert intake.sealed_plan_for_actor(actor)
+    StudioBridgeJob.objects.update(intake_request_id="other-request")
+    _zero_write_plan_error(lambda: intake.sealed_plan_for_actor(actor), "no_bridge_job")
+    StudioBridgeJob.objects.update(intake_request_id=row.request_id, service_id="other-service")
+    _zero_write_plan_error(lambda: intake.sealed_plan_for_actor(actor), "no_bridge_job")
+    StudioBridgeJob.objects.update(service_id=row.issuer_id, studio_project_id="other-project")
+    _zero_write_plan_error(lambda: intake.sealed_plan_for_actor(actor), "job_mismatch")
+    StudioBridgeJob.objects.update(studio_project_id=row.project_id, bot_name="other-bot")
+    _zero_write_plan_error(lambda: intake.sealed_plan_for_actor(actor), "job_mismatch")
+
+
+def test_sealed_plan_mixed_telegram_metadata_is_refused(bridge_env):
+    from django_ergo.conversation.models import ExternalServiceRequest
+
+    from ergonaut.api.tests.studio_bridge_support import actor_for_row
+
+    row = _admitted_row(bridge_env)
+    actor = actor_for_row(row)
+    mixed = json.loads(json.dumps(row.body))
+    mixed["telegram"] = {"chat_id": 1, "user_id": 2}
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(body=mixed)
+    with pytest.raises(intake.SealedPlanError) as exc:
+        intake.sealed_plan_for_actor(actor)
+    assert exc.value.reason in {"seal_invalid", "body_hash_mismatch", "body_invalid"}
+    ExternalServiceRequest.objects.filter(pk=row.pk).update(transport="telegram")
+    _zero_write_plan_error(
+        lambda: intake.sealed_plan_for_actor(actor),
+        _reason_of(lambda: intake.sealed_plan_for_actor(actor)),
+    )
+
+
+def _reason_of(fn):
+    with pytest.raises(intake.SealedPlanError) as exc:
+        fn()
+    return exc.value.reason
+
+
+_E = "ryan_image_queue_enqueue"
+_A = "ryan_image_queue_authorize_free"
+_AUTO = "ryan_image_queue_auto"
+_ENQ_ARGS = {"items_json": "[]", "job": "j"}
+_AUTH_ARGS = {"project": "p", "episode": "e", "intent_ids_json": "[]", "job": "j"}
+_AUTO_ARGS = {"project": "p", "episode": "e", "enabled": True, "reason": "r"}
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        [],
+        "not-a-list",
+        [{"tool": "anything"}],
+        [{"tool": "anything", "arguments": {}}],
+        [{"tool": "ryan_image_queue_approve", "arguments": {}}],
+        [{"tool": _E}],
+        [{"tool": _E, "arguments": "x"}],
+        [{"tool": _E, "arguments": ["x"]}],
+        [{"tool": _E, "arguments": {**_ENQ_ARGS, "extra": "x"}}],
+        [{"tool": _E, "arguments": {"items_json": "[]"}}],
+        [{"tool": _E, "arguments": {**_ENQ_ARGS, "job": 5}}],
+        [{"tool": _E, "arguments": _ENQ_ARGS, "extra": 1}],
+        [{"tool": 7, "arguments": _ENQ_ARGS}],
+        ["x"],
+        [{"tool": _A, "arguments": _AUTH_ARGS}],
+        [{"tool": _E, "arguments": _ENQ_ARGS}, {"tool": _E, "arguments": _ENQ_ARGS}],
+        [{"tool": _E, "arguments": _ENQ_ARGS}, {"tool": "video_queue_enqueue", "arguments": _ENQ_ARGS}],
+        [{"tool": _E, "arguments": _ENQ_ARGS}, {"tool": _AUTO, "arguments": _AUTO_ARGS}],
+        [
+            {"tool": _E, "arguments": _ENQ_ARGS},
+            {"tool": _A, "arguments": _AUTH_ARGS},
+            {"tool": _AUTO, "arguments": {**_AUTO_ARGS, "enabled": "yes"}},
+        ],
+    ],
+)
+def test_validate_plan_shape_rejects_malformed(plan):
+    with pytest.raises(intake.SealedPlanError) as exc:
+        intake.validate_plan_shape(plan, kinds.IMAGE)
+    assert exc.value.reason == "plan_invalid"
+
+
+def test_validate_plan_shape_accepts_well_formed_and_is_kind_scoped():
+    full = [
+        {"tool": _E, "arguments": _ENQ_ARGS},
+        {"tool": _A, "arguments": _AUTH_ARGS},
+        {"tool": _AUTO, "arguments": _AUTO_ARGS},
+    ]
+    intake.validate_plan_shape(full, kinds.IMAGE)
+    intake.validate_plan_shape(full[:2], kinds.IMAGE)
+    with pytest.raises(intake.SealedPlanError):
+        intake.validate_plan_shape(full[:2], kinds.SPEECH)  # image tools are not speech tools
+    with pytest.raises(intake.SealedPlanError):
+        intake.validate_plan_shape(full[:2], "bogus")
+
+
+def test_sealed_plan_malformed_admitted_plan_is_refused(bridge_env, monkeypatch):
+    """A genuinely sealed row whose plan text is malformed: the shape check runs on the real row path."""
+    from ergonaut.api.tests.studio_bridge_support import actor_for_row
+
+    row = _admitted_row(bridge_env)
+    actor = actor_for_row(row)
+    monkeypatch.setattr(intake, "parse_plan", lambda _t: [{"tool": "anything"}])
+    _zero_write_plan_error(lambda: intake.sealed_plan_for_actor(actor), "plan_invalid")
+    monkeypatch.setattr(intake, "parse_plan", lambda _t: [])
+    _zero_write_plan_error(lambda: intake.sealed_plan_for_actor(actor), "plan_invalid")

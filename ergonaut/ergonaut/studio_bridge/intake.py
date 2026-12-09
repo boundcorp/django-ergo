@@ -376,19 +376,66 @@ def sealed_plan_for_actor(actor: Any) -> list[dict[str, Any]]:
         raise SealedPlanError("body_hash_mismatch")
     text = parsed.get("text")
     plan = parse_plan(text) if isinstance(text, str) else []
-    if not plan or any(not isinstance(call, dict) or not isinstance(call.get("tool"), str) for call in plan):
-        raise SealedPlanError("plan_invalid")
     from ergonaut.apps.bots.models import StudioBridgeJob
 
     job = StudioBridgeJob.objects.filter(intake_request_id=row.request_id, service_id=row.issuer_id).first()
-    if job is not None and (
-        job.intake_body_sha256 != row.body_sha256
+    if job is None:
+        raise SealedPlanError("no_bridge_job")
+    if (
+        job.bot_name != row.bot_name
+        or job.intake_body_sha256 != row.body_sha256
         or job.studio_project_id != row.project_id
         or job.script_content_sha256 != row.script_sha256
         or str(job.script_revision) != str(row.script_revision)
     ):
         raise SealedPlanError("job_mismatch")
+    validate_plan_shape(plan, job.kind)
     return [dict(call) for call in plan]
+
+
+def _expected_arg_keys(kind: str, tool: str) -> tuple[frozenset[str], frozenset[str]]:
+    """(required keys, allowed keys) of one planned call's ``arguments``, mirroring ``build_plan``."""
+    spec = _kinds.spec_for(kind)
+    if tool == spec.enqueue_tool:
+        required = {"items_json", *spec.enqueue_fixed_args}
+        if spec.enqueue_takes_job:
+            required.add("job")
+        return frozenset(required), frozenset(required)
+    if tool == spec.authorize_tool:
+        keys = frozenset({"project", "episode", "intent_ids_json", "job"})
+        return keys, keys
+    keys = frozenset({"project", "episode", "enabled", "reason"})
+    return keys, keys
+
+
+def validate_plan_shape(plan: Any, kind: str) -> None:
+    """Whole-plan validation against the bridge's own allowlist for ``kind``; raises ``SealedPlanError``."""
+    if kind not in _kinds.KIND_SPECS:
+        raise SealedPlanError("plan_invalid")
+    spec = _kinds.spec_for(kind)
+    if not isinstance(plan, list) or not plan:
+        raise SealedPlanError("plan_invalid")
+    order = [spec.enqueue_tool, spec.authorize_tool] + ([spec.auto_tool] if spec.auto_tool else [])
+    seen: list[str] = []
+    for call in plan:
+        if not isinstance(call, dict) or set(call) != {"tool", "arguments"}:
+            raise SealedPlanError("plan_invalid")
+        tool, args = call["tool"], call["arguments"]
+        if not isinstance(tool, str) or tool not in spec.tools or not isinstance(args, dict):
+            raise SealedPlanError("plan_invalid")
+        required, allowed = _expected_arg_keys(kind, tool)
+        if set(args) != required or set(args) - allowed:
+            raise SealedPlanError("plan_invalid")
+        for key, value in args.items():
+            if key == "enabled":
+                if value is not True:
+                    raise SealedPlanError("plan_invalid")
+            elif not isinstance(value, str):
+                raise SealedPlanError("plan_invalid")
+        seen.append(tool)
+    # Exactly the bridge's own order: enqueue first, then authorize, then (image only) auto; no repeats.
+    if seen != order[: len(seen)] or seen[0] != spec.enqueue_tool:
+        raise SealedPlanError("plan_invalid")
 
 
 def is_valid_intake_row(row: Any) -> bool:
