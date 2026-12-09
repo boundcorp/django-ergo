@@ -1,0 +1,135 @@
+import time
+
+from django_ergo.bots import routing
+from django_ergo.bots.providers import Provider
+from django_ergo.bots.providers import Providers
+
+
+def weekly(now, used, elapsed=0.58):
+    return {
+        "used": used,
+        "observed_at": now,
+        "period_seconds": 604800,
+        "resets_at": now + (1 - elapsed) * 604800,
+    }
+
+
+def test_gemini_pace_and_other_group():
+    now = time.time()
+    usage = routing._Usage()
+    usage["google-ai"] = {
+        "weekly": 95,
+        "five_hour": 2,
+        "weekly_3p": 0,
+        "five_hour_3p": 0,
+    }
+    usage.windows["google-ai"] = {
+        "weekly": weekly(now, 95),
+        "five_hour": {"used": 2, "observed_at": now, "resets_at": now + 9000},
+        "weekly_3p": weekly(now, 0),
+        "five_hour_3p": {"used": 0},
+    }
+    scoped = routing.gemini_usage_only(usage, {"google-ai"})
+    assert set(scoped["google-ai"]) == {"weekly", "five_hour"}
+    assert "ahead of pace" in routing.gemini_weekly_block("google-ai", scoped, now)
+    scoped.windows["google-ai"]["weekly"] = weekly(now, 20)
+    assert not routing.gemini_weekly_block("google-ai", scoped, now)
+
+
+def test_pause_boundaries():
+    end = 1797112954
+    provider = Provider(name="google-ai", type="antigravity", worker_pause_until=end)
+    assert provider.workers_paused(end - 1)
+    assert not provider.workers_paused(end)
+    assert not provider.workers_paused(end + 1)
+
+
+def test_missing_stale_and_unrelated_unchanged():
+    now = time.time()
+    usage = routing._Usage()
+    usage["other"] = {"weekly": 10}
+    usage.windows["other"] = {"weekly": weekly(now, 10)}
+    scoped = routing.gemini_usage_only(usage, {"google-ai"})
+    assert scoped["other"] == usage["other"]
+    assert scoped.windows["other"] == usage.windows["other"]
+    assert "missing" in routing.gemini_weekly_block("google-ai", scoped, now)
+    scoped.windows["google-ai"]["weekly"] = weekly(
+        now - routing.USAGE_STALE_SECONDS - 1, 10
+    )
+    assert "stale" in routing.gemini_weekly_block("google-ai", scoped, now)
+
+
+def test_config_and_automatic_selection(monkeypatch):
+    now = time.time()
+    providers = Providers.from_dict(
+        {
+            "providers": {
+                "google-ai": {
+                    "type": "antigravity",
+                    "transport": "cli",
+                    "worker_pause_until": "2026-12-12T22:02:34Z",
+                },
+                "claude": {"type": "claude", "transport": "cli"},
+            },
+            "agents": {
+                "medium": [
+                    {
+                        "agent": "antigravity",
+                        "provider": "google-ai",
+                        "model": "antigravity/gemini-4-neon-high",
+                    },
+                    {
+                        "agent": "claude",
+                        "provider": "claude",
+                        "model": "claude-sonnet-5-5",
+                    },
+                ]
+            },
+        }
+    )
+    google = providers.providers["google-ai"]
+    assert google.worker_pause_until == 1797112954
+    monkeypatch.setattr("django_ergo.bots.providers.agy_installed", lambda: True)
+    monkeypatch.setattr(routing, "switched_off", lambda: set())
+    monkeypatch.setattr(routing, "_eligible_coding_logins", lambda _p, c, _t, _e: c)
+    monkeypatch.setattr(routing, "active_rules", lambda r: r.rules)
+    usage = routing._Usage()
+    usage["google-ai"] = {"weekly": 20, "five_hour": 1}
+    usage.windows["google-ai"] = {
+        "weekly": weekly(now, 20),
+        "five_hour": {"used": 1, "observed_at": now, "resets_at": now + 9000},
+    }
+    monkeypatch.setattr(routing, "current_usage", lambda: usage)
+    assert routing.pick_agent(providers, "medium").agent == "claude"
+    google.worker_pause_until = now - 1
+    providers.routing.rules.prefer = ["google-ai"]
+    assert routing.pick_agent(providers, "medium").agent == "antigravity"
+    usage.windows["google-ai"]["weekly"] = weekly(now, 95)
+    usage["google-ai"]["weekly"] = 95
+    assert routing.pick_agent(providers, "medium").agent == "claude"
+
+
+def test_explicit_worker_pause_without_model_and_pinned(monkeypatch):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from django_ergo.bots import agents
+    from django_ergo.bots import model_choice
+    from django_ergo.bots import pools
+
+    provider = Provider(
+        name="google-ai", type="antigravity", worker_pause_until=time.time() + 60
+    )
+    providers = SimpleNamespace(providers={"google-ai": provider})
+    ctx = SimpleNamespace(bot=SimpleNamespace(providers=providers), session=object())
+    manager = agents.AgentManager()
+    manager.agents = ("antigravity",)
+    monkeypatch.setattr(model_choice, "check", lambda _bot, model, _kind: model)
+    monkeypatch.setattr(pools, "select_agent", lambda *a, **k: None)
+    for model in ("", "antigravity/gemini-4-neon-high"):
+        spec = agents.AgentSpec(
+            brief="test", workspace="test", agent="antigravity", model=model
+        )
+        with pytest.raises(ValueError, match="paused"):
+            agents.resolve_launch_route(ctx, spec, manager)

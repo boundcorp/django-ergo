@@ -428,6 +428,13 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
                 raise ValueError(msg)
     if refusal := google_agent_refusal(spec.agent, spec.model, bound):
         raise ValueError(refusal)
+    if spec.agent == "antigravity":
+        if any(
+            p.type == "antigravity" and p.workers_paused()
+            for p in ctx.bot.providers.providers.values()
+        ):
+            msg = "Google workers paused by provider configuration"
+            raise ValueError(msg)
     if spec.agent == "omp":
         from django_ergo.bots.routing import CODING_PROVIDERS
 

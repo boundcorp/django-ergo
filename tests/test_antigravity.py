@@ -314,7 +314,10 @@ def test_agy_is_ineligible_until_its_usage_report_proves_the_login(
     found = Providers.from_dict(provider_data())
     fresh_logins(monkeypatch)
     record_usage_windows("chatgpt", {"weekly": paced(70)})
-    record_usage_windows("google-ai", {"weekly": paced(5)})
+    record_usage_windows(
+        "google-ai",
+        {"weekly": paced(5), "five_hour": paced(1, hours_left=4, period="5h")},
+    )
     # No agy usage report yet: Neon has more headroom but is not admitted.
     assert pick_agent(found, "low").provider == "chatgpt"
     UsageSync.objects.create(
@@ -421,7 +424,7 @@ def agy_ready(monkeypatch, **windows):
     record_usage_windows(
         "google-ai",
         windows
-        or {"weekly": paced(60), "five_hour": paced(20, hours_left=4, period="5h")},
+        or {"weekly": paced(30), "five_hour": paced(10, hours_left=4, period="5h")},
     )
 
 
@@ -1040,7 +1043,7 @@ def test_orca_tier_without_agent_prefers_agy_after_short_window_reset(
     tool.function(ctx, "Work", "path:/work", tier="low", agent="codex")
     record_usage_windows("google-ai", {"weekly": paced(100)})
     tool.function(ctx, "Work", "path:/work", tier="low")
-    assert choices == ["antigravity", "codex", "claude"]
+    assert choices == ["claude", "codex", "claude"]
 
 
 # -- agy gets the task only once its input box is ready -----------------------
