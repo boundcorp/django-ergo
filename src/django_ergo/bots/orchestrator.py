@@ -1003,11 +1003,8 @@ def _forward(  # noqa: PLR0913
         "thread_id": str(recipient.id),
         "message_id": str(sent.id),
         **_session_metadata(recipient),
-        **_delivery(recipient, sent),
-        "note": (
-            f"Forwarded verbatim; {where} answers the user there and nothing comes "
-            f"back here. Tell the user in one line: sent to {where}."
-        ),
+        **(delivery := _delivery(recipient, sent)),
+        "note": _forward_note(where, delivery),
         **({"shared_files": [f["filename"] for f in files]} if files else {}),
     }
 
@@ -1288,6 +1285,7 @@ def _send(  # noqa: C901, PLR0912, PLR0913, PLR0915
             f" Queued (position {delivery['queue_position']}): it goes out in order, "
             "as a turn of its own, after what the thread is doing and has waiting."
         )
+    note += _unconfirmed_note(delivery)
     return {
         "sent_to": messaging.label(recipient),
         "thread_id": str(recipient.id),
@@ -1316,13 +1314,20 @@ def _interrupt_outcome(
 
 
 def _delivery(recipient: ConversationSession, sent: ThreadMessage) -> dict:
-    """Whether a message just sent waits its turn, and where in line: a busy
-    recipient (or earlier messages for it) queues it, in order."""
-    status = (
-        ThreadMessage.objects.filter(id=sent.id)
-        .values_list("status", flat=True)
-        .first()
+    """Where a message just sent stands, honestly: ``sent`` (confirmed) only once
+    the recipient has taken it. Until then it is ``dispatched`` (to an idle
+    recipient) or ``queued`` (behind its turn or earlier messages, with its place
+    in line), and the recipient still re-checks the request before it starts and
+    may refuse it. A message that already failed is ``failed``, with why."""
+    row = (
+        ThreadMessage.objects.filter(id=sent.id).values("status", "error").first() or {}
     )
+    status = row.get("status")
+    if status == ThreadMessageStatus.FAILED:
+        return {
+            "status": "failed",
+            "error": row.get("error") or "the recipient did not take it",
+        }
     if status == ThreadMessageStatus.QUEUED:
         ahead = ThreadMessage.objects.filter(
             recipient_session=recipient,
@@ -1330,8 +1335,43 @@ def _delivery(recipient: ConversationSession, sent: ThreadMessage) -> dict:
             created_at__lt=sent.created_at,
         ).count()
         if ahead or messaging.busy(recipient):
-            return {"status": "queued", "queue_position": ahead + 1}
-    return {"status": "sent"}
+            return {"status": "queued", "queue_position": ahead + 1, "confirmed": False}
+        return {"status": "dispatched", "confirmed": False}
+    return {"status": "sent", "confirmed": True}
+
+
+def _unconfirmed_note(delivery: dict) -> str:
+    """What the model may tell the user about a message the recipient has not
+    taken yet, or that failed (incident 2026-12-09: "sent to dev" for a handoff
+    the recipient refused)."""
+    if delivery["status"] == "failed":
+        return (
+            f" It did NOT go out: {delivery['error']} Tell the user honestly that "
+            "it was not passed on."
+        )
+    if delivery.get("confirmed") is False:
+        return (
+            " Not confirmed yet: the recipient re-checks the request when it starts "
+            "and may refuse it. Say it was passed on (queued), not that it is being "
+            "worked on, until it answers; a refusal is reported back."
+        )
+    return ""
+
+
+def _forward_note(where: str, delivery: dict) -> str:
+    if delivery["status"] == "failed":
+        return f"Not forwarded to {where}." + _unconfirmed_note(delivery)
+    note = (
+        f"Forwarded verbatim; {where} answers the user there and nothing comes "
+        "back here."
+    )
+    if delivery.get("confirmed") is False:
+        return (
+            note
+            + f" Tell the user in one line: passed to {where}."
+            + _unconfirmed_note(delivery)
+        )
+    return note + f" Tell the user in one line: sent to {where}."
 
 
 def _interruptible(

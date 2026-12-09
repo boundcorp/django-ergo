@@ -2662,11 +2662,13 @@ async def test_follow_ups_to_an_idle_thread_are_all_accepted_and_each_reply_come
     ]
     await bot.ask(root, "Get the mockups drawn")
     sent = [json.loads(r["content"]) for r in _tool_results(engine)[-3:]]
-    assert [(s["status"], s.get("queue_position")) for s in sent] == [
-        ("sent", None),
-        ("queued", 2),
-        ("queued", 3),
+    assert [(s["status"], s.get("queue_position"), s["confirmed"]) for s in sent] == [
+        ("dispatched", None, False),
+        ("queued", 2, False),
+        ("queued", 3, False),
     ]
+    # Unconfirmed: the model is told not to claim the work is under way.
+    assert all("Not confirmed yet" in s["note"] for s in sent)
     assert not any(r.get("is_error") for r in _tool_results(engine)[-3:])
     status = await sync_to_async(orchestrator.thread_status)(root)
     assert status["waiting_on"] == 3
@@ -2711,7 +2713,7 @@ async def test_follow_ups_to_an_idle_thread_are_all_accepted_and_each_reply_come
     engine._client.responses = [send("One more thing", "s4"), say("Asked again.")]
     await bot.ask(root, "And one more")
     again = json.loads(_tool_results(engine)[-1]["content"])
-    assert again["status"] == "sent" and "queue_position" not in again
+    assert again["status"] == "dispatched" and "queue_position" not in again
 
 
 @pytest.mark.django_db(transaction=True)
@@ -2856,7 +2858,7 @@ async def test_interrupt_only_stops_a_turn_answering_this_chats_own_request(
 
     # Idle: nothing to interrupt, the message just goes.
     idle = await interrupt(idle=True)
-    assert (idle["status"], idle["interrupted"]) == ("sent", False)
+    assert (idle["status"], idle["interrupted"]) == ("dispatched", False)
     assert "nothing is running there" in idle["note"] and turn_stopper == []
 
     # The user's own turn, a message of theirs that this chat forwarded, and another
@@ -5137,3 +5139,45 @@ def test_owner_turn_is_false_for_relayed_or_unknown_turns():
         assert not ctx(turn).owner_turn, turn
     assert not ToolContext(turn={"message_author": me}).owner_turn
     assert not ToolContext(user=owner).owner_turn
+
+
+@pytest.mark.django_db
+def test_delivery_status_is_honest_about_failed_and_taken_messages(tmp_path):
+    """P1-4 (bots-454 review): a message the recipient refused or never took is
+    never reported as "sent"; only one it took is confirmed."""
+    from django_ergo.bots import orchestrator
+    from django_ergo.conversation.models import ThreadMessage
+
+    user = User.objects.create(username="honest-delivery")
+    sender = ConversationSession.objects.create(user=user, bot_name="b")
+    recipient = ConversationSession.objects.create(user=user, bot_name="b")
+    message = ThreadMessage.objects.create(
+        sender_session=sender, recipient_session=recipient, text="hi"
+    )
+    assert orchestrator._delivery(recipient, message) == {
+        "status": "dispatched",
+        "confirmed": False,
+    }
+    ThreadMessage.objects.filter(pk=message.pk).update(status="delivered")
+    assert orchestrator._delivery(recipient, message) == {
+        "status": "sent",
+        "confirmed": True,
+    }
+    ThreadMessage.objects.filter(pk=message.pk).update(
+        status="failed", error="Stopped before running: the policy changed."
+    )
+    failed = orchestrator._delivery(recipient, message)
+    assert failed == {
+        "status": "failed",
+        "error": "Stopped before running: the policy changed.",
+    }
+    note = orchestrator._unconfirmed_note(failed)
+    assert "did NOT go out" in note and "policy changed" in note
+    forward = orchestrator._forward_note("Dev", failed)
+    assert forward.startswith("Not forwarded to Dev.") and "sent to" not in forward
+    assert "passed to Dev" in orchestrator._forward_note(
+        "Dev", {"status": "dispatched", "confirmed": False}
+    )
+    assert orchestrator._forward_note(
+        "Dev", {"status": "sent", "confirmed": True}
+    ).endswith("sent to Dev.")
