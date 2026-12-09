@@ -18,6 +18,7 @@ only: Telegram's API is faked, no network and no model calls.
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -29,8 +30,8 @@ from django_ergo.bots.policy_review import STALE_ACTOR_REFUSAL
 from django_ergo.bots.policy_review import allowed_call_bots_for_actor
 from django_ergo.bots.policy_review import allowed_skills_for_actor
 from django_ergo.bots.policy_review import envelope_refusal
+from django_ergo.bots.policy_review import has_verified_notice_receipt
 from django_ergo.bots.policy_review import is_restricted_actor
-from django_ergo.bots.policy_review import record_notice_receipt
 from django_ergo.bots.policy_review import telegram_actor_check
 from django_ergo.bots.policy_review import verified_actor
 from django_ergo.bots.registry import BotRegistry
@@ -47,9 +48,11 @@ from django_ergo.conversation.models import ThreadMessageStatus
 from tests.test_telegram_policy_trust_boundary import ADMIN_CHAT_ID
 from tests.test_telegram_policy_trust_boundary import GABE_ID
 from tests.test_telegram_policy_trust_boundary import LEE_ID
+from tests.test_telegram_policy_trust_boundary import QA_CHAT_ID
 from tests.test_telegram_policy_trust_boundary import RYAN_ID
 from tests.test_telegram_policy_trust_boundary import _bot
 from tests.test_telegram_policy_trust_boundary import _env
+from tests.test_telegram_policy_trust_boundary import _msg
 from tests.test_telegram_revocation_and_upload_ledger import FakeTelegram
 
 SENT_POLICY = "2026-12-09.1"
@@ -103,7 +106,9 @@ def world(tmp_path):
 
 def _send(storytime, recipient, who=LEE_ID, *, report=True):
     """Storytime's ergo_thread_send forward, stored as 5d3874fe was."""
-    user = get_user_model().objects.create_user(username=f"u-{who}-{recipient.name}")
+    user = get_user_model().objects.create_user(
+        username=f"u-{who}-{recipient.name}-{uuid.uuid4().hex[:8]}"
+    )
     room = ConversationSession.objects.create(
         user=user, bot_name=storytime.name, metadata={"telegram_room": "admin"}
     )
@@ -297,6 +302,17 @@ def _answer(recipient, message, text="Play shows 3 coin-pack orders."):
     return result
 
 
+def _receipted(key: str) -> bool:
+    return has_verified_notice_receipt(
+        bot_name="storytime",
+        kind="delegated_reply",
+        notice_key=key,
+        event_key="",
+        call_id="",
+        service_request_id="",
+    )
+
+
 @pytest.mark.django_db
 @pytest.mark.parametrize("name", ["ads", "devbox"])
 def test_accepted_handoff_posts_one_final_reply_to_the_origin_room(world, name):
@@ -320,18 +336,11 @@ def test_accepted_handoff_posts_one_final_reply_to_the_origin_room(world, name):
     messaging.finish_turn(recipient, message.recipient_session, result)
     assert len(tg.api.messages) == 1
     assert TelegramNotice.objects.filter(kind="delegated_reply").count() == 1
-    # Still one after the sweep prunes the settled outbox row (it keeps a
-    # durable receipt first).
+    # Still one after the sweep prunes the settled outbox row: its durable
+    # receipt was written with the row, before it was posted.
     notice = TelegramNotice.objects.get(kind="delegated_reply")
     assert notice.bot_name == "storytime" and notice.notice == "sent"
-    assert record_notice_receipt(
-        bot_name="storytime",
-        kind="delegated_reply",
-        notice_key=notice.notice_key,
-        event_key="",
-        call_id="",
-        service_request_id="",
-    )
+    assert _receipted(notice.notice_key)
     notice.delete()
     assert messaging.route_delegated_reply(recipient, result) is False
     assert len(tg.api.messages) == 1
@@ -390,9 +399,11 @@ def test_two_way_requests_keep_their_reply_to_the_sender(world):
 @pytest.mark.parametrize("who", [LEE_ID, RYAN_ID, GABE_ID])
 def test_recipient_capability_and_actor_boundary_are_unchanged(world, who):
     """Compatibility: Lee keeps full capability on a bot he owns; an owner or a
-    writer stays the restricted actor they were (no new role rule refuses
-    them); the verified actor reaches the recipient's tools and reviewer."""
-    _registry, storytime, ads, _devbox, _tg = world
+    writer the issuer's policy lets message Ads (``non_super_admin_call_bots``)
+    stays the restricted actor they were (no new role rule refuses them); the
+    verified actor reaches the recipient's tools and reviewer."""
+    _registry, storytime, ads, _devbox, tg = world
+    tg.policy = replace(tg.policy, non_super_admin_call_bots=("ads",))
     message, env, _room = _send(storytime, ads, who=who)
     ctx = _ctx(ads, message.recipient_session, env)
     actor = verified_actor(ctx)
@@ -443,3 +454,342 @@ def test_a_refused_message_stays_refused_and_is_not_replayed(world):
     assert ThreadMessage.objects.count() == 1  # no copy was re-sent
     assert len(tg.api.messages) == notices  # the room was told only once
     assert not ThreadMessage.objects.filter(recipient_session=room).exists()
+
+
+# -- review of ad1dcd76: the reply goes only to the actor's own origin -------
+
+
+def _tamper(message, **target):
+    message.metadata = {
+        **message.metadata,
+        "telegram_reply_target": {
+            **message.metadata["telegram_reply_target"],
+            **target,
+        },
+    }
+    message.save(update_fields=["metadata"])
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"chat_id": QA_CHAT_ID, "room_id": "qa"},  # another configured room
+        {"chat_id": int(GABE_ID), "room_id": None},  # another user's DM
+        {"is_topic_message": True, "message_thread_id": 999},  # another topic
+        {"bot_name": "devbox"},  # another bot's target
+        {"chat_id": str(ADMIN_CHAT_ID)},  # not an integer chat
+    ],
+)
+def test_a_reply_target_other_than_the_actors_origin_is_never_posted(world, target):
+    registry, storytime, ads, _devbox, tg = world
+    message, _env_, _room = _send(storytime, ads)
+    _tamper(message, **target)
+    assert _run(message, registry, ads).await_count == 1
+
+    result = _answer(ads, message, text="CONFIDENTIAL ADMIN REPORT")
+
+    assert tg.api.messages == []
+    assert messaging.route_delegated_reply(ads, result) is False
+    assert not TelegramNotice.objects.filter(kind="delegated_reply").exists()
+
+
+def _topic_env(storytime, topic: int):
+    tg = storytime.plugin("telegram")
+    msg = _msg(ADMIN_CHAT_ID, LEE_ID) | {
+        "is_topic_message": True,
+        "message_thread_id": topic,
+    }
+    room = tg.rooms["admin"]
+    return {
+        "telegram_actor": tg.actor_envelope_for(msg, room=room),
+        "telegram_reply_target": tg.reply_target_for_message(msg, room=room),
+    }
+
+
+@pytest.mark.django_db
+def test_a_topic_actor_gets_its_reply_in_its_own_topic_only(world):
+    registry, storytime, ads, _devbox, tg = world
+    message, _env_, _room = _send(storytime, ads)
+    env = _topic_env(storytime, 42)
+    message.metadata = {**message.metadata, **env}
+    message.save(update_fields=["metadata"])
+    assert _run(message, registry, ads).await_count == 1
+
+    _answer(ads, message)
+
+    [posted] = tg.api.messages
+    assert posted["chat_id"] == ADMIN_CHAT_ID
+    assert posted["message_thread_id"] == 42
+
+    # The same actor with its target moved to topic 999 posts nothing.
+    other, _env2, _room2 = _send(storytime, ads)
+    other.metadata = {**other.metadata, **env}
+    other.save(update_fields=["metadata"])
+    _tamper(other, message_thread_id=999)
+    assert _run(other, registry, ads).await_count == 1
+    _answer(ads, other)
+    assert len(tg.api.messages) == 1
+
+
+def _dm_env(storytime, who: str):
+    tg = storytime.plugin("telegram")
+    msg = {
+        "message_id": 11,
+        "chat": {"id": int(who), "type": "private", "first_name": "x"},
+        "from": {"id": int(who), "is_bot": False, "first_name": "x"},
+        "text": "hi",
+    }
+    return {
+        "telegram_actor": tg.actor_envelope_for(msg),
+        "telegram_reply_target": tg.reply_target_for_message(msg),
+    }
+
+
+@pytest.mark.django_db
+def test_a_dm_actor_gets_its_reply_in_its_own_dm_only(world):
+    registry, storytime, ads, _devbox, tg = world
+    message, _env_, _room = _send(storytime, ads)
+    env = _dm_env(storytime, LEE_ID)
+    assert env["telegram_actor"]["room_id"] is None
+    message.metadata = {**message.metadata, **env}
+    message.save(update_fields=["metadata"])
+    assert _run(message, registry, ads).await_count == 1
+
+    _answer(ads, message)
+
+    [posted] = tg.api.messages
+    assert posted["chat_id"] == int(LEE_ID)
+
+    # Lee's DM actor with the target moved to Gabe's DM posts nothing.
+    other, _env2, _room2 = _send(storytime, ads)
+    other.metadata = {**other.metadata, **env}
+    other.save(update_fields=["metadata"])
+    _tamper(other, chat_id=int(GABE_ID))
+    assert _run(other, registry, ads).await_count == 1
+    _answer(ads, other)
+    assert len(tg.api.messages) == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("chat_id", "reason"),
+    [
+        (ADMIN_CHAT_ID, "a room's chat without its room"),
+        (-100777, "a group chat outside a configured room"),
+        (None, "no origin chat"),
+        (int(GABE_ID), "private chat is not the actor's own"),
+    ],
+)
+def test_an_actor_without_a_room_cannot_skip_the_room_check(world, chat_id, reason):
+    """Stripping ``room_id`` must not bypass the room/chat check: on an issuer
+    with rooms (and no ``target_thread``, as Storytime) a group chat always
+    has a room, and a private chat is only ever the actor's own."""
+    _registry, storytime, ads, _devbox, tg = world
+    env = _env(storytime, LEE_ID, room="admin", chat_id=ADMIN_CHAT_ID)
+    roomless = {**env["telegram_actor"], "room_id": None, "chat_id": chat_id}
+    for bot in (ads, storytime):  # cross-bot and same-bot alike
+        assert telegram_actor_check(roomless, bot) == (None, reason)
+    tg.rooms = {"qa": tg.rooms["qa"]}  # the admin room removed: still refused
+    assert telegram_actor_check(roomless, ads)[0] is None
+    assert envelope_refusal({"telegram_actor": roomless}, ads) == STALE_ACTOR_REFUSAL
+
+
+# -- review of ad1dcd76: the issuer's non_super_admin_call_bots still applies --
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("who", [RYAN_ID, GABE_ID])
+def test_non_super_admin_call_bots_is_enforced_on_the_recipient(world, who, caplog):
+    """The issuer's existing ``policy.non_super_admin_call_bots`` (enforced at
+    send by ``allowed_call_bots_for_actor``) is re-checked at delivery, as
+    the policy pin did before: narrowing it refuses queued work."""
+    registry, storytime, ads, devbox, tg = world
+    tg.policy = replace(tg.policy, non_super_admin_call_bots=("ads",))
+    to_ads, env, _room = _send(storytime, ads, who=who)
+    to_devbox, env_devbox, _room2 = _send(storytime, devbox, who=who)
+    lee_to_devbox, lee_env, _room3 = _send(storytime, devbox, who=LEE_ID)
+
+    # Allowed for Ads, never for Devbox; Lee (super_admin) is not limited.
+    assert envelope_refusal(env, ads) == ""
+    assert envelope_refusal(env_devbox, devbox) == STALE_ACTOR_REFUSAL
+    assert envelope_refusal(lee_env, devbox) == ""
+    role = "owner" if who == RYAN_ID else "writer"
+    assert telegram_actor_check(env_devbox["telegram_actor"], devbox) == (
+        None,
+        f"storytime policy does not allow role {role!r} to message devbox",
+    )
+
+    # Revoked (as live storytime has it: []) with a rollover: queued work refuses.
+    tg.policy = replace(tg.policy, non_super_admin_call_bots=())
+    _rollover(tg)
+    ask = _run(to_ads, registry, ads)
+    ask.assert_not_awaited()
+    assert to_ads.status == ThreadMessageStatus.FAILED
+    assert to_ads.error == STALE_ACTOR_REFUSAL
+    assert f"policy does not allow role {role!r} to message ads" in caplog.text
+    assert _run(to_devbox, registry, devbox).await_count == 0
+    assert _run(lee_to_devbox, registry, devbox).await_count == 1
+
+
+# -- review of ad1dcd76: only the issuer's own one-way forward is posted -----
+
+
+@pytest.mark.django_db
+def test_a_sub_delegation_by_the_recipient_is_not_posted_to_the_room(world):
+    """Storytime -> Ads -> Devbox: Devbox's answer to Ads's sub-task (which
+    inherits Storytime's envelope) goes to Ads, never into Storytime's room;
+    only Ads's own final reply is posted."""
+    registry, storytime, ads, devbox, tg = world
+    ads.definition.call_bots = ["devbox"]
+    first, env, _room = _send(storytime, ads)
+    assert _run(first, registry, ads).await_count == 1
+    devbox_main = ConversationSession.objects.create(
+        user=first.recipient_session.user, bot_name="devbox"
+    )
+    sub = ThreadMessage.objects.create(
+        sender_session=first.recipient_session,  # Ads, not Storytime
+        recipient_session=devbox_main,
+        text="Sub-task from Ads",
+        metadata={**env, "report": True},
+        status=ThreadMessageStatus.DELIVERED,
+    )
+    assert _run(sub, registry, devbox).await_count == 1
+
+    _answer(devbox, sub, text="Devbox internal notes")
+    assert tg.api.messages == []
+
+    _answer(ads, first, text="Final Ads answer")
+    [posted] = tg.api.messages
+    assert posted["text"].startswith("ads (asked via @storytime)")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"reply_mode": "notification", "notification": True},
+        {"reply_mode": "record"},
+        {"worker_finished": True},
+        {"message_provenance": {"kind": "event"}},
+    ],
+)
+def test_silent_and_internal_messages_are_not_posted(world, extra):
+    registry, storytime, ads, _devbox, tg = world
+    message, _env_, _room = _send(storytime, ads)
+    message.metadata = {**message.metadata, **extra}
+    message.save(update_fields=["metadata"])
+    message.status = ThreadMessageStatus.ANSWERED
+    message.save(update_fields=["status"])
+    result = _answer(ads, message, text="Acknowledged")
+    assert messaging.route_delegated_reply(ads, result) is False
+    assert tg.api.messages == []
+
+
+@pytest.mark.django_db
+def test_a_reply_for_another_session_is_not_posted(world):
+    registry, storytime, ads, _devbox, tg = world
+    message, _env_, _room = _send(storytime, ads)
+    assert _run(message, registry, ads).await_count == 1
+    _answer(ads, message)
+    TelegramNotice.objects.all().delete()
+    tg.api.messages.clear()
+    other = ConversationSession.objects.create(
+        user=message.recipient_session.user, bot_name="ads"
+    )
+    call = StructuredCall.objects.create(
+        session=other,
+        user=other.user,
+        kind="chat_reply",
+        status=StructuredCallStatus.COMPLETED,
+        request="x",
+        metadata={"thread_message": str(message.pk)},
+    )
+    result = TurnResult(session=other, call=call, reply=ChatReply(text="x"))
+    assert messaging.route_delegated_reply(ads, result) is False
+    assert tg.api.messages == []
+
+
+# -- review of ad1dcd76: hardening ---------------------------------------------
+
+
+@pytest.mark.django_db
+def test_the_receipt_is_written_with_the_notice_and_a_pruned_row_never_reposts(
+    world, monkeypatch
+):
+    registry, storytime, ads, _devbox, tg = world
+    message, _env_, _room = _send(storytime, ads)
+    assert _run(message, registry, ads).await_count == 1
+
+    # The receipt exists before the post is attempted.
+    seen: list[bool] = []
+    post = tg.post_runtime_notice
+
+    async def checked_post(key, target, text):
+        from asgiref.sync import sync_to_async
+
+        seen.append(await sync_to_async(_receipted)(key))
+        return await post(key, target, text)
+
+    monkeypatch.setattr(tg, "post_runtime_notice", checked_post)
+    result = _answer(ads, message)
+    assert seen == [True]
+    assert len(tg.api.messages) == 1
+
+    # The sweep pruned the settled row: nothing is recreated or re-posted.
+    TelegramNotice.objects.filter(kind="delegated_reply").delete()
+    assert messaging.route_delegated_reply(ads, result) is False
+    assert not TelegramNotice.objects.filter(kind="delegated_reply").exists()
+    assert len(tg.api.messages) == 1
+
+
+@pytest.mark.django_db
+def test_the_posted_reply_is_redacted_bounded_and_never_empty(world):
+    from django_ergo.bots.messaging import DELEGATED_REPLY_LIMIT
+
+    registry, storytime, ads, _devbox, tg = world
+    secret = "sk-ant-api03-" + "A" * 40
+    message, _env_, _room = _send(storytime, ads)
+    assert _run(message, registry, ads).await_count == 1
+    _answer(ads, message, text=f"Auth header: Bearer {secret}\n" + "X" * 10000)
+    [posted] = tg.api.messages
+    assert secret not in posted["text"]
+    assert "[REDACTED]" in posted["text"]
+    assert len(posted["text"]) <= DELEGATED_REPLY_LIMIT
+    assert posted["text"].endswith("the full answer is in the thread]")
+
+    tg.api.messages.clear()
+    empty, _env2, _room2 = _send(storytime, ads)
+    assert _run(empty, registry, ads).await_count == 1
+    _answer(ads, empty, text="")
+    [posted] = tg.api.messages
+    assert posted["text"] == "ads (asked via @storytime):\n\n(no reply)"
+
+
+@pytest.mark.django_db
+def test_a_reload_during_the_turn_is_seen_by_its_checks(tmp_path):
+    """A registry reloaded mid-turn (``successor``) is what the cross-bot
+    checks read: a demotion there refuses, and the reply is not posted."""
+    reg_v1 = BotRegistry()
+    st_v1 = _bot(tmp_path / "v1", registry=reg_v1, call_bots=("ads",))
+    ads_v1 = _recipient(tmp_path / "v1", reg_v1, "ads")
+    tg_v1 = st_v1.plugin("telegram")
+    tg_v1.api = FakeTelegram()
+    reg_v2 = BotRegistry()
+    st_v2 = _bot(tmp_path / "v2", registry=reg_v2, call_bots=("ads",))
+    _recipient(tmp_path / "v2", reg_v2, "ads")
+    tg_v2 = st_v2.plugin("telegram")
+    tg_v2.api = FakeTelegram()
+
+    message, env, _room = _send(st_v1, ads_v1)
+    assert _run(message, reg_v1, ads_v1).await_count == 1
+    _demote(tg_v2)
+    reg_v1.successor = reg_v2
+
+    assert telegram_actor_check(env["telegram_actor"], ads_v1) == (
+        None,
+        "role changed (super_admin -> owner)",
+    )
+    _answer(ads_v1, message)
+    assert tg_v1.api.messages == []
+    assert tg_v2.api.messages == []

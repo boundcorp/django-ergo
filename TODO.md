@@ -64,7 +64,7 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
 
 ### Next
 
-- [ ] **The `bots` process never reloads bot.yaml**: it keeps stamping Telegram envelopes with the policy it loaded at startup while Celery reloads the checkout. Cross-bot delivery no longer cares, but same-bot work started in the bots process and run in Celery still compares pins strictly (worker steps, background tasks, paused-turn resume, a Storytime-to-Storytime event message), as does the Storytime tool-side `deployed_config_drift` refusal (ergo-bots #454). A restart after each policy-changing ergo-bots merge closes the window.
+- [ ] **The `bots` process never reloads bot.yaml**: it keeps stamping Telegram envelopes with the policy it loaded at startup while Celery reloads the checkout. Cross-bot delivery no longer cares, but same-bot work started in the bots process and run in Celery still compares pins strictly (worker steps, background tasks, paused-turn resume, a Storytime-to-Storytime event message), as does the Storytime tool-side `deployed_config_drift` refusal (ergo-bots #454). A restart after each policy-changing ergo-bots merge closes the window. Follow-up (not in PR #464): a `bots_serve` watcher that fingerprints the bot folders, preflights `load_registry` on a change, drains in-flight turns and exits so Kubernetes restarts it on the new config.
 
 - [ ] **External service intake + Studio render bridge** (integration PR,
   rebuilt on cleared PR #457 `d2c29043`): Celery `SERVICE_REQUEST_RUNNER`,

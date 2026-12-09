@@ -1242,69 +1242,152 @@ def _route_reply(bot: Bot, session: ConversationSession, result: TurnResult) -> 
 
 
 DELEGATED_REPLY_KIND = "delegated_reply"
+# One bounded Telegram message (its limit is 4096), header included.
+DELEGATED_REPLY_LIMIT = 3500
 
 
-def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:  # noqa: PLR0911
+def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:
     """Post a cross-bot delegation's final answer to its original Telegram room.
 
     A one-way forward (``report``) from a Telegram room's bot to another bot
     has no reply back to the sender, and the recipient usually has no
     Telegram plugin of its own, so its answer reached nobody. This posts it,
-    durably and once (``TelegramPlugin.announce``, keyed by the thread
-    message), through the ISSUING bot's plugin to the envelope's immutable
-    ``telegram_reply_target`` (room and topic), and only while the actor
-    still verifies. A turn that ended without a reply posts its honest
-    "(no reply: ...)" text. Nothing is added to the sender's transcript.
-    Same-bot, reply, service, untrusted, failed or approval-waiting turns are
-    left to their usual paths. Returns whether this call posted it.
+    durably and once (a ``TelegramNotice`` keyed by the thread message, with
+    its ``NoticeDeliveryReceipt`` written in the same transaction), through
+    the ISSUING bot's plugin, and only to the room, chat and topic the
+    verified actor spoke in. Only the forward the issuer sent itself counts:
+    a sub-delegation the recipient made (which inherits the envelope), a
+    silent notification or record, an event and a worker result never post.
+    The text is redacted and bounded; a turn that ended without a reply
+    posts its honest "(no reply: ...)" text. Nothing is added to the
+    sender's transcript. Returns whether this call posted it.
     """
     from django_ergo.bots.policy_review import _issuing_telegram_plugin
     from django_ergo.bots.policy_review import envelope_from_metadata
-    from django_ergo.bots.policy_review import envelope_refusal
-    from django_ergo.bots.policy_review import has_verified_notice_receipt
-    from django_ergo.conversation.models import TelegramNotice
+    from django_ergo.bots.policy_review import redact
 
     call = result.call
     message_id = (call.metadata or {}).get("thread_message") if call else None
     if not message_id or result.needs_approval:
         return False
-    message = ThreadMessage.objects.filter(id=message_id).first()
-    if (
-        message is None
-        or message.status != ThreadMessageStatus.ANSWERED
-        or message.in_reply_to_id is not None
-        or not (message.metadata or {}).get("report")
-    ):
+    message = (
+        ThreadMessage.objects.select_related("sender_session")
+        .filter(id=message_id)
+        .first()
+    )
+    if message is None or not _delegated_reply_due(message, result):
         return False
     env = envelope_from_metadata(message.metadata)
-    actor, target = env.get("telegram_actor"), env.get("telegram_reply_target")
-    if (
-        set(env) != {"telegram_actor", "telegram_reply_target"}
-        or not isinstance(target, dict)
-        or target.get("chat_id") is None
-    ):
+    target = _delegated_reply_target(env, bot, message)
+    if target is None:
         return False
-    issuer = str(actor.get("bot_name") or "")
-    if not issuer or issuer == bot.name or envelope_refusal(env, bot):
-        return False
+    issuer = message.sender_session.bot_name
     plugin = _issuing_telegram_plugin(bot, issuer)
-    announce = getattr(plugin, "announce", None)
-    if not callable(announce):
-        return False
-    key = f"{DELEGATED_REPLY_KIND}:{message.pk}"
-    if not TelegramNotice.objects.filter(notice_key=key).exists() and (
-        has_verified_notice_receipt(
-            bot_name=issuer,
-            kind=DELEGATED_REPLY_KIND,
-            notice_key=key,
-            event_key="",
-            call_id="",
-            service_request_id="",
-        )
+    if not callable(getattr(plugin, "record_notice", None)) or not callable(
+        getattr(plugin, "post_runtime_notice", None)
     ):
-        return False  # posted long ago; its outbox row was pruned
-    text = f"{bot.name} (asked via @{issuer}):\n\n{message.reply_text or ''}"
-    return bool(async_to_sync(announce)(key, target, text, kind=DELEGATED_REPLY_KIND))
+        return False
+    text = f"{bot.name} (asked via @{issuer}):\n\n"
+    text += redact(message.reply_text or "").strip() or "(no reply)"
+    if len(text) > DELEGATED_REPLY_LIMIT:
+        marker = "\n\n[… cut; the full answer is in the thread]"
+        text = text[: DELEGATED_REPLY_LIMIT - len(marker)].rstrip() + marker
+    posting = _record_delegated_reply(plugin, issuer, message, target, text)
+    if posting is None:
+        return False
+    return bool(async_to_sync(plugin.post_runtime_notice)(*posting))
+
+
+def _delegated_reply_due(message: ThreadMessage, result: TurnResult) -> bool:
+    """Whether ``message`` is an answered one-way forward from its issuer."""
+    meta = message.metadata or {}
+    return bool(
+        message.status == ThreadMessageStatus.ANSWERED
+        and message.in_reply_to_id is None
+        and message.recipient_session_id == result.session.pk
+        and message.sender_session is not None
+        and meta.get("report")
+        and not meta.get("notification")
+        and not meta.get("worker_finished")
+        and meta.get("reply_mode") not in ("notification", "record")
+        and (meta.get("message_provenance") or {}).get("kind") != "event"
+    )
+
+
+def _delegated_reply_target(env: dict, bot: Bot, message: ThreadMessage) -> dict | None:
+    """The envelope's reply target if it is exactly the verified actor's origin.
+
+    The actor must still verify (``telegram_actor_check``), its issuer must
+    be the bot that sent ``message`` (not ``bot`` itself), and the target
+    must name the actor's own chat, room and topic: never another room, DM
+    or topic.
+    """
+    from django_ergo.bots.policy_review import telegram_actor_check
+
+    target = env.get("telegram_reply_target")
+    if set(env) != {"telegram_actor", "telegram_reply_target"} or not isinstance(
+        target, dict
+    ):
+        return None
+    actor, why = telegram_actor_check(env.get("telegram_actor"), bot)
+    if actor is None:
+        logger.warning("Not posting thread message %s's reply: %s", message.pk, why)
+        return None
+    issuer = message.sender_session.bot_name
+    if (
+        actor.bot_name != issuer
+        or issuer == bot.name
+        or target.get("bot_name") not in (None, "", issuer)
+    ):
+        return None
+    chat_id = target.get("chat_id")
+    if (
+        isinstance(chat_id, bool)
+        or not isinstance(chat_id, int)
+        or str(chat_id) != str(actor.chat_id)
+        or (target.get("room_id") or None) != (actor.room_id or None)
+        or (target.get("is_topic_message") is True) != actor.is_topic_message
+        or target.get("message_thread_id") != actor.message_thread_id
+    ):
+        return None
+    return target
+
+
+def _record_delegated_reply(
+    plugin, issuer: str, message: ThreadMessage, target: dict, text: str
+) -> tuple[str, dict, str] | None:
+    """Record the notice and its receipt atomically; what to post now, if any.
+
+    As ``policy_review.announce_refusal``: a notice already pruned (its
+    receipt remains) is never recreated, and a live one is posted only while
+    still due (the sweep owns retries and the one honest follow-up).
+    """
+    from django_ergo.bots.policy_review import has_verified_notice_receipt
+    from django_ergo.bots.policy_review import record_notice_receipt
+    from django_ergo.conversation.models import TelegramNotice
+
+    key = f"{DELEGATED_REPLY_KIND}:{message.pk}"
+    receipt = {
+        "bot_name": issuer,
+        "kind": DELEGATED_REPLY_KIND,
+        "notice_key": key,
+        "event_key": "",
+        "call_id": "",
+        "service_request_id": "",
+    }
+    with transaction.atomic():
+        live = TelegramNotice.objects.select_for_update().filter(notice_key=key).first()
+        if live is None:
+            if has_verified_notice_receipt(**receipt):
+                return None  # posted long ago; its outbox row was pruned
+            plugin.record_notice(key, target, text, kind=DELEGATED_REPLY_KIND)
+            record_notice_receipt(**receipt)
+            live = TelegramNotice.objects.get(notice_key=key)
+            return key, dict(live.notice_target or {}), live.text
+        record_notice_receipt(**receipt)
+        if live.notice in ("due", "followup_due"):
+            return key, dict(live.notice_target or {}), live.text
+    return None
 
 
 def _report_worker_result(

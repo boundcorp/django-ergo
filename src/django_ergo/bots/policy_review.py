@@ -505,14 +505,21 @@ def policy_for_bot(bot: Bot | None) -> RolePolicy | None:
     return policy if isinstance(policy, RolePolicy) else None
 
 
+def _live_registry(bot: Bot | None):
+    """``bot``'s registry, or the newest one that replaced it (a reload while
+    a turn runs), so a cross-bot check reads the issuer's CURRENT config."""
+    registry = getattr(bot, "registry", None)
+    latest = getattr(registry, "latest", None)
+    return latest() if callable(latest) else registry
+
+
 def _issuing_telegram_plugin(bot: Bot | None, bot_name: str):
     """The live telegram plugin of the bot that issued an actor envelope."""
     if bot is None or not bot_name:
         return None
     issuer = bot
     if bot_name != getattr(bot, "name", None):
-        registry = getattr(bot, "registry", None)
-        bots = getattr(registry, "bots", None)
+        bots = getattr(_live_registry(bot), "bots", None)
         issuer = bots.get(bot_name) if isinstance(bots, dict) else None
         if issuer is None:
             return None
@@ -588,8 +595,21 @@ def telegram_actor_check(  # noqa: C901, PLR0911, PLR0912
             return None, (
                 f"policy changed ({raw.get('policy_version')} -> {policy.version})"
             )
+        if (
+            delegated
+            and not plugin.is_super_admin_role(role)
+            and getattr(bot, "name", "") not in policy.non_super_admin_call_bots
+        ):
+            # The issuer's existing send-time rule (allowed_call_bots_for_actor).
+            return None, (
+                f"{bot_name} policy does not allow role {role!r} to message "
+                f"{getattr(bot, 'name', '')}"
+            )
     room_id = raw.get("room_id")
-    if room_id is not None:
+    if room_id is None:
+        if why := _roomless_chat_refusal(plugin, raw.get("chat_id"), actor_id):
+            return None, why
+    else:
         rooms = getattr(plugin, "rooms", None) or {}
         room = rooms.get(room_id)
         if room is None:
@@ -625,11 +645,43 @@ def telegram_actor_check(  # noqa: C901, PLR0911, PLR0912
     ), ""
 
 
+def _roomless_chat_refusal(plugin: Any, chat_id: Any, actor_id: str) -> str:
+    """Why an actor without a room may not be trusted for its chat ('' if it may).
+
+    Only what Telegram intake itself produces: a private chat is only ever
+    the actor's own (its chat ID is the user's); a configured room's chat
+    always carries its room; and a bot with rooms but no ``target_thread``
+    takes no group message outside a room (``TelegramPlugin.session_for``),
+    so stripping ``room_id`` never skips the room/chat check.
+    """
+    chat = None
+    if not isinstance(chat_id, bool) and str(chat_id).lstrip("-").isdigit():
+        chat = int(str(chat_id))
+    if chat is not None and chat > 0:
+        return "" if str(chat) == actor_id else "private chat is not the actor's own"
+    rooms = getattr(plugin, "rooms", None) or {}
+    governed = getattr(plugin, "policy", None) is not None or bool(rooms)
+    if chat is None:
+        return "no origin chat" if governed else ""
+    room_chats = {str(c) for c in (getattr(plugin, "_chat_to_room", None) or {})}
+    for room in rooms.values():
+        room_chats |= {
+            str(room.chat_id),
+            str(plugin.room_active_chat_id(room)),
+            *(str(c) for c in room.legacy_chat_ids),
+        }
+    if str(chat) in room_chats:
+        return "a room's chat without its room"
+    if rooms and not getattr(plugin, "target_thread", None):
+        return "a group chat outside a configured room"
+    return ""
+
+
 def _delegation_refusal(bot: Bot | None, issuer_name: str) -> str:
     """Why the issuing bot may no longer hand work to ``bot`` ('' if it may):
     it is no longer loaded, or may no longer message ``bot``
     (``permissions.call_bots``, parent or sub-bot; ``BotRegistry.may_call``)."""
-    registry = getattr(bot, "registry", None)
+    registry = _live_registry(bot)
     bots = getattr(registry, "bots", None)
     issuer = bots.get(issuer_name) if isinstance(bots, dict) else None
     may_call = getattr(registry, "may_call", None)
