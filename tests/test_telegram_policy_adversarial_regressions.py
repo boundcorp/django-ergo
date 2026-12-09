@@ -775,10 +775,12 @@ def test_p0_ux1_after_turn_surfaces_worker_completions_updates_and_errors(
     )
 
     sent = plugin.api.sent()
-    assert len(sent) == 3
+    # The worker failure stays internal (group room); the finished asset and
+    # the question that needs the requester's decision are sent once each.
+    assert len(sent) == 2
     assert sent[0]["chat_id"] == QA_CHAT and "recut is ready" in sent[0]["text"]
-    assert sent[1]["chat_id"] == QA_CHAT and "ffmpeg exit 1" in sent[1]["text"]
-    assert sent[2]["chat_id"] == QA_CHAT and "9:16 or 16:9" in sent[2]["text"]
+    assert sent[1]["chat_id"] == QA_CHAT and "9:16 or 16:9" in sent[1]["text"]
+    assert not any("ffmpeg exit 1" in m["text"] for m in sent)
 
 
 # -- P0-UX-2: deliver_media contract, supports_streaming, >50 MB fallback -----

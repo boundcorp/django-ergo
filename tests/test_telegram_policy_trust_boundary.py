@@ -858,7 +858,7 @@ def test_p2_rt7_context_builder_restricts_without_skillset(tmp_path, lee):
 
 
 @pytest.mark.django_db
-def test_unopened_dm_notice_names_the_reason(tmp_path, lee):
+def test_unopened_dm_reason_stays_out_of_the_room(tmp_path, lee, caplog):
     bot = _bot(tmp_path)
     tg: TelegramPlugin = bot.plugin("telegram")
     qa = ConversationSession.objects.create(
@@ -877,11 +877,15 @@ def test_unopened_dm_notice_names_the_reason(tmp_path, lee):
 
     tg.api = SimpleNamespace(token="12345:TEST", call=fake_call)
     _call, result, target = _escalation(bot, lee, qa)
-    async_to_sync(tg.send_result)(QA_CHAT_ID, result, reply_target=target)
+    with caplog.at_level("WARNING"):
+        async_to_sync(tg.send_result)(QA_CHAT_ID, result, reply_target=target)
     (text,) = [
         p["text"] for m, p in sent if m == "sendMessage" and p["chat_id"] == QA_CHAT_ID
     ]
-    assert "/start" in text and "web app" in text and "nothing has run" in text
+    # The partner room gets one concise reply; why the approver could not be
+    # reached is a backend problem, logged and noted for the owner.
+    assert "nothing has run" in text and "/start" not in text
+    assert any("/start" in r.getMessage() for r in caplog.records)
 
 
 def test_escalation_failure_text_distinguishes_reasons():

@@ -349,16 +349,32 @@ def _notice_target(target) -> dict:
     return {k: target[k] for k in keys if isinstance(target.get(k), str | int | bool)}
 
 
+def is_group_target(target) -> bool:
+    """Whether ``target`` (a reply target dict or a chat id) is a group room or
+    topic (a negative Telegram chat id), where partners may be present.
+
+    Background failures (refusals, undelivered approvals, failed or
+    interrupted turns, unhandled messages) are never posted to one; they are
+    logged and noted in the owner's main chat (``TelegramPlugin.keep_internal``).
+    """
+    chat_id = target.get("chat_id") if isinstance(target, dict) else target
+    if isinstance(chat_id, bool):
+        return False
+    try:
+        return int(chat_id) < 0
+    except (TypeError, ValueError):
+        return False
+
+
 def quiet_room_notice(key: str, target) -> bool:
     """Whether runtime notice ``key`` is a background failure bound for a group
-    room (negative chat id), which is never posted (``QUIET_ROOM_NOTICE_PREFIXES``)."""
-    chat_id = target.get("chat_id") if isinstance(target, dict) else None
+    room, which is never posted (``QUIET_ROOM_NOTICE_PREFIXES``)."""
     return (
         isinstance(key, str)
         and key.startswith(QUIET_ROOM_NOTICE_PREFIXES)
-        and isinstance(chat_id, int)
-        and not isinstance(chat_id, bool)
-        and chat_id < 0
+        and isinstance(target, dict)
+        and isinstance(target.get("chat_id"), int)
+        and is_group_target(target)
     )
 
 
@@ -1849,6 +1865,14 @@ class TelegramPlugin(BotPlugin):
         elif result.error:
             if not await self._claim_delivery(result.call, "reply"):
                 return
+            if is_group_target(chat_id):
+                await self.keep_internal(
+                    reply_target or {"chat_id": chat_id},
+                    result.error,
+                    kind="turn error",
+                )
+                await self._settle_delivery(result.call, "reply", "internal")
+                return
             extra = self._delivery_extra(reply_target, include_reply_threading=True)
             try:
                 await self.send_text(
@@ -1884,13 +1908,21 @@ class TelegramPlugin(BotPlugin):
         await self._settle_delivery(result.call, key, "sent")
 
     @_one_snapshot
-    async def _send_result(  # noqa: C901, PLR0912
+    async def _send_result(  # noqa: C901, PLR0912, PLR0915
         self, chat_id, result: TurnResult, *, reply_target: dict | None = None
     ) -> None:
         target_extra = self._delivery_extra(reply_target, include_reply_threading=True)
         if not result.approvals:
             text = result.text or ""
-            if result.error:
+            if result.error and is_group_target(chat_id):
+                await self.keep_internal(
+                    reply_target or {"chat_id": chat_id},
+                    result.error,
+                    kind="turn error",
+                )
+                if not text:
+                    return
+            elif result.error:
                 failure = f"Sorry, something went wrong: {result.error}"
                 text = f"{text}\n\n{failure}" if text else failure
             extra = {**target_extra}
@@ -1997,10 +2029,22 @@ class TelegramPlugin(BotPlugin):
                 await self._park_non_blocking_escalation(
                     result.session, result.call, result.approvals
                 )
+            if sent is None and is_group_target(chat_id):
+                # Why the approver could not be reached is a backend problem
+                # for the owner, not a decision for the room.
+                await self.keep_internal(
+                    reply_target or {"chat_id": chat_id},
+                    f"Approval prompt for call {call_id} not delivered: "
+                    + escalation_failure_text(failure),
+                    kind="escalation",
+                )
             notice = (
                 "This request requires super_admin approval before it can run. "
                 "I've sent it for review and will follow up here once it's decided."
                 if sent is not None
+                else "This request requires super_admin approval before it can run; "
+                "nothing has run yet. I'll follow up here once it's decided."
+                if is_group_target(chat_id)
                 else (
                     "This request requires super_admin approval before it can run. "
                     + escalation_failure_text(failure)
@@ -3494,6 +3538,47 @@ class TelegramPlugin(BotPlugin):
         )
         return created
 
+    async def keep_internal(self, target, text: str, *, kind: str) -> None:
+        """Keep a background failure meant for a group room out of it.
+
+        Logged (WARNING), and noted once in the owner's main chat as a
+        non-waking Ergo note (no turn, no Telegram post, so it cannot loop).
+        While that chat has a turn running the note is skipped, never written
+        into the turn; the log line stays. Never raises.
+        """
+        target = target if isinstance(target, dict) else {}
+        where = target.get("title") or target.get("room_id") or target.get("chat_id")
+        logger.warning("Telegram %s for %s kept internal: %s", kind, where, text[:500])
+        try:
+            from asgiref.sync import sync_to_async
+
+            from django_ergo.bots.messaging import busy
+            from django_ergo.conversation.identity import system_identity
+            from django_ergo.conversation.messages import add_message
+
+            owner = await self.thread_owner()
+            if owner is None:
+                return
+            session = await self.bot.main_session(owner)
+            if await sync_to_async(busy, thread_sensitive=True)(session):
+                return
+            await add_message(
+                session,
+                "user",
+                [
+                    {
+                        "block_type": "text",
+                        "text": (
+                            f"(Ergo: {kind} for Telegram {where}, kept out of the "
+                            f"room and not posted there: {text[:2000]})"
+                        ),
+                    }
+                ],
+                author=system_identity(),
+            )
+        except Exception:  # noqa: BLE001 — the log line above is the record
+            logger.warning("Could not note a Telegram %s for the owner", kind)
+
     async def post_runtime_notice(self, key: str, target: dict, text: str) -> bool:
         from asgiref.sync import sync_to_async
 
@@ -3502,7 +3587,8 @@ class TelegramPlugin(BotPlugin):
         from django_ergo.conversation.models import TelegramNotice
 
         if quiet_room_notice(key, target):
-            await sync_to_async(_suppress_notice, thread_sensitive=True)(key, text)
+            if await sync_to_async(_suppress_notice, thread_sensitive=True)(key, text):
+                await self.keep_internal(target, text, kind=key.split(":", 1)[0])
             return False
 
         service_row_pk: list[str | None] = [None]
@@ -5153,7 +5239,14 @@ class TelegramPlugin(BotPlugin):
             chat = message.get("chat") or {}
             room = self.room_for_chat(chat)
             reply_target = self.reply_target_for_message(message, room=room)
-            if chat_id := reply_target.get("chat_id"):
+            if is_group_target(reply_target):
+                await self.keep_internal(
+                    reply_target,
+                    f"Telegram turn {job.name} was interrupted; it is not run "
+                    "again automatically.",
+                    kind="interrupted turn",
+                )
+            elif chat_id := reply_target.get("chat_id"):
                 await self.send_text(
                     chat_id,
                     "A Telegram turn was interrupted. Some actions may already have "
@@ -5218,6 +5311,13 @@ class TelegramPlugin(BotPlugin):
         reply_target = self.reply_target_for_message(message or {}, room=room)
         chat_id = reply_target.get("chat_id")
         if chat_id is None:
+            return
+        if is_group_target(chat_id):
+            await self.keep_internal(
+                reply_target,
+                f"A message was not handled ({type(error).__name__}: {error}).",
+                kind="intake failure",
+            )
             return
         with contextlib.suppress(Exception):
             await self.send_text(
