@@ -229,9 +229,19 @@ def request_stop(session_id) -> bool:
 def stop_paused_turn(session_id) -> bool:
     """End a turn waiting for approval: decline its tool calls and stop before the model's
     next step, so its request gets an answer and the messages queued behind it go out."""
+    from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.models import StructuredCall
 
-    if not StructuredCall.objects.filter(session_id=session_id, status="awaiting_approval").exists():
+    pending = (
+        StructuredCall.objects.select_related("session")
+        .filter(session_id=session_id, status="awaiting_approval")
+        .order_by("-created_at")
+        .first()
+    )
+    if pending is None:
+        return False
+    integrity_ok, _ = verify_call_service_envelope(None, pending)
+    if not integrity_ok:
         return False
     run_turn.delay(str(session_id), None, False, [], None, True)
     notify(session_id)
@@ -592,6 +602,12 @@ def answer_approval(
     try:
         bot = loaded_bot(session)
         pending = async_to_sync(bot.pending_call)(session)
+        if pending is not None:
+            from django_ergo.bots.service_intake import verify_call_service_envelope
+
+            integrity_ok, _ = verify_call_service_envelope(bot, pending)
+            if not integrity_ok:
+                return
         waiting = sorted(a["id"] for a in (pending.metadata or {}).get("pending_approvals", [])) if pending else []
         if pending is not None and (approval_ids is None or sorted(approval_ids) == waiting):
             from django_ergo.conversation.toolkit import approval_pending_digest, authenticated_approval_batch
@@ -1264,37 +1280,173 @@ DEAD_TURN_ERROR = "The turn stopped without finishing (its worker or process exi
 DEAD_DELEGATE_CONTINUATION_ERROR = "The delegated continuation may have started; reconcile its actions before retrying."
 
 
-def fail_dead_calls(calls) -> int:
-    """Fail the given in-progress calls whose session holds no turn lock; needs Redis."""
+_RECOVERY_CURSORS: dict[str, tuple[str, str]] = {}
+
+
+def _load_recovery_cursor(cursor_key: str) -> tuple[str, str] | None:
+    client = redis_client()
+    if client is not None and callable(getattr(client, "get", None)):
+        try:
+            raw = client.get(cursor_key)
+        except Exception:  # noqa: BLE001 — best-effort cursor load
+            pass
+        else:
+            if raw is None:
+                _RECOVERY_CURSORS.pop(cursor_key, None)
+                return None
+            if isinstance(raw, bytes):
+                raw = raw.decode()
+            if isinstance(raw, str) and "|" in raw:
+                ts_iso, pk = raw.split("|", 1)
+                if ts_iso and pk:
+                    return ts_iso, pk
+            return None
+    return _RECOVERY_CURSORS.get(cursor_key)
+
+
+def _save_recovery_cursor(cursor_key: str, cursor: tuple[str, str] | None) -> None:
+    if cursor is None:
+        _RECOVERY_CURSORS.pop(cursor_key, None)
+    else:
+        _RECOVERY_CURSORS[cursor_key] = cursor
+    client = redis_client()
+    if client is None:
+        return
+    try:
+        if cursor is None:
+            if callable(getattr(client, "delete", None)):
+                client.delete(cursor_key)
+        elif callable(getattr(client, "set", None)):
+            client.set(cursor_key, f"{cursor[0]}|{cursor[1]}", ex=3600)
+    except Exception:  # noqa: BLE001 — best-effort cursor save
+        pass
+
+
+def _scan_with_cursor(  # noqa: PLR0913
+    qs,
+    *,
+    cursor_key: str,
+    ts_field: str,
+    handle_row,
+    page_size: int = 100,
+    max_scan: int = 500,
+    max_actions: int = 100,
+) -> int:
+    """Fairly paginate ``qs`` ordered by ``(ts_field, pk)`` with bounded work
+    and a durable cursor so >100 skipped or forged rows never starve later rows."""
+    from datetime import datetime
+
+    from django.db.models import Q
+
+    ordered = qs.order_by(ts_field, "pk")
+    cursor = _load_recovery_cursor(cursor_key)
+    actions = 0
+    scanned = 0
+    wrapped = False
+
+    while scanned < max_scan and actions < max_actions:
+        page_qs = ordered
+        if cursor is not None:
+            try:
+                cursor_ts = datetime.fromisoformat(cursor[0])
+                cursor_pk = cursor[1]
+                page_qs = page_qs.filter(
+                    Q(**{f"{ts_field}__gt": cursor_ts}) | Q(**{ts_field: cursor_ts, "pk__gt": cursor_pk})
+                )
+            except (ValueError, TypeError):
+                cursor = None
+                page_qs = ordered
+        remaining_scan = max_scan - scanned
+        fetch = min(page_size, remaining_scan)
+        page = list(page_qs[:fetch])
+        if not page:
+            if cursor is not None and not wrapped:
+                cursor = None
+                wrapped = True
+                continue
+            cursor = None
+            break
+        hit_action_cap = False
+        for row in page:
+            scanned += 1
+            ts_val = getattr(row, ts_field)
+            cursor = (ts_val.isoformat(), str(row.pk))
+            if handle_row(row):
+                actions += 1
+                if actions >= max_actions:
+                    hit_action_cap = True
+                    break
+        if hit_action_cap:
+            break
+        if len(page) < fetch:
+            cursor = None
+            break
+    _save_recovery_cursor(cursor_key, cursor)
+    return actions
+
+
+def fail_dead_calls(calls, *, cursor_key: str = "ergonaut:recover_dead_turns:dead_calls_cursor") -> int:
+    """Fail the given in-progress calls whose session holds no turn lock; needs Redis.
+
+    Verifies call/envelope integrity under ``select_for_update`` inside a
+    transaction before any write or enqueue so forged or tampered service
+    envelopes are never mutated, and fairly paginates past skipped/forged rows."""
+    from django.db import transaction
     from django.utils import timezone
+    from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.models import StructuredCall
 
     if redis_client() is None:
         return 0
-    recovered = 0
-    for call in calls.only("id", "session_id", "metadata", "engine_type")[:100]:
-        if turn_running(call.session_id):
-            continue
-        journal = (call.metadata or {}).get("delegate_approval_recovery") or {}
-        if call.engine_type == "antigravity" and journal.get("phase") in {"approval_claimed", "result_persisted"}:
-            from django_ergo.bots.admission_drain import is_draining
 
-            if is_draining():
-                continue
+    def _handle_dead_call(call) -> bool:
+        if turn_running(call.session_id):
+            return False
+        enqueue_recovery = False
+        failed = False
+        with transaction.atomic():
+            locked = (
+                StructuredCall.objects.select_for_update(of=("self",))
+                .select_related("session")
+                .filter(id=call.id, status="in_progress")
+                .first()
+            )
+            if locked is None:
+                return False
+            integrity_ok, _service_row = verify_call_service_envelope(None, locked, lock_row=True)
+            if not integrity_ok:
+                return False
+            journal = (locked.metadata or {}).get("delegate_approval_recovery") or {}
+            if locked.engine_type == "antigravity" and journal.get("phase") in {"approval_claimed", "result_persisted"}:
+                from django_ergo.bots.admission_drain import is_draining
+
+                if is_draining():
+                    return False
+                enqueue_recovery = True
+            else:
+                error = DEAD_TURN_ERROR
+                if locked.engine_type == "antigravity" and journal.get("phase") == "delegate_started":
+                    error = DEAD_DELEGATE_CONTINUATION_ERROR
+                locked.status = "failed"
+                locked.error = error
+                locked.updated_at = timezone.now()
+                locked.save(update_fields=["status", "error", "updated_at"])
+                failed = True
+        if enqueue_recovery:
             recover_delegate_approval.delay(str(call.session_id), str(call.pk))
-            recovered += 1
-            continue
-        error = DEAD_TURN_ERROR
-        if call.engine_type == "antigravity" and journal.get("phase") == "delegate_started":
-            error = DEAD_DELEGATE_CONTINUATION_ERROR
-        updated = StructuredCall.objects.filter(id=call.id, status="in_progress").update(
-            status="failed", error=error, updated_at=timezone.now()
-        )
-        if updated:
-            recovered += 1
+            return True
+        if failed:
             notify(call.session_id)
             queue_waiting(call.session_id)
-    return recovered
+            return True
+        return False
+
+    return _scan_with_cursor(
+        calls.only("id", "session_id", "metadata", "engine_type", "updated_at"),
+        cursor_key=cursor_key,
+        ts_field="updated_at",
+        handle_row=_handle_dead_call,
+    )
 
 
 @shared_task(
@@ -1308,7 +1460,13 @@ def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
     """Recover a durable approval under the same admission and turn lock as live turns."""
     from django_ergo.bots.admission_drain import execution
     from django_ergo.bots.policy_review import envelope_from_metadata, envelope_refusal
-    from django_ergo.bots.runtime import refuse_delegate_recovery
+    from django_ergo.bots.runtime import (
+        delegate_refusal_needs_settlement,
+        refuse_delegate_recovery,
+        service_refusal_needs_settlement,
+        settle_failed_service_call,
+    )
+    from django_ergo.bots.service_intake import settle_call, verify_call_service_envelope
     from django_ergo.conversation.models import ConversationSession, StructuredCall
 
     with execution(scope=str(session_id)) as admitted:
@@ -1322,19 +1480,32 @@ def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
             if call is None:
                 return
             bot = loaded_bot(session)
+            integrity_ok, service_row = verify_call_service_envelope(bot, call)
+            if not integrity_ok:
+                return
             resume_turn = envelope_from_metadata(call.metadata)
             if call.status == "failed":
-                from django_ergo.bots.runtime import delegate_refusal_needs_settlement
-
-                if delegate_refusal_needs_settlement(call, bot=bot):
-                    refuse_delegate_recovery(
-                        bot,
-                        call,
-                        resume_turn,
-                        call.error or "Delegated approval refused.",
-                    )
-                    notify(session_id)
-                    queue_waiting(session_id)
+                if call.engine_type == "antigravity":
+                    if delegate_refusal_needs_settlement(call, bot=bot):
+                        refused = refuse_delegate_recovery(
+                            bot,
+                            call,
+                            resume_turn,
+                            call.error or "Delegated approval refused.",
+                        )
+                        if (
+                            refused
+                            and service_row is not None
+                            and getattr(bot, "name", None) == service_row.bot_name
+                            and str(call.session_id) == str(service_row.session_id)
+                        ):
+                            settle_call(bot, call)
+                        notify(session_id)
+                        queue_waiting(session_id)
+                elif service_row is not None and service_refusal_needs_settlement(call, bot=bot):
+                    if settle_failed_service_call(bot, call):
+                        notify(session_id)
+                        queue_waiting(session_id)
                 return
             if call.status != "in_progress":
                 return
@@ -1342,7 +1513,14 @@ def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
             if not refusal and resume_turn:
                 refusal = "Delegated approval recovery does not accept Telegram or external-service envelopes."
             if refusal:
-                refuse_delegate_recovery(bot, call, resume_turn, refusal)
+                refused = refuse_delegate_recovery(bot, call, resume_turn, refusal)
+                if (
+                    refused
+                    and service_row is not None
+                    and getattr(bot, "name", None) == service_row.bot_name
+                    and str(call.session_id) == str(service_row.session_id)
+                ):
+                    settle_call(bot, call)
                 notify(session_id)
                 queue_waiting(session_id)
                 return
@@ -1403,7 +1581,17 @@ def recover_dead_deliveries(session_id=None) -> int:
         last_error=Subquery(latest.values("error")[:1]),
     ).filter(last_status="failed", last_error__in=[DEAD_TURN_ERROR, DEAD_DELEGATE_CONTINUATION_ERROR])
     recovered = 0
+    from django_ergo.bots import service_intake
+
     for message in orphans.select_related("recipient_session", "sender_session")[:100]:
+        if isinstance(message.metadata, dict):
+            if service_intake._envelope_integrity_error(message.metadata):  # noqa: SLF001
+                continue
+            if (
+                "service_actor" in message.metadata
+                and service_intake.verified_envelope_request(message.metadata) is None
+            ):
+                continue
         with session_lock(str(message.recipient_session_id), wait=False) as locked:
             if not locked or not orphans.filter(pk=message.pk).exists():
                 continue
@@ -1433,18 +1621,134 @@ def recover_dead_turns() -> int:
             StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session__isnull=False)
         )
         if redis_client() is not None and not is_draining():
-            pending_refusals = StructuredCall.objects.filter(
-                engine_type="antigravity",
+            from django.db.models import CharField, Exists, OuterRef, Q
+            from django.db.models.fields.json import KT
+            from django.db.models.functions import Cast
+            from django_ergo.bots import service_intake
+            from django_ergo.bots.runtime import (
+                delegate_refusal_needs_settlement,
+                service_refusal_needs_settlement,
+            )
+            from django_ergo.bots.service_intake import verify_call_service_envelope
+            from django_ergo.conversation.models import ExternalServiceRequest
+
+            enqueued_calls: set[str] = set()
+            # Never trust bare SQL existence of NoticeDeliveryReceipt or unsealed
+            # delegate_refusal_settlement="settled" metadata to suppress beat
+            # discovery: scan policy_refused delegated (#454/#457) and service
+            # follow-up calls via fair cursor pagination and cryptographically
+            # verify every receipt and binding in Python.
+            unsettled_policy_refused_qs = StructuredCall.objects.filter(
+                Q(engine_type="antigravity") | Q(metadata__has_key="service_actor"),
                 status="failed",
                 error_category=POLICY_REFUSED_CATEGORY,
-                metadata__delegate_refusal_settlement__state="pending",
                 session__isnull=False,
-            ).only("id", "session_id")[:100]
-            for call in pending_refusals:
-                if turn_running(call.session_id):
-                    continue
-                recover_delegate_approval.delay(str(call.session_id), str(call.pk))
-                recovered += 1
+            ).select_related("session")
+
+            def _handle_delegated(call) -> bool:
+                if str(call.pk) in enqueued_calls or turn_running(call.session_id):
+                    return False
+                bot = None
+                try:
+                    bot = loaded_bot(call.session)
+                except Exception:  # noqa: BLE001
+                    bot = None
+                integrity_ok, srow = verify_call_service_envelope(bot, call)
+                if not integrity_ok:
+                    return False
+                if call.engine_type == "antigravity":
+                    settlement = (call.metadata or {}).get("delegate_refusal_settlement")
+                    if isinstance(settlement, dict) and settlement.get("state") == "pending":
+                        needs = True
+                    else:
+                        needs = delegate_refusal_needs_settlement(call, bot=bot)
+                else:
+                    needs = srow is not None and service_refusal_needs_settlement(call, bot=bot)
+                if needs:
+                    enqueued_calls.add(str(call.pk))
+                    recover_delegate_approval.delay(str(call.session_id), str(call.pk))
+                    return True
+                return False
+
+            recovered += _scan_with_cursor(
+                unsettled_policy_refused_qs,
+                cursor_key="ergonaut:recover_dead_turns:delegated_cursor",
+                ts_field="created_at",
+                handle_row=_handle_delegated,
+            )
+
+            # Discover verified pre-failed policy_refused service orphans
+            # (delegated, non-delegated, same-session, and cross-session) in SQL
+            # so active awaiting_approval requests never starve discovery, and
+            # fairly paginate past forged rows without ever mutating them.
+            matching_failed_call = StructuredCall.objects.annotate(
+                _service_req=KT("metadata__service_actor__handoff__service_request")
+            ).filter(
+                status="failed",
+                error_category=POLICY_REFUSED_CATEGORY,
+                _service_req=Cast(OuterRef("pk"), output_field=CharField()),
+            )
+            unsettled_service_qs = (
+                ExternalServiceRequest.objects.filter(
+                    Q(status__in=("admitted", "running", "awaiting_approval"))
+                    | Q(
+                        status="refused",
+                        outbox_target__channel="telegram",
+                        outbox_state="",
+                    ),
+                    session__isnull=False,
+                )
+                .filter(
+                    Q(call__status="failed", call__error_category=POLICY_REFUSED_CATEGORY)
+                    | Exists(matching_failed_call)
+                )
+                .select_related("session", "call")
+            )
+
+            def _handle_service_row(srow) -> bool:
+                if srow.session_id is None:
+                    return False
+                if not service_intake._row_integrity_ok(srow):  # noqa: SLF001
+                    return False
+                scall = service_intake._find_call(srow)  # noqa: SLF001
+                if scall is None or scall.status != "failed" or scall.error_category != POLICY_REFUSED_CATEGORY:
+                    scall = None
+                    for cand in (
+                        StructuredCall.objects.filter(
+                            status="failed",
+                            error_category=POLICY_REFUSED_CATEGORY,
+                            metadata__service_actor__handoff__service_request=str(srow.pk),
+                            session__isnull=False,
+                        )
+                        .select_related("session")
+                        .order_by("-created_at")[:5]
+                    ):
+                        ok, matched_row = verify_call_service_envelope(None, cand)
+                        if ok and matched_row is not None and matched_row.pk == srow.pk:
+                            scall = cand
+                            break
+                if (
+                    scall is None
+                    or scall.session_id is None
+                    or str(scall.pk) in enqueued_calls
+                    or turn_running(scall.session_id)
+                    or scall.status != "failed"
+                    or scall.error_category != POLICY_REFUSED_CATEGORY
+                ):
+                    return False
+                integrity_ok, _ = verify_call_service_envelope(None, scall)
+                if not integrity_ok:
+                    return False
+                enqueued_calls.add(str(scall.pk))
+                recover_delegate_approval.delay(str(scall.session_id), str(scall.pk))
+                return True
+
+            recovered += _scan_with_cursor(
+                unsettled_service_qs,
+                cursor_key="ergonaut:recover_dead_turns:service_cursor",
+                ts_field="received_at",
+                handle_row=_handle_service_row,
+            )
         recover_dead_deliveries()
         return recovered
 
@@ -1457,7 +1761,8 @@ def recover_stopped_session(session_id) -> int:
 
     old = timezone.now() - timezone.timedelta(seconds=STOPPED_DEAD_SECONDS)
     recovered = fail_dead_calls(
-        StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session_id=session_id)
+        StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session_id=session_id),
+        cursor_key=f"ergonaut:recover_stopped:{session_id}",
     )
     recover_dead_deliveries(session_id)
     return recovered

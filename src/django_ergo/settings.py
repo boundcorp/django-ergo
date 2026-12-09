@@ -119,6 +119,9 @@ DEFAULTS = {
     # Callable(message_id) that delivers a bot-to-bot thread message, e.g. by
     # queueing a Celery task. None = deliver in a background thread.
     "THREAD_MESSAGE_RUNNER": None,
+    # Callable(request_pk) that runs an admitted external service request's
+    # turn (bots.service_intake). None = run it in a background thread.
+    "SERVICE_REQUEST_RUNNER": None,
     "THREAD_REPORTS_RECORD": True,
     # Finite per-thread recurring wakes (active, paused and blocked all count).
     "RECURRING_WAKE_MIN_INTERVAL_SECONDS": 60,
@@ -200,6 +203,7 @@ IMPORT_STRINGS = [
     "EMBEDDING_PROVIDER",  # Import embedding provider class
     "AUDIO_TRANSCRIBER",
     "THREAD_MESSAGE_RUNNER",
+    "SERVICE_REQUEST_RUNNER",
     "BOT_TASK_RUNNER",
     "SCHEDULE_RUNNER",
     "WORKER_RUNNER",

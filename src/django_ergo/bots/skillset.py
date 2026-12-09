@@ -457,6 +457,14 @@ class SkillSet(Toolkit):
             if hasattr(toolkit, "tools") and isinstance(toolkit.tools, dict)
             else None
         )
+        if (
+            toolkit.requires_approval(tool_name)
+            and (tool is None or tool.auto_approve is None)
+            and "service_actor" in (getattr(self.ctx, "turn", None) or {})
+        ):
+            # A human-approval-only tool: a service request never has it
+            # approved by the reviewer; it goes to the super_admin approval route.
+            return False
         if toolkit.requires_approval(tool_name) and (
             tool is None or tool.auto_approve not in (None, policy_auto_approve)
         ):
