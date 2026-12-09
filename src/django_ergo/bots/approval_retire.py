@@ -15,10 +15,12 @@ own outbox, so deny those normally.
 
 from __future__ import annotations
 
-from asgiref.sync import async_to_sync
 from django.db import transaction
 from django.utils import timezone
 
+from django_ergo.conversation.models import ConversationSession
+from django_ergo.conversation.models import MessageBlock
+from django_ergo.conversation.models import SessionMessage
 from django_ergo.conversation.models import StructuredCall
 from django_ergo.conversation.models import StructuredCallStatus
 from django_ergo.conversation.models import ThreadMessage
@@ -38,7 +40,7 @@ def retire_approval(
     Idempotent: a call no longer awaiting approval is reported and left alone.
     """
     from django_ergo.bots import messaging
-    from django_ergo.conversation.messages import add_tool_results
+    from django_ergo.conversation.messages import next_sequence
 
     reason = (reason or "").strip() or "superseded"
     with transaction.atomic():
@@ -61,7 +63,11 @@ def retire_approval(
             for item in meta.get("pending_approvals") or []
             if isinstance(item, dict) and item.get("id")
         ]
-        close_tool_uses = bool(pending) and not meta.get("deferred_tool_result_closed")
+        close_tool_uses = (
+            bool(pending)
+            and call.session_id is not None
+            and not meta.get("deferred_tool_result_closed")
+        )
         delivery = dict(meta.get(ESCALATION_DELIVERY_KEY) or {})
         report.update(
             pending_approvals=pending,
@@ -109,11 +115,27 @@ def retire_approval(
                 )
                 .first()
             )
+        if close_tool_uses:
+            # In the same transaction as the stop, so no turn can start on an
+            # open tool_use in between and a crash leaves neither half.
+            # Sequence writers serialize on the session row (``add_message``).
+            ConversationSession.objects.select_for_update(no_key=True).only("pk").get(
+                pk=call.session_id
+            )
+            closing = SessionMessage.objects.create(
+                session_id=call.session_id,
+                role="user",
+                sequence=next_sequence(call.session),
+            )
+            for i, tool_use_id in enumerate(pending):
+                MessageBlock.objects.create(
+                    message=closing,
+                    sequence=i,
+                    block_type="tool_result",
+                    tool_result_for=tool_use_id,
+                    tool_result_content=f"Not run: {call.error}",
+                    is_error=True,
+                )
         if message is not None:
             messaging.fail(message, call.error, notify_sender=False)
-    if close_tool_uses:
-        async_to_sync(add_tool_results)(
-            call.session,
-            [(tid, f"Not run: {call.error}", True) for tid in pending],
-        )
     return {**report, "result": "retired"}

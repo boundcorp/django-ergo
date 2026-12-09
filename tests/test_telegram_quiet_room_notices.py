@@ -11,6 +11,7 @@ Requested replies still go out once. Synthetic only: no network.
 from __future__ import annotations
 
 import io
+import urllib.error
 from types import SimpleNamespace
 
 import pytest
@@ -278,3 +279,103 @@ def test_retire_closes_open_tool_uses_and_refuses_unknown(tmp_path, lee):  # noq
     assert approval_retire.retire_approval(str(svc.pk), "r")["result"] == (
         "refused_service_call"
     )
+
+
+@pytest.mark.django_db
+def test_retire_closes_tool_uses_atomically_or_not_at_all(tmp_path, lee, monkeypatch):  # noqa: F811
+    from django_ergo.bots import approval_retire
+    from django_ergo.conversation.models import MessageBlock
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    bot = _bot(tmp_path)
+    qa = _qa_session(lee, bot)
+    call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        request="x",
+        metadata={"pending_approvals": [{"id": "tu_9", "name": "t", "input": {}}]},
+    )
+    real_create = MessageBlock.objects.create
+
+    def boom(**kwargs):
+        msg = "crash while closing"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(MessageBlock.objects, "create", boom)
+    with pytest.raises(RuntimeError):
+        approval_retire.retire_approval(str(call.pk), "r")
+    call.refresh_from_db()
+    # Rolled back together: still awaiting, no half-written message.
+    assert call.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert "approval_retired" not in call.metadata
+    assert not qa.messages.exists()
+    monkeypatch.setattr(MessageBlock.objects, "create", real_create)
+    assert approval_retire.retire_approval(str(call.pk), "r")["result"] == "retired"
+    call.refresh_from_db()
+    assert call.status == StructuredCallStatus.STOPPED
+    (closing,) = qa.messages.all()
+    assert [b.tool_result_for for b in closing.content_blocks.all()] == ["tu_9"]
+
+
+@pytest.mark.django_db
+def test_retire_a_standalone_call_without_a_session(lee):  # noqa: F811
+    from django_ergo.bots import approval_retire
+    from django_ergo.conversation.models import SessionMessage
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    call = StructuredCall.objects.create(
+        session=None,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        request="x",
+        metadata={"pending_approvals": [{"id": "tu_1", "name": "t", "input": {}}]},
+    )
+    result = approval_retire.retire_approval(str(call.pk), "standalone")
+    assert result["result"] == "retired" and result["close_tool_uses"] is False
+    call.refresh_from_db()
+    assert call.status == StructuredCallStatus.STOPPED
+    assert not SessionMessage.objects.exists()
+
+
+@pytest.mark.django_db
+def test_private_chat_refusal_is_still_delivered_once(tmp_path, lee):  # noqa: F811
+    """The quiet rule is for group rooms: a DM refusal still goes out, once,
+    through the durable notice (retried after a refused post)."""
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    sent = _capture(tg, dm_closed=False)
+    failures = [
+        urllib.error.HTTPError("https://example.invalid", 502, "refused", {}, None)
+    ]
+    inner = tg.api.call
+
+    async def flaky(method, **params):
+        if method == "sendMessage" and failures:
+            sent.append((method, params))
+            raise failures.pop(0)
+        return await inner(method, **params)
+
+    tg.api = SimpleNamespace(token="12345:TEST", call=flaky)
+    message = {
+        "message_id": 5,
+        "chat": {"id": int(LEE_ID), "type": "private"},
+        "from": {"id": int(LEE_ID), "is_bot": False, "first_name": "Lee"},
+        "text": "do it",
+    }
+    env = {
+        "telegram_actor": tg.actor_envelope_for(message, room=None),
+        "telegram_reply_target": tg.reply_target_for_message(message, room=None),
+    }
+    assert announce_refusal(bot, env, "Task “t”: stopped", key="dm:1") is False
+    assert TelegramNotice.objects.get().notice == "due"  # 502: retried later
+    TelegramNotice.objects.update(notice_retry_at=None)
+    assert async_to_sync(tg.sweep_notices)() == 1
+    assert async_to_sync(tg.sweep_notices)() == 0
+    assert TelegramNotice.objects.get().notice == "sent"
+    texts = _room_texts(sent, int(LEE_ID))
+    assert texts == ["Task “t”: stopped", "Task “t”: stopped"]  # failed + posted

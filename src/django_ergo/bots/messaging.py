@@ -919,7 +919,8 @@ SENDER_REFUSAL_PENDING = "sender_refusal_note_pending"
 def _sender_refusal_text(message: ThreadMessage, refusal: str) -> str:
     return (
         f"(Ergo: your message to {label(message.recipient_session)} did not run: "
-        f"{refusal} Nothing was started; the requester's room was told. Do not say "
+        f"{refusal} Nothing was started; the refusal was recorded for the "
+        "requester (a group room is not posted to). Do not say "
         "it was sent or is being worked on.)"
     )
 

@@ -280,7 +280,12 @@ def _suppress_notice(key: str, text: str) -> bool:
 
     changed = TelegramNotice.objects.filter(
         notice_key=key, notice__in=["due", "followup_due", "unconfirmed"]
-    ).update(notice=SUPPRESSED_NOTICE, notice_at=timezone.now(), notice_retry_at=None)
+    ).update(
+        notice=SUPPRESSED_NOTICE,
+        notice_at=timezone.now(),
+        notice_retry_at=None,
+        updated_at=timezone.now(),  # retention counts from settlement
+    )
     if changed:
         logger.warning(
             "Telegram notice %s kept internal (background failure for a group "
@@ -1847,7 +1852,9 @@ class TelegramPlugin(BotPlugin):
                     or saved.status != StructuredCallStatus.AWAITING_APPROVAL
                     or approvals_stamp(waiting) != record.get("stamp")
                 ):
-                    record["status"] = "stale"
+                    # Keep an operator's "retired" (ergo_retire_approval).
+                    if record.get("status") != "retired":
+                        record["status"] = "stale"
                 elif prompt is not None:
                     record["status"] = "delivered"
                     meta["telegram_approval_prompt"] = prompt
