@@ -614,12 +614,14 @@ def test_real_adapter_end_to_end_video_and_speech_refused_with_zero_writes(bridg
     calls: list[str] = []
     for name in ("enqueue", "authorize_free", "set_auto"):
         monkeypatch.setattr(qa.StorytimeBotQueueAdapter, name, lambda *a, _n=name, **k: calls.append(_n))
-    monkeypatch.setattr(qa, "_ADAPTER_OVERRIDE", None)
-    for i, body in enumerate((_video_body(("00000000-0000-0000-0000-000000000000", "0" * 64)), _speech_body())):
-        resp, writes = _capture_sql_writes(lambda b=body, i=i: _post(b, f"idem-real-{i}"))
-        assert resp.status_code == 503, resp.content
-        assert resp.json()["error"]["code"] == "kind_unavailable"
-        assert writes == []
+    # Nested override, not monkeypatch: patching the global is undone after the fixture's own
+    # context exits, which would leave the fixture adapter installed for every later test.
+    with qa.override_queue_adapter(qa.StorytimeBotQueueAdapter()):
+        for i, body in enumerate((_video_body(("00000000-0000-0000-0000-000000000000", "0" * 64)), _speech_body())):
+            resp, writes = _capture_sql_writes(lambda b=body, i=i: _post(b, f"idem-real-{i}"))
+            assert resp.status_code == 503, resp.content
+            assert resp.json()["error"]["code"] == "kind_unavailable"
+            assert writes == []
     assert calls == []
     assert StudioBridgeJob.objects.count() == 0
     assert ExternalServiceRequest.objects.count() == 0
