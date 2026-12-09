@@ -1908,23 +1908,14 @@ class TelegramPlugin(BotPlugin):
         await self._settle_delivery(result.call, key, "sent")
 
     @_one_snapshot
-    async def _send_result(  # noqa: C901, PLR0912, PLR0915
+    async def _send_result(  # noqa: C901, PLR0912
         self, chat_id, result: TurnResult, *, reply_target: dict | None = None
     ) -> None:
         target_extra = self._delivery_extra(reply_target, include_reply_threading=True)
         if not result.approvals:
-            text = result.text or ""
-            if result.error and is_group_target(chat_id):
-                await self.keep_internal(
-                    reply_target or {"chat_id": chat_id},
-                    result.error,
-                    kind="turn error",
-                )
-                if not text:
-                    return
-            elif result.error:
-                failure = f"Sorry, something went wrong: {result.error}"
-                text = f"{text}\n\n{failure}" if text else failure
+            text = await self._reply_text(chat_id, result, reply_target)
+            if text is None:
+                return
             extra = {**target_extra}
             if result.suggestions:
                 # Suggested replies become a one-time keyboard; typing still works.
@@ -3578,6 +3569,23 @@ class TelegramPlugin(BotPlugin):
             )
         except Exception:  # noqa: BLE001 — the log line above is the record
             logger.warning("Could not note a Telegram %s for the owner", kind)
+
+    async def _reply_text(
+        self, chat_id, result: TurnResult, reply_target: dict | None
+    ) -> str | None:
+        """A turn's reply text, with its error appended in a private chat. In a
+        group room the error stays internal (``keep_internal``); ``None`` when
+        nothing is left to send."""
+        text = result.text or ""
+        if not result.error:
+            return text
+        if is_group_target(chat_id):
+            await self.keep_internal(
+                reply_target or {"chat_id": chat_id}, result.error, kind="turn error"
+            )
+            return text or None
+        failure = f"Sorry, something went wrong: {result.error}"
+        return f"{text}\n\n{failure}" if text else failure
 
     async def post_runtime_notice(self, key: str, target: dict, text: str) -> bool:
         from asgiref.sync import sync_to_async
