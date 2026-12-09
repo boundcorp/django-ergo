@@ -12,7 +12,7 @@ import json
 import logging
 from typing import Any
 
-from django.http import HttpResponse, JsonResponse
+from django.http import HttpResponse, JsonResponse, StreamingHttpResponse
 from django_ergo.bots import webhooks
 from ninja import Router, Schema
 from pydantic import ConfigDict, Field, ValidationError
@@ -291,7 +291,12 @@ def read_artifact(request, job_id: str, artifact_id: str, studio_project_id: str
             expected_project_id=studio_project_id.strip() if studio_project_id else None,
             replay_nonce=replay_ctx,
         )
-        resp = HttpResponse(verified.raw, content_type=verified.content_type, status=200)
+        if verified.is_streaming:
+            # MP4/WAV are streamed in chunks; the bytes are re-hashed on the way out.
+            resp = StreamingHttpResponse(verified.iter_chunks(), content_type=verified.content_type, status=200)
+            resp["Content-Length"] = str(verified.size_bytes)
+        else:
+            resp = HttpResponse(verified.raw, content_type=verified.content_type, status=200)
         resp["Cache-Control"] = "no-store"
         resp["X-Content-Type-Options"] = "nosniff"
         resp["X-Artifact-SHA256"] = verified.sha256
