@@ -3522,7 +3522,7 @@ def test_365d_retention_prune_never_blind_resends_and_syncs_large_backlogs(  # n
         },
         "Delegated approval refused.",
     )
-    assert len(tg.api.sent()) == 1
+    assert len(tg.api.sent()) == 0  # a group-room refusal is kept internal
     TelegramNotice.objects.update(
         updated_at=timezone.now() - KEEP_MEDIA_RECORDS - timedelta(days=1)
     )
@@ -3531,7 +3531,7 @@ def test_365d_retention_prune_never_blind_resends_and_syncs_large_backlogs(  # n
     call.refresh_from_db()
     assert delegate_refusal_needs_settlement(call, bot=bot) is False
     assert async_to_sync(bot.resume)(session, True, call_id=str(call.pk)).call is None
-    assert len(tg.api.sent()) == 1
+    assert len(tg.api.sent()) == 0  # a group-room refusal is kept internal
 
     # (b) #457 follow-up 'service-refusal:' survives 365d prune with zero blind resends.
     tg.api.calls.clear()
@@ -4296,7 +4296,7 @@ def test_b1cee14_fix_p1_4_authoritative_receipts_resist_forgery_replay_deletion_
         metadata=copy.deepcopy(tg_env),
     )
     assert refuse_delegate_resume(bot, call_b, tg_env, "Delegated approval refused.")
-    assert len(tg.api.sent()) == 1
+    assert len(tg.api.sent()) == 0  # a group-room refusal is kept internal
     from django_ergo.conversation.models import NoticeDeliveryReceipt
 
     receipt_b = NoticeDeliveryReceipt.objects.get(
@@ -4324,7 +4324,9 @@ def test_b1cee14_fix_p1_4_authoritative_receipts_resist_forgery_replay_deletion_
     assert (
         async_to_sync(bot.resume)(session_b, True, call_id=str(call_b.pk)).call is None
     )
-    assert len(tg.api.sent()) == 1  # NO blind resend!
+    assert (
+        len(tg.api.sent()) == 0
+    )  # NO blind resend (and a group-room refusal is never posted)
 
     # (c) #457 forging recorded_refusal_notices AND primary_refusal_key CANNOT suppress follow-up
     tg.api.calls.clear()
@@ -4816,13 +4818,17 @@ def test_029b9db_fix_p1_1_forged_receipt_squatting_neither_suppresses_nor_duplic
         true_call=tg_ident.removeprefix("resume:"),
         true_req="",
     )
-    assert announce_refusal(bot, tg_env, "refused #454", key=tg_ident) is True
-    assert len(tg.api.sent()) == 3
+    # A group-room refusal is kept internal, but the squatter still cannot
+    # stop it being recorded (and settled) once.
+    assert announce_refusal(bot, tg_env, "refused #454", key=tg_ident) is False
+    assert len(tg.api.sent()) == 2
+    assert TelegramNotice.objects.get(notice_key=tg_notice_key).notice == "suppressed"
     TelegramNotice.objects.filter(notice_key=tg_notice_key).update(updated_at=old_ts)
     async_to_sync(tg.sweep_notices)()
     assert not TelegramNotice.objects.filter(notice_key=tg_notice_key).exists()
     assert announce_refusal(bot, tg_env, "refused #454", key=tg_ident) is False
-    assert len(tg.api.sent()) == 3
+    assert len(tg.api.sent()) == 2
+    assert not TelegramNotice.objects.filter(notice_key=tg_notice_key).exists()
 
 
 @pytest.mark.django_db(transaction=True)

@@ -249,12 +249,13 @@ def test_a_revocation_refuses_even_with_a_rollover(world, change, reason, caplog
     assert message.status == ThreadMessageStatus.FAILED
     assert message.error == STALE_ACTOR_REFUSAL
     assert reason in caplog.text  # the precise reason is logged
-    if change in ("room", "chat"):
-        assert tg.api.messages == []  # a de-authorized room is never posted to
-    else:
-        [notice] = tg.api.messages
-        assert notice["chat_id"] == ADMIN_CHAT_ID
-        assert STALE_ACTOR_REFUSAL in notice["text"]
+    # A refusal is a background failure: never posted to the group room.
+    assert tg.api.messages == []
+    if change not in ("room", "chat"):
+        (notice,) = TelegramNotice.objects.all()
+        assert notice.notice == "suppressed"
+        assert notice.notice_target["chat_id"] == ADMIN_CHAT_ID
+        assert STALE_ACTOR_REFUSAL in notice.text
     # The sender gets #463's honest note, never a reply turn.
     note = room.messages.filter(role="user").last()
     assert note is not None

@@ -32,6 +32,7 @@ from django_ergo.conversation.models import ConversationSession
 from django_ergo.conversation.models import StructuredCall
 from django_ergo.conversation.models import StructuredCallStatus
 from django_ergo.conversation.models import TelegramMediaDelivery
+from django_ergo.conversation.models import TelegramNotice
 from django_ergo.conversation.models import Worker
 from django_ergo.conversation.structured import current_call
 from django_ergo.plugins.telegram import TelegramDeliveryUncertainError
@@ -130,15 +131,16 @@ def test_worker_never_runs_after_its_actor_is_revoked(tmp_path, lee, change):  #
     assert ran == []  # the task function never executed
     assert status == worker.status == "failed"
     assert STALE_ACTOR_REFUSAL in worker.error
-    # The partner sees it in the origin room and topic, without a model turn.
-    [notice] = tg.api.messages
-    assert notice["chat_id"] == QA_CHAT_ID
-    assert notice["message_thread_id"] == TOPIC
-    assert "Stopped before running" in notice["text"]
+    # A background failure stays out of the partner room (logged, settled).
+    assert tg.api.messages == []
+    (notice,) = TelegramNotice.objects.all()
+    assert notice.notice == "suppressed" and "Stopped before running" in notice.text
+    assert notice.notice_target["chat_id"] == QA_CHAT_ID
     # A replayed step is not re-run and not re-announced.
     workers.run(str(worker.pk), registry=bot.registry)
     assert ran == []
-    assert len(tg.api.messages) == 1
+    assert tg.api.messages == []
+    assert TelegramNotice.objects.count() == 1
 
 
 @pytest.mark.django_db
@@ -167,7 +169,8 @@ def test_worker_is_revalidated_before_every_step(tmp_path, lee):  # noqa: F811
     assert steps == ["x"]  # the second step never ran
     assert worker.status == "failed"
     assert STALE_ACTOR_REFUSAL in worker.error
-    assert len(tg.api.messages) == 1
+    assert tg.api.messages == []  # kept out of the room
+    assert TelegramNotice.objects.get().notice == "suppressed"
 
 
 @pytest.mark.django_db
@@ -228,9 +231,8 @@ def test_background_task_never_runs_after_its_actor_is_revoked(
     with pytest.raises(PermissionError, match="Telegram access"):
         background.execute(bot.name, "probe", [], dict(recorded), registry=bot.registry)
     assert ran == []
-    [notice] = tg.api.messages
-    assert notice["chat_id"] == QA_CHAT_ID
-    assert notice["message_thread_id"] == TOPIC
+    assert tg.api.messages == []  # kept out of the room
+    assert TelegramNotice.objects.get().notice_target["chat_id"] == QA_CHAT_ID
 
 
 @pytest.mark.django_db
