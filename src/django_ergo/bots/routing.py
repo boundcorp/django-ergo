@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -343,6 +344,58 @@ def applicable_usage(provider: str, usage: dict, model: str = "") -> dict:
     return out
 
 
+def gemini_weekly_block(provider: str, usage: dict, now: float | None = None) -> str:
+    """Require fresh Gemini windows and enforce weekly and short-window pace."""
+    now = time.time() if now is None else now
+    details = getattr(usage, "windows", usage).get(provider, {})
+    for name, seconds in (("weekly", WEEK_SECONDS), ("five_hour", 18000)):
+        window = details.get(name)
+        if not isinstance(window, dict):
+            return f"{provider} Gemini {name} usage missing"
+        observed, used, resets = (
+            window.get(k) for k in ("observed_at", "used", "resets_at")
+        )
+        if (
+            not isinstance(observed, int | float)
+            or not 0 <= now - observed <= USAGE_STALE_SECONDS
+        ):
+            return f"{provider} Gemini {name} usage stale"
+        if (
+            not all(
+                isinstance(v, int | float) and math.isfinite(v) for v in (used, resets)
+            )
+            or not 0 <= used <= EXHAUSTED_PERCENT
+            or not now < resets <= now + seconds
+        ):
+            return f"{provider} Gemini {name} pace unavailable"
+        if used >= EXHAUSTED_PERCENT:
+            return f"{provider} Gemini {name} exhausted"
+        pace = window_pace({**window, "period_seconds": seconds}, now=now)
+        margin = 0 if name == "weekly" else SHORT_PACE_MARGIN
+        if pace["pace_delta"] < -margin:
+            return f"{provider} Gemini {name} ahead of pace"
+    return ""
+
+
+def gemini_usage_only(usage: _Usage, providers: set[str]) -> _Usage:
+    """Only the Gemini quota group is used for Gemini worker candidates."""
+    scoped = _Usage()
+    scoped.update(usage)
+    scoped.windows.update(usage.windows)
+    for provider in providers:
+        scoped[provider] = {
+            k: v
+            for k, v in usage.get(provider, {}).items()
+            if k in {"weekly", "five_hour"}
+        }
+        scoped.windows[provider] = {
+            k: v
+            for k, v in usage.windows.get(provider, {}).items()
+            if k in {"weekly", "five_hour"}
+        }
+    return scoped
+
+
 def window_pace(window: dict, *, now: float | None = None) -> dict:
     """Fractions, not percentages; unknown/stale timing earns no urgency."""
     now = time.time() if now is None else now
@@ -643,7 +696,7 @@ def _eligible_coding_logins(
     return healthy
 
 
-def pick_agent(
+def pick_agent(  # noqa: C901
     providers: Providers,
     tier: str,
     agents: tuple[str, ...] = (),
@@ -689,6 +742,27 @@ def pick_agent(
     login_errors: list[str] = []
     candidates = _eligible_coding_logins(providers, candidates, tier, login_errors)
     usage = current_usage()
+    google_providers = {c.provider for c in candidates if c.agent == "antigravity"}
+    usage = gemini_usage_only(usage, google_providers)
+    google_errors = []
+    eligible = []
+    for candidate in candidates:
+        if candidate.agent == "antigravity":
+            reason = (
+                "Google workers paused by provider configuration"
+                if providers.providers[candidate.provider].workers_paused()
+                else gemini_weekly_block(candidate.provider, usage)
+            )
+            if reason:
+                google_errors.append(reason)
+                continue
+        eligible.append(candidate)
+    candidates = eligible
+    if not candidates:
+        raise ValueError(
+            f"No safe subscription in the {tier!r} agents tier; "
+            + "; ".join(dict.fromkeys(google_errors))
+        )
     rules = active_rules(routing)
     picked = choose(
         candidates,

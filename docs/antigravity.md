@@ -342,3 +342,22 @@ google:
   files. Agy workers show no per-model token counts until there's a supported,
   credential-free source (for example Orca's `nativeUsageIdentity`, or a
   documented `agy conversations` export).
+
+### Worker pace and temporary pauses
+
+Automatic agy worker selection requires fresh Gemini weekly and five-hour usage
+with valid reset times. The weekly used fraction must not exceed the elapsed
+fraction; the five-hour window independently blocks exhaustion and usage more
+than ten percentage points ahead of pace. Other agy quota groups do not score
+Gemini. Missing, stale, or expired Gemini windows fail closed. Explicit model
+requests retain their normal behavior, except during an operator pause.
+
+To pause new agy workers until a specific time, set `worker_pause_until` on the
+`type: antigravity` provider in `providers.yaml` to a timezone-aware ISO 8601
+instant, for example `worker_pause_until: "2026-12-12T22:02:34Z"`. Both tier
+picks and explicit agy worker launches are refused before that instant; at the
+instant the pause expires without changing `enabled` or any runtime switches.
+This does not stop existing workers or control agy bot-chat delegation; disable
+the bot's `delegate.enabled` separately if needed. Remove the field to roll
+back the pause early. The setting is effective only after this version of Ergo
+is deployed and the provider configuration is reloaded.

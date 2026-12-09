@@ -110,8 +110,10 @@ import hashlib
 import os
 import shutil
 import threading
+import time
 from dataclasses import dataclass
 from dataclasses import field
+from datetime import datetime
 from decimal import Decimal
 from decimal import InvalidOperation
 from pathlib import Path
@@ -200,6 +202,28 @@ class ProvidersError(ValueError):
     pass
 
 
+def _worker_pause(name: str, kind: str, value) -> float | None:
+    if value is None:
+        return None
+    if kind != "antigravity":
+        msg = f"Provider {name!r}: worker_pause_until requires type antigravity"
+        raise ProvidersError(msg)
+    msg = (
+        f"Provider {name!r}: worker_pause_until must be a timezone-aware ISO timestamp"
+    )
+    try:
+        parsed = (
+            value
+            if isinstance(value, datetime)
+            else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        )
+    except (ValueError, OverflowError) as exc:
+        raise ProvidersError(msg) from exc
+    if parsed.utcoffset() is None:
+        raise ProvidersError(msg)
+    return parsed.timestamp()
+
+
 @dataclass
 class Model:
     provider: str
@@ -223,6 +247,7 @@ class Provider:
     models: dict[str, Model] = field(default_factory=dict)
     account: str = ""
     enabled: bool = True  # providers.yaml; Ergonaut's runtime toggle is bots.pools
+    worker_pause_until: float | None = None
     billing: str = SUBSCRIPTION  # subscription or metered
 
     def __post_init__(self):
@@ -244,6 +269,12 @@ class Provider:
     @property
     def metered(self) -> bool:
         return self.billing == METERED
+
+    def workers_paused(self, now: float | None = None) -> bool:
+        return (
+            self.worker_pause_until is not None
+            and (time.time() if now is None else now) < self.worker_pause_until
+        )
 
     @property
     def available(self) -> bool:
@@ -390,6 +421,7 @@ class Providers:
             if not isinstance(enabled, bool):
                 msg = f"Provider {name!r}: enabled must be true or false"
                 raise ProvidersError(msg)
+            pause = _worker_pause(name, kind, spec.get("worker_pause_until"))
             billing = str(
                 spec.get("billing") or (SUBSCRIPTION if transport == "cli" else METERED)
             )
@@ -408,6 +440,7 @@ class Providers:
                 config=dict(spec.get("config") or {}),
                 account=_worker_account(name, kind, spec),
                 enabled=enabled,
+                worker_pause_until=pause,
                 billing=billing,
             )
             for listed in spec.get("models") or []:
