@@ -3542,6 +3542,12 @@ class TelegramPlugin(BotPlugin):
         # sends it (the origin, a forwarded thread, a worker) and whatever
         # caption.
         session = getattr(ctx, "session", None)
+        # The room request this upload is for is recorded on its row with the
+        # bytes' hash (its provenance), whatever key the claim uses, so the
+        # same bytes for the same request are found by them later.
+        request_scope = await sync_to_async(
+            self._media_request_scope, thread_sensitive=True
+        )(session, chat_id, getattr(ctx, "turn", None))
         room_scope = await sync_to_async(self._room_media_scope, thread_sensitive=True)(
             session, chat_id, getattr(ctx, "turn", None)
         )
@@ -3555,41 +3561,66 @@ class TelegramPlugin(BotPlugin):
             asset=f"sha256:{source_sha256}",
         )
         if room_scope:
-            # An upload an earlier build recorded for the same asset (its
-            # per-operation key, or the attachment-keyed request key) is the
-            # same upload: its receipt or uncertainty stands.
-            # A saved file named by local path, or with the same content, is
-            # the attachment an earlier build keyed by its id.
+            # The same upload recorded under another key (an earlier build's,
+            # another caller's) stands, its receipt or its uncertainty, only
+            # when it is of these bytes: first a row recorded with this
+            # request and content; then, for rows recorded before either was
+            # (NULL), the earlier builds' keys: the attachment-keyed request
+            # key of the saved file (named by id, with this content, or at
+            # this local path) and the per-operation key. A row whose bytes
+            # are known and differ is a different asset (a revised file), and
+            # a saved file matched by its path alone needs a row known to be
+            # of these bytes.
             saved = await sync_to_async(
                 self._saved_attachment_ids, thread_sensitive=True
             )(attachment_row, file_path, source_sha256)
             aliases = [
-                self._media_operation_key(
-                    ctx.session,
-                    extra,
-                    method,
-                    source_sha256,
-                    caption,
-                    room_scope=room_scope,
-                    asset=f"attachment:{pk}",
+                (
+                    self._media_operation_key(
+                        ctx.session,
+                        extra,
+                        method,
+                        source_sha256,
+                        caption,
+                        room_scope=room_scope,
+                        asset=f"attachment:{pk}",
+                    ),
+                    path_only,
                 )
-                for pk in saved
+                for pk, path_only in saved
             ]
             with contextlib.suppress(ValueError):  # no scope: no earlier record
                 aliases.append(
-                    self._media_operation_key(
-                        ctx.session, extra, method, source_sha256, caption
+                    (
+                        self._media_operation_key(
+                            ctx.session, extra, method, source_sha256, caption
+                        ),
+                        False,
                     )
                 )
             if saved:
-                aliases += await sync_to_async(
-                    self._request_media_receipt_keys, thread_sensitive=True
-                )(room_scope, extra, source_sha256)
+                aliases += [
+                    (key, False)
+                    for key in await sync_to_async(
+                        self._request_media_receipt_keys, thread_sensitive=True
+                    )(room_scope, extra, source_sha256)
+                ]
+            recorded = await sync_to_async(
+                self._request_media_key, thread_sensitive=True
+            )(room_scope, extra, source_sha256)
+            if recorded:
+                aliases.insert(0, (recorded, False))
             op_key = await sync_to_async(
                 self._recorded_media_key, thread_sensitive=True
-            )(session, op_key, aliases)
+            )(session, op_key, aliases, source_sha256)
         claim, entry = await sync_to_async(self._claim_media, thread_sensitive=True)(
-            session, op_key, chat_id, filename, target=target
+            session,
+            op_key,
+            chat_id,
+            filename,
+            target=target,
+            room_request=request_scope,
+            content_sha256=source_sha256,
         )
         if claim == "sent":
             return {**(entry or {}).get("receipt", {}), "repeated": True}
@@ -3681,11 +3712,12 @@ class TelegramPlugin(BotPlugin):
 
     # -- media upload ledger (at most one upload per operation) ---------------
 
-    def _room_media_scope(self, session, chat_id, turn=None) -> str:
+    def _media_request_scope(self, session, chat_id, turn=None) -> str:
         """The authenticated group-room request the running call works for
         (else, outside a call, the one a worker's sealed envelope carries),
         when the upload goes to that request's room: its upload scope
-        (``_media_operation_key``), else ''."""
+        (``_room_scope``), else ''. Recorded on the upload's row
+        (``TelegramMediaDelivery.room_request``)."""
         from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
         from django_ergo.bots.room_replies import call_room_request
         from django_ergo.bots.room_replies import room_request
@@ -3711,6 +3743,14 @@ class TelegramPlugin(BotPlugin):
         ):
             return ""
         return self._room_scope(request)
+
+    def _room_media_scope(self, session, chat_id, turn=None) -> str:
+        """The scope an upload's key is made in (``_media_operation_key``):
+        its room request's (``_media_request_scope``). Kept apart from the
+        provenance recorded on the row, so that a key made another way (an
+        earlier build's per-operation key) still records the request it was
+        for."""
+        return self._media_request_scope(session, chat_id, turn)
 
     @staticmethod
     def _room_scope(request) -> str:
@@ -3785,10 +3825,22 @@ class TelegramPlugin(BotPlugin):
         )
         return hashlib.sha256(identity.encode()).hexdigest()[:32]
 
-    def _claim_media(
-        self, session, key: str, chat_id: int, filename: str, *, target=None
+    def _claim_media(  # noqa: PLR0913
+        self,
+        session,
+        key: str,
+        chat_id: int,
+        filename: str,
+        *,
+        target=None,
+        room_request: str = "",
+        content_sha256: str = "",
     ) -> tuple[str, dict | None]:
         """Claim an upload in its durable ``TelegramMediaDelivery`` row.
+
+        A new row records its provenance: the room request it is for
+        (``room_request``, '' for none) and the bytes' hash. An existing row
+        is left as it was recorded.
 
         Returns ``("claimed", None)`` when this caller may upload, else the
         recorded state (``sent``, ``sending``, ``uncertain``, or
@@ -3821,6 +3873,8 @@ class TelegramPlugin(BotPlugin):
                             state="sending",
                             claimed_at=now,
                             notice_target=_notice_target(target),
+                            room_request=room_request or None,
+                            content_sha256=content_sha256 or None,
                         )
                     return "claimed", None
                 except IntegrityError:  # a concurrent duplicate claimed it
@@ -3836,10 +3890,14 @@ class TelegramPlugin(BotPlugin):
             return row.state, _media_entry(row)
 
     @staticmethod
-    def _saved_attachment_ids(attachment_row, file_path, source_sha256: str) -> list:
-        """The saved attachments an upload's file is: the one it was named by,
-        then those with its content hash, or (a local path) stored at that path,
-        newest first and bounded."""
+    def _saved_attachment_ids(
+        attachment_row, file_path, source_sha256: str
+    ) -> list[tuple[Any, bool]]:
+        """The saved attachments an upload's file is, as ``(pk, path_only)``:
+        the one it was named by, then those with its content hash, or (a
+        local path) stored at that path, newest first and bounded.
+        ``path_only`` marks one matched by its path alone (its recorded hash
+        is not these bytes': the file may have been revised since)."""
         from django.core.files.storage import default_storage
         from django.db.models import Q
 
@@ -3859,9 +3917,43 @@ class TelegramPlugin(BotPlugin):
         found = (
             ConversationAttachment.objects.filter(match)
             .order_by("-updated_at")
-            .values_list("pk", flat=True)[:SAVED_ASSET_ALIASES]
+            .values_list("pk", "sha256")[:SAVED_ASSET_ALIASES]
         )
-        return ids + [pk for pk in found if pk not in ids]
+        return [(pk, False) for pk in ids] + [
+            (pk, sha256 != source_sha256) for pk, sha256 in found if pk not in ids
+        ]
+
+    def _request_media_key(
+        self, room_scope: str, extra: dict, source_sha256: str
+    ) -> str:
+        """The key of an upload of these bytes recorded for this room request
+        in this room and topic (``room_request`` and ``content_sha256``),
+        under whatever key it was claimed, newest first; '' for none. A row
+        refused outright (``rejected``) is not one: it may be sent again."""
+        from django_ergo.conversation.models import TelegramMediaDelivery
+
+        rows = (
+            TelegramMediaDelivery.objects.filter(
+                room_request=room_scope,
+                content_sha256=source_sha256,
+                bot_name=getattr(self.bot, "name", "") or "",
+                chat_id=extra.get("chat_id"),
+            )
+            .exclude(state="rejected")
+            .order_by("-pk")
+            .values_list("operation_key", "receipt")[:SAVED_ASSET_ALIASES]
+        )
+        thread = extra.get("message_thread_id")
+        for key, receipt in rows:
+            # A confirmed receipt names its topic; one in another is not this.
+            if (
+                isinstance(receipt, dict)
+                and "message_thread_id" in receipt
+                and receipt["message_thread_id"] != thread
+            ):
+                continue
+            return key
+        return ""
 
     def _request_media_receipt_keys(
         self, room_scope: str, extra: dict, source_sha256: str
@@ -3880,6 +3972,9 @@ class TelegramPlugin(BotPlugin):
                 bot_name=getattr(self.bot, "name", "") or "",
                 chat_id=extra.get("chat_id"),
                 state="sent",
+                # A row that recorded its request is found by it
+                # (``_request_media_key``), never by session history.
+                room_request__isnull=True,
                 session__isnull=False,
                 receipt__source_sha256=source_sha256,
                 receipt__message_thread_id=extra.get("message_thread_id"),
@@ -3905,24 +4000,45 @@ class TelegramPlugin(BotPlugin):
                     break
         return keys
 
-    def _recorded_media_key(self, session, key: str, aliases: list[str]) -> str:
+    def _recorded_media_key(
+        self,
+        session,
+        key: str,
+        aliases: list[tuple[str, bool]],
+        source_sha256: str,
+    ) -> str:
         """The key to claim an upload under: ``key`` if it has a record that
         is not ``rejected``, else the first of its ``aliases`` (the same
-        upload under an earlier build's identity) that has one (a
-        ``TelegramMediaDelivery`` row, or the pre-0069 ledger), so the claim
-        honours the earlier record; else ``key``."""
+        upload under another identity, as ``(key, path_only)``) that has one
+        of these bytes (a ``TelegramMediaDelivery`` row, or the pre-0069
+        ledger), so the claim honours the earlier record; else ``key``.
+
+        A row's bytes are known from its ``content_sha256`` or its receipt's
+        ``source_sha256``: when known and different, the alias is another
+        asset and is passed over. A row whose bytes are unknown (an earlier
+        build's unconfirmed upload) is honoured as before, unless the alias
+        came from a saved file's path alone (``path_only``)."""
         from django_ergo.conversation.models import TelegramMediaDelivery
 
-        for candidate in (key, *aliases):
-            row_state = (
+        for candidate, path_only in ((key, False), *aliases):
+            row = (
                 TelegramMediaDelivery.objects.filter(operation_key=candidate)
-                .values_list("state", flat=True)
+                .values("state", "content_sha256", "receipt")
                 .first()
             )
-            if row_state is not None and row_state != "rejected":
-                return candidate
-            if row_state is None and self._legacy_media_entry(session, candidate):
-                return candidate
+            if row is None:
+                if not path_only and self._legacy_media_entry(session, candidate):
+                    return candidate
+                continue
+            if row["state"] == "rejected":
+                continue
+            receipt = row["receipt"] if isinstance(row["receipt"], dict) else {}
+            recorded = row["content_sha256"] or receipt.get("source_sha256") or ""
+            if recorded and recorded != source_sha256:
+                continue
+            if not recorded and path_only:
+                continue
+            return candidate
         return key
 
     @staticmethod

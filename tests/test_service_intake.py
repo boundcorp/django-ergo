@@ -4470,6 +4470,7 @@ def test_b1cee14_fix_p1_4_authoritative_receipts_resist_forgery_replay_deletion_
         assert rec_tbl not in tables
     finally:
         call_command("migrate", "django_ergo", "0071", verbosity=0)
+        call_command("migrate", "django_ergo", verbosity=0)  # and later ones
     tables = set(connection.introspection.table_names())
     assert req_tbl in tables
     assert rec_tbl in tables
@@ -4968,6 +4969,7 @@ def test_029b9db_fix_p1_2_db_append_only_trigger_raw_delete_migration_and_prunin
         assert TelegramNotice.objects.filter(pk=keep_notice.pk).exists()
     finally:
         call_command("migrate", "django_ergo", "0071", verbosity=0)
+        call_command("migrate", "django_ergo", verbosity=0)  # and later ones
 
     # After migrating back to 0071, the DB trigger is active again!
     r2 = NoticeDeliveryReceipt.objects.create(
