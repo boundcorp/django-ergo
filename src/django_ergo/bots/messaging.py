@@ -46,6 +46,7 @@ from django_ergo.bots import archival
 from django_ergo.bots import routing_denials
 from django_ergo.bots import wakes
 from django_ergo.bots.admission_drain import execution
+from django_ergo.bots.room_replies import handoff_may_reply
 from django_ergo.conversation.budget import ERROR_CATEGORY as BUDGET_ERROR_CATEGORY
 from django_ergo.conversation.budget import NOT_RUN_PREFIX
 from django_ergo.conversation.budget import forbid
@@ -1370,8 +1371,16 @@ def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:
         return False
     issuer = message.sender_session.bot_name
     plugin = _issuing_telegram_plugin(bot, issuer)
-    if not callable(getattr(plugin, "record_notice", None)) or not callable(
-        getattr(plugin, "post_runtime_notice", None)
+    if (
+        not callable(getattr(plugin, "record_notice", None))
+        or not callable(getattr(plugin, "post_runtime_notice", None))
+        # A same-bot handoff answers in its thread unless it is the group-room
+        # request's one reply (``bots.room_replies``); a cross-bot answer is
+        # the one asked for, and posts once.
+        or (
+            issuer == bot.name
+            and not handoff_may_reply(env, what=f"thread message {message.pk}'s answer")
+        )
     ):
         return False
     header = (

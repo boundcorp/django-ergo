@@ -62,6 +62,7 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
 - [x] **Thread inactivity and archival**: beat archives threads idle `sessions.archive_after_days` (default 7); archived threads collapse in the sidebar; messaging one reopens it.
 - [x] **`@bot_task` for custom tools**: run a bot-folder function on a worker and wait for or await its result.
 - [x] **Cross-bot Telegram delegation survives a policy rollover** (incident 2026-12-09, ThreadMessage 5d3874fe): a delegated actor is re-validated against the issuer's current users, roles, rooms and `call_bots` instead of the policy pin; a one-way forward's final reply goes back once to the origin room through the issuer's Telegram plugin. See docs/telegram-room-policy-contract.md.
+- [x] **One reply per group-room request** (incident 2026-12-10, call 2cdc0e6a): the origin turn's reply is the room's one reply (a `room_reply` receipt per request); a second text post is refused and a final reply after one is superseded; same-bot forwards, new_work threads and their sub-replies answer in their thread. Cross-bot answers, requested files and DMs are unchanged. See docs/telegram-room-policy-contract.md.
 
 ### Next
 

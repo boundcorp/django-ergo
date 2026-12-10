@@ -97,6 +97,7 @@ from django_ergo.bots.plugins import BotPlugin
 from django_ergo.bots.policy_review import ANONYMOUS_TELEGRAM_IDS
 from django_ergo.bots.policy_review import RolePolicy
 from django_ergo.bots.policy_review import is_restricted_actor
+from django_ergo.bots.room_replies import CALL_DELIVERIES_KEY
 from django_ergo.conversation.attachments import Attachment
 from django_ergo.conversation.inference_policy import PolicyError
 from django_ergo.protected_env import is_protected_env
@@ -209,7 +210,7 @@ ESCALATION_RETRY_MAX = 6 * 3600  # cap on one undelivered escalation's backoff
 # After this many failed attempts the origin room gets ONE follow-up notice.
 ESCALATION_PERSISTENT_ATTEMPTS = 3
 ADMIN_CHAT_CHECK_TTL = 600  # seconds a verified super_admin-only group stays verified
-DELIVERIES_KEY = "telegram_deliveries"  # StructuredCall.metadata: per-call send ledger
+DELIVERIES_KEY = CALL_DELIVERIES_KEY  # StructuredCall.metadata: per-call send ledger
 ESCALATION_DELIVERY_KEY = "telegram_approval_delivery"
 AVATAR_SIDE = 160  # pixels: the profile photo size kept for chat avatars
 AVATAR_REFRESH = timedelta(days=1)
@@ -309,6 +310,12 @@ class TelegramDeliveryUncertainError(RuntimeError):
 
 class _ServiceNoticeRevokedError(RuntimeError):
     """Raised when a queued service notice fails its live recheck before send."""
+
+
+class _ReplySupersededError(RuntimeError):
+    """A turn's final reply whose group-room request already has its one reply
+    (``bots.room_replies``): kept in the session, its delivery settled
+    ``superseded``."""
 
 
 class _NoticeNoLongerDueError(RuntimeError):
@@ -1614,6 +1621,24 @@ class TelegramPlugin(BotPlugin):
             )
             if not should_send:
                 return
+            if (
+                is_reply
+                and not (worker_finished or worker_update)
+                and not result.approvals
+                and not result.error
+                and not self._session_matches_reply_target(session, reply_target)
+            ):
+                # A thread the room request was handed to, answering a reply
+                # to its own sub-request: it posts only as the request's one
+                # room reply (``bots.room_replies``), else stays in its thread.
+                from django_ergo.bots.policy_review import envelope_from_metadata
+                from django_ergo.bots.room_replies import handoff_may_reply
+
+                if not await sync_to_async(handoff_may_reply, thread_sensitive=True)(
+                    envelope_from_metadata(call_meta),
+                    what=f"call {call.pk}'s answer to a sub-request reply",
+                ):
+                    return
             try:
                 await self.send_result(
                     reply_target["chat_id"],
@@ -2078,6 +2103,16 @@ class TelegramPlugin(BotPlugin):
             posted = await self._send_result(
                 chat_id, result, reply_target=reply_target, requested=requested
             )
+        except _ReplySupersededError:
+            # The turn already posted the room request's one reply (a text
+            # message): its final reply stays in the session. Not a failure.
+            logger.info(
+                "Final reply of call %s kept in the session: its room request "
+                "already has its reply",
+                getattr(result.call, "pk", ""),
+            )
+            await self._settle_delivery(result.call, key, "superseded")
+            return
         except Exception as exc:
             await self._settle_delivery(result.call, key, "uncertain")
             if not (result.approvals and is_group_target(chat_id)):
@@ -2097,6 +2132,25 @@ class TelegramPlugin(BotPlugin):
         await self._settle_delivery(
             result.call, key, "internal" if posted is False else "sent"
         )
+
+    @staticmethod
+    async def _room_reply_free(chat_id, result: TurnResult) -> bool:
+        """Whether the final reply of the turn a group-room request started may
+        be its one room reply (taking it); always True for any other turn
+        or chat (``bots.room_replies``)."""
+        from asgiref.sync import sync_to_async
+
+        from django_ergo.bots.room_replies import claim_room_reply
+        from django_ergo.bots.room_replies import origin_room_request
+        from django_ergo.bots.room_replies import targets_request
+
+        def free() -> bool:
+            request = origin_room_request(result.call, result.session)
+            if request is None or not targets_request(request, chat_id):
+                return True
+            return claim_room_reply(request)
+
+        return await sync_to_async(free, thread_sensitive=True)()
 
     async def _room_prompt_allowed(self, chat_id, result, *, requested: bool) -> bool:
         """Whether an approval prompt may go to ``chat_id`` itself.
@@ -2127,6 +2181,8 @@ class TelegramPlugin(BotPlugin):
             text = await self._reply_text(chat_id, result, reply_target)
             if text is None:
                 return False
+            if not await self._room_reply_free(chat_id, result):
+                raise _ReplySupersededError
             extra = {**target_extra}
             if result.suggestions:
                 # Suggested replies become a one-time keyboard; typing still works.
@@ -2747,6 +2803,7 @@ class TelegramPlugin(BotPlugin):
                     "message_id": link["message_id"],
                     "allow_sending_without_reply": True,
                 }
+            plugin.take_room_reply(ctx.session, link)
             sent = async_to_sync(plugin.send_text)(link["chat_id"], text, **extra)
             return plugin.sent_note(ctx.session, link, sent, "text")
 
@@ -4066,6 +4123,35 @@ class TelegramPlugin(BotPlugin):
         if self.policy is not None:
             return False
         return not self.rooms or bool(self.target_thread)
+
+    @staticmethod
+    def take_room_reply(session, link: dict) -> None:
+        """Before a text post: take the group-room request's one reply for the
+        origin turn answering it (``bots.room_replies``), or refuse a second.
+
+        Applies only to the turn the Telegram message started, posting to that
+        message's own room; files and media, other chats, DMs, thread and
+        background turns are not affected. Raises a non-retryable
+        ``ToolError`` when the request already has its reply.
+        """
+        from django_ergo.bots.room_replies import ROOM_REPLY_REFUSAL
+        from django_ergo.bots.room_replies import claim_room_reply
+        from django_ergo.bots.room_replies import origin_room_request
+        from django_ergo.bots.room_replies import targets_request
+        from django_ergo.conversation.structured import current_call
+        from django_ergo.conversation.tool_dispatch import ToolError
+
+        request = origin_room_request(current_call.get(), session)
+        if request is None or not targets_request(request, link):
+            return
+        if not claim_room_reply(request):
+            raise ToolError(
+                ROOM_REPLY_REFUSAL,
+                category="policy",
+                retryable=False,
+                next_action="finish the turn without another room message",
+                request=request.key,
+            )
 
     def sent_note(self, session, link: dict, sent, kind: str) -> str:
         """Remember a message the bot sent, and say where it went (with its id)."""
