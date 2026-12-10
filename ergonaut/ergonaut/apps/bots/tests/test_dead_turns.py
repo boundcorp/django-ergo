@@ -1333,7 +1333,14 @@ def test_029b9db_fix_ergonaut_p1_1_beat_discovers_forged_receipt_and_followup_ca
     assert enqueued == [(str(target_call.session_id), str(target_call.pk))]
 
     tasks.recover_delegate_approval.run(str(target_call.session_id), str(target_call.pk))
-    assert len(fake_tg.sent()) == 1
+    if scenario.startswith("forged_454_"):
+        # A group-room refusal is recorded once and kept out of the room.
+        from django_ergo.conversation.models import TelegramNotice
+
+        assert fake_tg.sent() == []
+        assert TelegramNotice.objects.filter(notice_key__startswith="refusal:").get().notice == "suppressed"
+    else:
+        assert len(fake_tg.sent()) == 1
 
     # Once genuinely settled, beat returns 0 (no no-op loop).
     enqueued.clear()

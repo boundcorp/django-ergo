@@ -895,7 +895,9 @@ def test_escalation_failure_text_distinguishes_reasons():
 
 
 @pytest.mark.django_db
-def test_persistently_undelivered_escalation_tells_the_room_once(tmp_path, lee, caplog):
+def test_persistently_undelivered_escalation_stays_out_of_the_room(
+    tmp_path, lee, caplog
+):
     bot = _bot(tmp_path)
     tg: TelegramPlugin = bot.plugin("telegram")
     qa = ConversationSession.objects.create(
@@ -927,13 +929,15 @@ def test_persistently_undelivered_escalation_tells_the_room_once(tmp_path, lee, 
     # Attempt 2: still below the threshold, the room is not re-notified.
     assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 0
     assert room_texts() == []
-    # Attempt 3: one follow-up naming why, and one error log for ops.
+    # Attempt 3: one error log for ops; the follow-up is kept out of the room.
     with caplog.at_level("ERROR"):
         assert async_to_sync(tg.retry_undelivered_escalations)(force=True) == 0
-    (followup,) = room_texts()
-    assert "Still waiting on super_admin approval" in followup
-    assert "/start" in followup and "Nothing has run" in followup
-    assert "INTERNAL PREVIEW" not in followup
+    assert room_texts() == []
+    from django_ergo.conversation.models import TelegramNotice
+
+    (followup,) = TelegramNotice.objects.all()
+    assert followup.notice == "suppressed"
+    assert "Still waiting on super_admin approval" in followup.text
     assert sum("still undelivered" in r.getMessage() for r in caplog.records) == 1
     call.refresh_from_db()
     record = call.metadata[ESCALATION_DELIVERY_KEY]

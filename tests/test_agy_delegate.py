@@ -3825,7 +3825,7 @@ async def test_bot_resume_carried_origin_valid_envelope_and_policy_error_settle_
     await tm2.arefresh_from_db()
     assert tm2.status == ThreadMessageStatus.FAILED
     assert await TelegramNotice.objects.acount() == 1
-    assert len(fake_tg.sent()) == 1
+    assert len(fake_tg.sent()) == 0  # a group room never gets a refusal
 
     # 2b. Decline under hard_refusal (session privacy_origin) also settles durably instead of wedging.
     s2b = await bot.create_session(user, title="Decline under privacy origin")
@@ -4098,8 +4098,8 @@ async def test_delegate_refusal_settlement_crash_boundaries_resumable_and_idempo
             assert await TelegramNotice.objects.acount() == 1
             assert len(fake_tg.sent()) == 0
         elif fault_stage == "redispatch":
-            # Notice was posted once before crash; redispatch has not succeeded yet.
-            assert len(fake_tg.sent()) == 1
+            # Notice was settled (kept out of the group room) before crash; redispatch has not succeeded yet.
+            assert len(fake_tg.sent()) == 0
             assert redispatched == []
 
     # Retry completes settlement cleanly without running tools or duplicating notices.
@@ -4113,7 +4113,7 @@ async def test_delegate_refusal_settlement_crash_boundaries_resumable_and_idempo
     assert tm.status == ThreadMessageStatus.FAILED
     assert await ThreadMessage.objects.filter(in_reply_to=tm).acount() == 0
     assert await TelegramNotice.objects.acount() == 1
-    assert len(fake_tg.sent()) == 1
+    assert len(fake_tg.sent()) == 0  # a group room never gets a refusal
     assert str(session.pk) in redispatched
     assert await sync(messaging.busy)(session) is False
     assert len(agy.log()) == before_agy
@@ -4121,7 +4121,7 @@ async def test_delegate_refusal_settlement_crash_boundaries_resumable_and_idempo
     # Subsequent replay is a strict idempotent no-op (no duplicate notice, no extra redispatch).
     replay = await attempt()
     assert replay.call is None
-    assert len(fake_tg.sent()) == 1
+    assert len(fake_tg.sent()) == 0  # a group room never gets a refusal
     assert len(redispatched) == 1
 
 

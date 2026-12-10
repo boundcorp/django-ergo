@@ -36,6 +36,7 @@ from django_ergo.conversation.models import ConversationSession
 from django_ergo.conversation.models import StructuredCall
 from django_ergo.conversation.models import StructuredCallStatus
 from django_ergo.conversation.models import TelegramMediaDelivery
+from django_ergo.conversation.models import TelegramNotice
 from django_ergo.conversation.models import ThreadMessage
 from django_ergo.conversation.models import ThreadMessageStatus
 from django_ergo.plugins.telegram import KEEP_MEDIA_RECORDS
@@ -265,11 +266,12 @@ def test_revoked_delegated_message_never_enters_a_bot_turn(tmp_path):
     message.refresh_from_db()
     assert message.status == ThreadMessageStatus.FAILED
     assert message.error == STALE_ACTOR_REFUSAL
-    # One deterministic notice in the origin room; no reply to the sender
-    # (that would start the sender's own model turn).
-    [notice] = tg.api.messages
-    assert notice["chat_id"] == QA_CHAT_ID
-    assert STALE_ACTOR_REFUSAL in notice["text"]
+    # Kept out of the origin room (a background failure); no reply to the
+    # sender (that would start the sender's own model turn).
+    assert tg.api.messages == []
+    (notice,) = TelegramNotice.objects.all()
+    assert notice.notice == "suppressed" and STALE_ACTOR_REFUSAL in notice.text
+    assert notice.notice_target["chat_id"] == QA_CHAT_ID
     assert not ThreadMessage.objects.filter(recipient_session=sender).exists()
 
 
@@ -333,8 +335,8 @@ def test_resume_refuses_a_revoked_actor_before_any_preparation(tmp_path):
     assert call.status == StructuredCallStatus.FAILED
     assert call.error_category == POLICY_REFUSED_CATEGORY
     assert result.call.pk == call.pk
-    [notice] = tg.api.messages
-    assert STALE_ACTOR_REFUSAL in notice["text"]
+    assert tg.api.messages == []  # kept out of the room
+    assert STALE_ACTOR_REFUSAL in TelegramNotice.objects.get().text
     waiting.refresh_from_db()
     assert waiting.status == ThreadMessageStatus.FAILED
     assert not ThreadMessage.objects.filter(recipient_session=sender).exists()
@@ -343,7 +345,8 @@ def test_resume_refuses_a_revoked_actor_before_any_preparation(tmp_path):
     # A second approval click finds nothing to resume: no second notice.
     again = async_to_sync(bot.resume)(call.session, True, call_id=str(call.pk))
     assert again.call is None
-    assert len(tg.api.messages) == 1
+    assert tg.api.messages == []
+    assert TelegramNotice.objects.count() == 1
 
 
 @pytest.mark.django_db

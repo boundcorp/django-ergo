@@ -349,20 +349,17 @@ def test_refusal_notice_that_fails_is_retried_by_the_sweep_once(tmp_path, lee): 
     env = _topic_env(bot, GABE_ID)
     assert announce_refusal(bot, env, "Delegated request: stopped", key="m:1") is False
     row = TelegramNotice.objects.get()
-    assert (row.notice, row.bot_name, row.kind) == ("due", bot.name, "refusal")
+    # A group room never gets a background refusal: recorded, settled, logged.
+    assert (row.notice, row.bot_name, row.kind) == ("suppressed", bot.name, "refusal")
+    assert row.notice_target["chat_id"] == QA_CHAT_ID
     assert tg.api.messages == []
 
     TelegramNotice.objects.update(notice_retry_at=None)
-    assert async_to_sync(tg.sweep_notices)() == 1
-    [sent] = tg.api.messages
-    assert sent["chat_id"] == QA_CHAT_ID
-    assert sent["text"] == "Delegated request: stopped"
     assert async_to_sync(tg.sweep_notices)() == 0
-
-    # Announcing the same refusal again posts nothing new.
+    # Announcing the same refusal again posts nothing either.
     assert announce_refusal(bot, env, "Delegated request: stopped", key="m:1") is False
-    assert len(tg.api.messages) == 1
-    assert TelegramNotice.objects.get().notice == "sent"
+    assert tg.api.messages == []
+    assert TelegramNotice.objects.get().notice == "suppressed"
 
 
 @pytest.mark.django_db
@@ -380,13 +377,13 @@ def test_refusal_notice_crashed_mid_post_gets_one_followup(tmp_path, lee):  # no
         notice_at=timezone.now() - timedelta(hours=1),
         notice_target=telegram._notice_target(env["telegram_reply_target"]),
     )
-    assert async_to_sync(tg.sweep_notices)() == 1
-    [sent] = tg.api.messages
-    assert sent["text"].startswith("Status update")
-    assert sent["text"].endswith("Worker “x”: stopped")
-    assert TelegramNotice.objects.get().notice == "followup_sent"
+    # Recovered for its follow-up, which a group room never gets either.
+    assert async_to_sync(tg.sweep_notices)() == 0
+    assert tg.api.messages == []
+    assert TelegramNotice.objects.get().notice == "suppressed"
     TelegramNotice.objects.update(notice_at=timezone.now() - timedelta(hours=1))
     assert async_to_sync(tg.sweep_notices)() == 0
+    assert tg.api.messages == []
 
 
 @pytest.mark.django_db
@@ -396,7 +393,7 @@ def test_refusal_with_a_permanent_rejection_gives_up(tmp_path, lee):  # noqa: F8
     tg.api = FlakyTelegram([_http(403)])
     env = _topic_env(bot, GABE_ID)
     assert announce_refusal(bot, env, "Task “t”: stopped", key="t:1") is False
-    assert TelegramNotice.objects.get().notice == "failed"
+    assert TelegramNotice.objects.get().notice == "suppressed"  # never attempted
     TelegramNotice.objects.update(notice_retry_at=None)
     assert async_to_sync(tg.sweep_notices)() == 0
     assert tg.api.messages == []
