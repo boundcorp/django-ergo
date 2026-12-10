@@ -61,8 +61,8 @@ On a desktop someone is using, a Chrome the bot drives can pop up or take
 focus. On Wayland, run it inside [cage](https://github.com/cage-kiosk/cage)
 (`apt install cage`): cage opens one ordinary window on the desktop and
 runs Chrome fullscreen inside it, so Chrome can't raise or focus anything
-outside that window. Minimize it or move it to another workspace, and click
-into it when the bot asks for a sign-in. Closing the window ends Chrome;
+outside that window. Click into it when the bot asks for a sign-in. Closing
+the window ends Chrome;
 with `launch_command` the next `ergo_browser_start` opens it again.
 
 ```bash
@@ -73,6 +73,21 @@ env -u DISPLAY setsid cage -- google-chrome --user-data-dir="$HOME/.config/ergo-
 On X11, `Xephyr :2` gives the same nested window; start Chrome with
 `DISPLAY=:2`. Set `takeover` to say where that window is (for example
 "the cage Chrome window on rigel") so the bot sends people there.
+
+### Keep it drawing
+
+Clicks and screenshots need Chrome to draw frames. A Wayland desktop stops
+asking a window for them when it can't be seen: the screen is locked or
+blanked, and (on most desktops) the window is minimized or on another
+workspace. Pages still load and read, but `ergo_browser_click` and
+`ergo_browser_screenshot` refuse with `browser_not_drawing`.
+
+So keep the window on a visible workspace and the screen awake while the bot
+works. On GNOME, `gsettings set org.gnome.desktop.session idle-delay 0` stops
+idle blanking (and the lock that follows it), which leaves the desktop open
+to whoever walks up. A cage with its own headless output
+(`WLR_BACKENDS=headless`) keeps drawing whatever the desktop does, but no one
+can see it or sign in there.
 
 ### When Ergonaut runs on another machine
 

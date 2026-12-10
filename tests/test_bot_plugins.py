@@ -3056,6 +3056,39 @@ def test_the_browser_leaves_the_pages_color_scheme_alone(tmp_path, chrome):
     assert dark and all(dark)  # Playwright's default would emulate light
 
 
+@pytest.mark.django_db(transaction=True)
+def test_browser_refuses_to_click_or_shoot_a_chrome_that_is_not_drawing(
+    tmp_path, chrome, monkeypatch
+):
+    from django_ergo.conversation.tool_dispatch import ToolError
+    from django_ergo.plugins import browser
+
+    monkeypatch.setattr(browser, "FRAME_WAIT_MS", 200)
+    _, _, plugin = browser_bot(tmp_path, config=f"cdp_url: {chrome}, sessions: false")
+    ctx = type("Ctx", (), {"session": type("S", (), {"pk": 1})()})()
+    plugin.open(ctx, BROWSER_PAGE, new_tab=True)
+    assert plugin.click(ctx, "text=Go")["title"] == "sent"
+
+    plugin.open(ctx, BROWSER_PAGE)
+
+    # As on a locked screen: scripts and timers run, no animation frame arrives.
+    def stall(context):
+        for page in context.pages:
+            page.evaluate("window.requestAnimationFrame = () => 0")
+
+    plugin._run(stall)
+    with pytest.raises(ToolError, match="isn't drawing") as refused:
+        plugin.click(ctx, "text=Go")
+    assert refused.value.category == "browser_not_drawing"
+    assert refused.value.state_changed == "no"
+    with pytest.raises(ToolError, match="No screenshot"):
+        plugin.screenshot(ctx)
+    result = plugin.batch(ctx, [{"action": "click", "target": "text=Go"}])
+    assert result["done"] == 0
+    assert "isn't drawing" in result["failed"]["error"]
+    assert result["title"] == "Search"  # nothing was clicked
+
+
 @pytest.mark.django_db
 def test_browser_tools_need_a_session(tmp_path):
     _, _, plugin = browser_bot(tmp_path)
