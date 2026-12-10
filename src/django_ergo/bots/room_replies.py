@@ -11,33 +11,31 @@ The rule, for group rooms and topics only (a negative chat id):
 - The request is the verified actor's Telegram message: the issuing bot, the
   chat the message is in and its message id from ``telegram_actor``
   (``RoomRequest``; a legacy room alias keeps its source chat and message).
-- Its one text reply is a slot: every text post to the room on the request's
-  behalf, whatever produces it, claims the slot first, then sends, then
-  settles it (``claim_room_reply`` / ``settle_room_reply``). The slot is a
-  series of append-only ``NoticeDeliveryReceipt`` rows (kind ``room_reply``):
-  ``attempt:N`` claims it, ``sent:N`` records the post, ``released:N`` gives
-  it back after a send that definitively failed (Telegram refused it, the
-  handoff failed, the notice was suppressed), so the next viable reply can
-  post. A send with no answer (a timeout) leaves ``attempt:N`` standing: the
-  outcome is uncertain, nothing resends it and nothing else posts.
 - The origin turn (the call that answers that Telegram message itself) owns
-  the reply: its first text post, or its final reply. A second text post of
-  that turn is refused, and its final reply after a text post is superseded
-  (kept in the session).
-- Work the request handed off (a same-bot forward or new_work thread, what
-  they delegate on, their worker results, a thread reply returning into the
-  room session) answers in its thread. It posts to the room only as the
-  request's one reply, once the origin turn has finished without replying
-  there (``handoff_decision``). An answer that arrives while the origin turn
-  is still running is deferred (a ``TelegramNotice`` in state ``deferred``)
-  and the earliest one posts if the origin finishes without room text
-  (``resolve_deferred``).
-- An approval decision is its own request: the completion after a decision
-  gets one reply, keyed to the decision (``RoomRequest.decision``).
+  the request's one text reply: its first text post, or else its final
+  reply. The reply is a slot, claimed, then sent, then settled
+  (``claim_room_reply`` / ``settle_room_reply``), a series of append-only
+  ``NoticeDeliveryReceipt`` rows (kind ``room_reply``): ``attempt:N`` claims
+  it, ``sent:N`` records the post, ``released:N`` gives it back after a send
+  Telegram definitively refused (nothing was posted, so the turn's next text
+  or final reply may post). A send with no answer (a timeout) leaves
+  ``attempt:N`` standing: the outcome is uncertain and nothing resends it.
+  A second text of the turn is refused (and the text tool is no longer
+  offered to it); its final reply after a text post is superseded (kept in
+  the session). An empty final reply posts nothing.
+- Work the request handed off never posts text to the room: a same-bot
+  forward or new_work thread, what it delegates on, a thread reply returning
+  into the room session, forwarded threads' worker updates and results, a
+  delegate's own text message. Its answer stays in its thread or session,
+  recorded as ``kept_in_thread`` (``handed_off``). Files and media it was
+  asked for are still delivered (once, as attachments), and its own approval
+  prompt follows the approval rules.
+- An approval decision asked in the room is its own request: the completion
+  after the decision gets one reply, keyed to the decision
+  (``RoomRequest.decision``), for a returned turn too.
 - Unchanged: a cross-bot handoff's answer (the user asked for that bot's
   answer, which the issuing bot cannot relay otherwise; one post per
-  handoff, never repeated), requested files and media, approval prompts,
-  DMs and private chats.
+  handoff, never repeated), DMs and private chats.
 """
 
 from __future__ import annotations
@@ -56,20 +54,20 @@ ROOM_REPLY_KIND = "room_reply"
 # StructuredCall.metadata: the Telegram plugin's per-call send ledger
 # (``plugins.telegram.DELIVERIES_KEY``).
 CALL_DELIVERIES_KEY = "telegram_deliveries"
-# TelegramNotice.notice for a handoff's answer waiting on its origin turn.
-DEFERRED_NOTICE = "deferred"
-# ``plugins.telegram.SUPPRESSED_NOTICE``: settled, never posted (kept in its thread).
-SUPPRESSED_NOTICE = "suppressed"
-# TelegramNotice.notice_target keys of a slot-gated notice.
-REQUEST_TARGET_KEY = "room_request"
-ATTEMPT_TARGET_KEY = "room_reply_attempt"
+# Handed-off work's room text, settled without posting: a TelegramNotice
+# state and a per-call delivery ledger state. Not a failure, no owner note.
+KEPT_IN_THREAD = "kept_in_thread"
+# Runtime notices that carried handed-off work's answer to a room: a one-way
+# forward's ``delegated_reply`` (cross-bot ones still post), and
+# ``room_handoff`` rows queued by an earlier build of this rule.
+HANDOFF_NOTICE_PREFIXES = ("delegated_reply:", "room_handoff:")
 ROOM_REPLY_REFUSAL = (
     "This room request already has its reply; put everything in one message. "
     "Files and media can still be sent."
 )
 HANDOFF_REFUSAL = (
-    "This room request is answered by the turn it started, or already has its "
-    "reply. Answer in this thread; files and media can still be sent."
+    "This room request is answered by the turn it started, not by handed-off "
+    "work. Answer in this thread; files and media can still be sent."
 )
 # One Telegram message (its limit is 4096 characters).
 ROOM_TEXT_LIMIT = 4096
@@ -78,6 +76,23 @@ ROOM_TEXT_CUT = "\n\n(full reply in the thread)"
 _CLAIM = "attempt:"
 _SENT = "sent:"
 _RELEASED = "released:"
+
+
+def is_group_target(target) -> bool:
+    """Whether ``target`` (a reply target dict or a chat id) is a group room or
+    topic (a negative Telegram chat id), where partners may be present.
+
+    Background failures (refusals, undelivered approvals, failed or
+    interrupted turns, unhandled messages) are never posted to one; they are
+    logged and noted in the owner's main chat (``TelegramPlugin.keep_internal``).
+    """
+    chat_id = target.get("chat_id") if isinstance(target, dict) else target
+    if isinstance(chat_id, bool):
+        return False
+    try:
+        return int(chat_id) < 0
+    except (TypeError, ValueError):
+        return False
 
 
 def bound_room_text(text: str, limit: int = ROOM_TEXT_LIMIT) -> str:
@@ -90,27 +105,33 @@ def bound_room_text(text: str, limit: int = ROOM_TEXT_LIMIT) -> str:
 
 @dataclass(frozen=True)
 class RoomRequest:
-    """An authenticated Telegram message in a group room, by its issuing bot."""
+    """An authenticated Telegram message in a group room, by its issuing bot.
+
+    ``message_id`` is None for an actor recorded before the request kept its
+    identity (an old legacy-alias envelope): it is still a room request, so
+    handed-off work stays out of the room, but it has no slot of its own.
+    """
 
     bot_name: str
     chat_id: int  # the room's chat, where replies go
-    message_id: int  # in ``source_chat_id``
+    message_id: int | None  # in ``source_chat_id``
     room_id: str | None = None
     source_chat_id: int | None = None  # the chat the message is in (an alias)
     decision: str = ""  # an approval decision's own reply
 
     @property
+    def has_slot(self) -> bool:
+        return self.message_id is not None or bool(self.decision)
+
+    @property
     def key(self) -> str:
         chat = self.source_chat_id if self.source_chat_id is not None else self.chat_id
-        key = f"{ROOM_REPLY_KIND}:{chat}:{self.message_id}"
+        message = self.message_id if self.message_id is not None else "-"
+        key = f"{ROOM_REPLY_KIND}:{chat}:{message}"
         if self.decision:
             digest = hashlib.sha256(self.decision.encode()).hexdigest()[:16]
             key += f":d{digest}"
         return key
-
-    @property
-    def original(self) -> RoomRequest:
-        return replace(self, decision="")
 
     def receipt(self, event_key: str = "") -> dict:
         return {
@@ -145,7 +166,7 @@ def room_request(env: dict | None) -> RoomRequest | None:
         # A legacy room alias: the message is in its source chat.
         message_id = _int(actor.get("source_message_id"))
     bot_name = str(actor.get("bot_name") or "")
-    if chat_id is None or chat_id >= 0 or message_id is None or not bot_name:
+    if chat_id is None or chat_id >= 0 or not bot_name:
         return None
     return RoomRequest(
         bot_name=bot_name,
@@ -168,13 +189,13 @@ def _decision(meta: dict) -> str:
     return ""
 
 
-def call_room_request(  # noqa: PLR0911
-    call, session=None
-) -> tuple[RoomRequest | None, bool]:
+def call_room_request(call, session=None) -> tuple[RoomRequest | None, bool]:
     """``(request, is_origin)``: the room request ``call`` works for, and
-    whether it is that request's origin turn (started by the Telegram message,
-    not by a thread message). Service, scheduled and unverified work has none.
-    A call resumed after an approval decision answers that decision."""
+    whether it owns that request's reply: its origin turn (started by the
+    Telegram message, not by a thread message), or a turn completing an
+    authenticated approval decision (a returned turn's too: the completion
+    answers the person who decided). Anything else is handed-off work.
+    Service, scheduled and unverified work has no request."""
     from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
     from django_ergo.bots.policy_review import envelope_from_metadata
 
@@ -186,16 +207,24 @@ def call_room_request(  # noqa: PLR0911
     request = room_request(envelope_from_metadata(meta))
     if request is None:
         return None, False
-    if meta.get("thread_message"):
-        return request, False
-    if session is not None and call.session_id != session.pk:
-        return request, False
-    if request.room_id and session is not None:
-        if (session.metadata or {}).get("telegram_room") != request.room_id:
-            return request, False
+    origin = not meta.get("thread_message") and (
+        session is None
+        or (
+            call.session_id == session.pk
+            and (
+                not request.room_id
+                or (session.metadata or {}).get("telegram_room") == request.room_id
+            )
+        )
+    )
+    # Read before the handed-off early return: a returned turn's decision.
     if decision := _decision(_fresh_metadata(call)):
-        request = replace(request, decision=decision)
-    return request, True
+        return replace(request, decision=decision), True
+    if origin:
+        # An origin turn without the request's identity (an old envelope)
+        # posts as it did before the slot.
+        return (request, True) if request.has_slot else (None, False)
+    return request, False
 
 
 def _fresh_metadata(call) -> dict:
@@ -212,7 +241,7 @@ def _fresh_metadata(call) -> dict:
 
 
 def origin_room_request(call, session=None) -> RoomRequest | None:
-    """The room request ``call`` answers itself, if it is its origin turn."""
+    """The room request ``call`` answers itself, if it owns its reply."""
     request, is_origin = call_room_request(call, session)
     return request if is_origin else None
 
@@ -222,6 +251,19 @@ def targets_request(request: RoomRequest, target) -> bool:
     the request's own room."""
     chat_id = target.get("chat_id") if isinstance(target, dict) else target
     return str(chat_id) == str(request.chat_id)
+
+
+def handed_off(request: RoomRequest, what: str) -> None:
+    """Record handed-off work's room text as kept in its thread (logged; not
+    a failure and no owner note)."""
+    logger.info(
+        "Kept %s in its thread (%s), not posted to Telegram chat %s: the "
+        "request's origin turn answers it (request %s)",
+        what,
+        KEPT_IN_THREAD,
+        request.chat_id,
+        request.key,
+    )
 
 
 # -- the slot: claim -> send -> settle ----------------------------------------
@@ -267,15 +309,9 @@ def slot_state(request: RoomRequest) -> tuple[str, int]:
     return "held", last
 
 
-def has_room_reply(request: RoomRequest) -> bool:
-    """Whether the request's reply is taken (posted, being posted, or uncertain)."""
-    return slot_state(request)[0] != "free"
-
-
 def claim_room_reply(request: RoomRequest) -> int | None:
     """Durably claim the request's one reply before sending it; the attempt
-    number, or None when it is taken. Joins the caller's transaction (claim
-    and outbox row together).
+    number, or None when it is taken.
 
     Every claimer of the same attempt writes the same bindings (and so the
     same seal), so the table's unique constraint decides between them.
@@ -299,8 +335,8 @@ def claim_room_reply(request: RoomRequest) -> int | None:
 
 
 def settle_room_reply(request: RoomRequest, attempt: int | None, outcome: str) -> None:
-    """Settle a claimed attempt: ``sent``; ``released`` (the send definitively
-    failed: nothing was posted, the next viable reply may post); or
+    """Settle a claimed attempt: ``sent``; ``released`` (Telegram refused the
+    send: nothing was posted, the turn's next text may post); or
     ``uncertain`` (no answer: the attempt stands, nothing resends it)."""
     from django_ergo.bots.policy_review import record_notice_receipt
 
@@ -319,309 +355,38 @@ def settle_room_reply(request: RoomRequest, attempt: int | None, outcome: str) -
     record_notice_receipt(**request.receipt(f"{prefix}{attempt}"))
 
 
-def holds_room_reply(request: RoomRequest, attempt) -> bool:
-    """Whether ``attempt`` is the slot's open claim (its holder may send)."""
-    return bool(attempt) and slot_state(request) == ("held", attempt)
+# -- handed-off work's notices ------------------------------------------------
 
 
-# -- handed-off work ----------------------------------------------------------
-
-
-def _origin_calls(request: RoomRequest):
-    from django.db.models import Q
-
-    from django_ergo.conversation.models import ConversationSession
-    from django_ergo.conversation.models import StructuredCall
-
-    actor = "metadata__telegram_actor__"
-    if request.source_chat_id is not None:
-        match = Q(
-            **{
-                f"{actor}source_chat_id": request.source_chat_id,
-                f"{actor}source_message_id": request.message_id,
-            }
-        )
-    else:
-        match = Q(
-            **{
-                f"{actor}chat_id": request.chat_id,
-                f"{actor}message_id": request.message_id,
-            }
-        )
-    calls = (
-        StructuredCall.objects.filter(match, session__bot_name=request.bot_name)
-        .exclude(metadata__has_key="thread_message")
-        .exclude(metadata__has_key="service_actor")
-    )
-    if request.room_id:
-        rooms = ConversationSession.objects.filter(
-            bot_name=request.bot_name, metadata__telegram_room=request.room_id
-        ).values("pk")
-        calls = calls.filter(session__in=rooms)
-    return calls.select_related("session")
-
-
-def _call_posted(call, request: RoomRequest) -> bool:
-    """Whether ``call`` posted room text by its own ledgers (turns from before
-    the slot existed): its final reply, or a tool's text to this room."""
-    state = ((call.metadata or {}).get(CALL_DELIVERIES_KEY) or {}).get("reply") or {}
-    if state.get("state") in ("sending", "sent", "uncertain"):
-        return True
-    sent = (call.session.metadata or {}).get("telegram_sent") or []
-    return any(
-        str(item.get("call_id") or "") == str(call.pk)
-        and item.get("kind") == "text"
-        and str(item.get("chat_id")) == str(request.chat_id)
-        for item in sent
-        if isinstance(item, dict)
-    )
-
-
-def handoff_decision(request: RoomRequest) -> tuple[str, str]:
-    """For a room post by work the request handed off (never its origin turn):
-    ``("claim", "")`` when it may be the request's one reply, ``("defer",
-    why)`` while the origin turn still runs (it answers the request itself),
-    ``("kept", why)`` once the request has its reply."""
-    from django_ergo.conversation.models import StructuredCallStatus
-
-    if has_room_reply(request):
-        return "kept", "the request already has its room reply"
-    running = False
-    for call in _origin_calls(request.original):
-        if _call_posted(call, request):
-            return "kept", "its origin turn already replied there"
-        if call.status in (
-            StructuredCallStatus.IN_PROGRESS,
-            StructuredCallStatus.AWAITING_APPROVAL,
-        ):
-            running = True
-    if running:
-        return "defer", "its origin turn is still answering it"
-    return "claim", ""
-
-
-def claim_handoff_reply(request: RoomRequest, *, what: str = "") -> int | None:
-    """Claim the request's reply for handed-off work posting now (no outbox):
-    the attempt, or None (logged) when it must stay in its thread."""
-    decision, why = handoff_decision(request)
-    attempt = claim_room_reply(request) if decision == "claim" else None
-    if attempt is None:
-        logger.info(
-            "Kept %s in its thread, not posted to Telegram chat %s: %s (request %s)",
-            what or "a handoff's answer",
-            request.chat_id,
-            why or "the request already has its room reply",
-            request.key,
-        )
-    return attempt
-
-
-def gated_target(request: RoomRequest, target: dict, attempt: int | None) -> dict:
-    """A notice target carrying its request (and claimed attempt)."""
-    out = {**target, REQUEST_TARGET_KEY: request.key}
-    if attempt:
-        out[ATTEMPT_TARGET_KEY] = attempt
-    return out
-
-
-def record_handoff_reply(  # noqa: PLR0913
-    plugin,
-    request: RoomRequest,
-    key: str,
-    target: dict,
-    text: str,
-    *,
-    kind: str,
-) -> tuple[str, dict, str] | None:
-    """Record handed-off work's answer for the room, claim and outbox row in
-    one transaction; what to post now, if anything.
-
-    The request's one reply: recorded ``due`` holding the claimed attempt.
-    The origin turn still running: recorded ``deferred`` (``resolve_deferred``
-    posts the earliest when it finishes without room text). Otherwise kept in
-    its thread (nothing recorded). A notice recorded earlier (a replay) is
-    posted only while it is due and holds the slot.
-    """
-    from django_ergo.conversation.models import TelegramNotice
-
-    with transaction.atomic():
-        live = TelegramNotice.objects.select_for_update().filter(notice_key=key).first()
-        if live is not None:
-            row_target = dict(live.notice_target or {})
-            if live.notice == "due" and holds_room_reply(
-                request, row_target.get(ATTEMPT_TARGET_KEY)
-            ):
-                return key, row_target, live.text
-            return None
-        decision, why = handoff_decision(request)
-        attempt = claim_room_reply(request) if decision == "claim" else None
-        if decision == "kept" or (decision == "claim" and attempt is None):
-            logger.info(
-                "Kept %s in its thread, not posted to Telegram chat %s: %s "
-                "(request %s)",
-                key,
-                request.chat_id,
-                why or "the request already has its room reply",
-                request.key,
-            )
-            return None
-        plugin.record_notice(
-            key, gated_target(request, target, attempt), text, kind=kind
-        )
-        row = TelegramNotice.objects.get(notice_key=key)
-        if decision == "defer":
-            row.notice = DEFERRED_NOTICE
-            row.save(update_fields=["notice", "updated_at"])
-            logger.info("Deferred %s: %s (request %s)", key, why, request.key)
-            return None
-        return key, dict(row.notice_target or {}), row.text
-
-
-def resolve_deferred(bot_name: str, request_key: str = "") -> list[tuple]:
-    """Settle deferred handoff answers whose origin turn has finished: the
-    earliest of a request's becomes its one reply (``due``, holding the
-    claim) when the origin left the room without text, the rest stay in their
-    threads (``suppressed``). ``request_key`` limits it to one request.
-    Returns ``(key, target, text)`` to post now."""
-    from django.utils import timezone
-
-    from django_ergo.bots.messaging import origin_failure
-    from django_ergo.conversation.models import TelegramNotice
-
-    rows = TelegramNotice.objects.filter(bot_name=bot_name, notice=DEFERRED_NOTICE)
-    if request_key:
-        rows = rows.filter(**{f"notice_target__{REQUEST_TARGET_KEY}": request_key})
-    keys = list(
-        rows.values_list(f"notice_target__{REQUEST_TARGET_KEY}", flat=True).distinct()
-    )
-    out = []
-    for key in keys:
-        with transaction.atomic():
-            waiting = list(
-                TelegramNotice.objects.select_for_update()
-                .filter(
-                    bot_name=bot_name,
-                    notice=DEFERRED_NOTICE,
-                    **{f"notice_target__{REQUEST_TARGET_KEY}": key},
-                )
-                .order_by("created_at", "pk")
-            )
-            request = _request_for_notice(waiting[0].notice_key) if waiting else None
-            if request is None:
-                continue
-            decision, _why = handoff_decision(request)
-            if decision == "defer":
-                continue
-            first = None
-            for row in waiting:
-                if first is None and not origin_failure(_notice_ref(row.notice_key))[0]:
-                    first = row
-            attempt = claim_room_reply(request) if decision == "claim" else None
-            now = timezone.now()
-            for row in waiting:
-                if row is first and attempt:
-                    row.notice = "due"
-                    row.notice_target = gated_target(
-                        request, dict(row.notice_target or {}), attempt
-                    )
-                    row.save(update_fields=["notice", "notice_target", "updated_at"])
-                    out.append((row.notice_key, dict(row.notice_target), row.text))
-                else:
-                    row.notice = SUPPRESSED_NOTICE
-                    row.notice_at = now
-                    row.save(update_fields=["notice", "notice_at", "updated_at"])
-                    logger.info(
-                        "Kept deferred %s in its thread (request %s)",
-                        row.notice_key,
-                        request.key,
-                    )
-    return out
-
-
-def _notice_ref(key: str) -> str:
-    return key.split(":", 1)[1] if ":" in key else ""
-
-
-def _request_for_notice(key: str) -> RoomRequest | None:
-    """The room request a handed-off work notice is gated by, if any: a
-    same-bot ``delegated_reply:<thread message>`` or a ``room_handoff:<call>``."""
+def handoff_notice_kept(key: str, target) -> bool:
+    """Whether runtime notice ``key`` carries a same-bot handoff's answer to
+    a group room, which stays in its thread (queued rows from before this
+    rule included), whatever its actor envelope holds (an old alias actor
+    without a message id too). A ``delegated_reply`` is same-bot when its
+    thread message went between two sessions of one bot. A cross-bot answer
+    is not kept: it is the one the room asked for; so is a row whose thread
+    message is gone (posted as before this rule)."""
     from django.core.exceptions import ValidationError
 
-    from django_ergo.bots.policy_review import envelope_from_metadata
-    from django_ergo.conversation.models import StructuredCall
     from django_ergo.conversation.models import ThreadMessage
 
-    ref = _notice_ref(key)
+    if not (
+        isinstance(key, str)
+        and key.startswith(HANDOFF_NOTICE_PREFIXES)
+        and is_group_target(target)
+    ):
+        return False
+    if not key.startswith("delegated_reply:"):
+        return True
     try:
-        if key.startswith("delegated_reply:"):
-            found = (
-                ThreadMessage.objects.filter(pk=ref)
-                .values(
-                    "metadata",
-                    "sender_session__bot_name",
-                    "recipient_session__bot_name",
-                )
-                .first()
-            )
-            if found is None or (
-                found["sender_session__bot_name"]
-                != found["recipient_session__bot_name"]
-            ):
-                return None  # a cross-bot answer: the one asked for
-            return room_request(envelope_from_metadata(found["metadata"]))
-        if key.startswith(f"{HANDOFF_NOTICE_KIND}:"):
-            meta = (
-                StructuredCall.objects.filter(pk=ref)
-                .values_list("metadata", flat=True)
-                .first()
-            )
-            return call_room_request_meta(meta)
+        found = (
+            ThreadMessage.objects.filter(pk=key.split(":", 1)[1])
+            .values("sender_session__bot_name", "recipient_session__bot_name")
+            .first()
+        )
     except (ValueError, ValidationError):
-        return None
-    return None
-
-
-def call_room_request_meta(meta) -> RoomRequest | None:
-    from django_ergo.bots.policy_review import envelope_from_metadata
-
-    if not isinstance(meta, dict):
-        return None
-    return room_request(envelope_from_metadata(meta))
-
-
-HANDOFF_NOTICE_KIND = "room_handoff"  # a handed-off turn's answer, by call
-
-
-def request_for_notice(key: str) -> RoomRequest | None:
-    """``_request_for_notice`` for callers outside this module."""
-    return _request_for_notice(key)
-
-
-def gated_notice_ready(key: str, target: dict) -> tuple[RoomRequest | None, int | None]:
-    """Before a slot-gated notice posts (the sweep included): ``(request,
-    attempt)`` it may post under, claiming the slot now for a row recorded
-    without one; ``(request, None)`` when it must stay in its thread;
-    ``(None, None)`` for a notice the slot does not gate."""
-    from django_ergo.conversation.models import TelegramNotice
-
-    if not isinstance(target, dict):
-        return None, None
-    request = _request_for_notice(key)
-    if request is None:
-        return None, None
-    attempt = target.get(ATTEMPT_TARGET_KEY)
-    if attempt:
-        return request, attempt if holds_room_reply(request, attempt) else None
-    with transaction.atomic():
-        row = TelegramNotice.objects.select_for_update().filter(notice_key=key).first()
-        if row is None:
-            return request, None
-        decision, _why = handoff_decision(request)
-        attempt = claim_room_reply(request) if decision == "claim" else None
-        if attempt:
-            row.notice_target = gated_target(
-                request, dict(row.notice_target or {}), attempt
-            )
-            row.save(update_fields=["notice_target", "updated_at"])
-            target.update(row.notice_target)
-    return request, attempt
+        return False
+    return (
+        found is not None
+        and found["sender_session__bot_name"] == found["recipient_session__bot_name"]
+    )

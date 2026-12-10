@@ -1,13 +1,20 @@
-"""The room reply slot (``bots.room_replies``): review of #472.
+"""The room reply rule (``bots.room_replies``): reviews of #472.
 
 One authenticated tagged request in a Telegram group room gets exactly one
-text reply there, whatever path produces it. The slot is claimed, then the
-message is sent, then the slot is settled: a send Telegram definitively
-refused releases it (the next viable reply posts), a send with no answer
-stays uncertain (never resent). Handed-off work answers in its thread unless
-it is the request's one reply; an answer arriving while the origin turn runs
-is deferred, not dropped. One regression test per review finding (P1-1 to
-P1-9, P2-1, P2-2). Synthetic only: Telegram's API is faked.
+text reply there. The origin turn owns it: its first text post or its final
+reply, claimed, then sent, then settled. A send Telegram definitively
+refused releases the slot (the turn's next text posts); a send with no
+answer stays uncertain (never resent). Work the request handed off (same-bot
+forwards, sub-replies, returns into the room session, forwarded threads'
+workers, a delegate's own text) never posts room text: it stays in its
+thread, ``kept_in_thread``. Requested files, a decision's completion,
+cross-bot answers and DMs are the exceptions.
+
+``test_p1_*`` / ``test_p2_*``: the first review (review-reports/dj-472.md).
+``test_rereview_p1_*``: the re-review of 8c473f2c (dj-472-rereview.md);
+each fails on 8c473f2c, or (where the deferred-answer design it probed is
+gone) asserts the rule that replaced it. Synthetic only: Telegram's API is
+faked.
 """
 
 from __future__ import annotations
@@ -27,6 +34,7 @@ from django_ergo.bots.tools import ToolContext
 from django_ergo.conversation.attachments import save_session_file
 from django_ergo.conversation.chat_reply import ChatReply
 from django_ergo.conversation.models import ConversationSession
+from django_ergo.conversation.models import NoticeDeliveryReceipt
 from django_ergo.conversation.models import StructuredCallStatus
 from django_ergo.conversation.models import TelegramNotice
 from django_ergo.conversation.models import ThreadMessage
@@ -92,6 +100,59 @@ def _send_text(bot, session, env, text, **extra):
     )
 
 
+def _kept(*messages) -> None:
+    """Each forward's answer is recorded ``kept_in_thread`` (never posted)."""
+    for message in messages:
+        row = TelegramNotice.objects.get(notice_key=f"delegated_reply:{message.pk}")
+        assert row.notice == "kept_in_thread"
+
+
+def _no_slot_for_handoffs() -> None:
+    """Handed-off work never claims a room reply (no ``room_handoff`` rows,
+    no deferred rows)."""
+    assert not TelegramNotice.objects.filter(notice_key__startswith="room_handoff:")
+    assert not TelegramNotice.objects.filter(notice="deferred")
+
+
+def _decided(call, decision="telegram:5f1c") -> None:
+    """Record an authenticated approval decision on ``call`` (as the
+    callback does before resuming it)."""
+    call.metadata = {
+        **call.metadata,
+        "authenticated_approval_decisions": [{"id": decision, "call_id": str(call.pk)}],
+    }
+    call.save(update_fields=["metadata"])
+
+
+def _return_into_room(bot, room, env, text="what is B1's status?"):
+    """A response-style ask from the room to B1, and B1's reply coming back
+    into the room session (``in_reply_to``)."""
+    b1 = _thread(bot, room, "B1")
+    ask = ThreadMessage.objects.create(
+        sender_session=room,
+        recipient_session=b1,
+        text=text,
+        status=ThreadMessageStatus.ANSWERED,
+        metadata={**env, "reply_mode": "response"},
+    )
+    return ThreadMessage.objects.create(
+        sender_session=b1,
+        recipient_session=room,
+        in_reply_to=ask,
+        text="B1 is at v6.",
+        status=ThreadMessageStatus.DELIVERED,
+        metadata=dict(env),
+    )
+
+
+def _after_turn(tg, session, call, text):
+    async_to_sync(tg.after_turn)(
+        session,
+        "",
+        TurnResult(session=session, call=call, reply=ChatReply(text=text)),
+    )
+
+
 # -- P1-1: a definitively failed send does not consume the reply --------------
 
 
@@ -147,11 +208,10 @@ def test_p1_1_timed_out_send_stays_uncertain_and_is_never_resent(flaky):
 
 
 @pytest.mark.django_db
-def test_p1_1_failed_handoff_does_not_take_the_reply(qa):  # noqa: F811
+def test_p1_1_failed_handoff_stays_internal_and_takes_no_reply(qa):  # noqa: F811
     bot, tg, room, env = qa
-    _call(room, env, status=StructuredCallStatus.COMPLETED)  # posted nothing
+    origin = _call(room, env)
     failed = _forward(room, _thread(bot, room, "B1"), env)
-    good = _forward(room, _thread(bot, room, "B2"), env)
     # The B1 handoff's turn ended without a reply: a background failure.
     session = failed.recipient_session
     call = _call(
@@ -163,116 +223,33 @@ def test_p1_1_failed_handoff_does_not_take_the_reply(qa):  # noqa: F811
     call.error = "model overloaded"
     call.save(update_fields=["error"])
     messaging.finish_turn(bot, session, TurnResult(session=session, call=call))
-    assert _texts(tg) == []  # kept internal
-    assert _slot_events(SLOT) == set()  # and it did not claim the reply
+    assert _texts(tg) == []  # kept internal (owner noted, #468)
+    assert _slot_events(SLOT) == set()
 
-    _answer(bot, good, "B2 paused.")
-    texts = _texts(tg)
-    assert len(texts) == 1
-    assert "B2 paused." in texts[0]
-
-
-@pytest.mark.django_db
-def test_p1_1_claim_and_outbox_row_commit_together(qa, monkeypatch):  # noqa: F811
-    bot, tg, room, env = qa
-    _call(room, env, status=StructuredCallStatus.COMPLETED)
-    first = _forward(room, _thread(bot, room, "B1"), env)
-
-    def lost(*_args, **_kwargs):
-        raise RuntimeError
-
-    with monkeypatch.context() as patch:
-        patch.setattr(tg, "record_notice", lost)
-        _answer(bot, first, "B1 re-cut started.")  # recording it failed
-    assert _texts(tg) == []
-    assert _slot_events(SLOT) == set()  # no claim without its outbox row
-
-    second = _forward(room, _thread(bot, room, "B2"), env)
-    _answer(bot, second, "B2 paused.")
-    assert len(_texts(tg)) == 1
+    _finish(origin)
+    _deliver(tg, origin, "Handed it to B1.", env["telegram_reply_target"])
+    assert _texts(tg) == ["Handed it to B1."]
 
 
-# -- P1-2: a reply returning into the room session goes through the slot -----
+# -- P1-2: a reply returning into the room session is not a second reply -----
 
 
 @pytest.mark.django_db
 def test_p1_2_return_turn_into_the_room_session_is_not_a_second_reply(qa):  # noqa: F811
     bot, tg, room, env = qa
     origin = _call(room, env)
-    b1 = _thread(bot, room, "B1")
-    ask = ThreadMessage.objects.create(
-        sender_session=room,
-        recipient_session=b1,
-        text="what is B1's status?",
-        status=ThreadMessageStatus.ANSWERED,
-        metadata={**env, "reply_mode": "response"},
-    )
     with _turn(origin):
         _send_text(bot, room, env, "Asked B1; one moment.")
     _finish(origin)
-    back = ThreadMessage.objects.create(
-        sender_session=b1,
-        recipient_session=room,
-        in_reply_to=ask,
-        text="B1 is at v6.",
-        status=ThreadMessageStatus.DELIVERED,
-        metadata=dict(env),
-    )
+    back = _return_into_room(bot, room, env)
     turn = _call(
         room, env, status=StructuredCallStatus.COMPLETED, thread_message=str(back.pk)
     )
     for _ in range(2):
-        async_to_sync(tg.after_turn)(
-            room,
-            back.text,
-            TurnResult(session=room, call=turn, reply=ChatReply(text="B1 is at v6.")),
-        )
+        _after_turn(tg, room, turn, "B1 is at v6.")
     assert _texts(tg) == ["Asked B1; one moment."]
-
-
-# -- P1-3: a fast forward's answer is deferred, not dropped -------------------
-
-
-@pytest.mark.django_db
-def test_p1_3_answer_deferred_while_origin_runs_posts_when_it_ends_quietly(qa):  # noqa: F811
-    bot, tg, room, env = qa
-    origin = _call(room, env)
-    first = _forward(room, _thread(bot, room, "B1"), env, new_work_signature="sig")
-    second = _forward(room, _thread(bot, room, "B2"), env)
-    _answer(bot, first, "B1 re-cut started.")
-    _answer(bot, second, "B2 paused.")
-    assert _texts(tg) == []  # the origin turn still runs
-
-    _finish(origin)
-    _deliver(tg, origin, "", env["telegram_reply_target"])  # no room text
-    texts = _texts(tg)
-    assert len(texts) == 1
-    assert "B1 re-cut started." in texts[0]  # the earliest
-    # Replays and the sweep post nothing more.
-    _deliver(tg, origin, "", env["telegram_reply_target"])
-    async_to_sync(tg.sweep_notices)()
-    assert len(tg.api.messages) == 1
-
-
-@pytest.mark.django_db
-def test_p1_3_an_origin_upload_is_not_room_text(qa):  # noqa: F811
-    """The legacy ledger fallback counts the origin's room text, not files."""
-    bot, tg, room, env = qa
-    origin = _call(room, env)
-    clip = save_session_file(room, "a1.mp4", b"video", media_type="video/mp4")
-    with _turn(origin):
-        _tools(bot, room, env).execute_tool(
-            "ergo_telegram_file", {"attachment_id": str(clip.id)}
-        )
-    _finish(origin)
-    _deliver(tg, origin, "", env["telegram_reply_target"])
-    forward = _forward(room, _thread(bot, room, "B1"), env)
-    _answer(bot, forward, "B1 re-cut started.")
-
-    assert [u["filename"] for u in tg.api.uploads] == ["a1.mp4"]
-    texts = _texts(tg)
-    assert len(texts) == 1
-    assert "B1 re-cut started." in texts[0]
+    turn.refresh_from_db()
+    assert turn.metadata[DELIVERIES_KEY]["reply"]["state"] == "kept_in_thread"
 
 
 # -- P1-4: one claimed reply is one Telegram message --------------------------
@@ -317,7 +294,7 @@ def test_p1_5_ads_answer_with_a_lost_ack_is_not_posted_again(world):  # noqa: F8
 
 
 @pytest.mark.django_db
-def test_p1_5_sweep_rechecks_a_queued_same_bot_answer(qa):  # noqa: F811
+def test_p1_5_sweep_keeps_a_queued_same_bot_answer_in_its_thread(qa):  # noqa: F811
     bot, tg, room, env = qa
     origin = _call(room, env)
     with _turn(origin):
@@ -327,7 +304,7 @@ def test_p1_5_sweep_rechecks_a_queued_same_bot_answer(qa):  # noqa: F811
     forward.status = ThreadMessageStatus.ANSWERED
     forward.reply_text = "B1 re-cut started."
     forward.save()
-    # An outbox row queued without the slot (before this rule, or a lost race).
+    # An outbox row queued before this rule.
     tg.record_notice(
         f"delegated_reply:{forward.pk}",
         env["telegram_reply_target"],
@@ -337,7 +314,7 @@ def test_p1_5_sweep_rechecks_a_queued_same_bot_answer(qa):  # noqa: F811
     async_to_sync(tg.sweep_notices)()
 
     assert _texts(tg) == ["Queued the B1 re-cut."]
-    assert TelegramNotice.objects.get(kind="delegated_reply").notice == "suppressed"
+    _kept(forward)
 
 
 # -- P1-6: the completion after a same-room decision gets its reply -----------
@@ -352,13 +329,7 @@ def test_p1_6_completion_after_a_decision_gets_one_reply(qa, replies):  # noqa: 
     with _turn(origin):
         _send_text(bot, room, env, "Checking; this needs approval.")
     # Lee approved in the room; the call resumed and finished.
-    origin.metadata = {
-        **origin.metadata,
-        "authenticated_approval_decisions": [
-            {"id": "telegram:5f1c", "call_id": str(origin.pk)}
-        ],
-    }
-    origin.save(update_fields=["metadata"])
+    _decided(origin)
     _finish(origin)
     _deliver(tg, origin, "Approved and done: B2 paused.", env["telegram_reply_target"])
     _deliver(tg, origin, "Approved and done: B2 paused.", env["telegram_reply_target"])
@@ -436,7 +407,7 @@ def test_p1_9_rooms_only_tool_mode_final_reply_posts_once(qa):  # noqa: F811
     assert _texts(tg) == ["Done: B1 crest fixed."]
 
 
-# -- P2-1 / P2-2: forwarded threads' workers and texts use the slot -----------
+# -- P2-1 / P2-2: forwarded threads' workers and texts never post -------------
 
 
 @pytest.mark.django_db
@@ -468,45 +439,318 @@ def test_p2_1_worker_results_in_a_forwarded_thread_do_not_post(qa):  # noqa: F81
         turn = _call(
             b1, env, status=StructuredCallStatus.COMPLETED, thread_message=str(event.pk)
         )
-        async_to_sync(tg.after_turn)(
-            b1,
-            event.text,
-            TurnResult(session=b1, call=turn, reply=ChatReply(text="B1 at 60%.")),
-        )
+        _after_turn(tg, b1, turn, "B1 at 60%.")
     assert _texts(tg) == ["Started the B1 re-cut."]
 
 
 @pytest.mark.django_db
-def test_p2_2_delegate_text_in_a_forwarded_thread_is_refused(qa):  # noqa: F811
+@pytest.mark.parametrize("origin_posted", [True, False])
+def test_p2_2_delegate_text_in_a_forwarded_thread_is_refused(qa, origin_posted):  # noqa: F811
     bot, tg, room, env = qa
     origin = _call(room, env)
-    with _turn(origin):
-        _send_text(bot, room, env, "Queued the B1 re-cut.")
+    if origin_posted:
+        with _turn(origin):
+            _send_text(bot, room, env, "Queued the B1 re-cut.")
     _finish(origin)
     b1 = _thread(bot, room, "B1")
     forward = _forward(room, b1, env)
     turn = _call(b1, env, thread_message=str(forward.pk))
+    ctx = ToolContext(bot=bot, session=b1, user=b1.user, turn=dict(env))
+    [toolkit] = tg.toolkits(ctx)
     with _turn(turn), pytest.raises(ToolError) as refused:
-        _send_text(bot, b1, env, "B1 re-cut started.")
+        toolkit.execute_tool("ergo_telegram_message", {"text": "B1 re-cut started."})
     assert str(refused.value) == HANDOFF_REFUSAL
-    assert _texts(tg) == ["Queued the B1 re-cut."]
+    with _turn(turn):
+        names = {s["name"] for s in toolkit.get_tools_schema(object())}
+    assert "ergo_telegram_message" not in names
+    assert _texts(tg) == (["Queued the B1 re-cut."] if origin_posted else [])
+    assert _slot_events(SLOT) <= {"attempt:1", "sent:1"}
+
+
+# -- re-review of 8c473f2c ----------------------------------------------------
 
 
 @pytest.mark.django_db
-def test_p2_2_delegate_text_is_the_reply_when_the_origin_posted_none(qa):  # noqa: F811
+def test_rereview_p1_1_forward_answers_never_post_so_a_rejection_costs_nothing(
+    flaky,
+):
+    """Was: a rejected handoff send held the slot while a second forward's
+    answer was suppressed, leaving the room with no text. Handoffs no longer
+    post: the origin's own reply survives a rejected first send."""
+    bot, tg, room, env = flaky
+    tg.replies = "auto"
+    origin = _call(room, env)
+    first = _forward(room, _thread(bot, room, "B1"), env, new_work_signature="sig")
+    second = _forward(room, _thread(bot, room, "B2"), env)
+    tg.api.failures.append(_rejected(400))
+    with _turn(origin), pytest.raises(urllib.error.HTTPError):
+        _send_text(bot, room, env, "Queued B1 and B2.")
+    _answer(bot, first, "B1 re-cut started.")  # while the origin runs
+    _finish(origin)
+    _answer(bot, second, "B2 paused.")  # after it finished
+    async_to_sync(tg.sweep_notices)()
+    assert _texts(tg) == []
+
+    _deliver(
+        tg, origin, "Handed to the B1 and B2 threads.", env["telegram_reply_target"]
+    )
+    async_to_sync(tg.sweep_notices)()
+    assert _texts(tg) == ["Handed to the B1 and B2 threads."]
+    _kept(first, second)
+    _no_slot_for_handoffs()
+    assert _slot_events(SLOT) == {"attempt:1", "released:1", "attempt:2", "sent:2"}
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("replies", ["auto", "tool"])
+def test_rereview_p1_2_return_turn_upload_does_not_short_circuit_the_slot(
+    qa,  # noqa: F811
+    replies,
+):
+    """A return turn completing a decision uploads the requested file, then
+    gives its text: both are delivered, once (8c473f2c's per-call
+    ``already_sent`` check dropped the text)."""
     bot, tg, room, env = qa
-    _call(room, env, status=StructuredCallStatus.COMPLETED)
-    b1 = _thread(bot, room, "B1")
-    forward = _forward(room, b1, env)
-    turn = _call(b1, env, thread_message=str(forward.pk))
+    tg.replies = replies
+    origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
+    _deliver(tg, origin, "Asked B1 for the cut.", env["telegram_reply_target"])
+    back = _return_into_room(bot, room, env)
+    turn = _call(room, env, thread_message=str(back.pk))
+    _decided(turn)
+    cut = save_session_file(room, "b1-v6.mp4", b"video", media_type="video/mp4")
     with _turn(turn):
-        _send_text(bot, b1, env, "B1 re-cut started.")
-        with pytest.raises(ToolError):
-            _send_text(bot, b1, env, "And B2 paused.")
-    assert _texts(tg) == ["B1 re-cut started."]
+        _tools(bot, room, env).execute_tool(
+            "ergo_telegram_file", {"attachment_id": str(cut.id), "caption": "B1 v6"}
+        )
+    _finish(turn)
+    for _ in range(2):
+        _after_turn(tg, room, turn, "Approved: here is B1 v6.")
+
+    assert [u["filename"] for u in tg.api.uploads] == ["b1-v6.mp4"]
+    assert _texts(tg) == ["Asked B1 for the cut.", "Approved: here is B1 v6."]
 
 
-# -- unchanged: a DM's long reply is still chunked ----------------------------
+@pytest.mark.django_db
+def test_rereview_p1_2_return_turn_without_a_decision_posts_only_its_file(qa):  # noqa: F811
+    bot, tg, room, env = qa
+    origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
+    _deliver(tg, origin, "Asked B1 for the cut.", env["telegram_reply_target"])
+    back = _return_into_room(bot, room, env)
+    turn = _call(room, env, thread_message=str(back.pk))
+    cut = save_session_file(room, "b1-v6.mp4", b"video", media_type="video/mp4")
+    with _turn(turn):
+        _tools(bot, room, env).execute_tool(
+            "ergo_telegram_file", {"attachment_id": str(cut.id)}
+        )
+    _finish(turn)
+    _after_turn(tg, room, turn, "Here is B1 v6.")
+
+    assert [u["filename"] for u in tg.api.uploads] == ["b1-v6.mp4"]
+    assert _texts(tg) == ["Asked B1 for the cut."]
+
+
+@pytest.mark.django_db
+def test_rereview_p1_3_empty_auto_reply_posts_no_placeholder(qa):  # noqa: F811
+    """An origin turn ending with no text posts nothing (never "(no reply)"),
+    and the forward's answer stays in its thread."""
+    bot, tg, room, env = qa
+    tg.replies = "auto"
+    origin = _call(room, env)
+    forward = _forward(room, _thread(bot, room, "B1"), env, new_work_signature="sig")
+    _answer(bot, forward, "B1 re-cut started.")
+    _finish(origin)
+    _deliver(tg, origin, "", env["telegram_reply_target"])
+    _deliver(tg, origin, "", env["telegram_reply_target"])
+    async_to_sync(tg.sweep_notices)()
+
+    assert _texts(tg) == []
+    origin.refresh_from_db()
+    assert origin.metadata[DELIVERIES_KEY]["reply"]["state"] == "empty"
+    assert _slot_events(SLOT) == set()  # still free
+    _kept(forward)
+
+
+@pytest.mark.django_db
+def test_rereview_p1_4_sweep_before_the_origin_delivers_takes_nothing(qa):  # noqa: F811
+    """The origin's model call is complete before its final reply is
+    delivered; a sweep in between posts nothing, and the final posts once."""
+    bot, tg, room, env = qa
+    origin = _call(room, env)
+    forward = _forward(room, _thread(bot, room, "B1"), env)
+    _answer(bot, forward, "B1 re-cut started.")
+    _finish(origin)  # complete, final reply not delivered yet
+    async_to_sync(tg.sweep_notices)()
+    assert _texts(tg) == []
+
+    _deliver(tg, origin, "Done: B1 re-cut is running.", env["telegram_reply_target"])
+    async_to_sync(tg.sweep_notices)()
+    assert _texts(tg) == ["Done: B1 re-cut is running."]
+    origin.refresh_from_db()
+    assert origin.metadata[DELIVERIES_KEY]["reply"]["state"] == "sent"
+    _kept(forward)
+
+
+@pytest.mark.django_db
+def test_rereview_p1_5_legacy_due_row_while_the_origin_runs_is_kept(qa):  # noqa: F811
+    bot, tg, room, env = qa
+    origin = _call(room, env)
+    forward = _forward(room, _thread(bot, room, "B1"), env)
+    tg.record_notice(
+        f"delegated_reply:{forward.pk}",
+        env["telegram_reply_target"],
+        "B1: B1 re-cut started.",
+        kind="delegated_reply",
+    )
+    async_to_sync(tg.sweep_notices)()  # the origin is still running
+    assert _texts(tg) == []
+    _kept(forward)
+
+    _finish(origin)
+    _deliver(tg, origin, "B1 re-cut is running.", env["telegram_reply_target"])
+    async_to_sync(tg.sweep_notices)()
+    assert _texts(tg) == ["B1 re-cut is running."]
+
+
+@pytest.mark.django_db
+def test_rereview_p1_5_legacy_alias_actor_without_a_message_id_is_never_ungated(
+    qa,  # noqa: F811
+):
+    """A pre-upgrade alias actor (``message_id`` None, no
+    ``source_message_id``): its queued answer, a new answer and a delegate's
+    text all stay out of the room, after the origin replied."""
+    bot, tg, room, env = qa
+    old = {
+        **env,
+        "telegram_actor": {
+            k: v
+            for k, v in {**env["telegram_actor"], "message_id": None}.items()
+            if k != "source_message_id"
+        },
+    }
+    origin = _call(room, env)
+    with _turn(origin):
+        _send_text(bot, room, env, "Queued the B1 re-cut.")
+    _finish(origin)
+    queued = _forward(room, _thread(bot, room, "B1"), old)
+    queued.status = ThreadMessageStatus.ANSWERED
+    queued.reply_text = "B1 re-cut started."
+    queued.save()
+    tg.record_notice(
+        f"delegated_reply:{queued.pk}",
+        old["telegram_reply_target"],
+        "B1: B1 re-cut started.",
+        kind="delegated_reply",
+    )
+    async_to_sync(tg.sweep_notices)()
+    fresh = _forward(room, _thread(bot, room, "B2"), old)
+    _answer(bot, fresh, "B2 paused.")
+    delegate = _call(fresh.recipient_session, old, thread_message=str(fresh.pk))
+    with _turn(delegate), pytest.raises(ToolError):
+        _send_text(bot, fresh.recipient_session, old, "B2 paused (again).")
+    async_to_sync(tg.sweep_notices)()
+
+    assert _texts(tg) == ["Queued the B1 re-cut."]
+    _kept(queued, fresh)
+
+
+@pytest.mark.django_db
+def test_rereview_p1_6_forwarded_worker_update_never_posts(qa):  # noqa: F811
+    """Was: a forwarded worker's progress was deferred, then posted after the
+    worker failed. Worker text from a forwarded thread never posts."""
+    bot, tg, room, env = qa
+    origin = _call(room, env)
+    b1 = _thread(bot, room, "B1")
+    worker = Worker.objects.create(
+        session=b1,
+        bot_name=bot.name,
+        title="B1 re-cut",
+        function="task:recut",
+        status="running",
+    )
+    event = ThreadMessage.objects.create(
+        sender_session=b1,
+        recipient_session=b1,
+        text="B1 progress",
+        status=ThreadMessageStatus.DELIVERED,
+        metadata={**env, "worker": str(worker.pk), "update": True},
+    )
+    turn = _call(
+        b1, env, status=StructuredCallStatus.COMPLETED, thread_message=str(event.pk)
+    )
+    _after_turn(tg, b1, turn, "B1 at 60%.")
+    Worker.objects.filter(pk=worker.pk).update(status="failed")
+    _finish(origin)
+    _deliver(tg, origin, "", env["telegram_reply_target"])  # a quiet origin
+    async_to_sync(tg.sweep_notices)()
+    assert _texts(tg) == []  # 8c473f2c posted the stale "B1 at 60%."
+
+    _no_slot_for_handoffs()
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("replies", ["auto", "tool"])
+@pytest.mark.parametrize("path", ["after_turn", "callback"])
+def test_rereview_p1_7_decision_on_a_returned_turn_gets_its_completion(
+    qa,  # noqa: F811
+    replies,
+    path,
+):
+    bot, tg, room, env = qa
+    tg.replies = replies
+    origin = _call(room, env)
+    with _turn(origin):
+        _send_text(bot, room, env, "Asked B1; one moment.")
+    _finish(origin)
+    back = _return_into_room(bot, room, env)
+    turn = _call(room, env, thread_message=str(back.pk))
+    _decided(turn)  # B1's answer asked a decision in the room; Lee approved
+    _finish(turn)
+    for _ in range(2):
+        if path == "after_turn":
+            _after_turn(tg, room, turn, "Approved: B1 v6 published.")
+        else:
+            _deliver(
+                tg, turn, "Approved: B1 v6 published.", env["telegram_reply_target"]
+            )
+
+    assert _texts(tg) == ["Asked B1; one moment.", "Approved: B1 v6 published."]
+    decision_slots = NoticeDeliveryReceipt.objects.filter(
+        kind="room_reply", notice_key__startswith=f"{SLOT}:d"
+    )
+    assert set(decision_slots.values_list("event_key", flat=True)) == {
+        "attempt:1",
+        "sent:1",
+    }
+
+
+# -- controls ------------------------------------------------------------------
+
+
+@pytest.mark.django_db
+def test_forum_topic_origin_reply_posts_once_in_its_topic(qa):  # noqa: F811
+    bot, tg, room, _env = qa
+    message = {
+        **_msg(QA_CHAT_ID, LEE_ID),
+        "is_topic_message": True,
+        "message_thread_id": 42,
+    }
+    env = {
+        "telegram_actor": tg.actor_envelope_for(message, room=tg.rooms["qa"]),
+        "telegram_reply_target": tg.reply_target_for_message(
+            message, room=tg.rooms["qa"]
+        ),
+    }
+    origin = _call(room, env)
+    forward = _forward(room, _thread(bot, room, "B1"), env)
+    _answer(bot, forward, "B1 re-cut started.")
+    _finish(origin)
+    _deliver(tg, origin, "Handed to the B1 thread.", env["telegram_reply_target"])
+    _deliver(tg, origin, "Handed to the B1 thread.", env["telegram_reply_target"])
+
+    [posted] = tg.api.messages
+    assert posted["text"] == "Handed to the B1 thread."
+    assert posted["message_thread_id"] == 42
+    _kept(forward)
 
 
 @pytest.mark.django_db

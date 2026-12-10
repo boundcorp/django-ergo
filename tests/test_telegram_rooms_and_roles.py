@@ -796,15 +796,24 @@ def test_delegation_and_worker_preserve_provenance_no_owner_escalation_and_immut
     assert reply_tm.metadata["telegram_reply_target"]["chat_id"] == QA_CHAT
     assert reply_tm.metadata["telegram_reply_target"]["message_thread_id"] == 42
 
-    # The origin turn finished without posting to the room, so the reply
-    # returning into the room session is the request's one room reply.
+    # The reply returning into the room session keeps the immutable original
+    # target, and answers there in the session: the request's origin turn
+    # owns the room's one text reply (``bots.room_replies``).
     StructuredCall.objects.filter(pk=active_call.pk).update(status="completed")
     async_to_sync(bot.ask)(qa_session, reply_tm.text, thread_message=reply_tm)
-    sent = plugin.api.sent()
-    assert len(sent) == 1
-    assert sent[0]["chat_id"] == QA_CHAT
-    assert sent[0]["message_thread_id"] == 42
-    assert sent[0]["reply_parameters"]["message_id"] == 500
+    assert plugin.api.sent() == []
+    return_call = qa_session.structured_calls.filter(
+        metadata__thread_message=str(reply_tm.pk)
+    ).get()
+    kept = return_call.metadata["telegram_reply_target"]
+    assert (kept["chat_id"], kept["message_thread_id"], kept["message_id"]) == (
+        QA_CHAT,
+        42,
+        500,
+    )
+    assert return_call.metadata["telegram_deliveries"]["reply"]["state"] == (
+        "kept_in_thread"
+    )
 
     # Verify worker step saw immutable Gabe actor & QA topic 42 target!
     workers.run(str(worker.pk))

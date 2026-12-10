@@ -98,7 +98,8 @@ from django_ergo.bots.policy_review import ANONYMOUS_TELEGRAM_IDS
 from django_ergo.bots.policy_review import RolePolicy
 from django_ergo.bots.policy_review import is_restricted_actor
 from django_ergo.bots.room_replies import CALL_DELIVERIES_KEY
-from django_ergo.bots.room_replies import HANDOFF_NOTICE_KIND
+from django_ergo.bots.room_replies import KEPT_IN_THREAD
+from django_ergo.bots.room_replies import is_group_target
 from django_ergo.conversation.attachments import Attachment
 from django_ergo.conversation.inference_policy import PolicyError
 from django_ergo.protected_env import is_protected_env
@@ -252,8 +253,6 @@ LEGACY_MEDIA_LEDGER_KEY = "telegram_media_deliveries"  # pre-0069 session ledger
 # only see replies and assets they asked for. Private chats are unchanged.
 QUIET_ROOM_NOTICE_PREFIXES = ("refusal:", "escalation-undelivered:")
 SUPPRESSED_NOTICE = "suppressed"
-# Runtime notices carrying a handoff's answer to a room (``bots.room_replies``).
-ROOM_ANSWER_PREFIXES = ("delegated_reply:", f"{HANDOFF_NOTICE_KIND}:")
 ROOM_REFUSED_KEEP = 1000  # calls remembered as refused a room text (in memory)
 _current_job: contextvars.ContextVar = contextvars.ContextVar(
     "telegram_update_job", default=None
@@ -316,10 +315,16 @@ class _ServiceNoticeRevokedError(RuntimeError):
     """Raised when a queued service notice fails its live recheck before send."""
 
 
-class _ReplySupersededError(RuntimeError):
-    """A turn's final reply whose group-room request already has its one reply
-    (``bots.room_replies``): kept in the session, its delivery settled
-    ``superseded``."""
+class _ReplyNotPostedError(RuntimeError):
+    """A turn's final reply that is not its group-room request's text reply
+    (``bots.room_replies``), settled ``state`` in the call's delivery ledger
+    without posting: ``superseded`` (the request already has its reply; kept
+    in the session), ``kept_in_thread`` (handed-off work), ``empty`` (no
+    text: nothing is posted, never a placeholder)."""
+
+    def __init__(self, state: str):
+        super().__init__(state)
+        self.state = state
 
 
 class _NoticeNoLongerDueError(RuntimeError):
@@ -361,8 +366,6 @@ def _notice_target(target) -> dict:
         "service_status",
         "event_key",
         "call_id",
-        "room_request",  # ``bots.room_replies``: the request a handoff answers
-        "room_reply_attempt",  # and the reply attempt it holds
     )
     return {k: target[k] for k in keys if isinstance(target.get(k), str | int | bool)}
 
@@ -379,28 +382,6 @@ def _send_not_posted(error: BaseException) -> bool:
     return _notice_failure(error)[0] in ("retry", "failed", "release")
 
 
-async def _settle_gated_notice(gate: dict, final_state: str) -> None:
-    """Settle the room reply slot a handoff's notice posted under: ``sent``;
-    released when its first post was refused or withdrawn (nothing was
-    posted); else left held (a retry keeps it; an unconfirmed post is
-    uncertain and never resent)."""
-    from asgiref.sync import sync_to_async
-
-    from django_ergo.bots.room_replies import settle_room_reply
-
-    if not gate.get("attempt"):
-        return
-    if final_state in ("sent", "followup_sent"):
-        outcome = "sent"
-    elif gate.get("phase") == "first" and final_state in ("failed", SUPPRESSED_NOTICE):
-        outcome = "released"
-    else:
-        return
-    await sync_to_async(settle_room_reply, thread_sensitive=True)(
-        gate["request"], gate["attempt"], outcome
-    )
-
-
 def _thread_message_requested(found: dict) -> bool:
     """Whether a turn on thread message ``found`` (its ``in_reply_to_id`` and
     ``metadata``) answers an explicit request from the chat. Only a reply to
@@ -413,23 +394,6 @@ def _thread_message_requested(found: dict) -> bool:
         or meta.get("worker_finished")
         or (meta.get("worker") and meta.get("update"))
     )
-
-
-def is_group_target(target) -> bool:
-    """Whether ``target`` (a reply target dict or a chat id) is a group room or
-    topic (a negative Telegram chat id), where partners may be present.
-
-    Background failures (refusals, undelivered approvals, failed or
-    interrupted turns, unhandled messages) are never posted to one; they are
-    logged and noted in the owner's main chat (``TelegramPlugin.keep_internal``).
-    """
-    chat_id = target.get("chat_id") if isinstance(target, dict) else target
-    if isinstance(chat_id, bool):
-        return False
-    try:
-        return int(chat_id) < 0
-    except (TypeError, ValueError):
-        return False
 
 
 def _incident_key(kind: str, call=None, ident=None) -> str:
@@ -455,13 +419,20 @@ def quiet_room_notice(key: str, target) -> bool:
 QUEUED_NOTICE_STATES = ("due", "followup_due", "unconfirmed")
 
 
-def _suppress_notice(
-    key: str, text: str, *, model=None, field: str = "notice_key", why: str = ""
+def _suppress_notice(  # noqa: PLR0913
+    key: str,
+    text: str,
+    *,
+    model=None,
+    field: str = "notice_key",
+    why: str = "",
+    state: str = SUPPRESSED_NOTICE,
 ) -> bool:
-    """Settle a queued notice as ``suppressed`` (terminal: never claimed,
-    retried, followed up or flushed) and log it. Returns whether the notice is
-    suppressed now (by this call or an earlier one), so its owner note, keyed
-    by the incident, can be written once even after a failed attempt."""
+    """Settle a queued notice as ``state`` (``suppressed``, or
+    ``kept_in_thread``; terminal: never claimed, retried, followed up or
+    flushed) and log it. Returns whether the notice is settled so now (by
+    this call or an earlier one), so its owner note, keyed by the incident,
+    can be written once even after a failed attempt."""
     from django.utils import timezone
 
     from django_ergo.conversation.models import TelegramNotice
@@ -469,19 +440,20 @@ def _suppress_notice(
     model = model or TelegramNotice
     rows = model.objects.filter(**{field: key})
     changed = rows.filter(notice__in=QUEUED_NOTICE_STATES).update(
-        notice=SUPPRESSED_NOTICE,
+        notice=state,
         notice_at=timezone.now(),
         notice_retry_at=None,
         updated_at=timezone.now(),  # retention counts from settlement
     )
     if changed:
-        logger.warning(
+        logger.log(
+            logging.INFO if state == KEPT_IN_THREAD else logging.WARNING,
             "Telegram notice %s kept internal (%s): %s",
             key,
             why or "background failure for a group room",
             text[:500],
         )
-    return bool(changed) or rows.filter(notice=SUPPRESSED_NOTICE).exists()
+    return bool(changed) or rows.filter(notice=state).exists()
 
 
 def _settle_escalation_notice(call_pk: str, record: dict) -> None:
@@ -1644,7 +1616,13 @@ class TelegramPlugin(BotPlugin):
             # Bind delegated/worker returns strictly to the immutable original room/topic.
             is_origin_bound_outcome = is_reply or worker_finished or worker_update
             is_scheduled_outcome = scheduled or recurring
-            already_sent = await self._call_sent_to_telegram(session, call)
+            # A group-room request's text is decided by its reply slot
+            # (``_room_reply_gate``), not by what else the turn sent (a
+            # requested file): handed-off work stays in its thread, a
+            # decision's completion gets its one reply.
+            already_sent = not await self._room_gated(
+                result, reply_target
+            ) and await self._call_sent_to_telegram(session, call)
             should_send = (
                 bool(result.approvals)
                 or (
@@ -1663,17 +1641,6 @@ class TelegramPlugin(BotPlugin):
                 )
             )
             if not should_send:
-                return
-            if (
-                not result.approvals
-                and not is_scheduled_outcome
-                and await self._handed_off_room_reply(
-                    session,
-                    result,
-                    reply_target,
-                    worker=worker_finished or worker_update,
-                )
-            ):
                 return
             try:
                 await self.send_result(
@@ -1697,42 +1664,22 @@ class TelegramPlugin(BotPlugin):
         except Exception:
             logger.exception("Telegram notice for %s failed", session.id)
 
-    async def _handed_off_room_reply(
-        self, session, result: TurnResult, reply_target: dict, *, worker: bool
-    ) -> bool:
-        """Text from work a group-room request handed off, bound for that room:
-        a thread answering a sub-request reply, a thread reply returning into
-        the room session, a forwarded thread's worker progress or result. It
-        posts only as the request's one reply (``bots.room_replies``), deferred
-        while the origin turn runs, else stays in its thread. Returns whether
-        it was handled here (posted, deferred or kept)."""
+    async def _room_gated(self, result: TurnResult, reply_target) -> bool:
+        """Whether ``result``'s text for ``reply_target`` is a group-room
+        request's, so its reply slot decides it (``bots.room_replies``)."""
         from asgiref.sync import sync_to_async
 
         from django_ergo.bots.room_replies import call_room_request
         from django_ergo.bots.room_replies import targets_request
 
-        if worker and self._session_matches_reply_target(session, reply_target):
-            return False  # the room's own worker: what its turn said it would post
-        request, is_origin = await sync_to_async(
+        request, _is_origin = await sync_to_async(
             call_room_request, thread_sensitive=True
-        )(result.call, session)
-        if (
-            request is None
-            or is_origin
-            or request.bot_name != self.bot.name
-            or not targets_request(request, reply_target)
-        ):
-            return False
-        text = await self._reply_text(reply_target["chat_id"], result, reply_target)
-        if text:
-            await self.post_handoff_reply(
-                request,
-                f"{HANDOFF_NOTICE_KIND}:{result.call.pk}",
-                reply_target,
-                text,
-                kind=HANDOFF_NOTICE_KIND,
-            )
-        return True
+        )(result.call, result.session)
+        return (
+            request is not None
+            and request.bot_name == self.bot.name
+            and targets_request(request, reply_target)
+        )
 
     @staticmethod
     async def _call_requested(call) -> bool:
@@ -2112,20 +2059,10 @@ class TelegramPlugin(BotPlugin):
         call = result.call
         if call is not None and call.error_category == POLICY_REFUSED_CATEGORY:
             return
-        try:
-            await self._deliver(chat_id, result, reply_target=reply_target)
-        finally:
-            # The origin turn is done: a handoff answer deferred while it ran
-            # may now be the room request's one reply (``bots.room_replies``).
-            request = await self._origin_request(result, chat_id)
-            if request is not None and not result.approvals:
-                try:
-                    await self.post_deferred_replies(request.original.key)
-                except Exception:
-                    logger.exception("Posting deferred room replies failed")
+        await self._deliver(chat_id, result, reply_target=reply_target)
 
     async def _origin_request(self, result: TurnResult, chat_id):
-        """The group-room request ``result``'s call answers itself, if any."""
+        """The group-room request whose reply ``result``'s call owns, if any."""
         from asgiref.sync import sync_to_async
 
         from django_ergo.bots.room_replies import origin_room_request
@@ -2215,15 +2152,15 @@ class TelegramPlugin(BotPlugin):
             posted = await self._send_result(
                 chat_id, result, reply_target=reply_target, requested=requested
             )
-        except _ReplySupersededError:
-            # The turn already posted the room request's one reply (a text
-            # message): its final reply stays in the session. Not a failure.
+        except _ReplyNotPostedError as kept:
+            # Not the room request's text reply (it has one, handed-off work,
+            # or no text): it stays in the session. Not a failure.
             logger.info(
-                "Final reply of call %s kept in the session: its room request "
-                "already has its reply",
+                "Final reply of call %s not posted to its room (%s)",
                 getattr(result.call, "pk", ""),
+                kept.state,
             )
-            await self._settle_delivery(result.call, key, "superseded")
+            await self._settle_delivery(result.call, key, kept.state)
             return
         except Exception as exc:
             # A room reply Telegram refused released its slot: it was not
@@ -2253,17 +2190,20 @@ class TelegramPlugin(BotPlugin):
             result.call, key, "internal" if posted is False else "sent"
         )
 
-    async def _room_reply_gate(self, chat_id, result: TurnResult) -> tuple | None:
+    async def _room_reply_gate(
+        self, chat_id, result: TurnResult, text: str
+    ) -> tuple | None:
         """Claim the group-room request's one reply for a turn's final reply
         (``bots.room_replies``): ``(request, attempt)`` to settle, None when
         the slot does not apply (another chat, a DM, no verified request).
-        Raises ``_ReplySupersededError`` when the request already has its
-        reply (or, for handed-off work, its origin turn answers it)."""
+        Raises ``_ReplyNotPostedError`` when it is not the request's reply:
+        the slot is taken, the turn is handed-off work, or there is no text."""
         from asgiref.sync import sync_to_async
 
+        from django_ergo.bots.room_replies import KEPT_IN_THREAD
         from django_ergo.bots.room_replies import call_room_request
-        from django_ergo.bots.room_replies import claim_handoff_reply
         from django_ergo.bots.room_replies import claim_room_reply
+        from django_ergo.bots.room_replies import handed_off
         from django_ergo.bots.room_replies import targets_request
 
         def claim():
@@ -2274,20 +2214,18 @@ class TelegramPlugin(BotPlugin):
                 or not targets_request(request, chat_id)
             ):
                 return None, None
-            attempt = (
-                claim_room_reply(request)
-                if is_origin
-                else claim_handoff_reply(
-                    request, what=f"call {result.call.pk}'s final reply"
-                )
-            )
-            return request, attempt
+            if not is_origin:
+                handed_off(request, f"call {result.call.pk}'s final reply")
+                return request, KEPT_IN_THREAD
+            if not (text or "").strip():
+                return request, "empty"
+            return request, claim_room_reply(request) or "superseded"
 
         request, attempt = await sync_to_async(claim, thread_sensitive=True)()
         if request is None:
             return None
-        if attempt is None:
-            raise _ReplySupersededError
+        if isinstance(attempt, str):
+            raise _ReplyNotPostedError(attempt)
         return request, attempt
 
     async def _room_prompt_allowed(self, chat_id, result, *, requested: bool) -> bool:
@@ -2319,7 +2257,7 @@ class TelegramPlugin(BotPlugin):
             text = await self._reply_text(chat_id, result, reply_target)
             if text is None:
                 return False
-            gate = await self._room_reply_gate(chat_id, result)
+            gate = await self._room_reply_gate(chat_id, result, text)
             extra = {**target_extra}
             if result.suggestions:
                 # Suggested replies become a one-time keyboard; typing still works.
@@ -3903,6 +3841,7 @@ class TelegramPlugin(BotPlugin):
                     "followup_unsure",
                     "failed",
                     SUPPRESSED_NOTICE,
+                    KEPT_IN_THREAD,
                 ],
                 updated_at__lt=timezone.now() - KEEP_MEDIA_RECORDS,
             )
@@ -3966,7 +3905,6 @@ class TelegramPlugin(BotPlugin):
         )
         for key, target, text in due:
             posted += await self.post_runtime_notice(key, target, text)
-        posted += await self.post_deferred_replies()
         return posted
 
     async def announce(
@@ -4083,6 +4021,7 @@ class TelegramPlugin(BotPlugin):
         from asgiref.sync import sync_to_async
 
         from django_ergo.bots.messaging import origin_failure
+        from django_ergo.bots.room_replies import handoff_notice_kept
 
         if key.startswith("escalation-undelivered:") and not await sync_to_async(
             _escalation_still_waiting, thread_sensitive=True
@@ -4103,7 +4042,19 @@ class TelegramPlugin(BotPlugin):
                 origin_failure, thread_sensitive=True
             )(key.split(":", 1)[1])
         if not incident:
-            return False
+            if not await sync_to_async(handoff_notice_kept, thread_sensitive=True)(
+                key, target
+            ):
+                return False
+            # A same-bot handoff's answer (queued before the origin turn
+            # owned the room's reply included): it stays in its thread.
+            await sync_to_async(_suppress_notice, thread_sensitive=True)(
+                key,
+                text,
+                why="handed-off work answers in its thread",
+                state=KEPT_IN_THREAD,
+            )
+            return True
         if await sync_to_async(_suppress_notice, thread_sensitive=True)(key, text):
             await self.keep_internal(
                 target, text, kind=key.split(":", 1)[0], key=incident
@@ -4113,7 +4064,6 @@ class TelegramPlugin(BotPlugin):
     async def post_runtime_notice(self, key: str, target: dict, text: str) -> bool:  # noqa: C901
         from asgiref.sync import sync_to_async
 
-        from django_ergo.bots.room_replies import gated_notice_ready
         from django_ergo.bots.service_intake import sync_service_notice_state
         from django_ergo.bots.service_intake import verify_service_notice_delivery
         from django_ergo.conversation.models import TelegramNotice
@@ -4122,31 +4072,22 @@ class TelegramPlugin(BotPlugin):
             return False
 
         service_row_pk: list[str | None] = [None]
-        # A slot-gated handoff answer (``bots.room_replies``): its request
-        # and the attempt it posts under, and the phase it posted in.
-        gate: dict = {}
 
         async def send(phase: str):
-            gate["phase"] = phase
             # Re-checked under the claim: a call stopped since the check above
             # announces nothing (the claim settles ``suppressed``).
             if key.startswith("escalation-undelivered:") and not await sync_to_async(
                 _escalation_still_waiting, thread_sensitive=True
             )(key.split(":", 1)[1]):
                 raise _NoticeNoLongerDueError(key)
-            if key.startswith(ROOM_ANSWER_PREFIXES) and is_group_target(target):
-                if phase == "followup":
-                    # A handoff's answer in a group room is never repeated:
-                    # its first post may have arrived (uncertain stays so).
-                    raise _NoticeNoLongerDueError(key)
-                request, attempt = await sync_to_async(
-                    gated_notice_ready, thread_sensitive=True
-                )(key, target)
-                gate.update(request=request, attempt=attempt)
-                if request is not None and not attempt:
-                    # Re-checked at dispatch (the sweep too): not the room
-                    # request's one reply, so it stays in its thread.
-                    raise _NoticeNoLongerDueError(key)
+            if (
+                phase == "followup"
+                and key.startswith("delegated_reply:")
+                and is_group_target(target)
+            ):
+                # A (cross-bot) handoff's answer in a group room is never
+                # repeated: its first post may have arrived (uncertain stays).
+                raise _NoticeNoLongerDueError(key)
             allowed, row_pk = await sync_to_async(
                 verify_service_notice_delivery, thread_sensitive=True
             )(self.bot, key, target)
@@ -4164,7 +4105,6 @@ class TelegramPlugin(BotPlugin):
         posted, final_state = await self._post_notice_state(
             TelegramNotice, {"notice_key": key}, send
         )
-        await _settle_gated_notice(gate, final_state)
         if service_row_pk[0] is not None and final_state:
             await sync_to_async(sync_service_notice_state, thread_sensitive=True)(
                 service_row_pk[0], key, final_state
@@ -4310,9 +4250,9 @@ class TelegramPlugin(BotPlugin):
         turn posting it (``bots.room_replies``), or refuse.
 
         The origin turn takes it with its first text; handed-off work (a
-        thread, a delegate, a return turn) only once the origin finished
-        without replying there. Applies to posts to the request's own room;
-        files and media, other chats and DMs are not affected (None). Returns
+        thread, a delegate, a return turn) never does: it answers in its
+        thread. Applies to posts to the request's own room; files and media,
+        other chats and DMs are not affected (None). Returns
         ``(request, attempt)`` for ``send_room_text`` to settle. Raises a
         non-retryable ``ToolError`` when the post may not be the reply, and
         stops offering ``ergo_telegram_message`` to that call (its loop ends
@@ -4321,8 +4261,8 @@ class TelegramPlugin(BotPlugin):
         from django_ergo.bots.room_replies import HANDOFF_REFUSAL
         from django_ergo.bots.room_replies import ROOM_REPLY_REFUSAL
         from django_ergo.bots.room_replies import call_room_request
-        from django_ergo.bots.room_replies import claim_handoff_reply
         from django_ergo.bots.room_replies import claim_room_reply
+        from django_ergo.bots.room_replies import handed_off
         from django_ergo.bots.room_replies import targets_request
         from django_ergo.conversation.structured import current_call
         from django_ergo.conversation.tool_dispatch import ToolError
@@ -4335,11 +4275,11 @@ class TelegramPlugin(BotPlugin):
             or not targets_request(request, link)
         ):
             return None
-        attempt = (
-            claim_room_reply(request)
-            if is_origin
-            else claim_handoff_reply(request, what=f"call {call.pk}'s text")
-        )
+        if is_origin:
+            attempt = claim_room_reply(request)
+        else:
+            attempt = None
+            handed_off(request, f"call {call.pk}'s text")
         if attempt is None:
             refused = self._room_refused
             refused[str(call.pk)] = True
@@ -4389,43 +4329,6 @@ class TelegramPlugin(BotPlugin):
             request, attempt, "sent"
         )
         return sent
-
-    async def post_handoff_reply(
-        self, request, key: str, target: dict, text: str, *, kind: str
-    ) -> bool:
-        """Handed-off work's answer for the room: recorded with its claim in
-        one transaction, deferred while the origin turn runs, or kept in its
-        thread (``bots.room_replies.record_handoff_reply``); posted now when
-        it is the request's one reply. Returns whether this call posted it."""
-        from asgiref.sync import sync_to_async
-
-        from django_ergo.bots.room_replies import bound_room_text
-        from django_ergo.bots.room_replies import record_handoff_reply
-
-        posting = await sync_to_async(record_handoff_reply, thread_sensitive=True)(
-            self, request, key, _notice_target(target), bound_room_text(text), kind=kind
-        )
-        if posting is None:
-            return False
-        return await self.post_runtime_notice(*posting)
-
-    async def post_deferred_replies(self, request_key: str = "") -> int:
-        """Post the earliest deferred handoff answer of each request whose
-        origin turn finished without room text (``resolve_deferred``)."""
-        from asgiref.sync import sync_to_async
-
-        from django_ergo.bots.room_replies import resolve_deferred
-
-        name = getattr(self.bot, "name", "") or ""
-        if not name:
-            return 0
-        due = await sync_to_async(resolve_deferred, thread_sensitive=True)(
-            name, request_key
-        )
-        posted = 0
-        for key, target, text in due:
-            posted += await self.post_runtime_notice(key, target, text)
-        return posted
 
     def sent_note(self, session, link: dict, sent, kind: str) -> str:
         """Remember a message the bot sent, and say where it went (with its id)."""

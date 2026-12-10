@@ -6,7 +6,8 @@ tagged request got four bot messages. The turn's own ``ergo_telegram_message``
 ``delegated_reply`` notices, 73 and 74), and B1's answer to B2's reply to
 its own sub-request (``after_turn``, 75). Now the origin turn's reply is the
 room's one reply (``bots.room_replies``); handed-off work answers in its
-thread. Requested files, cross-bot answers and DMs are unchanged.
+thread and never posts room text. Requested files, cross-bot answers and DMs
+are unchanged.
 Synthetic only: Telegram's API is faked, no network and no model calls.
 """
 
@@ -178,15 +179,21 @@ def test_room_request_with_two_forwards_and_thread_replies_posts_once(qa):
         TurnResult(session=b1, call=b1_turn, reply=ChatReply(text="B2 is paused.")),
     )
 
+    async_to_sync(tg.sweep_notices)()
     assert _texts(tg) == ["Queued the B1 re-cut and a B2 pause."]
     assert tg.api.messages[0]["chat_id"] == QA_CHAT_ID
-    # B2's answer came while the origin ran: deferred, then kept in its
-    # thread once the origin replied. B1's was never recorded for the room.
-    assert list(
+    # Both forwards' answers (B2's while the origin ran, B1's after) are
+    # recorded kept in their threads, never posted.
+    assert set(
         TelegramNotice.objects.filter(kind="delegated_reply").values_list(
             "notice_key", "notice"
         )
-    ) == [(f"delegated_reply:{to_b2.pk}", "suppressed")]
+    ) == {
+        (f"delegated_reply:{to_b1.pk}", "kept_in_thread"),
+        (f"delegated_reply:{to_b2.pk}", "kept_in_thread"),
+    }
+    b1_turn.refresh_from_db()
+    assert b1_turn.metadata[DELIVERIES_KEY]["reply"]["state"] == "kept_in_thread"
     # Each answer is kept in its thread.
     for message in (to_b1, to_b2):
         message.refresh_from_db()
@@ -197,19 +204,19 @@ def test_room_request_with_two_forwards_and_thread_replies_posts_once(qa):
 
 
 @pytest.mark.django_db
-def test_without_an_origin_reply_one_handoff_answer_is_the_rooms_reply(qa):
-    """#466's P2-2 still holds when the origin turn posted nothing: the first
-    handoff's answer is the room's one reply, a second one is not."""
+def test_handoff_answers_stay_in_their_threads_after_a_quiet_origin(qa):
+    """Since #472 (superseding #466's P2-2 for group rooms): even when the
+    origin turn posted no text, a handoff's answer is not the room's reply.
+    The origin's final reply is ("handed to the B1 thread")."""
     bot, tg, room, env = qa
-    _call(room, env, status=StructuredCallStatus.COMPLETED)  # posted nothing
+    origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
     first = _forward(room, _thread(bot, room, "B1"), env)
     second = _forward(room, _thread(bot, room, "B2"), env)
     _answer(bot, first, "B1 re-cut started.")
     _answer(bot, second, "B2 paused.")
-    texts = _texts(tg)
-    assert len(texts) == 1
-    assert "B1 re-cut started." in texts[0]
-    # Replayed, the posted one does not post again.
+    async_to_sync(tg.sweep_notices)()
+    assert _texts(tg) == []
+    # Replayed, nothing posts either.
     messaging.finish_turn(
         bot,
         first.recipient_session,
@@ -219,7 +226,17 @@ def test_without_an_origin_reply_one_handoff_answer_is_the_rooms_reply(qa):
             reply=ChatReply(text="B1 re-cut started."),
         ),
     )
-    assert len(tg.api.messages) == 1
+    assert _texts(tg) == []
+
+    _deliver(
+        tg, origin, "Handed to the B1 and B2 threads.", env["telegram_reply_target"]
+    )
+    assert _texts(tg) == ["Handed to the B1 and B2 threads."]
+    assert set(
+        TelegramNotice.objects.filter(kind="delegated_reply").values_list(
+            "notice", flat=True
+        )
+    ) == {"kept_in_thread"}
 
 
 # -- a requested deliverable from a forwarded thread: delivered once ---------
