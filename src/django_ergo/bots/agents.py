@@ -464,20 +464,17 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             f"{found.name} agent · {spec.title}",
             ctx.session,
         )
-    launch_model_fields = (
-        {
-            "launch_model": "agy default",
-            "launch_model_provenance": (
-                "not selectable: Orca worker-start takes no --model for antigravity and "
-                "agy has no workspace model setting; agy used its own default model"
-            ),
-        }
-        if spec.agent == "antigravity" and found.name == "orca"
-        else {
+    if spec.agent == "antigravity" and found.name == "orca":
+        from django_ergo.bots.routing import agy_launch_receipt
+
+        # Checked here, before any Orca task or agy terminal exists: an
+        # unknown agy model or effort is refused, never swapped for another.
+        launch_model_fields = agy_launch_receipt(spec.model, spec.effort)
+    else:
+        launch_model_fields = {
             "launch_model": None,
             "launch_model_provenance": "not reported by manager",
         }
-    )
     state = {
         "agent": spec.agent,
         "model": spec.model,
@@ -545,14 +542,16 @@ def _start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:
     state["dispatch_receipt"]["selected"] = {
         key: state[key] for key in ("agent", "model", "effort")
     }
-    # A manager that knows what actually runs (e.g. agy's default model when
-    # the selected one can't be applied) says so in the receipt.
+    # A manager that knows how it launched the agent (e.g. agy's argv flags)
+    # says so in the receipt.
     launch_receipt = handle.pop("launch_receipt", None)
     if isinstance(launch_receipt, dict):
+        from django_ergo.bots.routing import LAUNCH_RECEIPT_KEYS
+
         state["dispatch_receipt"].update(
             {
                 key: launch_receipt[key]
-                for key in ("launch_model", "launch_model_provenance")
+                for key in LAUNCH_RECEIPT_KEYS
                 if key in launch_receipt
             }
         )

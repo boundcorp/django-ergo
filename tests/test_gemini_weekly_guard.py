@@ -133,3 +133,95 @@ def test_explicit_worker_pause_without_model_and_pinned(monkeypatch):
         )
         with pytest.raises(ValueError, match="paused"):
             agents.resolve_launch_route(ctx, spec, manager)
+
+
+def _orca_agy_route(monkeypatch, provider):
+    from types import SimpleNamespace
+
+    from django_ergo.bots import agents
+    from django_ergo.bots import model_choice
+    from django_ergo.bots import pools
+    from django_ergo.bots import routing
+
+    providers = SimpleNamespace(providers={"google-ai": provider})
+    ctx = SimpleNamespace(bot=SimpleNamespace(providers=providers), session=object())
+    manager = agents.AgentManager()
+    manager.name = "orca"
+    manager.agents = ("antigravity",)
+    monkeypatch.setattr(model_choice, "check", lambda _bot, model, _kind: model)
+    monkeypatch.setattr(pools, "select_agent", lambda *a, **k: None)
+    monkeypatch.setattr(routing, "coding_login_error", lambda _store: "")
+    return ctx, manager
+
+
+def test_pause_still_refuses_an_exact_agy_model_and_effort(monkeypatch):
+    import pytest
+
+    from django_ergo.bots import agents
+
+    provider = Provider(
+        name="google-ai", type="antigravity", worker_pause_until=time.time() + 60
+    )
+    ctx, manager = _orca_agy_route(monkeypatch, provider)
+    for model, effort in (
+        ("antigravity/gemini-4-neon-xhigh", "xhigh"),
+        ("antigravity/gemini-4-hydrogen-low", "low"),
+    ):
+        spec = agents.AgentSpec(
+            brief="test",
+            workspace="test",
+            agent="antigravity",
+            model=model,
+            effort=effort,
+        )
+        with pytest.raises(ValueError, match="paused"):
+            agents.resolve_launch_route(ctx, spec, manager)
+
+
+def test_agy_route_receipt_keeps_requested_selected_launched_and_actual_apart(
+    monkeypatch,
+):
+    import pytest
+
+    from django_ergo.bots import agents
+
+    provider = Provider(name="google-ai", type="antigravity")
+    ctx, manager = _orca_agy_route(monkeypatch, provider)
+    spec = agents.AgentSpec(
+        brief="test",
+        workspace="test",
+        agent="antigravity",
+        model="antigravity/gemini-4-neon-xhigh",
+        effort="xhigh",
+    )
+    _, _, state, _ = agents.resolve_launch_route(ctx, spec, manager)
+    receipt = state["dispatch_receipt"]
+    assert receipt["requested"]["model"] == "antigravity/gemini-4-neon-xhigh"
+    assert receipt["selected"] == {
+        "agent": "antigravity",
+        "model": "antigravity/gemini-4-neon-xhigh",
+        "effort": "xhigh",
+    }
+    assert receipt["launched"]["argv"] == [
+        "agy",
+        "--model",
+        "gemini-4-neon-xhigh",
+        "--effort",
+        "xhigh",
+    ]
+    assert receipt["launch_model"] == "gemini-4-neon-xhigh"
+    assert receipt["actual_model"] == "unobserved"
+
+    default = agents.AgentSpec(brief="test", workspace="test", agent="antigravity")
+    _, _, state, _ = agents.resolve_launch_route(ctx, default, manager)
+    assert state["dispatch_receipt"]["launch_model"] == "agy default"
+    assert state["dispatch_receipt"]["launched"]["argv"] == ["agy"]
+
+    unknown = agents.AgentSpec(
+        brief="test",
+        workspace="test",
+        agent="antigravity",
+        model="antigravity/gemini-4-neon-max",
+    )
+    with pytest.raises(ValueError, match="not a supported Gemini worker model"):
+        agents.resolve_launch_route(ctx, unknown, manager)

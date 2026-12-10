@@ -28,7 +28,8 @@ Live on rigel from `~/p/boundcorp/django-ergo`, bots from `boundcorp/ergo-bots`.
   throttled `agy usage` sync with a billed-turn halt, login gate. Signed in on
   devbox 2026-12-05; `agy usage --json` matches the print envelope (fixture
   is on a draft against main). Still open: an `agy` re-login command once
-  is confirmed; per-worker token counts.
+  is confirmed; per-worker token counts; the post-pause canary for agy's
+  `--model`/`--effort` launch flags (docs/antigravity.md).
 - [ ] **agy delegate engine** ([docs/agy-delegate-engine.md](docs/agy-delegate-engine.md)):
   prototype behind `AGY_DELEGATE_ENABLED` (off). agy runs whole turns of an
   owner-only bot and calls its tools over an executing MCP bridge; approvals

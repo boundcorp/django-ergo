@@ -528,10 +528,12 @@ def _run_recovery(
         }
         launch_receipt = handle.pop("launch_receipt", None)
         if isinstance(launch_receipt, dict):
+            from django_ergo.bots.routing import LAUNCH_RECEIPT_KEYS
+
             state["dispatch_receipt"].update(
                 {
                     key: launch_receipt[key]
-                    for key in ("launch_model", "launch_model_provenance")
+                    for key in LAUNCH_RECEIPT_KEYS
                     if key in launch_receipt
                 }
             )

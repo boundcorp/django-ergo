@@ -961,9 +961,11 @@ manager)` asks the manager to start the agent and starts a polling Worker,
   explicit `agent: antigravity` / `antigravity/<agy model slug>` worker
   entries, run by Orca (add `antigravity` to the plugin's `agents`). It is
   admitted only with a fresh `agy-cli` login check and a fresh agy usage
-  report. Orca can't pass a model to agy, so the worker runs agy's default
-  model whatever slug the tier picked; its receipt says `launch_model: "agy
-  default"`. See [Google Antigravity (agy)](antigravity.md) for the terms and
+  report. Ergo starts agy with its own `--model <slug>` and `--effort
+  <level>` flags; the slug must be one of `bots.routing.AGY_WORKER_MODELS`,
+  or the launch fails before agy runs. With no model, agy keeps its own default
+  (`launch_model: "agy default"`). The receipt records `launched` (the argv)
+  apart from `actual_model`, which stays `"unobserved"`. See [Google Antigravity (agy)](antigravity.md) for the terms and
   guardrails: it must never become a chat engine, and omp (or any other
   agent) is refused a Google, Gemini or Antigravity provider or model.
 - Each check (`AgentManager.check`) passes new questions to the chat once,

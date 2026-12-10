@@ -389,8 +389,9 @@ class _FakeOrcaPredispatch:
             "start_count": 0,
         }
 
-    def start_agy(self, worktree, title):
+    def start_agy(self, worktree, title, model="", effort=""):
         self.calls.append(["_agy_start", worktree, title])
+        self.state["agy_flags"] = (model, effort)
         if self.state["agy_fail"]:
             msg = "agy never showed its input box after 90s; no task was sent"
             raise ValueError(msg)
@@ -593,7 +594,7 @@ def test_stale_caller_fenced_at_worker_start_effect_boundary(predispatch_env):
 
     orig_agy = plugin.start_agy_terminal
 
-    def hijack_during_agy(worktree, title):
+    def hijack_during_agy(worktree, title, model="", effort=""):
         handle = orig_agy(worktree, title)
         intent = AgentLaunch.objects.get(key="fenced-1")
         intent.evidence = {**intent.evidence, "active_attempt_id": "other-owner"}
