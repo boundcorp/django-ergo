@@ -1258,15 +1258,16 @@ def origin_failure(message_id) -> tuple[str, str]:
     (its finished event, an update or a forwarded report) failed when that
     worker's own status is ``failed`` or ``cancelled``. A handoff failed when
     its turn ended without a reply (``HANDOFF_FAILED_KEY``, or the
-    "(no reply: ...)" text older rows have); a reply to a handoff counts as
-    the handoff it answers.
+    "(no reply: ...)" text older rows have) or the message itself is
+    ``FAILED`` (an exhausted budget, via ``fail``); a reply to a handoff
+    counts as the handoff it answers.
     """
     if not message_id:
         return "", ""
     try:
         found = (
             ThreadMessage.objects.filter(pk=message_id)
-            .values("metadata", "reply_text", "in_reply_to_id")
+            .values("metadata", "reply_text", "in_reply_to_id", "status")
             .first()
         )
     except (ValueError, ValidationError):
@@ -1281,7 +1282,7 @@ def origin_failure(message_id) -> tuple[str, str]:
         (
             found["in_reply_to_id"],
             ThreadMessage.objects.filter(pk=found["in_reply_to_id"])
-            .values("metadata", "reply_text")
+            .values("metadata", "reply_text", "status")
             .first()
             if found["in_reply_to_id"]
             else None,
@@ -1289,9 +1290,11 @@ def origin_failure(message_id) -> tuple[str, str]:
     ):
         if data is None:
             continue
-        if (data["metadata"] or {}).get(HANDOFF_FAILED_KEY) or str(
-            data["reply_text"] or ""
-        ).startswith(NO_REPLY_PREFIX):
+        if (
+            (data["metadata"] or {}).get(HANDOFF_FAILED_KEY)
+            or str(data["reply_text"] or "").startswith(NO_REPLY_PREFIX)
+            or data["status"] == ThreadMessageStatus.FAILED
+        ):
             return "delegated handoff failed", f"handoff-failed:{pk}"
     return "", ""
 

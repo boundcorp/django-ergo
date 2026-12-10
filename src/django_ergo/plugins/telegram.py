@@ -311,6 +311,11 @@ class _ServiceNoticeRevokedError(RuntimeError):
     """Raised when a queued service notice fails its live recheck before send."""
 
 
+class _NoticeNoLongerDueError(RuntimeError):
+    """Raised when a claimed notice's call stopped waiting before the send:
+    its claim settles ``suppressed`` and nothing is posted."""
+
+
 def escalation_failure_text(reason: str) -> str:
     """Why an approval prompt did not reach the approver, for the origin room."""
     if reason == "dm_not_opened":
@@ -347,6 +352,20 @@ def _notice_target(target) -> dict:
         "call_id",
     )
     return {k: target[k] for k in keys if isinstance(target.get(k), str | int | bool)}
+
+
+def _thread_message_requested(found: dict) -> bool:
+    """Whether a turn on thread message ``found`` (its ``in_reply_to_id`` and
+    ``metadata``) answers an explicit request from the chat. Only a reply to
+    a handoff the chat asked for does; schedules, wakes and worker events are
+    background work."""
+    meta = (found or {}).get("metadata") or {}
+    return (found or {}).get("in_reply_to_id") is not None and not (
+        meta.get("schedule")
+        or meta.get("recurring_wake")
+        or meta.get("worker_finished")
+        or (meta.get("worker") and meta.get("update"))
+    )
 
 
 def is_group_target(target) -> bool:
@@ -482,6 +501,8 @@ def _notice_failure(error: BaseException) -> tuple[str, int]:  # noqa: PLR0911
         return "unsure", 0
     if isinstance(error, _ServiceNoticeRevokedError):
         return "failed", 0
+    if isinstance(error, _NoticeNoLongerDueError):
+        return "suppressed", 0
     if isinstance(error, TelegramNotConfiguredError):
         return "release", 0
     if isinstance(error, TelegramDeliveryUncertainError):
@@ -539,6 +560,14 @@ def _settle_notice(model, lookup: dict, phase: str, outcome: str, wait: int = 0)
             if outcome == "release":
                 model.objects.filter(pk=row.pk).update(notice=f"{prefix}due")
                 return f"{prefix}due"
+            if outcome == "suppressed":
+                model.objects.filter(pk=row.pk).update(
+                    notice=SUPPRESSED_NOTICE,
+                    notice_at=now,
+                    notice_retry_at=None,
+                    updated_at=now,
+                )
+                return SUPPRESSED_NOTICE
             attempts = (row.notice_attempts or 0) + 1
             if outcome == "sent":
                 row.notice = f"{prefix}sent"
@@ -1547,11 +1576,7 @@ class TelegramPlugin(BotPlugin):
         recurring = bool(tm_meta.get("recurring_wake"))
         worker_finished = bool(tm_meta.get("worker_finished"))
         worker_update = bool(tm_meta.get("worker") and tm_meta.get("update"))
-        # Only a reply to a handoff the chat asked for answers a request;
-        # schedules, wakes and worker events are background work.
-        requested = is_reply and not (
-            scheduled or recurring or worker_finished or worker_update
-        )
+        requested = _thread_message_requested(found)
         if (
             recurring
             and getattr(result.reply, "unchanged", False)
@@ -1611,6 +1636,37 @@ class TelegramPlugin(BotPlugin):
         except Exception:
             logger.exception("Telegram notice for %s failed", session.id)
 
+    @staticmethod
+    async def _call_requested(call) -> bool:
+        """``send_result``'s ``requested`` for ``call``, classified as
+        ``after_turn`` does: a call from a thread message is requested only
+        when that message is a reply to a handoff the chat asked for (never a
+        schedule, wake or worker event). The callback's ``deliver`` uses it,
+        so a retry there keeps the original classification."""
+        from asgiref.sync import sync_to_async
+        from django.core.exceptions import ValidationError as DjangoValidationError
+
+        from django_ergo.conversation.models import ThreadMessage
+
+        message_id = ((getattr(call, "metadata", None) or {}) if call else {}).get(
+            "thread_message"
+        )
+        if not message_id:
+            return True  # a Telegram message or callback in the chat itself
+
+        def lookup():
+            try:
+                return (
+                    ThreadMessage.objects.filter(id=message_id)
+                    .values("in_reply_to_id", "metadata")
+                    .first()
+                ) or {}
+            except (ValueError, DjangoValidationError):
+                return {}
+
+        found = await sync_to_async(lookup, thread_sensitive=True)()
+        return _thread_message_requested(found)
+
     async def _kept_failed_origin(
         self, message_id, result: TurnResult, reply_target: dict
     ) -> bool:
@@ -1663,16 +1719,18 @@ class TelegramPlugin(BotPlugin):
         items = await sync_to_async(self.sent_messages, thread_sensitive=True)(session)
         return any(str(item.get("call_id") or "") == call_id for item in items)
 
-    def _is_restricted_escalation(self, call) -> bool:
+    def _is_restricted_escalation(self, call, *, group: bool = False) -> bool:
         """Whether ``call`` waits on a non-super_admin (or unverifiable) actor.
 
         The actor is re-verified against the live config, never read from the
-        envelope's own ``is_super_admin`` flag.
+        envelope's own ``is_super_admin`` flag. ``group``: for a group room,
+        where configured rooms alone (no policy) already make the approval
+        callback super_admin-only (``handle_callback``).
         """
         from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
         from django_ergo.bots.policy_review import _verified_telegram_actor
 
-        if self.policy is None or call is None:
+        if call is None or (self.policy is None and not (group and self.rooms)):
             return False
         meta = getattr(call, "metadata", None) or {}
         if UNTRUSTED_ENVELOPE_KEY in meta or "service_actor" in meta:
@@ -1957,7 +2015,14 @@ class TelegramPlugin(BotPlugin):
         if call is not None and call.error_category == POLICY_REFUSED_CATEGORY:
             return
         if self.replies == "auto" or result.approvals:
-            await self.send_result(chat_id, result, reply_target=reply_target)
+            await self.send_result(
+                chat_id,
+                result,
+                reply_target=reply_target,
+                requested=await self._call_requested(call)
+                if result.approvals
+                else True,
+            )
         elif result.error:
             if not await self._claim_delivery(result.call, "reply"):
                 return
@@ -2013,9 +2078,22 @@ class TelegramPlugin(BotPlugin):
             posted = await self._send_result(
                 chat_id, result, reply_target=reply_target, requested=requested
             )
-        except Exception:
+        except Exception as exc:
             await self._settle_delivery(result.call, key, "uncertain")
-            raise
+            if not (result.approvals and is_group_target(chat_id)):
+                raise
+            # The room's one approval prompt failed: an approval-delivery
+            # incident for this call and batch, never an unhandled update.
+            await self.keep_internal(
+                reply_target or {"chat_id": chat_id},
+                f"Approval prompt for call {getattr(result.call, 'pk', '')} "
+                f"(batch {key.removeprefix('approval:')}) may not have reached "
+                f"the room ({type(exc).__name__}: {exc}); the call is still "
+                "waiting for a decision.",
+                kind="approval prompt",
+                key=_incident_key("approval-room-failed", result.call),
+            )
+            return
         await self._settle_delivery(
             result.call, key, "internal" if posted is False else "sent"
         )
@@ -2030,7 +2108,7 @@ class TelegramPlugin(BotPlugin):
         """
         if not is_group_target(chat_id):
             return not self._is_restricted_escalation(result.call)
-        if not requested or self._is_restricted_escalation(result.call):
+        if not requested or self._is_restricted_escalation(result.call, group=True):
             return False
         return await self._claim_delivery(result.call, "room_prompt")
 
@@ -2089,7 +2167,7 @@ class TelegramPlugin(BotPlugin):
             who = (
                 f"{actor.get('label') or actor.get('display_name') or actor.get('telegram_user_id') or 'partner'}"
                 f" ({actor.get('role') or 'restricted'})"
-                if actor or self._is_restricted_escalation(result.call)
+                if actor or self._is_restricted_escalation(result.call, group=group)
                 else "a background turn"
             )
             where = (
@@ -3826,6 +3904,12 @@ class TelegramPlugin(BotPlugin):
         service_row_pk: list[str | None] = [None]
 
         async def send(phase: str):
+            # Re-checked under the claim: a call stopped since the check above
+            # announces nothing (the claim settles ``suppressed``).
+            if key.startswith("escalation-undelivered:") and not await sync_to_async(
+                _escalation_still_waiting, thread_sensitive=True
+            )(key.split(":", 1)[1]):
+                raise _NoticeNoLongerDueError(key)
             allowed, row_pk = await sync_to_async(
                 verify_service_notice_delivery, thread_sensitive=True
             )(self.bot, key, target)
