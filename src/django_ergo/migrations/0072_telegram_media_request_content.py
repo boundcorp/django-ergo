@@ -1,5 +1,7 @@
-# Additive only: two nullable columns and one index. Rows recorded before this
-# migration keep NULLs (no backfill). Rollback:
+# Additive only: two nullable columns with no default, a catalog-only change
+# on PostgreSQL (no rewrite, no scan). Rows recorded before this migration keep
+# NULLs (no backfill). The index on them is built by 0073, after this commits,
+# so the table's exclusive lock is held only for the two ALTERs. Rollback:
 #   python manage.py migrate django_ergo 0071_external_service_request
 
 from django.db import migrations
@@ -21,12 +23,5 @@ class Migration(migrations.Migration):
             model_name="telegrammediadelivery",
             name="content_sha256",
             field=models.CharField(blank=True, max_length=64, null=True),
-        ),
-        migrations.AddIndex(
-            model_name="telegrammediadelivery",
-            index=models.Index(
-                fields=["room_request", "content_sha256"],
-                name="django_ergo_tgmedia_req_sha",
-            ),
         ),
     ]

@@ -212,3 +212,76 @@ def test_an_unconfirmed_row_recorded_before_0072_is_still_not_resent(
     receipt = _worker(bot, tg, room, env, file_path=asset.file.path)
     assert len(tg.api.uploads) == 2
     assert receipt["repeated"] is False
+
+
+# review-reports/dj-472-confirm3.md (NO-GO on 140e4e0c): each below fails on
+# 140e4e0c.
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("state", ["uncertain", "sending"])
+def test_an_unconfirmed_upload_stands_only_for_its_own_forum_topic(
+    qa,  # noqa: F811
+    state,
+):
+    """A row with no receipt is compared by the topic of the target it was
+    claimed for, so it never suppresses the same request's upload of the
+    same bytes to another topic, and still suppresses its own."""
+    bot, tg, room, env = qa
+    asset = _save(room)
+    target = env["telegram_reply_target"]
+    topic = {**target, "is_topic_message": True, "message_thread_id": 44}
+    other = {**target, "is_topic_message": True, "message_thread_id": 45}
+
+    async def lost_ack():
+        raise TimeoutError  # a synthetic lost upload acknowledgement
+
+    tg.api.upload_behavior = lost_ack
+    with pytest.raises(TelegramDeliveryUncertainError):
+        _worker(bot, tg, room, env, file_path=asset.file.path, reply_target=topic)
+    first = TelegramMediaDelivery.objects.get()
+    assert first.receipt == {}
+    assert first.room_request == _request_scope(tg, env)
+    if state == "sending":
+        TelegramMediaDelivery.objects.update(state="sending", reason="")
+    tg.api.upload_behavior = None
+
+    receipt = _worker(bot, tg, room, env, file_path=asset.file.path, reply_target=other)
+
+    assert receipt["repeated"] is False
+    assert receipt["message_thread_id"] == 45
+    assert [u["message_thread_id"] for u in tg.api.uploads] == [44, 45]
+    second = TelegramMediaDelivery.objects.get(operation_key=receipt["operation_key"])
+    assert second.room_request == first.room_request
+    assert second.content_sha256 == first.content_sha256
+
+    # Its own topic is still held: never uploaded again there.
+    with pytest.raises(TelegramDeliveryUncertainError):
+        _worker(bot, tg, room, env, file_path=asset.file.path, reply_target=topic)
+    assert len(tg.api.uploads) == 2
+
+
+@pytest.mark.django_db
+def test_an_unconfirmed_row_before_0072_does_not_hold_revised_bytes_by_id(
+    qa,  # noqa: F811
+    monkeypatch,
+):
+    """The attachment named by id was revised since it was saved (its
+    recorded hash is not these bytes'): an earlier build's row keyed by its id,
+    of unknown bytes, does not stand for them."""
+    bot, tg, room, env = qa
+    asset = _save(room)
+    _origin(bot, tg, room, env, asset, monkeypatch)
+    TelegramMediaDelivery.objects.update(
+        state="uncertain",
+        message_id=None,
+        receipt={},
+        room_request=None,
+        content_sha256=None,
+    )
+    Path(asset.file.path).write_bytes(b"revised synthetic render")
+
+    receipt = _worker(bot, tg, room, env, attachment_id=str(asset.pk))
+
+    assert receipt["repeated"] is False
+    assert len(tg.api.uploads) == 2

@@ -3897,15 +3897,26 @@ class TelegramPlugin(BotPlugin):
         the one it was named by, then those with its content hash, or (a
         local path) stored at that path, newest first and bounded.
         ``path_only`` marks one matched by its path alone (its recorded hash
-        is not these bytes': the file may have been revised since)."""
+        is not these bytes': the file may have been revised since), and the
+        one named by id when its recorded hash is not these bytes' either:
+        an earlier build's row keyed by its id may be of the older bytes, so
+        it stands only when known to be of these."""
         from django.core.files.storage import default_storage
         from django.db.models import Q
 
         from django_ergo.conversation.models import ConversationAttachment
 
         ids = []
+        named = []
         if getattr(attachment_row, "pk", None) is not None:
             ids.append(attachment_row.pk)
+            saved_sha256 = getattr(attachment_row, "sha256", "") or ""
+            named.append(
+                (
+                    attachment_row.pk,
+                    bool(saved_sha256) and saved_sha256 != source_sha256,
+                )
+            )
         match = Q(sha256=source_sha256)
         if attachment_row is None and file_path is not None:
             with contextlib.suppress(
@@ -3919,7 +3930,7 @@ class TelegramPlugin(BotPlugin):
             .order_by("-updated_at")
             .values_list("pk", "sha256")[:SAVED_ASSET_ALIASES]
         )
-        return [(pk, False) for pk in ids] + [
+        return named + [
             (pk, sha256 != source_sha256) for pk, sha256 in found if pk not in ids
         ]
 
@@ -3929,7 +3940,14 @@ class TelegramPlugin(BotPlugin):
         """The key of an upload of these bytes recorded for this room request
         in this room and topic (``room_request`` and ``content_sha256``),
         under whatever key it was claimed, newest first; '' for none. A row
-        refused outright (``rejected``) is not one: it may be sent again."""
+        refused outright (``rejected``) is not one: it may be sent again.
+
+        Every row is compared by its topic, whatever its state: a confirmed
+        receipt's, else (an upload in progress or uncertain, with no receipt)
+        the topic of the target it was claimed for (``notice_target``). An
+        upload to one forum topic never stands for one to another. Not
+        bounded: one request's rows of one content in one chat are few (one
+        per topic and earlier key)."""
         from django_ergo.conversation.models import TelegramMediaDelivery
 
         rows = (
@@ -3941,16 +3959,15 @@ class TelegramPlugin(BotPlugin):
             )
             .exclude(state="rejected")
             .order_by("-pk")
-            .values_list("operation_key", "receipt")[:SAVED_ASSET_ALIASES]
+            .values_list("operation_key", "receipt", "notice_target")
         )
         thread = extra.get("message_thread_id")
-        for key, receipt in rows:
-            # A confirmed receipt names its topic; one in another is not this.
-            if (
-                isinstance(receipt, dict)
-                and "message_thread_id" in receipt
-                and receipt["message_thread_id"] != thread
-            ):
+        for key, receipt, notice_target in rows:
+            if isinstance(receipt, dict) and "message_thread_id" in receipt:
+                topic = receipt["message_thread_id"]
+            else:
+                topic = self._delivery_extra(notice_target).get("message_thread_id")
+            if topic != thread:
                 continue
             return key
         return ""
