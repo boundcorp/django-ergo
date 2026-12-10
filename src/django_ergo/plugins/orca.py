@@ -1282,6 +1282,13 @@ class OrcaPlugin(BotPlugin):
         if not handle:
             msg = f"Orca made no agy terminal: {json.dumps(created)[:300]}"
             raise ValueError(msg)
+        from django_ergo.bots.agent_launches import record_agy_terminal
+
+        try:
+            record_agy_terminal(handle, model, effort)
+        except Exception:
+            self.stop_agy_terminal(handle)
+            raise
         deadline = time.monotonic() + AGY_READY_TIMEOUT_SECONDS
         ready, last = 0, []
         while True:

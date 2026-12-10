@@ -108,9 +108,10 @@ Nothing wraps or rewrites agy; these are agy's own CLI flags.
   (`resolve_launch_route`, then `dispatch`/`start_agy_terminal` again), and
   is never replaced by another model. When `agy models` lists a new Gemini
   id, add it to the allowlist.
-- The dispatch receipt keeps four things apart: `requested` (what the caller
-  asked for), `selected` (after tier routing), `launched` (`argv`, `model`,
-  `effort`: the flags Ergo actually passed agy) with `launch_model`, and
+- The dispatch receipt keeps these things apart: `requested` (what the caller
+  asked for), `selected` (after tier routing), `planned` (the validated command),
+  `launched` (`argv`, `model`, `effort`: recorded after Orca confirms terminal
+  creation, not proof the process accepted the flags) with `launch_model`, and
   `actual_model`. The last is what agy itself reports. agy's interactive
   session reports no model to Ergo, so it stays `"unobserved"`; Ergo never
   copies the requested flag into it.

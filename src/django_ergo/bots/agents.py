@@ -465,11 +465,11 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             ctx.session,
         )
     if spec.agent == "antigravity" and found.name == "orca":
-        from django_ergo.bots.routing import agy_launch_receipt
+        from django_ergo.bots.routing import agy_launch_plan
 
         # Checked here, before any Orca task or agy terminal exists: an
         # unknown agy model or effort is refused, never swapped for another.
-        launch_model_fields = agy_launch_receipt(spec.model, spec.effort)
+        launch_model_fields = agy_launch_plan(spec.model, spec.effort)
     else:
         launch_model_fields = {
             "launch_model": None,

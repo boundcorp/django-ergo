@@ -176,11 +176,27 @@ def agy_launch_flags(model: str = "", effort: str = "") -> list[str]:
     ]
 
 
+def agy_launch_plan(model: str = "", effort: str = "") -> dict:
+    """Validated command planned for agy, without asserting a launch."""
+    flags = agy_launch_flags(model, effort)
+    slug = agy_model_slug(model) if model else ""
+    return {
+        "planned": {
+            "argv": ["agy", *flags],
+            "model": slug or AGY_DEFAULT,
+            "effort": effort or AGY_DEFAULT,
+        },
+        "actual_model": "unobserved",
+        "actual_model_provenance": "agy's interactive session reports no model to Ergo",
+    }
+
+
 def agy_launch_receipt(model: str = "", effort: str = "") -> dict:
     """The dispatch receipt's launch fields for an agy worker.
 
-    ``launched`` is the argv Ergo starts agy with. ``actual_model`` is what agy
-    itself reports; its interactive TUI reports nothing to Ergo, so it stays
+    ``launched`` is the command accepted for terminal creation, not independent
+    proof of process start. ``actual_model`` is what agy itself reports; its
+    interactive TUI reports nothing to Ergo, so it stays
     "unobserved" and is never copied from the requested flag."""
     flags = agy_launch_flags(model, effort)
     slug = agy_model_slug(model) if model else ""
@@ -189,8 +205,9 @@ def agy_launch_receipt(model: str = "", effort: str = "") -> dict:
         "launch_model_provenance": (
             "agy --model flag on the launch command"
             if slug
-            else "no --model flag: agy used its own default model"
+            else "no --model flag: agy chooses its own default model"
         ),
+        "launch_evidence": "Orca terminal creation returned a handle; process start is not independently observed",
         "launched": {
             "argv": ["agy", *flags],
             "model": slug or AGY_DEFAULT,
@@ -205,6 +222,7 @@ def agy_launch_receipt(model: str = "", effort: str = "") -> dict:
 LAUNCH_RECEIPT_KEYS = (
     "launch_model",
     "launch_model_provenance",
+    "launch_evidence",
     "launched",
     "actual_model",
     "actual_model_provenance",

@@ -964,8 +964,8 @@ manager)` asks the manager to start the agent and starts a polling Worker,
   report. Ergo starts agy with its own `--model <slug>` and `--effort
   <level>` flags; the slug must be one of `bots.routing.AGY_WORKER_MODELS`,
   or the launch fails before agy runs. With no model, agy keeps its own default
-  (`launch_model: "agy default"`). The receipt records `launched` (the argv)
-  apart from `actual_model`, which stays `"unobserved"`. See [Google Antigravity (agy)](antigravity.md) for the terms and
+  (`launch_model: "agy default"`). The receipt records `planned` argv before launch and `launched` argv after
+  confirmed terminal creation, apart from `actual_model`, which stays `"unobserved"`. See [Google Antigravity (agy)](antigravity.md) for the terms and
   guardrails: it must never become a chat engine, and omp (or any other
   agent) is refused a Google, Gemini or Antigravity provider or model.
 - Each check (`AgentManager.check`) passes new questions to the chat once,
