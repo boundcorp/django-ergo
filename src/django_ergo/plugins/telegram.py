@@ -234,6 +234,9 @@ KEEP_MEDIA_RECORDS = timedelta(days=365)
 # A claim still "sending" after this long was interrupted (process died between
 # claim and result): it becomes "uncertain", never an automatic resend.
 MEDIA_CLAIM_STALE = timedelta(minutes=15)
+# Saved attachments (and earlier receipts) one room upload checks for its
+# earlier builds' records.
+SAVED_ASSET_ALIASES = 20
 # Runtime notices (an upload's "may already be here", a refusal) have durable
 # states: due -> sending -> sent, or back to due after a definite refusal
 # (bounded backoff, NOTICE_MAX_ATTEMPTS, then failed), or unconfirmed when the
@@ -3555,25 +3558,33 @@ class TelegramPlugin(BotPlugin):
             # An upload an earlier build recorded for the same asset (its
             # per-operation key, or the attachment-keyed request key) is the
             # same upload: its receipt or uncertainty stands.
-            aliases = []
-            if getattr(attachment_row, "pk", None) is not None:
-                aliases.append(
-                    self._media_operation_key(
-                        ctx.session,
-                        extra,
-                        method,
-                        source_sha256,
-                        caption,
-                        room_scope=room_scope,
-                        asset=f"attachment:{attachment_row.pk}",
-                    )
+            # A saved file named by local path, or with the same content, is
+            # the attachment an earlier build keyed by its id.
+            saved = await sync_to_async(
+                self._saved_attachment_ids, thread_sensitive=True
+            )(attachment_row, file_path, source_sha256)
+            aliases = [
+                self._media_operation_key(
+                    ctx.session,
+                    extra,
+                    method,
+                    source_sha256,
+                    caption,
+                    room_scope=room_scope,
+                    asset=f"attachment:{pk}",
                 )
+                for pk in saved
+            ]
             with contextlib.suppress(ValueError):  # no scope: no earlier record
                 aliases.append(
                     self._media_operation_key(
                         ctx.session, extra, method, source_sha256, caption
                     )
                 )
+            if saved:
+                aliases += await sync_to_async(
+                    self._request_media_receipt_keys, thread_sensitive=True
+                )(room_scope, extra, source_sha256)
             op_key = await sync_to_async(
                 self._recorded_media_key, thread_sensitive=True
             )(session, op_key, aliases)
@@ -3699,6 +3710,11 @@ class TelegramPlugin(BotPlugin):
             or not targets_request(request, chat_id)
         ):
             return ""
+        return self._room_scope(request)
+
+    @staticmethod
+    def _room_scope(request) -> str:
+        """A group-room request's upload scope."""
         return f"room:{request.bot_name}:{request.key}"
 
     @staticmethod
@@ -3818,6 +3834,76 @@ class TelegramPlugin(BotPlugin):
                 row.save()
                 return "interrupted", _media_entry(row)
             return row.state, _media_entry(row)
+
+    @staticmethod
+    def _saved_attachment_ids(attachment_row, file_path, source_sha256: str) -> list:
+        """The saved attachments an upload's file is: the one it was named by,
+        then those with its content hash, or (a local path) stored at that path,
+        newest first and bounded."""
+        from django.core.files.storage import default_storage
+        from django.db.models import Q
+
+        from django_ergo.conversation.models import ConversationAttachment
+
+        ids = []
+        if getattr(attachment_row, "pk", None) is not None:
+            ids.append(attachment_row.pk)
+        match = Q(sha256=source_sha256)
+        if attachment_row is None and file_path is not None:
+            with contextlib.suppress(
+                AttributeError, NotImplementedError, OSError, ValueError
+            ):
+                root = Path(default_storage.location).resolve()
+                name = Path(file_path).resolve().relative_to(root).as_posix()
+                match |= Q(file=name)
+        found = (
+            ConversationAttachment.objects.filter(match)
+            .order_by("-updated_at")
+            .values_list("pk", flat=True)[:SAVED_ASSET_ALIASES]
+        )
+        return ids + [pk for pk in found if pk not in ids]
+
+    def _request_media_receipt_keys(
+        self, room_scope: str, extra: dict, source_sha256: str
+    ) -> list[str]:
+        """Keys of confirmed uploads of these bytes to this room and topic that
+        a call of the same room request made under an earlier build's
+        per-operation key (another caller or caption, so not recomputable):
+        the call is the one ``sent_note`` recorded with the receipt's
+        message. Newest first and bounded."""
+        from django_ergo.bots.room_replies import call_room_request
+        from django_ergo.conversation.models import StructuredCall
+        from django_ergo.conversation.models import TelegramMediaDelivery
+
+        rows = (
+            TelegramMediaDelivery.objects.filter(
+                bot_name=getattr(self.bot, "name", "") or "",
+                chat_id=extra.get("chat_id"),
+                state="sent",
+                session__isnull=False,
+                receipt__source_sha256=source_sha256,
+                receipt__message_thread_id=extra.get("message_thread_id"),
+            )
+            .select_related("session")
+            .order_by("-pk")[:SAVED_ASSET_ALIASES]
+        )
+        keys = []
+        for row in rows:
+            call_ids = []
+            for entry in self.sent_messages(row.session):
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("message_id") == row.message_id
+                    and str(entry.get("chat_id")) == str(row.chat_id)
+                ):
+                    with contextlib.suppress(TypeError, ValueError):
+                        call_ids.append(uuid.UUID(str(entry.get("call_id"))))
+            for call in StructuredCall.objects.filter(pk__in=call_ids):
+                request, _is_origin = call_room_request(call)
+                if request is not None and self._room_scope(request) == room_scope:
+                    keys.append(row.operation_key)
+                    break
+        return keys
 
     def _recorded_media_key(self, session, key: str, aliases: list[str]) -> str:
         """The key to claim an upload under: ``key`` if it has a record that

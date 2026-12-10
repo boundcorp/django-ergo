@@ -13,7 +13,12 @@ have arrived (HTTP 408 or 502) is never posted again by the sweep.
 is named by attachment id or by its local path, and an upload an earlier
 build recorded under its per-operation key is honoured.
 
-Each fails on 7bcc25a7. Synthetic only: Telegram's HTTP endpoint is a local
+``test_close_5_*`` (review-reports/dj-472-confirm.md, NO-GO on ea633fa1): an
+upload an earlier build recorded for a saved file by its attachment id (the
+attachment-keyed request key, or the origin's per-operation key) is honoured
+when a worker of the same request names that file by its local path.
+
+Each fails on 7bcc25a7 (``test_close_5_*`` on ea633fa1). Synthetic only: Telegram's HTTP endpoint is a local
 stub (``urlopen`` patched) or ``FakeTelegram``; no network, no model calls.
 """
 
@@ -342,3 +347,78 @@ def test_close_4_an_uncertain_previous_build_upload_is_not_resent(
 
     assert len(tg.api.uploads) == 1
     assert TelegramMediaDelivery.objects.count() == 1
+
+
+# -- 5: a saved file the previous build keyed by attachment id, now by path ---
+
+
+def _worker_sends_by_path(bot, tg, room, env, asset):
+    """A worker of the same request, outside a call, names the file by path."""
+    ctx = ToolContext(bot=bot, session=room, user=room.user, turn=dict(env))
+    return async_to_sync(tg.deliver_media)(
+        ctx, file_path=asset.file.path, caption="From the worker"
+    )
+
+
+@pytest.mark.django_db
+def test_close_5_attachment_keyed_request_upload_is_honoured_by_path(
+    qa,  # noqa: F811
+    monkeypatch,
+):
+    bot, tg, room, env = qa
+    asset = save_session_file(
+        room, "render.mp4", b"synthetic render", media_type="video/mp4"
+    )
+    new_key = tg._media_operation_key
+
+    def attachment_keyed(*args, **kwargs):
+        # d7d8104a keyed a request's upload by the attachment's id.
+        if kwargs.get("room_scope"):
+            kwargs["asset"] = f"attachment:{asset.pk}"
+        return new_key(*args, **kwargs)
+
+    with _turn(_call(room, env)), monkeypatch.context() as previous_build:
+        previous_build.setattr(tg, "_media_operation_key", attachment_keyed)
+        _tools(bot, room, env).execute_tool(
+            "ergo_telegram_file",
+            {"attachment_id": str(asset.pk), "caption": "From the origin"},
+        )
+    [old_key] = TelegramMediaDelivery.objects.values_list("operation_key", flat=True)
+
+    receipt = _worker_sends_by_path(bot, tg, room, env, asset)
+
+    assert len(tg.api.uploads) == 1
+    assert receipt["repeated"] is True
+    assert receipt["operation_key"] == old_key
+    assert list(
+        TelegramMediaDelivery.objects.values_list("operation_key", "state")
+    ) == [(old_key, "sent")]
+
+
+@pytest.mark.django_db
+def test_close_5_per_operation_upload_of_the_request_is_honoured_by_path(
+    qa,  # noqa: F811
+    monkeypatch,
+):
+    bot, tg, room, env = qa
+    asset = save_session_file(
+        room, "render.mp4", b"synthetic render", media_type="video/mp4"
+    )
+    with _turn(_call(room, env)), monkeypatch.context() as previous_build:
+        # Before #472 every upload used its per-operation key (the origin
+        # call and its caption: the worker can't recompute it).
+        previous_build.setattr(tg, "_room_media_scope", lambda *_a, **_k: "")
+        _tools(bot, room, env).execute_tool(
+            "ergo_telegram_file",
+            {"attachment_id": str(asset.pk), "caption": "From the origin"},
+        )
+    [old_key] = TelegramMediaDelivery.objects.values_list("operation_key", flat=True)
+
+    receipt = _worker_sends_by_path(bot, tg, room, env, asset)
+
+    assert len(tg.api.uploads) == 1
+    assert receipt["repeated"] is True
+    assert receipt["operation_key"] == old_key
+    assert list(
+        TelegramMediaDelivery.objects.values_list("operation_key", "state")
+    ) == [(old_key, "sent")]
