@@ -46,7 +46,7 @@ from django_ergo.bots import archival
 from django_ergo.bots import routing_denials
 from django_ergo.bots import wakes
 from django_ergo.bots.admission_drain import execution
-from django_ergo.bots.room_replies import handoff_may_reply
+from django_ergo.bots.room_replies import room_request
 from django_ergo.conversation.budget import ERROR_CATEGORY as BUDGET_ERROR_CATEGORY
 from django_ergo.conversation.budget import NOT_RUN_PREFIX
 from django_ergo.conversation.budget import forbid
@@ -1371,16 +1371,8 @@ def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:
         return False
     issuer = message.sender_session.bot_name
     plugin = _issuing_telegram_plugin(bot, issuer)
-    if (
-        not callable(getattr(plugin, "record_notice", None))
-        or not callable(getattr(plugin, "post_runtime_notice", None))
-        # A same-bot handoff answers in its thread unless it is the group-room
-        # request's one reply (``bots.room_replies``); a cross-bot answer is
-        # the one asked for, and posts once.
-        or (
-            issuer == bot.name
-            and not handoff_may_reply(env, what=f"thread message {message.pk}'s answer")
-        )
+    if not callable(getattr(plugin, "record_notice", None)) or not callable(
+        getattr(plugin, "post_runtime_notice", None)
     ):
         return False
     header = (
@@ -1393,7 +1385,16 @@ def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:
     if len(text) > DELEGATED_REPLY_LIMIT:
         marker = "\n\n[… cut; the full answer is in the thread]"
         text = text[: DELEGATED_REPLY_LIMIT - len(marker)].rstrip() + marker
-    posting = _record_delegated_reply(plugin, issuer, message, target, text)
+    # A same-bot handoff answers in its thread unless it is the group-room
+    # request's one reply (``bots.room_replies``); a cross-bot answer is the
+    # one asked for, and posts once. A failed handoff never claims the reply
+    # (its notice is kept internal, ``origin_failure``).
+    request = room_request(env) if issuer == bot.name else None
+    if request is not None and origin_failure(message.pk)[0]:
+        request = None
+    posting = _record_delegated_reply(
+        plugin, issuer, message, target, text, request=request
+    )
     if posting is None:
         return False
     return bool(async_to_sync(plugin.post_runtime_notice)(*posting))
@@ -1475,17 +1476,27 @@ def _delegated_reply_target(env: dict, bot: Bot, message: ThreadMessage) -> dict
     return target
 
 
-def _record_delegated_reply(
-    plugin, issuer: str, message: ThreadMessage, target: dict, text: str
+def _record_delegated_reply(  # noqa: PLR0913
+    plugin,
+    issuer: str,
+    message: ThreadMessage,
+    target: dict,
+    text: str,
+    *,
+    request=None,
 ) -> tuple[str, dict, str] | None:
     """Record the notice and its receipt atomically; what to post now, if any.
 
     As ``policy_review.announce_refusal``: a notice already pruned (its
     receipt remains) is never recreated, and a live one is posted only while
-    still due (the sweep owns retries and the one honest follow-up).
+    still due (the sweep owns retries). With ``request`` (a same-bot
+    handoff's group-room request) the room reply slot is claimed in the same
+    transaction, or the answer deferred or kept in its thread
+    (``room_replies.record_handoff_reply``).
     """
     from django_ergo.bots.policy_review import has_verified_notice_receipt
     from django_ergo.bots.policy_review import record_notice_receipt
+    from django_ergo.bots.room_replies import record_handoff_reply
     from django_ergo.conversation.models import TelegramNotice
 
     key = f"{DELEGATED_REPLY_KIND}:{message.pk}"
@@ -1499,6 +1510,15 @@ def _record_delegated_reply(
     }
     with transaction.atomic():
         live = TelegramNotice.objects.select_for_update().filter(notice_key=key).first()
+        if request is not None:
+            if live is None and has_verified_notice_receipt(**receipt):
+                return None  # posted long ago; its outbox row was pruned
+            posting = record_handoff_reply(
+                plugin, request, key, target, text, kind=DELEGATED_REPLY_KIND
+            )
+            if TelegramNotice.objects.filter(notice_key=key).exists():
+                record_notice_receipt(**receipt)
+            return posting
         if live is None:
             if has_verified_notice_receipt(**receipt):
                 return None  # posted long ago; its outbox row was pruned

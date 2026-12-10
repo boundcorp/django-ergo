@@ -121,6 +121,14 @@ def _texts(tg) -> list[str]:
     return [m["text"] for m in tg.api.messages]
 
 
+def _slot_events(key: str) -> set[str]:
+    return set(
+        NoticeDeliveryReceipt.objects.filter(
+            kind="room_reply", notice_key=key
+        ).values_list("event_key", flat=True)
+    )
+
+
 # -- the incident: room request + 2 forwards + thread replies => 1 message ---
 
 
@@ -172,19 +180,20 @@ def test_room_request_with_two_forwards_and_thread_replies_posts_once(qa):
 
     assert _texts(tg) == ["Queued the B1 re-cut and a B2 pause."]
     assert tg.api.messages[0]["chat_id"] == QA_CHAT_ID
-    assert not TelegramNotice.objects.filter(kind="delegated_reply").exists()
+    # B2's answer came while the origin ran: deferred, then kept in its
+    # thread once the origin replied. B1's was never recorded for the room.
+    assert list(
+        TelegramNotice.objects.filter(kind="delegated_reply").values_list(
+            "notice_key", "notice"
+        )
+    ) == [(f"delegated_reply:{to_b2.pk}", "suppressed")]
     # Each answer is kept in its thread.
     for message in (to_b1, to_b2):
         message.refresh_from_db()
         assert message.status == ThreadMessageStatus.ANSWERED
         assert message.reply_text
-    # One durable reply receipt for the request.
-    assert (
-        NoticeDeliveryReceipt.objects.filter(
-            kind="room_reply", notice_key=f"room_reply:{QA_CHAT_ID}:10"
-        ).count()
-        == 1
-    )
+    # One durable reply for the request: claimed once, sent once.
+    assert _slot_events(f"room_reply:{QA_CHAT_ID}:10") == {"attempt:1", "sent:1"}
 
 
 @pytest.mark.django_db

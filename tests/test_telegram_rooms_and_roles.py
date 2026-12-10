@@ -796,6 +796,9 @@ def test_delegation_and_worker_preserve_provenance_no_owner_escalation_and_immut
     assert reply_tm.metadata["telegram_reply_target"]["chat_id"] == QA_CHAT
     assert reply_tm.metadata["telegram_reply_target"]["message_thread_id"] == 42
 
+    # The origin turn finished without posting to the room, so the reply
+    # returning into the room session is the request's one room reply.
+    StructuredCall.objects.filter(pk=active_call.pk).update(status="completed")
     async_to_sync(bot.ask)(qa_session, reply_tm.text, thread_message=reply_tm)
     sent = plugin.api.sent()
     assert len(sent) == 1
@@ -909,7 +912,7 @@ def test_callbacks_isolate_super_admin_approvals_from_other_allowed_users_and_ro
 @pytest.mark.django_db
 def test_forum_topic_vs_nonforum_reply_threading_and_long_chunk_preservation(tmp_path):
     User.objects.create(username="lee", is_superuser=True)
-    long_reply = "A" * 5000  # forces 2 chunks (> 4096 chars)
+    long_reply = "A" * 5000  # over Telegram's 4096-character limit
     bot, _, plugin = _build_bot(
         tmp_path,
         say(long_reply),
@@ -917,8 +920,9 @@ def test_forum_topic_vs_nonforum_reply_threading_and_long_chunk_preservation(tmp
         replies="auto",
     )
 
-    # 1. Real forum topic (is_topic_message=True, message_thread_id=42):
-    # EVERY chunk must carry message_thread_id=42!
+    # 1. Real forum topic (is_topic_message=True, message_thread_id=42): the
+    # group-room request's one reply is ONE message (cut, with a note), and
+    # it carries message_thread_id=42!
     async_to_sync(plugin.handle_update)(
         _msg_update(
             1,
@@ -930,8 +934,10 @@ def test_forum_topic_vs_nonforum_reply_threading_and_long_chunk_preservation(tmp
         )
     )
     topic_msgs = plugin.api.sent()
-    assert len(topic_msgs) == 2
+    assert len(topic_msgs) == 1
     assert all(m.get("message_thread_id") == 42 for m in topic_msgs)
+    assert len(topic_msgs[0]["text"]) == 4096
+    assert topic_msgs[0]["text"].endswith("(full reply in the thread)")
 
     # 2. Non-forum supergroup threaded reply (is_topic_message=None,
     # message_thread_id=3, reply_to_message={message_id: 3} — live QA shape!):
