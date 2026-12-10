@@ -289,12 +289,8 @@ def _error_body(error: urllib.error.HTTPError) -> dict:
     return body
 
 
-def _retry_after(error: urllib.error.HTTPError) -> int:
-    """Telegram's HTTP 429 minimum wait (header or body), capped; 0 if absent."""
-    value: Any = error.headers.get("Retry-After") if error.headers else None
-    if value is None:
-        parameters = _error_body(error).get("parameters")
-        value = parameters.get("retry_after") if isinstance(parameters, dict) else None
+def _capped_wait(value: Any) -> int:
+    """A server-requested wait in seconds, capped; 0 if absent or invalid."""
     try:
         seconds = int(value)
     except (TypeError, ValueError):
@@ -302,8 +298,71 @@ def _retry_after(error: urllib.error.HTTPError) -> int:
     return max(0, min(seconds, RETRY_AFTER_MAX))
 
 
+def _body_retry_after(body: dict) -> int:
+    """``parameters.retry_after`` of a Telegram error body, capped; 0 if absent."""
+    parameters = body.get("parameters")
+    return _capped_wait(
+        parameters.get("retry_after") if isinstance(parameters, dict) else None
+    )
+
+
+def _retry_after(error: urllib.error.HTTPError) -> int:
+    """Telegram's HTTP 429 minimum wait (header or body), capped; 0 if absent."""
+    value: Any = error.headers.get("Retry-After") if error.headers else None
+    if value is None:
+        return _body_retry_after(_error_body(error))
+    return _capped_wait(value)
+
+
 class TelegramRejectedError(RuntimeError):
-    """Telegram answered and refused the request: nothing was delivered."""
+    """Telegram answered and refused the request (its ``ok: false`` body):
+    nothing was delivered.
+
+    ``error_code`` is the body's ``error_code`` (``None`` when it has none)
+    and ``retry_after`` its ``parameters.retry_after`` (capped, 0 if absent),
+    so a refusal on HTTP 200 is classified as the same HTTP status would be.
+    """
+
+    def __init__(
+        self, message: str = "", *, error_code: int | None = None, retry_after: int = 0
+    ):
+        super().__init__(message)
+        self.error_code = error_code
+        self.retry_after = retry_after
+
+
+class TelegramUnrecognizedResponseError(RuntimeError):
+    """A successful HTTP response whose body is not a Telegram answer (not
+    JSON, not an object, or without ``ok``), e.g. a gateway's own error page.
+    The request may have reached Telegram and been posted: never a refusal."""
+
+
+def _telegram_result(method: str, raw: bytes) -> Any:
+    """The ``result`` of a Bot API response body. ``ok: false`` raises
+    ``TelegramRejectedError`` with its ``error_code`` and ``retry_after``; a
+    body that is not a recognizable Telegram response raises
+    ``TelegramUnrecognizedResponseError`` (its outcome is unknown)."""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or "ok" not in body:
+        msg = f"Telegram {method}: unrecognized response"
+        raise TelegramUnrecognizedResponseError(msg)
+    if body["ok"] is False:
+        code = body.get("error_code")
+        msg = f"Telegram {method} failed: {body.get('description')}"
+        raise TelegramRejectedError(
+            msg,
+            error_code=code
+            if isinstance(code, int) and not isinstance(code, bool)
+            else None,
+            retry_after=_body_retry_after(body),
+        )
+    if body["ok"] is not True or "result" not in body:
+        msg = f"Telegram {method}: unrecognized response"
+        raise TelegramUnrecognizedResponseError(msg)
+    return body["result"]
 
 
 class TelegramNotConfiguredError(RuntimeError):
@@ -346,6 +405,12 @@ class _ReplyNotPostedError(RuntimeError):
 class _NoticeNoLongerDueError(RuntimeError):
     """Raised when a claimed notice's call stopped waiting before the send:
     its claim settles ``suppressed`` and nothing is posted."""
+
+
+class _NoticeMaybePostedError(RuntimeError):
+    """A notice that must never be repeated failed in a way that does not
+    prove nothing was posted (``_room_send_outcome`` ``uncertain``): it is
+    recorded ``unsure`` (``_notice_failure``), never sent again."""
 
 
 def escalation_failure_text(reason: str) -> str:
@@ -401,15 +466,18 @@ def _room_send_outcome(error: BaseException) -> tuple[str, int]:  # noqa: PLR091
 
     Only a result that proves nothing was posted frees the slot:
 
-    - ``retry``: Telegram's 429 (rate limited; nothing posted, the same text
+    - ``retry``: Telegram's 429, as an HTTP status or as the ``error_code``
+      of its ``ok: false`` body (rate limited; nothing posted, the same text
       may go later), or the request never left (connection refused, DNS, no
       token). The slot is released; a final reply is queued for the sweep.
-    - ``released``: Telegram itself refused it (its ``ok: false`` answer, on
-      HTTP 200 or a 4xx with its own error body). The turn's next text may post.
+    - ``released``: Telegram itself refused it (its ``ok: false`` answer with
+      a 4xx ``error_code``, on HTTP 200 or on that 4xx). The turn's next text
+      may post.
     - ``uncertain``: anything else. A 408, any 5xx (a gateway may have lost
       Telegram's answer to a post that arrived), a timeout, a reset or lost
-      connection after the request was sent, a 4xx without Telegram's body.
-      The slot stays held and nothing resends it.
+      connection after the request was sent, a 4xx without Telegram's body,
+      an HTTP 200 body that is not a Telegram answer, an ``ok: false`` body
+      without a 4xx ``error_code``. The slot stays held and nothing resends it.
 
     DMs and other sends keep their own classification (``_notice_failure``).
     """
@@ -426,7 +494,12 @@ def _room_send_outcome(error: BaseException) -> tuple[str, int]:  # noqa: PLR091
             return "released", 0
         return "uncertain", 0
     if isinstance(error, TelegramRejectedError):
-        return "released", 0
+        code = error.error_code
+        if code == 429:  # noqa: PLR2004
+            return "retry", error.retry_after
+        if code is not None and 400 <= code < 500 and code != 408:  # noqa: PLR2004
+            return "released", 0
+        return "uncertain", 0
     if isinstance(error, TelegramNotConfiguredError):
         return "retry", 0
     if isinstance(error, urllib.error.URLError) and isinstance(
@@ -583,7 +656,7 @@ def _notice_failure(error: BaseException) -> tuple[str, int]:  # noqa: PLR0911
     if isinstance(error, TelegramDeliveryUncertainError):
         return "unsure", 0
     if isinstance(error, TelegramRejectedError):
-        return "retry", 0
+        return "retry", error.retry_after
     return "unsure", 0
 
 
@@ -782,12 +855,8 @@ class TelegramAPI:
             headers={"Content-Type": "application/json"},
         )
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:  # noqa: S310
-            body = json.loads(response.read())
-        if not body.get("ok"):
-            # Telegram answered and refused it (a RuntimeError, as before).
-            msg = f"Telegram {method} failed: {body.get('description')}"
-            raise TelegramRejectedError(msg)
-        return body["result"]
+            raw = response.read()
+        return _telegram_result(method, raw)
 
     def _get_file(self, file_id: str) -> bytes:
         info = self._post("getFile", {"file_id": file_id})
@@ -848,7 +917,7 @@ class TelegramAPI:
         )
         try:
             with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:  # noqa: S310
-                body = json.loads(response.read())
+                raw = response.read()
         except urllib.error.HTTPError as exc:
             msg = f"Telegram {method} upload failed (HTTP {exc.code})"
             if 400 <= exc.code < 500:  # noqa: PLR2004 — Telegram refused it outright
@@ -857,10 +926,7 @@ class TelegramAPI:
         except urllib.error.URLError:
             msg = f"Telegram {method} upload failed"
             raise RuntimeError(msg) from None
-        if not body.get("ok"):
-            msg = f"Telegram {method} failed: {body.get('description')}"
-            raise TelegramRejectedError(msg)
-        return body["result"]
+        return _telegram_result(method, raw)
 
     async def upload(
         self,
@@ -3468,8 +3534,10 @@ class TelegramPlugin(BotPlugin):
 
         # At most once per operation: claim it durably before the upload, so a
         # retry, a resumed step or a concurrent duplicate never sends it again.
-        # For a group-room request, once per request and asset, whoever sends
-        # it (the origin, a forwarded thread, a worker) and whatever caption.
+        # For a group-room request, once per request and asset (its content,
+        # however it is named: an attachment id or a local path), whoever
+        # sends it (the origin, a forwarded thread, a worker) and whatever
+        # caption.
         session = getattr(ctx, "session", None)
         room_scope = await sync_to_async(self._room_media_scope, thread_sensitive=True)(
             session, chat_id, getattr(ctx, "turn", None)
@@ -3481,12 +3549,34 @@ class TelegramPlugin(BotPlugin):
             source_sha256,
             caption,
             room_scope=room_scope,
-            asset=(
-                f"attachment:{attachment_row.pk}"
-                if getattr(attachment_row, "pk", None) is not None
-                else f"sha256:{source_sha256}"
-            ),
+            asset=f"sha256:{source_sha256}",
         )
+        if room_scope:
+            # An upload an earlier build recorded for the same asset (its
+            # per-operation key, or the attachment-keyed request key) is the
+            # same upload: its receipt or uncertainty stands.
+            aliases = []
+            if getattr(attachment_row, "pk", None) is not None:
+                aliases.append(
+                    self._media_operation_key(
+                        ctx.session,
+                        extra,
+                        method,
+                        source_sha256,
+                        caption,
+                        room_scope=room_scope,
+                        asset=f"attachment:{attachment_row.pk}",
+                    )
+                )
+            with contextlib.suppress(ValueError):  # no scope: no earlier record
+                aliases.append(
+                    self._media_operation_key(
+                        ctx.session, extra, method, source_sha256, caption
+                    )
+                )
+            op_key = await sync_to_async(
+                self._recorded_media_key, thread_sensitive=True
+            )(session, op_key, aliases)
         claim, entry = await sync_to_async(self._claim_media, thread_sensitive=True)(
             session, op_key, chat_id, filename, target=target
         )
@@ -3625,7 +3715,8 @@ class TelegramPlugin(BotPlugin):
         """The stable identity of one upload: what, where, and on whose behalf.
 
         For an authenticated group-room request (``room_scope``): the request
-        and the asset (its attachment id, else its content hash) in the room
+        and the asset (``deliver_media`` passes its content hash, so a saved
+        file named by attachment id or by local path is one asset) in the room
         and topic, so the asset it asked for arrives once, whichever turn,
         thread or worker sends it, with whatever caption or reply options.
         Otherwise scoped to the running turn's call, else the running worker,
@@ -3727,6 +3818,26 @@ class TelegramPlugin(BotPlugin):
                 row.save()
                 return "interrupted", _media_entry(row)
             return row.state, _media_entry(row)
+
+    def _recorded_media_key(self, session, key: str, aliases: list[str]) -> str:
+        """The key to claim an upload under: ``key`` if it has a record that
+        is not ``rejected``, else the first of its ``aliases`` (the same
+        upload under an earlier build's identity) that has one (a
+        ``TelegramMediaDelivery`` row, or the pre-0069 ledger), so the claim
+        honours the earlier record; else ``key``."""
+        from django_ergo.conversation.models import TelegramMediaDelivery
+
+        for candidate in (key, *aliases):
+            row_state = (
+                TelegramMediaDelivery.objects.filter(operation_key=candidate)
+                .values_list("state", flat=True)
+                .first()
+            )
+            if row_state is not None and row_state != "rejected":
+                return candidate
+            if row_state is None and self._legacy_media_entry(session, candidate):
+                return candidate
+        return key
 
     @staticmethod
     def _legacy_media_entry(session, key: str) -> dict | None:
@@ -4251,6 +4362,17 @@ class TelegramPlugin(BotPlugin):
                     "Status update, repeated in case my earlier message didn't "
                     f"arrive (it may have): {text}",
                 )
+            if key.startswith("delegated_reply:") and is_group_target(target):
+                # A group room's handoff answer posts at most once: a send
+                # that may have arrived (a 408 or 5xx, a timeout, a body that
+                # is not Telegram's) is never retried, only a provable refusal.
+                try:
+                    return await self.notify_reply_target(target, text)
+                except Exception as exc:
+                    if _room_send_outcome(exc)[0] == "uncertain":
+                        msg = f"{key} may have been posted ({type(exc).__name__})"
+                        raise _NoticeMaybePostedError(msg) from exc
+                    raise
             return await self.notify_reply_target(target, text)
 
         posted, final_state = await self._post_notice_state(
@@ -4554,7 +4676,10 @@ class TelegramPlugin(BotPlugin):
                 request, attempt, "uncertain" if outcome == "uncertain" else "released"
             )
             if outcome == "retry" and not isinstance(
-                exc, urllib.error.HTTPError | TelegramNotConfiguredError
+                exc,
+                urllib.error.HTTPError
+                | TelegramNotConfiguredError
+                | TelegramRejectedError,
             ):
                 # Never sent (no connection): due again, as a refusal is.
                 msg = f"Telegram room reply not sent ({type(exc).__name__})"

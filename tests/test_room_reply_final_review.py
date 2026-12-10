@@ -39,6 +39,7 @@ from django_ergo.conversation.models import TelegramNotice
 from django_ergo.conversation.models import ThreadMessageStatus
 from django_ergo.plugins.telegram import DELIVERIES_KEY
 from django_ergo.plugins.telegram import TelegramRejectedError
+from django_ergo.plugins.telegram import TelegramUnrecognizedResponseError
 from django_ergo.plugins.telegram import _notice_failure
 from tests.test_crossbot_delegation_provenance import _answer
 from tests.test_crossbot_delegation_provenance import _run
@@ -295,12 +296,22 @@ def test_final_p1_2_room_send_classification():
     )
     assert _room_send_outcome(_rejected(400))[0] == "released"
     assert _room_send_outcome(_rejected(403))[0] == "released"
-    assert _room_send_outcome(TelegramRejectedError("ok: false"))[0] == "released"
+    assert (
+        _room_send_outcome(TelegramRejectedError("ok: false", error_code=400))[0]
+        == "released"
+    )
+    # The same refusal carried in an HTTP 200 body.
+    assert _room_send_outcome(
+        TelegramRejectedError("ok: false", error_code=429, retry_after=3)
+    ) == ("retry", 3)
     for uncertain in (
         _gateway(502),
         _gateway(503),
         _rejected(408),
         _gateway(400),  # a 4xx without Telegram's own body
+        TelegramRejectedError("ok: false"),  # no error_code: not provable
+        TelegramRejectedError("ok: false", error_code=502),
+        TelegramUnrecognizedResponseError("not Telegram's answer"),
         urllib.error.URLError(TimeoutError("timed out")),
         urllib.error.URLError(ConnectionResetError(104, "reset")),
         TimeoutError(),

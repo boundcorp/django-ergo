@@ -176,7 +176,9 @@ def test_p1_1_rejected_tool_text_releases_the_slot_for_the_final_reply(flaky):
     bot, tg, room, env = flaky
     tg.replies = "auto"
     origin = _call(room, env)
-    tg.api.failures.append(TelegramRejectedError("Bad Request: can't parse"))
+    tg.api.failures.append(
+        TelegramRejectedError("Bad Request: can't parse", error_code=400)
+    )
     with _turn(origin), pytest.raises(TelegramRejectedError):
         _send_text(bot, room, env, "On it.")
     _finish(origin)
