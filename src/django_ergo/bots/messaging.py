@@ -1248,11 +1248,13 @@ DELEGATED_REPLY_LIMIT = 3500
 
 
 def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:
-    """Post a cross-bot delegation's final answer to its original Telegram room.
+    """Post a one-way handoff's final answer to its original Telegram room.
 
     A one-way forward (``report``) from a Telegram room's bot to another bot
     has no reply back to the sender, and the recipient usually has no
-    Telegram plugin of its own, so its answer reached nobody. This posts it,
+    Telegram plugin of its own, so its answer reached nobody. The same holds
+    for a handoff from a room to one of the same bot's non-room chats or
+    threads (``_same_bot_room_handoff``). This posts it,
     durably and once (a ``TelegramNotice`` keyed by the thread message, with
     its ``NoticeDeliveryReceipt`` written in the same transaction), through
     the ISSUING bot's plugin, and only to the room, chat and topic the
@@ -1288,7 +1290,12 @@ def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:
         getattr(plugin, "post_runtime_notice", None)
     ):
         return False
-    text = f"{bot.name} (asked via @{issuer}):\n\n"
+    header = (
+        label(result.session)
+        if issuer == bot.name
+        else f"{bot.name} (asked via @{issuer})"
+    )
+    text = f"{header}:\n\n"
     text += redact(message.reply_text or "").strip() or "(no reply)"
     if len(text) > DELEGATED_REPLY_LIMIT:
         marker = "\n\n[… cut; the full answer is in the thread]"
@@ -1315,13 +1322,34 @@ def _delegated_reply_due(message: ThreadMessage, result: TurnResult) -> bool:
     )
 
 
+def _same_bot_room_handoff(message: ThreadMessage, actor) -> bool:
+    """Whether ``message`` is a one-way handoff from the actor's own Telegram
+    room to a chat or thread of the same bot that is not a room.
+
+    The answer to such a handoff (``ergo_thread_forward``, or an upward
+    report to main) reached nobody: the recipient is not a room, so its turn
+    posts nothing to Telegram, and a report sends no reply back (review of
+    #466, P2-2). A handoff into a room session answers in that room itself.
+    """
+    sender_room = (message.sender_session.metadata or {}).get("telegram_room")
+    if not actor.room_id or sender_room != actor.room_id:
+        return False
+    recipient_room = (
+        ConversationSession.objects.filter(pk=message.recipient_session_id)
+        .values_list("metadata__telegram_room", flat=True)
+        .first()
+    )
+    return not recipient_room
+
+
 def _delegated_reply_target(env: dict, bot: Bot, message: ThreadMessage) -> dict | None:
     """The envelope's reply target if it is exactly the verified actor's origin.
 
     The actor must still verify (``telegram_actor_check``), its issuer must
-    be the bot that sent ``message`` (not ``bot`` itself), and the target
-    must name the actor's own chat, room and topic: never another room, DM
-    or topic.
+    be the bot that sent ``message`` (``bot`` itself only for a handoff from
+    the actor's own room to a non-room chat, ``_same_bot_room_handoff``), and
+    the target must name the actor's own chat, room and topic: never another
+    room, DM or topic.
     """
     from django_ergo.bots.policy_review import telegram_actor_check
 
@@ -1337,7 +1365,7 @@ def _delegated_reply_target(env: dict, bot: Bot, message: ThreadMessage) -> dict
     issuer = message.sender_session.bot_name
     if (
         actor.bot_name != issuer
-        or issuer == bot.name
+        or (issuer == bot.name and not _same_bot_room_handoff(message, actor))
         or target.get("bot_name") not in (None, "", issuer)
     ):
         return None

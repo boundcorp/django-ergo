@@ -17,7 +17,9 @@ hardcoded semantic role/action matrix, and never trusting chat text or
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import copy
+import functools
 import hashlib
 import hmac
 import json
@@ -495,6 +497,57 @@ def active_turn_envelope(session=None) -> dict:
     return {}
 
 
+@contextlib.contextmanager
+def one_protected_snapshot(bot: Bot | None):
+    """Refresh ``bot``'s Telegram access settings, then pin ONE snapshot of
+    them for the decision run in the block (``TelegramPlugin.one_snapshot``).
+
+    Every read of its users, policy and rooms in the block, through any
+    helper, then agrees, even if a reload publishes new settings meanwhile.
+    A bot without the Telegram plugin (or a test double) runs unpinned.
+    """
+    plugin_fn = getattr(bot, "plugin", None)
+    plugin = plugin_fn("telegram") if callable(plugin_fn) else None
+    pin = getattr(plugin, "one_snapshot", None)
+    if not callable(pin):
+        yield
+        return
+    if not plugin.snapshot_pinned():
+        refresh = getattr(plugin, "refresh_protected_config", None)
+        if callable(refresh):
+            refresh()
+    with pin():
+        yield
+
+
+def _ctx_bot(ctx: Any = None, *_args: Any, **_kwargs: Any) -> Bot | None:
+    return getattr(ctx, "bot", None)
+
+
+def on_one_protected_snapshot(bot_of=_ctx_bot):
+    """Run a decision function on one protected snapshot of the bot
+    ``bot_of(*args, **kwargs)`` names (default: the first argument's ``.bot``)."""
+
+    def decorate(fn):
+        if asyncio.iscoroutinefunction(fn):
+
+            @functools.wraps(fn)
+            async def run_async(*args, **kwargs):
+                with one_protected_snapshot(bot_of(*args, **kwargs)):
+                    return await fn(*args, **kwargs)
+
+            return run_async
+
+        @functools.wraps(fn)
+        def run(*args, **kwargs):
+            with one_protected_snapshot(bot_of(*args, **kwargs)):
+                return fn(*args, **kwargs)
+
+        return run
+
+    return decorate
+
+
 def policy_for_bot(bot: Bot | None) -> RolePolicy | None:
     """The bot's canonical RolePolicy (from its telegram plugin), if configured."""
     if bot is None:
@@ -524,37 +577,55 @@ def _issuing_telegram_plugin(bot: Bot | None, bot_name: str):
         if issuer is None:
             return None
     plugin_fn = getattr(issuer, "plugin", None)
-    return plugin_fn("telegram") if callable(plugin_fn) else None
+    plugin = plugin_fn("telegram") if callable(plugin_fn) else None
+    refresh = getattr(plugin, "refresh_protected_config", None)
+    if callable(refresh):
+        # The long-running bots process verifies against bot.yaml as it is now.
+        refresh()
+    return plugin
 
 
 def _verified_telegram_actor(raw: Any, bot: Bot | None) -> VerifiedActor | None:
     """Re-validate a persisted ``telegram_actor`` against the issuing bot's LIVE config.
 
     Checked on every use (not only at intake): the bot that issued it still
-    exists, the numeric user is still configured with exactly this role, the
-    policy version and hash are the current ones, and a room-bound envelope
-    names a configured room and one of its chat IDs. A removed or demoted
-    user, a policy change, or an envelope from an unknown bot fails closed.
+    exists, the numeric user is still configured with exactly this role, that
+    role is still in the current policy, and a room-bound envelope names a
+    configured room and one of its chat IDs. A removed or demoted user, a
+    role dropped from the policy, a de-authorized room or chat, or an
+    envelope from an unknown bot fails closed.
 
-    On another bot (a cross-bot delegation: ``bot`` is not the issuer) the
-    issuer's policy text is never evaluated, so the version/hash pin is not
-    required; the actor is instead re-validated against the issuer's CURRENT
-    users, policy and rooms and against the delegation itself
-    (``_delegation_refusal``). A policy rollover between send and run (the
-    Ergonaut ``bots`` process stamps with the policy it loaded at startup
-    while Celery delivers with the reloaded checkout) is then not a refusal;
-    a removed or demoted user, a role dropped from the policy, a
-    de-authorized room or a delegation no longer configured still is. The
-    envelope is never rewritten: it keeps the version and hash it was
-    stamped with.
+    The policy version/hash the envelope was stamped with is NOT compared,
+    on the issuing bot or another one: a policy rollover between stamp and
+    use (the Ergonaut ``bots`` process stamps at intake while Celery or a
+    later turn runs with the reloaded checkout) is not a revocation, and
+    every tool call is reviewed against the CURRENT policy text anyway. The
+    returned actor carries the current policy version and hash. On another
+    bot (a cross-bot delegation) the delegation itself is re-validated too
+    (``_delegation_refusal`` and ``non_super_admin_call_bots``). The envelope
+    is never rewritten: it keeps the version and hash it was stamped with.
     """
     return telegram_actor_check(raw, bot)[0]
 
 
-def telegram_actor_check(  # noqa: C901, PLR0911, PLR0912
+def telegram_actor_check(raw: Any, bot: Bot | None) -> tuple[VerifiedActor | None, str]:
+    """``_verified_telegram_actor`` with the precise reason it failed ('' if verified).
+
+    One decision: the issuing bot's settings (user, role, policy, room) and,
+    for a delegation, this bot's, each from one refreshed snapshot.
+    """
+    issuer = str(raw.get("bot_name") or "") if isinstance(raw, dict) else ""
+    plugin = _issuing_telegram_plugin(bot, issuer) if issuer else None
+    with contextlib.ExitStack() as pins:
+        if plugin is not None and callable(getattr(plugin, "one_snapshot", None)):
+            pins.enter_context(plugin.one_snapshot())
+        pins.enter_context(one_protected_snapshot(bot))
+        return _telegram_actor_check(raw, bot)
+
+
+def _telegram_actor_check(  # noqa: C901, PLR0911, PLR0912
     raw: Any, bot: Bot | None
 ) -> tuple[VerifiedActor | None, str]:
-    """``_verified_telegram_actor`` with the precise reason it failed ('' if verified)."""
     if not isinstance(raw, dict):
         return None, "malformed actor"
     if raw.get("verified") is not True or raw.get("channel") != "telegram":
@@ -588,13 +659,6 @@ def telegram_actor_check(  # noqa: C901, PLR0911, PLR0912
     if isinstance(policy, RolePolicy):
         if role not in policy.roles:
             return None, f"role {role!r} is not in the current policy"
-        if not delegated and (
-            raw.get("policy_version") != policy.version
-            or raw.get("policy_sha256") != policy.sha256
-        ):
-            return None, (
-                f"policy changed ({raw.get('policy_version')} -> {policy.version})"
-            )
         if (
             delegated
             and not plugin.is_super_admin_role(role)
@@ -621,7 +685,7 @@ def telegram_actor_check(  # noqa: C901, PLR0911, PLR0912
         }
         if str(raw.get("chat_id")) not in chats:
             return None, f"chat is no longer authorized for room {room_id!r}"
-    current = isinstance(policy, RolePolicy) and delegated
+    current = isinstance(policy, RolePolicy)
     return VerifiedActor(
         kind="telegram_user",
         actor_id=actor_id,
@@ -634,7 +698,7 @@ def telegram_actor_check(  # noqa: C901, PLR0911, PLR0912
         message_thread_id=raw.get("message_thread_id"),
         label=str(entry.label or raw.get("label") or actor_id),
         bot_name=bot_name,
-        # A delegated actor is evaluated under the issuer's current policy.
+        # The actor is evaluated under the issuer's current policy.
         policy_version=str(
             (policy.version if current else raw.get("policy_version")) or ""
         ),
@@ -780,6 +844,7 @@ def _requires_authenticated_telegram_actor(bot: Bot | None) -> bool:
     return plugin_fn("service_intake") is not None
 
 
+@on_one_protected_snapshot(lambda env=None, bot=None, *_a, **_k: bot)
 def envelope_refusal(env: dict | None, bot: Bot | None) -> str:  # noqa: PLR0911
     """Why work carrying persisted provenance ``env`` must not run now ('' if it may).
 
@@ -1303,6 +1368,7 @@ class TrustedEnvelope:
         return worker_envelope(worker)
 
 
+@on_one_protected_snapshot()
 def verified_actor(ctx: ToolContext | None) -> VerifiedActor | None:  # noqa: PLR0911
     """Return the verified actor for ``ctx``, or None (fail closed)."""
     if ctx is None:
@@ -1372,6 +1438,7 @@ def _verified_service_actor(raw: Any, bot: Bot | None) -> VerifiedActor | None:
     )
 
 
+@on_one_protected_snapshot()
 def is_restricted_actor(ctx: ToolContext | None) -> bool:  # noqa: PLR0911
     """Deterministic scope-isolation check enforced before reads, skills, and tools.
 
@@ -1403,6 +1470,7 @@ def is_restricted_actor(ctx: ToolContext | None) -> bool:  # noqa: PLR0911
     return False
 
 
+@on_one_protected_snapshot()
 def allowed_skills_for_actor(ctx: ToolContext | None) -> set[str] | None:
     """Allowed skill names for a restricted actor, or None when unrestricted."""
     if not is_restricted_actor(ctx):
@@ -1425,6 +1493,7 @@ def allowed_skills_for_actor(ctx: ToolContext | None) -> set[str] | None:
     return set(DEFAULT_NON_SUPER_ADMIN_SKILLS)
 
 
+@on_one_protected_snapshot()
 def allowed_call_bots_for_actor(ctx: ToolContext | None) -> set[str] | None:
     """Allowed cross-bot targets for a restricted actor, or None when unrestricted."""
     if not is_restricted_actor(ctx):
@@ -1803,6 +1872,7 @@ async def review_tool_call(
     return AutoApproveDecision(decision=entry["decision"], reason=reason_text)
 
 
+@on_one_protected_snapshot()
 async def _decide_policy(  # noqa: C901, PLR0911, PLR0912, PLR0915
     ctx: ToolContext, tool_name: str, arguments: dict, out: _PolicyOutcome
 ) -> None:

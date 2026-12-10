@@ -321,6 +321,7 @@ class Bot:
                         link_loader=lambda session_id, ctx=ctx: self.linked_source(
                             ctx.session, session_id, ctx=ctx
                         ),
+                        scope_note=self.history_scope_note(ctx),
                     )
                 ],
                 always=True,
@@ -1619,6 +1620,26 @@ class Bot:
             .order_by("created_at")
             if privacy_readable(self, s)
         ]
+
+    def history_scope_note(self, ctx: ToolContext | None) -> str:
+        """For a restricted actor: the generic history tools read only this
+        chat, and which tool reads the bot's other chats instead (so a model
+        does not try them and end up at an approval prompt)."""
+        from django_ergo.bots.policy_review import is_restricted_actor
+        from django_ergo.bots.policy_review import one_protected_snapshot
+
+        with one_protected_snapshot(self):  # the redirect of the same policy
+            if not is_restricted_actor(ctx):
+                return ""
+            plugin = self.plugin("telegram")
+            redirect = str(
+                (getattr(plugin, "config", None) or {}).get("history_redirect") or ""
+            ).strip()
+        note = (
+            "On this turn ergo_chat_history_* read only this chat; other chats "
+            "cannot be opened with them."
+        )
+        return f"{note} {redirect}" if redirect else note
 
     def linked_source(
         self,

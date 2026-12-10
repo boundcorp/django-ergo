@@ -18,7 +18,6 @@ Synthetic only: Telegram's API is faked, no network and no model calls.
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -246,7 +245,7 @@ def _delegated(bot, env, sender=None):
 @pytest.mark.django_db
 def test_revoked_delegated_message_never_enters_a_bot_turn(tmp_path):
     """Held-out repro: a delegated message queued for Gabe ran ``bot.ask``
-    after his access changed (policy bump)."""
+    after his access changed (he was removed from the users)."""
     bot = _bot(tmp_path)
     tg: TelegramPlugin = bot.plugin("telegram")
     tg.api = FakeTelegram()
@@ -256,7 +255,7 @@ def test_revoked_delegated_message_never_enters_a_bot_turn(tmp_path):
     )
     env = _env(bot, GABE_ID)
     message = _delegated(bot, env, sender=sender)
-    tg.policy = replace(tg.policy, version="revoked")
+    del tg.user_entries[GABE_ID]  # a real revocation (a version bump alone is not one)
     assert envelope_refusal(env, bot)
     bot.ask = AsyncMock()
 
@@ -325,7 +324,7 @@ def test_resume_refuses_a_revoked_actor_before_any_preparation(tmp_path):
     StructuredCall.objects.filter(pk=call.pk).update(
         metadata={**call.metadata, "thread_message": str(waiting.id)}
     )
-    tg.policy = replace(tg.policy, version="revoked")
+    del tg.user_entries[GABE_ID]  # a real revocation (a version bump alone is not one)
     bot._prepare = AsyncMock(side_effect=AssertionError("prepared a refused turn"))
     bot.make_engine = lambda *a, **k: pytest.fail("model engine for a refused turn")
 

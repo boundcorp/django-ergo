@@ -98,6 +98,24 @@ class ToolError(ValueError):
         }
 
 
+VALIDATION_ERROR_ATTR = "is_validation_error"
+
+
+def is_validation_error(exc: BaseException) -> bool:
+    """True for a PermissionError that is really an input-validation error.
+
+    Only a ``ValueError`` whose OWN class sets ``is_validation_error = True``
+    qualifies (Storytime's ``BatchInvalid``). Being a ``ValueError`` is not
+    enough: an access refusal like Storytime's ``OutsideScope(Rejected,
+    PermissionError)`` is a ``ValueError`` too, and must still reach the model
+    as ``permission_denied``. The marker is not inherited, so a subclass of an
+    opted-in error stays masked unless it opts in itself.
+    """
+    return isinstance(exc, ValueError) and (
+        vars(type(exc)).get(VALIDATION_ERROR_ATTR) is True
+    )
+
+
 def dispatch_tool(name: str, args: dict, toolkits: list[Toolkit]) -> tuple[Any, bool]:
     """Run one tool call. Returns (result, is_error); never raises for tool failures."""
     toolkit = find_toolkit(toolkits, name)
@@ -127,7 +145,12 @@ def _execute(toolkit: Toolkit, name: str, args: dict) -> tuple[Any, bool]:
             next_action="Do not retry; finish without this action.",
             limit=e.limit,
         )
-    except PermissionError:
+    except PermissionError as e:
+        if is_validation_error(e):
+            # An input-validation error that also subclasses PermissionError
+            # for legacy callers (Storytime's indexed ``BatchInvalid``) and
+            # opted in: the model gets its message, codes and entries.
+            return str(e), True
         error = ToolError(
             "Permission denied",
             category="permission_denied",

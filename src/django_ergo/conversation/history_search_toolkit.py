@@ -241,8 +241,13 @@ class MessageHistoryToolkit(Toolkit):
         default_granularity: Granularity | str = Granularity.CONVERSATION,
         source_loader: Callable[[], list[MessageSource]] | None = None,
         link_loader: Callable[[str], MessageSource | None] | None = None,
+        scope_note: str = "",
     ):
         self.sources: dict[str, MessageSource] = {}
+        # Why only these sources are readable and where to look instead
+        # (a restricted actor's turn); added to the overview and to the
+        # error for a chat that is not among them.
+        self.scope_note = scope_note
         for source in sources:
             self.add_source(source)
         self.default_granularity = Granularity.parse(default_granularity)
@@ -289,7 +294,9 @@ class MessageHistoryToolkit(Toolkit):
             "Messages are shown as [source L<line> <timestamp> ROLE]; pass those "
             "line numbers and timestamps back to page further. When someone pastes "
             "a chat link (.../s/<chat id>#m-<line>), open it with "
-            "ergo_chat_history_open_link.\n" + self._sources({})
+            "ergo_chat_history_open_link.\n"
+            + (f"{self.scope_note}\n" if self.scope_note else "")
+            + self._sources({})
         )
 
     def execute_tool(self, tool_name: str, arguments: dict) -> str:
@@ -312,7 +319,8 @@ class MessageHistoryToolkit(Toolkit):
                 self.add_source(source)
                 source = self.sources.get(source_id)
         if source is None:
-            msg = f"Chat {session_id} isn't one you can read"
+            msg = f"Chat {session_id} isn't one you can read here"
+            msg += f". {self.scope_note}" if self.scope_note else ""
             raise ValueError(msg)
         return source
 
@@ -333,6 +341,7 @@ class MessageHistoryToolkit(Toolkit):
                 source = self._session_source(session_id)
             if source is None:
                 msg = f"Unknown source {source_id!r}; call ergo_chat_history_sources to list them"
+                msg += f". {self.scope_note}" if self.scope_note else ""
                 raise ValueError(msg)
         if isinstance(source, SessionSource):
             source.refresh()  # live sessions keep growing

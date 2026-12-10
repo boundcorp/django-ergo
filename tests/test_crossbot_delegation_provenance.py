@@ -181,13 +181,40 @@ def test_policy_rollover_between_send_and_run_is_accepted(world):
 
 
 @pytest.mark.django_db
-def test_same_bot_work_still_requires_the_current_policy(world):
-    """Only the cross-bot check changed: Storytime's own stale work refuses."""
+def test_same_bot_policy_rollover_is_accepted_for_an_unchanged_actor(world):
+    """Storytime's own work stamped before a policy bump still runs (incident
+    2026-12-09: same-bot handoffs and later tool calls refused after the
+    checkout moved 2026-12-09.1 -> .3); the actor is evaluated under the
+    current policy and the envelope keeps what it was stamped with."""
+    _registry, storytime, _ads, _devbox, tg = world
+    env = _env(storytime, LEE_ID, room="admin", chat_id=ADMIN_CHAT_ID)
+    stamped = env["telegram_actor"]["policy_version"]
+    _rollover(tg)
+    assert envelope_refusal(env, storytime) == ""
+    actor, why = telegram_actor_check(env["telegram_actor"], storytime)
+    assert why == "" and actor is not None and actor.delegated is False
+    assert actor.policy_version == CURRENT_POLICY != stamped
+    assert actor.policy_sha256 == tg.policy.sha256
+    assert env["telegram_actor"]["policy_version"] == stamped
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ("_demote", "role changed (super_admin -> owner)"),
+        ("_role_dropped", "role 'super_admin' is not in the current policy"),
+        ("_room_removed", "room 'admin' is no longer configured"),
+        ("_chat_moved", "chat is no longer authorized for room 'admin'"),
+    ],
+)
+def test_same_bot_real_revocation_still_refuses(world, change, reason):
     _registry, storytime, _ads, _devbox, tg = world
     env = _env(storytime, LEE_ID, room="admin", chat_id=ADMIN_CHAT_ID)
     _rollover(tg)
+    globals()[change](tg)
     assert envelope_refusal(env, storytime) == STALE_ACTOR_REFUSAL
-    assert "policy changed" in telegram_actor_check(env["telegram_actor"], storytime)[1]
+    assert telegram_actor_check(env["telegram_actor"], storytime)[1] == reason
 
 
 # -- each real revocation still refuses, with its reason ---------------------

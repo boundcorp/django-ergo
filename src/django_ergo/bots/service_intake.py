@@ -856,7 +856,17 @@ class ServiceActorCheck:
     policy_sha256: str
 
 
-def verified_service_actor(  # noqa: C901, PLR0911
+def verified_service_actor(raw: Any, bot: Bot | None) -> ServiceActorCheck | None:
+    """``_verified_service_actor`` on one snapshot of the issuing bot's
+    Telegram users and policy (``policy_review.one_protected_snapshot``)."""
+    from django_ergo.bots.policy_review import one_protected_snapshot
+
+    name = str(raw.get("bot_name") or "") if isinstance(raw, dict) else ""
+    with one_protected_snapshot(_issuing_bot(bot, name)):
+        return _verified_service_actor(raw, bot)
+
+
+def _verified_service_actor(  # noqa: C901, PLR0911
     raw: Any, bot: Bot | None
 ) -> ServiceActorCheck | None:
     """Re-validate a persisted ``service_actor`` on every use (no ORM).
@@ -1083,7 +1093,21 @@ def _find_bot(bot: Any, registry=None) -> Bot | None:
         return None
 
 
-def admit_service_request(  # noqa: C901, PLR0911, PLR0912
+def admit_service_request(
+    auth: TransportAuthentication, *, bot: str | Bot, body: bytes | str, registry=None
+) -> AdmissionResult:
+    """``_admit_service_request`` on one snapshot of the target bot's
+    Telegram users and policy (``policy_review.one_protected_snapshot``)."""
+    from django_ergo.bots.policy_review import one_protected_snapshot
+
+    target = _find_bot(bot, registry)
+    with one_protected_snapshot(target):
+        return _admit_service_request(
+            auth, bot=bot if target is None else target, body=body, registry=registry
+        )
+
+
+def _admit_service_request(  # noqa: C901, PLR0911, PLR0912
     auth: TransportAuthentication, *, bot: str | Bot, body: bytes | str, registry=None
 ) -> AdmissionResult:
     """Admit one authenticated service submission (sync; runs the ORM).

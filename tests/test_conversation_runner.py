@@ -62,6 +62,68 @@ class TestDispatchTool:
         )
         assert is_error and json.loads(result)["state_changed"] == "unknown"
 
+    def test_validation_error_that_is_also_a_permission_error_is_validation(self):
+        """Storytime's indexed ``BatchInvalid(ValueError, PermissionError)``
+        (C2, call_a7eba289) reached the model as "Permission denied ... Stop;
+        do not route around access control" instead of its rejected entries."""
+
+        class BatchInvalid(ValueError, PermissionError):  # noqa: N818 - Storytime name
+            is_validation_error = True
+
+        detail = json.dumps(
+            {
+                "code": "batch_invalid",
+                "state_changed": False,
+                "rejected": [{"index": 0, "code": "conflicting_existing"}],
+                "valid_count": 1,
+            }
+        )
+        result, is_error = dispatch_tool(
+            "enqueue", {}, [toolkit("enqueue", error=BatchInvalid(detail))]
+        )
+        assert is_error and result == detail
+        assert "permission_denied" not in result
+        # A genuine access refusal is still generic.
+        result, is_error = dispatch_tool(
+            "denied", {}, [toolkit("denied", error=PermissionError("secret"))]
+        )
+        assert json.loads(result)["category"] == "permission_denied"
+
+    def test_access_refusal_that_is_also_a_value_error_stays_denied(self):
+        """Storytime's ``OutsideScope(Rejected, PermissionError)`` with
+        ``Rejected(ValueError)`` is a grant-scope ACCESS refusal: being a
+        ValueError must not unmask it (independent review of #466, P1-1).
+        Only a class that opts in itself is a validation error."""
+
+        class Rejected(ValueError):  # noqa: N818 - Storytime name
+            pass
+
+        class OutsideScope(Rejected, PermissionError):  # noqa: N818 - Storytime name
+            pass
+
+        class BatchInvalid(ValueError, PermissionError):  # noqa: N818 - Storytime name
+            is_validation_error = True
+
+        class ScopedBatchRefusal(BatchInvalid):  # does not opt in itself
+            pass
+
+        class TruthyError(ValueError, PermissionError):
+            is_validation_error = "yes"  # only ``True`` counts
+
+        for exc in (
+            OutsideScope("job is outside the scoped Ryan grant"),
+            ScopedBatchRefusal("job is outside the scoped Ryan grant"),
+            TruthyError("job is outside the scoped Ryan grant"),
+        ):
+            result, is_error = dispatch_tool(
+                "enqueue", {}, [toolkit("enqueue", error=exc)]
+            )
+            assert is_error
+            parsed = json.loads(result)
+            assert parsed["category"] == "permission_denied", type(exc).__name__
+            assert parsed["next_action"] == "Stop; do not route around access control."
+            assert "Ryan grant" not in result
+
     def test_tool_error_fields_and_retry_safety(self):
         from django_ergo.conversation.tool_dispatch import ToolError
 

@@ -86,9 +86,23 @@ class FakeTelegram:
         return {"message_id": 9000 + len(self.uploads)}
 
 
+def _bump_policy(tg: TelegramPlugin) -> None:
+    """A policy rollover (new version and text): not a revocation."""
+    tg.policy = replace(
+        tg.policy,
+        version="2026-12-09.9",
+        roles={**tg.policy.roles, "writer": tg.policy.roles["writer"] + " Revised."},
+        sha256="",
+    )
+
+
 def _revoke(tg: TelegramPlugin, change: str) -> None:
-    if change == "policy_bump":
-        tg.policy = replace(tg.policy, version="2026-12-09.1")
+    if change == "role_dropped":
+        tg.policy = replace(
+            tg.policy,
+            roles={k: v for k, v in tg.policy.roles.items() if k != "writer"},
+            sha256="",
+        )
     elif change == "removed":
         del tg.user_entries[GABE_ID]
     elif change == "demoted":
@@ -111,7 +125,7 @@ def _start_worker(bot, session, env, function="task:probe", args=None):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("change", ["policy_bump", "removed", "demoted"])
+@pytest.mark.parametrize("change", ["role_dropped", "removed", "demoted"])
 def test_worker_never_runs_after_its_actor_is_revoked(tmp_path, lee, change):  # noqa: F811
     bot = _bot(tmp_path)
     tg: TelegramPlugin = bot.plugin("telegram")
@@ -162,11 +176,18 @@ def test_worker_is_revalidated_before_every_step(tmp_path, lee):  # noqa: F811
     assert workers.run(str(worker.pk), registry=bot.registry) == "running"
     assert steps == ["x"]
 
-    _revoke(tg, "policy_bump")
+    # A policy rollover between steps is not a revocation: the step runs.
+    _bump_policy(tg)
+    Worker.objects.filter(pk=worker.pk).update(next_poll_at=timezone.now())
+    assert workers.run(str(worker.pk), registry=bot.registry) == "running"
+    assert steps == ["x", "x"]
+    assert tg.api.messages == []
+
+    _revoke(tg, "removed")
     Worker.objects.filter(pk=worker.pk).update(next_poll_at=timezone.now())
     workers.run(str(worker.pk), registry=bot.registry)
     worker.refresh_from_db()
-    assert steps == ["x"]  # the second step never ran
+    assert steps == ["x", "x"]  # the third step never ran
     assert worker.status == "failed"
     assert STALE_ACTOR_REFUSAL in worker.error
     assert tg.api.messages == []  # kept out of the room
@@ -201,7 +222,7 @@ def test_lee_workers_are_unchanged(tmp_path, lee):  # noqa: F811
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("change", ["policy_bump", "removed", "demoted"])
+@pytest.mark.parametrize("change", ["role_dropped", "removed", "demoted"])
 def test_background_task_never_runs_after_its_actor_is_revoked(
     tmp_path,
     lee,  # noqa: F811
@@ -233,6 +254,35 @@ def test_background_task_never_runs_after_its_actor_is_revoked(
     assert ran == []
     assert tg.api.messages == []  # kept out of the room
     assert TelegramNotice.objects.get().notice_target["chat_id"] == QA_CHAT_ID
+
+
+@pytest.mark.django_db
+def test_background_task_runs_after_a_policy_rollover(tmp_path, lee):  # noqa: F811
+    """Same-bot work stamped before a policy bump (the ``bots`` process stamps,
+    Celery runs with the reloaded checkout) still runs for an unchanged actor."""
+    from django_ergo.settings import api_settings
+
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    tg.api = FakeTelegram()
+    ran = []
+    bot.tasks["probe"] = lambda: ran.append(1) or "ok"
+    recorded: dict = {}
+    previous = api_settings.BOT_TASK_RUNNER
+    api_settings.BOT_TASK_RUNNER = lambda b, n, a, kw: (
+        recorded.update(kw) or SimpleNamespace(wait=lambda **_: None)
+    )
+    token = current_envelope.set(_topic_env(bot, GABE_ID))
+    try:
+        background.BotTasks(bot).start("probe")
+    finally:
+        current_envelope.reset(token)
+        api_settings.BOT_TASK_RUNNER = previous
+
+    _bump_policy(tg)
+    background.execute(bot.name, "probe", [], dict(recorded), registry=bot.registry)
+    assert ran == [1]
+    assert tg.api.messages == []
 
 
 @pytest.mark.django_db
