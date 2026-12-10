@@ -132,6 +132,50 @@ async def add_message(session, role: str, blocks: list[dict], **fields):
     return await sync_to_async(save, thread_sensitive=True)()
 
 
+def add_note_once(
+    session, text: str, *, note_key: str = "", author=None, provenance=None
+):
+    """Store a non-waking user-role note as the session's next message, at
+    most once per ``note_key`` (sync; returns the message, or ``None`` when
+    that key was already noted).
+
+    The note is a passive record (``delivery_mode: record``), so
+    ``model_rows`` keeps it out of a provider's tool-use/result pair even when
+    a turn is running in the session. The duplicate check and the write share
+    the session row lock that every sequence writer takes (``add_message``),
+    so concurrent or replayed callers write one note.
+    """
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import MessageBlock
+    from django_ergo.conversation.models import SessionMessage
+
+    provenance = {**(provenance or {}), "delivery_mode": "record"}
+    if note_key:
+        provenance["note_key"] = note_key
+    with transaction.atomic():
+        ConversationSession.objects.select_for_update(no_key=True).only("pk").get(
+            pk=session.pk
+        )
+        if (
+            note_key
+            and SessionMessage.objects.filter(
+                session_id=session.pk, provenance__note_key=note_key
+            ).exists()
+        ):
+            return None
+        message = SessionMessage.objects.create(
+            session_id=session.pk,
+            role="user",
+            sequence=next_sequence(session),
+            author=author or {},
+            provenance=provenance,
+        )
+        MessageBlock.objects.create(
+            message=message, sequence=0, block_type="text", text=text
+        )
+        return message
+
+
 async def add_user_text(session, text: str, *, author=None, provenance=None):
     if author is None:
         author = await sync_to_async(

@@ -442,7 +442,7 @@ def _escalation(bot, lee, session, item="secret"):
 
 
 @pytest.mark.django_db
-def test_p0_rt3_unopened_dm_is_queued_not_leaked_and_room_stays_open(tmp_path, lee):  # noqa: PLR0915
+def test_p0_rt3_unopened_dm_is_queued_not_leaked_and_room_stays_open(tmp_path, lee):
     bot = _bot(tmp_path)
     tg: TelegramPlugin = bot.plugin("telegram")
     qa = ConversationSession.objects.create(
@@ -468,12 +468,10 @@ def test_p0_rt3_unopened_dm_is_queued_not_leaked_and_room_stays_open(tmp_path, l
     call, result, target = _escalation(bot, lee, qa)
     async_to_sync(tg.send_result)(QA_CHAT_ID, result, reply_target=target)
 
+    # Only super_admin can act: nothing reaches the partner group room (no
+    # buttons, no preview, no status).
     qa_texts = [p for m, p in sent if m == "sendMessage" and p["chat_id"] == QA_CHAT_ID]
-    assert len(qa_texts) == 1
-    assert "Approve" not in qa_texts[0]["text"]
-    assert "INTERNAL PREVIEW" not in qa_texts[0]["text"]
-    assert "reply_markup" not in qa_texts[0]
-    assert "nothing has run" in qa_texts[0]["text"]
+    assert qa_texts == []
     call.refresh_from_db()
     record = call.metadata[ESCALATION_DELIVERY_KEY]
     assert record["status"] == "undelivered"
@@ -879,12 +877,9 @@ def test_unopened_dm_reason_stays_out_of_the_room(tmp_path, lee, caplog):
     _call, result, target = _escalation(bot, lee, qa)
     with caplog.at_level("WARNING"):
         async_to_sync(tg.send_result)(QA_CHAT_ID, result, reply_target=target)
-    (text,) = [
-        p["text"] for m, p in sent if m == "sendMessage" and p["chat_id"] == QA_CHAT_ID
-    ]
-    # The partner room gets one concise reply; why the approver could not be
-    # reached is a backend problem, logged and noted for the owner.
-    assert "nothing has run" in text and "/start" not in text
+    # Only super_admin can act, so the partner room gets nothing; why the
+    # approver could not be reached is logged and noted for the owner.
+    assert not [p for m, p in sent if m == "sendMessage" and p["chat_id"] == QA_CHAT_ID]
     assert any("/start" in r.getMessage() for r in caplog.records)
 
 

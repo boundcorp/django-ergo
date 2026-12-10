@@ -23,6 +23,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
+from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 
 from django_ergo.bots import messaging
@@ -40,6 +41,7 @@ from django_ergo.bots.runtime import TurnResult
 from django_ergo.bots.tools import ToolContext
 from django_ergo.conversation.chat_reply import ChatReply
 from django_ergo.conversation.models import ConversationSession
+from django_ergo.conversation.models import SessionMessage
 from django_ergo.conversation.models import StructuredCall
 from django_ergo.conversation.models import StructuredCallStatus
 from django_ergo.conversation.models import TelegramNotice
@@ -379,8 +381,13 @@ def test_accepted_handoff_posts_one_final_reply_to_the_origin_room(world, name):
 
 
 @pytest.mark.django_db
-def test_a_turn_without_a_reply_tells_the_room_honestly(world):
+def test_a_turn_without_a_reply_stays_out_of_the_group_room(world):
+    """A failed one-way handoff is a background failure: the group room hears
+    nothing (2026-12-09); the owner gets one note, however often it is
+    swept. A private chat still gets the honest "(no reply: ...)" text
+    (``test_telegram_background_failures_internal``)."""
     registry, storytime, ads, _devbox, tg = world
+    owner = get_user_model().objects.create_user(username="lee")  # bot.yaml owner
     message, _env_, _room = _send(storytime, ads)
     assert _run(message, registry, ads).await_count == 1
     session = message.recipient_session
@@ -394,9 +401,19 @@ def test_a_turn_without_a_reply_tells_the_room_honestly(world):
         metadata={"thread_message": str(message.pk), **_env_},
     )
     messaging.finish_turn(ads, session, TurnResult(session=session, call=call))
-    [posted] = tg.api.messages
-    assert posted["chat_id"] == ADMIN_CHAT_ID
-    assert "(no reply: the model timed out)" in posted["text"]
+    message.refresh_from_db()
+    assert message.metadata[messaging.HANDOFF_FAILED_KEY] is True
+    assert message.reply_text == "(no reply: the model timed out)"
+    assert tg.api.messages == []
+    notice = TelegramNotice.objects.get(notice_key=f"delegated_reply:{message.pk}")
+    assert notice.notice == "suppressed"
+    assert async_to_sync(tg.sweep_notices)() == 0
+    assert tg.api.messages == []
+    notes = SessionMessage.objects.filter(
+        provenance__note_key=f"telegram:handoff-failed:{message.pk}"
+    )
+    assert notes.count() == 1
+    assert notes.get().session.user == owner  # the issuer's owner, main chat
 
 
 @pytest.mark.django_db

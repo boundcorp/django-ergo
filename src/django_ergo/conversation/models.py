@@ -2160,8 +2160,9 @@ class TelegramMediaDelivery(models.Model):
     rows stay. ``notice`` is the "may already be here" notice's own state
     (``TelegramPlugin`` notice states: ``due``, ``sending``, ``sent``,
     ``unconfirmed``, ``followup_due``, ``followup_sending``, ``followup_sent``,
-    ``followup_unsure``, ``failed``), kept apart from the upload's so a missed
-    notice is posted later. ``notice_attempts`` and ``notice_retry_at`` bound
+    ``followup_unsure``, ``failed``, or ``suppressed`` for a group room, which
+    never gets one), kept apart from the upload's so a missed notice is posted
+    later. ``notice_attempts`` and ``notice_retry_at`` bound
     and space out its retries.
     """
 

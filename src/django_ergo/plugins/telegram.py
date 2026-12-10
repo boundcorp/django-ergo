@@ -366,6 +366,14 @@ def is_group_target(target) -> bool:
         return False
 
 
+def _incident_key(kind: str, call=None, ident=None) -> str:
+    """A durable key for one background incident (``TelegramPlugin.keep_internal``):
+    ``kind`` plus the call's id, else ``ident``; ``''`` when there is neither."""
+    pk = getattr(call, "pk", None) if call is not None else None
+    ref = pk if pk is not None else ident
+    return f"{kind}:{ref}" if ref not in (None, "") else ""
+
+
 def quiet_room_notice(key: str, target) -> bool:
     """Whether runtime notice ``key`` is a background failure bound for a group
     room, which is never posted (``QUIET_ROOM_NOTICE_PREFIXES``)."""
@@ -378,16 +386,23 @@ def quiet_room_notice(key: str, target) -> bool:
     )
 
 
-def _suppress_notice(key: str, text: str) -> bool:
-    """Settle a quiet room notice as ``suppressed`` (terminal: never claimed,
-    retried or followed up) and log it. Returns whether this call settled it."""
+QUEUED_NOTICE_STATES = ("due", "followup_due", "unconfirmed")
+
+
+def _suppress_notice(
+    key: str, text: str, *, model=None, field: str = "notice_key", why: str = ""
+) -> bool:
+    """Settle a queued notice as ``suppressed`` (terminal: never claimed,
+    retried, followed up or flushed) and log it. Returns whether the notice is
+    suppressed now (by this call or an earlier one), so its owner note, keyed
+    by the incident, can be written once even after a failed attempt."""
     from django.utils import timezone
 
     from django_ergo.conversation.models import TelegramNotice
 
-    changed = TelegramNotice.objects.filter(
-        notice_key=key, notice__in=["due", "followup_due", "unconfirmed"]
-    ).update(
+    model = model or TelegramNotice
+    rows = model.objects.filter(**{field: key})
+    changed = rows.filter(notice__in=QUEUED_NOTICE_STATES).update(
         notice=SUPPRESSED_NOTICE,
         notice_at=timezone.now(),
         notice_retry_at=None,
@@ -395,12 +410,48 @@ def _suppress_notice(key: str, text: str) -> bool:
     )
     if changed:
         logger.warning(
-            "Telegram notice %s kept internal (background failure for a group "
-            "room): %s",
+            "Telegram notice %s kept internal (%s): %s",
             key,
+            why or "background failure for a group room",
             text[:500],
         )
-    return bool(changed)
+    return bool(changed) or rows.filter(notice=SUPPRESSED_NOTICE).exists()
+
+
+def _settle_escalation_notice(call_pk: str, record: dict) -> None:
+    """A call no longer waiting on its undelivered approval: no retry is due,
+    and its queued ``escalation-undelivered:`` notice is settled (``suppressed``),
+    so nothing announces it later. Mutates ``record`` (the delivery record the
+    caller saves)."""
+    record.pop("next_attempt_at", None)
+    if record.get("persistent_notice") == "due":
+        record["persistent_notice"] = "settled"
+    _suppress_notice(
+        f"escalation-undelivered:{call_pk}",
+        "",
+        why="its call no longer waits on approval",
+    )
+
+
+def _escalation_still_waiting(call_pk: str) -> bool:
+    """Whether the call behind an ``escalation-undelivered:`` notice still
+    waits on an undelivered approval (not stopped, retired, decided or
+    delivered meanwhile)."""
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    if not _is_uuid(call_pk):
+        return False
+    found = (
+        StructuredCall.objects.filter(pk=call_pk)
+        .values_list("status", f"metadata__{ESCALATION_DELIVERY_KEY}__status")
+        .first()
+    )
+    return bool(
+        found
+        and found[0] == StructuredCallStatus.AWAITING_APPROVAL
+        and found[1] == "undelivered"
+    )
 
 
 def _mark_uncertain(row, reason: str) -> None:
@@ -1496,6 +1547,11 @@ class TelegramPlugin(BotPlugin):
         recurring = bool(tm_meta.get("recurring_wake"))
         worker_finished = bool(tm_meta.get("worker_finished"))
         worker_update = bool(tm_meta.get("worker") and tm_meta.get("update"))
+        # Only a reply to a handoff the chat asked for answers a request;
+        # schedules, wakes and worker events are background work.
+        requested = is_reply and not (
+            scheduled or recurring or worker_finished or worker_update
+        )
         if (
             recurring
             and getattr(result.reply, "unchanged", False)
@@ -1506,6 +1562,10 @@ class TelegramPlugin(BotPlugin):
         ):
             return  # An explicit quiet result must not become "(no reply)".
         if isinstance(reply_target, dict) and reply_target.get("chat_id") is not None:
+            if is_group_target(reply_target) and await self._kept_failed_origin(
+                message_id, result, reply_target
+            ):
+                return
             # Bind delegated/worker returns strictly to the immutable original room/topic.
             is_origin_bound_outcome = is_reply or worker_finished or worker_update
             is_scheduled_outcome = scheduled or recurring
@@ -1531,7 +1591,10 @@ class TelegramPlugin(BotPlugin):
                 return
             try:
                 await self.send_result(
-                    reply_target["chat_id"], result, reply_target=reply_target
+                    reply_target["chat_id"],
+                    result,
+                    reply_target=reply_target,
+                    requested=requested,
                 )
             except Exception:
                 logger.exception("Telegram notice for %s failed", session.id)
@@ -1544,9 +1607,42 @@ class TelegramPlugin(BotPlugin):
         if chat_id is None:
             return
         try:
-            await self.send_result(chat_id, result)
+            await self.send_result(chat_id, result, requested=requested)
         except Exception:
             logger.exception("Telegram notice for %s failed", session.id)
+
+    async def _kept_failed_origin(
+        self, message_id, result: TurnResult, reply_target: dict
+    ) -> bool:
+        """For a group room: whether the work behind thread message
+        ``message_id`` failed (``messaging.origin_failure``: a failed worker or
+        handoff, however the turn reporting it went). If so it stays out of the
+        room: noted for the owner once, its approvals still reach the approver
+        (never the room). Returns whether it was handled here."""
+        from asgiref.sync import sync_to_async
+
+        from django_ergo.bots.messaging import origin_failure
+
+        reason, incident = await sync_to_async(origin_failure, thread_sensitive=True)(
+            message_id
+        )
+        if not reason:
+            return False
+        if result.approvals:
+            await self.send_result(
+                reply_target["chat_id"],
+                result,
+                reply_target=reply_target,
+                requested=False,
+            )
+        else:
+            await self.keep_internal(
+                reply_target,
+                f"{reason}: {result.text or result.error or 'no reply'}",
+                kind="background failure",
+                key=incident,
+            )
+        return True
 
     def _session_matches_reply_target(self, session, reply_target: dict) -> bool:
         if session is None or not isinstance(reply_target, dict):
@@ -1870,6 +1966,7 @@ class TelegramPlugin(BotPlugin):
                     reply_target or {"chat_id": chat_id},
                     result.error,
                     kind="turn error",
+                    key=_incident_key("turn-error", result.call),
                 )
                 await self._settle_delivery(result.call, "reply", "internal")
                 return
@@ -1890,9 +1987,21 @@ class TelegramPlugin(BotPlugin):
             await self.send_result(chat_id, result, reply_target=reply_target)
 
     async def send_result(
-        self, chat_id, result: TurnResult, *, reply_target: dict | None = None
+        self,
+        chat_id,
+        result: TurnResult,
+        *,
+        reply_target: dict | None = None,
+        requested: bool = True,
     ) -> None:
-        """Send a turn's reply or approval prompt, at most once per call and phase."""
+        """Send a turn's reply or approval prompt, at most once per call and phase.
+
+        ``requested``: the turn answers an explicit request from the chat (a
+        Telegram message or callback, or a reply to a handoff it asked for),
+        not background work (a schedule, wake or worker event). In a group
+        room only a requested approval the requester can decide is prompted
+        there, once per call; every other approval goes to the approver only.
+        """
         key = (
             "approval:" + approvals_stamp([a.tool_use_id for a in result.approvals])
             if result.approvals
@@ -1901,21 +2010,45 @@ class TelegramPlugin(BotPlugin):
         if not await self._claim_delivery(result.call, key):
             return
         try:
-            await self._send_result(chat_id, result, reply_target=reply_target)
+            posted = await self._send_result(
+                chat_id, result, reply_target=reply_target, requested=requested
+            )
         except Exception:
             await self._settle_delivery(result.call, key, "uncertain")
             raise
-        await self._settle_delivery(result.call, key, "sent")
+        await self._settle_delivery(
+            result.call, key, "internal" if posted is False else "sent"
+        )
+
+    async def _room_prompt_allowed(self, chat_id, result, *, requested: bool) -> bool:
+        """Whether an approval prompt may go to ``chat_id`` itself.
+
+        A private chat keeps its prompts. A group room gets one only for an
+        explicitly requested action the requester can decide (not only
+        super_admin), and once per call (``room_prompt`` in the call's
+        delivery ledger), never per approval batch.
+        """
+        if not is_group_target(chat_id):
+            return not self._is_restricted_escalation(result.call)
+        if not requested or self._is_restricted_escalation(result.call):
+            return False
+        return await self._claim_delivery(result.call, "room_prompt")
 
     @_one_snapshot
-    async def _send_result(  # noqa: C901, PLR0912
-        self, chat_id, result: TurnResult, *, reply_target: dict | None = None
-    ) -> None:
+    async def _send_result(  # noqa: C901, PLR0912, PLR0915
+        self,
+        chat_id,
+        result: TurnResult,
+        *,
+        reply_target: dict | None = None,
+        requested: bool = True,
+    ) -> bool:
+        """Returns whether anything was posted to ``chat_id``."""
         target_extra = self._delivery_extra(reply_target, include_reply_threading=True)
         if not result.approvals:
             text = await self._reply_text(chat_id, result, reply_target)
             if text is None:
-                return
+                return False
             extra = {**target_extra}
             if result.suggestions:
                 # Suggested replies become a one-time keyboard; typing still works.
@@ -1925,7 +2058,7 @@ class TelegramPlugin(BotPlugin):
                     "resize_keyboard": True,
                 }
             await self.send_text(chat_id, text, **extra)
-            return
+            return True
         names = ", ".join(a.tool_name for a in result.approvals)
         previews = "\n\n".join(
             f"{approval.tool_name} preview:\n{approval.preview}"
@@ -1948,12 +2081,16 @@ class TelegramPlugin(BotPlugin):
             ]
         }
 
-        if self._is_restricted_escalation(result.call):
+        group = is_group_target(chat_id)
+        if not await self._room_prompt_allowed(chat_id, result, requested=requested):
+            # The approver's route, apart from whether the room hears of it.
             call_meta = (result.call.metadata or {}) if result.call else {}
             actor = call_meta.get("telegram_actor") or {}
             who = (
                 f"{actor.get('label') or actor.get('display_name') or actor.get('telegram_user_id') or 'partner'}"
                 f" ({actor.get('role') or 'restricted'})"
+                if actor or self._is_restricted_escalation(result.call)
+                else "a background turn"
             )
             where = (
                 (reply_target or {}).get("title")
@@ -2020,22 +2157,25 @@ class TelegramPlugin(BotPlugin):
                 await self._park_non_blocking_escalation(
                     result.session, result.call, result.approvals
                 )
-            if sent is None and is_group_target(chat_id):
-                # Why the approver could not be reached is a backend problem
-                # for the owner, not a decision for the room.
-                await self.keep_internal(
-                    reply_target or {"chat_id": chat_id},
-                    f"Approval prompt for call {call_id} not delivered: "
-                    + escalation_failure_text(failure),
-                    kind="escalation",
-                )
+            if group:
+                # Only super_admin (or the approver) can act, or this is
+                # background work: the room gets no status. Why the approver
+                # could not be reached is for the owner, noted once per call
+                # (shared with the persistent ``escalation-undelivered:``
+                # notice, ``post_runtime_notice``).
+                if sent is None:
+                    await self.keep_internal(
+                        reply_target or {"chat_id": chat_id},
+                        f"Approval prompt for call {call_id} not delivered: "
+                        + escalation_failure_text(failure),
+                        kind="escalation",
+                        key=_incident_key("approval-undelivered", result.call),
+                    )
+                return False
             notice = (
                 "This request requires super_admin approval before it can run. "
                 "I've sent it for review and will follow up here once it's decided."
                 if sent is not None
-                else "This request requires super_admin approval before it can run; "
-                "nothing has run yet. I'll follow up here once it's decided."
-                if is_group_target(chat_id)
                 else (
                     "This request requires super_admin approval before it can run. "
                     + escalation_failure_text(failure)
@@ -2044,7 +2184,7 @@ class TelegramPlugin(BotPlugin):
                 )
             )
             await self.send_text(chat_id, notice, **target_extra)
-            return
+            return True
 
         text = (result.text + "\n\n" if result.text else "") + f"Approve {names}?"
         if previews:
@@ -2081,6 +2221,7 @@ class TelegramPlugin(BotPlugin):
                         message_id=sent["message_id"],
                         reply_markup={"inline_keyboard": []},
                     )
+        return True
 
     @staticmethod
     async def _save_escalation_pending(call, record: dict, *, bot=None) -> bool:
@@ -2204,6 +2345,7 @@ class TelegramPlugin(BotPlugin):
                     # Keep an operator's "retired" (ergo_retire_approval).
                     if record.get("status") != "retired":
                         record["status"] = "stale"
+                    _settle_escalation_notice(str(saved.pk), record)
                 elif prompt is not None:
                     record["status"] = "delivered"
                     meta["telegram_approval_prompt"] = prompt
@@ -2296,6 +2438,12 @@ class TelegramPlugin(BotPlugin):
     ) -> None:
         """One durable follow-up to the origin room (and one error log) for an
         approval prompt that still could not be delivered."""
+        from asgiref.sync import sync_to_async
+
+        if not await sync_to_async(_escalation_still_waiting, thread_sensitive=True)(
+            call_pk
+        ):
+            return  # stopped, retired or decided since the retry claimed it
         reason = str(record.get("reason") or "send_failed")
         attempts = int(record.get("attempts") or 0)
         logger.error(
@@ -3034,6 +3182,7 @@ class TelegramPlugin(BotPlugin):
                 else "an earlier identical upload did not confirm",
                 told=told,
                 told_before=(entry or {}).get("notice") in ("sent", "followup_sent"),
+                internal=claim != "sending" and is_group_target(target),
             )
         try:
             sent = await self.api.upload(
@@ -3051,7 +3200,12 @@ class TelegramPlugin(BotPlugin):
             )
             told = await self._post_media_notice(op_key, target, filename)
             raise self._media_uncertain(
-                op_key, "uncertain", filename, f"the upload failed ({exc})", told=told
+                op_key,
+                "uncertain",
+                filename,
+                f"the upload failed ({exc})",
+                told=told,
+                internal=is_group_target(target),
             ) from exc
         sent_id = sent.get("message_id") if isinstance(sent, dict) else None
         if isinstance(sent_id, bool) or not isinstance(sent_id, int) or sent_id <= 0:
@@ -3066,6 +3220,7 @@ class TelegramPlugin(BotPlugin):
                 f"Telegram {method} did not return a verified positive integer "
                 "message_id receipt",
                 told=told,
+                internal=is_group_target(target),
             )
         delivered_sha256 = hashlib.sha256(data).hexdigest()
         receipt = {
@@ -3280,8 +3435,32 @@ class TelegramPlugin(BotPlugin):
 
         Claimed (``due`` -> ``sending``) before posting, so concurrent callers
         post it once. See ``_post_notice`` for the outcomes.
+
+        A group room never gets it: the notice is settled ``suppressed`` under
+        its operation key before any post (including rows queued before this
+        rule) and the owner is noted once. The upload itself stays at most
+        once either way.
         """
+        from asgiref.sync import sync_to_async
+
         from django_ergo.conversation.models import TelegramMediaDelivery
+
+        if is_group_target(target):
+            if await sync_to_async(_suppress_notice, thread_sensitive=True)(
+                key,
+                f"upload {filename} may already be there",
+                model=TelegramMediaDelivery,
+                field="operation_key",
+                why="uncertain upload for a group room",
+            ):
+                await self.keep_internal(
+                    target,
+                    f"Telegram could not confirm the upload of “{filename}”; it "
+                    "may already be in the room and is not sent again.",
+                    kind="uncertain upload",
+                    key=f"upload:{key}",
+                )
+            return False
 
         async def send(phase: str):
             if phase == "followup":
@@ -3529,43 +3708,46 @@ class TelegramPlugin(BotPlugin):
         )
         return created
 
-    async def keep_internal(self, target, text: str, *, kind: str) -> None:
+    async def keep_internal(
+        self, target, text: str, *, kind: str, key: str = ""
+    ) -> None:
         """Keep a background failure meant for a group room out of it.
 
-        Logged (WARNING), and noted once in the owner's main chat as a
-        non-waking Ergo note (no turn, no Telegram post, so it cannot loop).
-        While that chat has a turn running the note is skipped, never written
-        into the turn; the log line stays. Never raises.
+        Logged (WARNING), and noted at most once per ``key`` (a durable
+        incident key: the call, update, notice or upload operation) in the
+        owner's main chat as a non-waking Ergo note: no turn, no Telegram post,
+        so it cannot loop. The note is a passive record (``add_note_once``),
+        so it never lands between a running turn's tool use and its result.
+        Never raises.
         """
         target = target if isinstance(target, dict) else {}
         where = target.get("title") or target.get("room_id") or target.get("chat_id")
-        logger.warning("Telegram %s for %s kept internal: %s", kind, where, text[:500])
+        logger.warning(
+            "Telegram %s for %s kept internal (%s): %s",
+            kind,
+            where,
+            key or "no key",
+            text[:500],
+        )
         try:
             from asgiref.sync import sync_to_async
 
-            from django_ergo.bots.messaging import busy
             from django_ergo.conversation.identity import system_identity
-            from django_ergo.conversation.messages import add_message
+            from django_ergo.conversation.messages import add_note_once
 
             owner = await self.thread_owner()
             if owner is None:
                 return
             session = await self.bot.main_session(owner)
-            if await sync_to_async(busy, thread_sensitive=True)(session):
-                return
-            await add_message(
+            await sync_to_async(add_note_once, thread_sensitive=True)(
                 session,
-                "user",
-                [
-                    {
-                        "block_type": "text",
-                        "text": (
-                            f"(Ergo: {kind} for Telegram {where}, kept out of the "
-                            f"room and not posted there: {text[:2000]})"
-                        ),
-                    }
-                ],
+                (
+                    f"(Ergo: {kind} for Telegram {where}, kept out of the room "
+                    f"and not posted there: {text[:2000]})"
+                ),
+                note_key=f"telegram:{key}" if key else "",
                 author=system_identity(),
+                provenance={"source": "telegram_internal"},
             )
         except Exception:  # noqa: BLE001 — the log line above is the record
             logger.warning("Could not note a Telegram %s for the owner", kind)
@@ -3581,11 +3763,55 @@ class TelegramPlugin(BotPlugin):
             return text
         if is_group_target(chat_id):
             await self.keep_internal(
-                reply_target or {"chat_id": chat_id}, result.error, kind="turn error"
+                reply_target or {"chat_id": chat_id},
+                result.error,
+                kind="turn error",
+                key=_incident_key("turn-error", result.call),
             )
             return text or None
         failure = f"Sorry, something went wrong: {result.error}"
         return f"{text}\n\n{failure}" if text else failure
+
+    async def _settled_internally(self, key: str, target: dict, text: str) -> bool:
+        """Settle a runtime notice that must not be posted; returns whether it
+        was (``suppressed``, never claimed, retried or flushed).
+
+        Re-checked at dispatch: an ``escalation-undelivered:`` notice whose
+        call no longer waits (stopped, retired, decided) announces nothing,
+        in any chat. A background failure bound for a group room (a quiet
+        prefix, or a delegated reply whose originating handoff or worker
+        failed, including rows queued before this rule) is noted for the owner
+        once per incident, shared with the other paths that see it.
+        """
+        from asgiref.sync import sync_to_async
+
+        from django_ergo.bots.messaging import origin_failure
+
+        if key.startswith("escalation-undelivered:") and not await sync_to_async(
+            _escalation_still_waiting, thread_sensitive=True
+        )(key.split(":", 1)[1]):
+            await sync_to_async(_suppress_notice, thread_sensitive=True)(
+                key, text, why="its call no longer waits on approval"
+            )
+            return True
+        incident = ""
+        if quiet_room_notice(key, target):
+            incident = (
+                "approval-undelivered:" + key.split(":", 1)[1]
+                if key.startswith("escalation-undelivered:")
+                else key
+            )
+        elif key.startswith("delegated_reply:") and is_group_target(target):
+            _reason, incident = await sync_to_async(
+                origin_failure, thread_sensitive=True
+            )(key.split(":", 1)[1])
+        if not incident:
+            return False
+        if await sync_to_async(_suppress_notice, thread_sensitive=True)(key, text):
+            await self.keep_internal(
+                target, text, kind=key.split(":", 1)[0], key=incident
+            )
+        return True
 
     async def post_runtime_notice(self, key: str, target: dict, text: str) -> bool:
         from asgiref.sync import sync_to_async
@@ -3594,9 +3820,7 @@ class TelegramPlugin(BotPlugin):
         from django_ergo.bots.service_intake import verify_service_notice_delivery
         from django_ergo.conversation.models import TelegramNotice
 
-        if quiet_room_notice(key, target):
-            if await sync_to_async(_suppress_notice, thread_sensitive=True)(key, text):
-                await self.keep_internal(target, text, kind=key.split(":", 1)[0])
+        if await self._settled_internally(key, target, text):
             return False
 
         service_row_pk: list[str | None] = [None]
@@ -3657,8 +3881,14 @@ class TelegramPlugin(BotPlugin):
         *,
         told: bool = False,
         told_before: bool = False,
+        internal: bool = False,
     ) -> TelegramDeliveryUncertainError:
-        if told:
+        if internal:
+            told_text = (
+                "The group room is not told (background failures stay out of "
+                "it); the owner was noted."
+            )
+        elif told:
             told_text = "The chat was told it may already be there."
         elif told_before:
             told_text = "The chat was already told it may be there."
@@ -5253,6 +5483,13 @@ class TelegramPlugin(BotPlugin):
                     f"Telegram turn {job.name} was interrupted; it is not run "
                     "again automatically.",
                     kind="interrupted turn",
+                    # One note per update, however often this job is replayed.
+                    key=_incident_key(
+                        "update",
+                        ident=job.args["update"].get("update_id")
+                        or job.args.get("claim_id")
+                        or job.pk,
+                    ),
                 )
             elif chat_id := reply_target.get("chat_id"):
                 await self.send_text(
@@ -5325,6 +5562,7 @@ class TelegramPlugin(BotPlugin):
                 reply_target,
                 f"A message was not handled ({type(error).__name__}: {error}).",
                 kind="intake failure",
+                key=_incident_key("update", ident=update.get("update_id")),
             )
             return
         with contextlib.suppress(Exception):

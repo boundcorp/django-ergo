@@ -1010,11 +1010,9 @@ def test_p0_ux3_and_p1_de3_lee_only_escalation_non_blocking_and_authenticated_re
     assert "reply_markup" in dm_msgs[0]
     assert "Gabe" in dm_msgs[0]["text"]
     assert "super_admin_action" in dm_msgs[0]["text"]
-    # QA received an honest non-blocking pending notice with NO buttons and NO raw tool preview
-    assert len(qa_msgs) == 1
-    assert "reply_markup" not in qa_msgs[0]
-    assert qa_msgs[0]["message_thread_id"] == 55
-    assert "approval" in qa_msgs[0]["text"].lower()
+    # Only super_admin can act: the partner group room gets no status at all
+    # (background approval routing stays internal, 2026-12-09).
+    assert qa_msgs == []
 
     # 2. While Lee has NOT clicked yet, Ryan messages QA -> NOT locked out!
     async_to_sync(plugin.handle_update)(

@@ -136,8 +136,8 @@ def test_undelivered_escalation_followup_stays_internal(tmp_path, lee, caplog): 
     sent = _capture(tg)
     call, result, target = _escalation(bot, lee, qa)
     async_to_sync(tg.send_result)(QA_CHAT_ID, result, reply_target=target)
-    # The one reply to the explicit request (it needs a decision) goes out once.
-    assert len(_room_texts(sent)) == 1
+    # Only super_admin can act: the group room gets no status.
+    assert _room_texts(sent) == []
     sent.clear()
     with caplog.at_level("ERROR"):
         for _ in range(6):

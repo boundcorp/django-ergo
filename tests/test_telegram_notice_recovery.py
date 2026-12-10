@@ -51,7 +51,11 @@ from tests.test_telegram_policy_trust_boundary import lee  # noqa: F401
 from tests.test_telegram_revocation_and_upload_ledger import FakeTelegram
 from tests.test_telegram_revocation_and_upload_ledger import _topic_env
 
-TARGET = {"chat_id": QA_CHAT_ID, "room_id": "qa"}
+# Upload notices go to private chats only (a group room never gets one:
+# ``test_telegram_background_failures_internal``), so the notice machinery is
+# exercised on a private chat.
+DM_CHAT_ID = int(LEE_ID)
+TARGET = {"chat_id": DM_CHAT_ID}
 
 
 def _http(code: int, headers: dict | None = None) -> urllib.error.HTTPError:
@@ -62,7 +66,7 @@ def _http(code: int, headers: dict | None = None) -> urllib.error.HTTPError:
 
 def _uncertain(plugin: TelegramPlugin, key: str) -> None:
     """An upload recorded uncertain, its notice due (and not yet posted)."""
-    plugin._claim_media(None, key, QA_CHAT_ID, "x.mp4", target=TARGET)
+    plugin._claim_media(None, key, DM_CHAT_ID, "x.mp4", target=TARGET)
     plugin._settle_media(None, key, {"state": "uncertain", "reason": "lost"})
 
 
@@ -315,8 +319,9 @@ def test_notice_with_no_token_in_this_process_stays_due_uncounted(monkeypatch):
     plugin = TelegramPlugin(
         bot=SimpleNamespace(name="notice-bot"), config={"token_env": "NOTICE_NO_TOKEN"}
     )
-    room = SimpleNamespace(key="qa", chat_id=QA_CHAT_ID, legacy_chat_ids=())
-    plugin.rooms, plugin._room_active_chat = {"qa": room}, {}
+    monkeypatch.setattr(
+        plugin, "user_entry_for", lambda chat_id: SimpleNamespace(role="writer")
+    )
     plugin._api = None  # as on_load leaves it: built from the token on first use
     key = "5" * 32
     _uncertain(plugin, key)
