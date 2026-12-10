@@ -19,6 +19,8 @@ faked.
 
 from __future__ import annotations
 
+import io
+import json
 import urllib.error
 from datetime import timedelta
 
@@ -83,8 +85,21 @@ class FlakyTelegram(FakeTelegram):
         return await super().call(method, **params)
 
 
-def _rejected(code: int = 400) -> urllib.error.HTTPError:
-    return urllib.error.HTTPError("https://api", code, "Bad Request", {}, None)
+def _rejected(code: int = 400, **parameters) -> urllib.error.HTTPError:
+    """Telegram's own refusal: its ``ok: false`` body with the error code."""
+    body = {"ok": False, "error_code": code, "description": "Bad Request"}
+    if parameters:
+        body["parameters"] = parameters
+    return urllib.error.HTTPError(
+        "https://api", code, "Bad Request", {}, io.BytesIO(json.dumps(body).encode())
+    )
+
+
+def _gateway(code: int = 502) -> urllib.error.HTTPError:
+    """A gateway's error page (no Telegram body): the post may have arrived."""
+    return urllib.error.HTTPError(
+        "https://api", code, "Bad Gateway", {}, io.BytesIO(b"<html>502</html>")
+    )
 
 
 @pytest.fixture

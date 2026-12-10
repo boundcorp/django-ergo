@@ -74,6 +74,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -99,6 +100,7 @@ from django_ergo.bots.policy_review import RolePolicy
 from django_ergo.bots.policy_review import is_restricted_actor
 from django_ergo.bots.room_replies import CALL_DELIVERIES_KEY
 from django_ergo.bots.room_replies import KEPT_IN_THREAD
+from django_ergo.bots.room_replies import ROOM_RETRY_PREFIX
 from django_ergo.bots.room_replies import is_group_target
 from django_ergo.conversation.attachments import Attachment
 from django_ergo.conversation.inference_policy import PolicyError
@@ -271,14 +273,28 @@ def _refuse_protected(env) -> None:
         raise PolicyError(msg)
 
 
+def _error_body(error: urllib.error.HTTPError) -> dict:
+    """An HTTP error's JSON body (Telegram's ``ok: false`` answer), read once
+    and kept on the error; ``{}`` when it has none or it is not JSON."""
+    cached = getattr(error, "_ergo_body", None)
+    if isinstance(cached, dict):
+        return cached
+    try:
+        body = json.loads(error.read())
+    except Exception:  # noqa: BLE001 — body is optional, never log it
+        body = None
+    body = body if isinstance(body, dict) else {}
+    with contextlib.suppress(Exception):
+        error._ergo_body = body  # noqa: SLF001
+    return body
+
+
 def _retry_after(error: urllib.error.HTTPError) -> int:
     """Telegram's HTTP 429 minimum wait (header or body), capped; 0 if absent."""
     value: Any = error.headers.get("Retry-After") if error.headers else None
     if value is None:
-        try:
-            value = json.loads(error.read()).get("parameters", {}).get("retry_after")
-        except Exception:  # noqa: BLE001 — body is optional, never log it
-            value = None
+        parameters = _error_body(error).get("parameters")
+        value = parameters.get("retry_after") if isinstance(parameters, dict) else None
     try:
         seconds = int(value)
     except (TypeError, ValueError):
@@ -375,11 +391,51 @@ def _schema_name(schema: dict) -> str:
     return str(schema.get("name") or (schema.get("function") or {}).get("name") or "")
 
 
-def _send_not_posted(error: BaseException) -> bool:
-    """Whether a failed send definitively did not post: Telegram answered and
-    refused it (a 4xx, 429, 5xx or ``ok: false``), or this process cannot
-    send at all. No answer (a timeout, a lost connection) is uncertain."""
-    return _notice_failure(error)[0] in ("retry", "failed", "release")
+# Failures before the request left this process: no connection was made.
+_NOT_CONNECTED_ERRORS = (ConnectionRefusedError, socket.gaierror)
+
+
+def _room_send_outcome(error: BaseException) -> tuple[str, int]:  # noqa: PLR0911
+    """Classify a failed room-slot text send (``send_room_text``):
+    ``(outcome, minimum wait in seconds)``.
+
+    Only a result that proves nothing was posted frees the slot:
+
+    - ``retry``: Telegram's 429 (rate limited; nothing posted, the same text
+      may go later), or the request never left (connection refused, DNS, no
+      token). The slot is released; a final reply is queued for the sweep.
+    - ``released``: Telegram itself refused it (its ``ok: false`` answer, on
+      HTTP 200 or a 4xx with its own error body). The turn's next text may post.
+    - ``uncertain``: anything else. A 408, any 5xx (a gateway may have lost
+      Telegram's answer to a post that arrived), a timeout, a reset or lost
+      connection after the request was sent, a 4xx without Telegram's body.
+      The slot stays held and nothing resends it.
+
+    DMs and other sends keep their own classification (``_notice_failure``).
+    """
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code == 429:  # noqa: PLR2004
+            return "retry", _retry_after(error)
+        body = _error_body(error)
+        if (
+            400 <= error.code < 500  # noqa: PLR2004
+            and error.code != 408  # noqa: PLR2004
+            and body.get("ok") is False
+            and body.get("error_code") == error.code
+        ):
+            return "released", 0
+        return "uncertain", 0
+    if isinstance(error, TelegramRejectedError):
+        return "released", 0
+    if isinstance(error, TelegramNotConfiguredError):
+        return "retry", 0
+    if isinstance(error, urllib.error.URLError) and isinstance(
+        error.reason, _NOT_CONNECTED_ERRORS
+    ):
+        return "retry", 0
+    if isinstance(error, _NOT_CONNECTED_ERRORS):
+        return "retry", 0
+    return "uncertain", 0
 
 
 def _thread_message_requested(found: dict) -> bool:
@@ -2268,8 +2324,22 @@ class TelegramPlugin(BotPlugin):
                 }
             if gate is None:
                 await self.send_text(chat_id, text, **extra)
-            else:
+                return True
+            try:
                 await self.send_room_text(gate, chat_id, text, **extra)
+            except Exception as exc:
+                if not hasattr(exc, "room_reply_retry"):
+                    raise
+                # Refused for now (429) or never sent: the reply text is kept
+                # and posted later by the notice sweep under the same slot.
+                await self._queue_room_reply(
+                    gate[0],
+                    reply_target or {"chat_id": chat_id},
+                    text,
+                    exc.room_reply_retry,
+                )
+                queued = "queued"
+                raise _ReplyNotPostedError(queued) from exc
             return True
         names = ", ".join(a.tool_name for a in result.approvals)
         previews = "\n\n".join(
@@ -2801,10 +2871,16 @@ class TelegramPlugin(BotPlugin):
             )
         else:
             how = (
-                "Your answer to a Telegram message is sent back to its chat. Use "
-                "ergo_telegram_message only for something extra, such as a second "
-                "message or a note from a turn Telegram didn't start."
+                "Your answer to a Telegram message is sent back to its chat. In a "
+                "private chat, use ergo_telegram_message only for something extra, "
+                "such as a note from a turn Telegram didn't start."
             )
+        how += (
+            " In a group room or topic, a request gets exactly one text reply from "
+            "you: put everything in that one message and never send a second one "
+            "(files and media can still be sent). Work you hand off to a thread "
+            "answers in its thread, not in the room."
+        )
         return (
             "Messages from Telegram arrive with their author (a Telegram user). "
             + how
@@ -3392,10 +3468,25 @@ class TelegramPlugin(BotPlugin):
 
         # At most once per operation: claim it durably before the upload, so a
         # retry, a resumed step or a concurrent duplicate never sends it again.
-        op_key = self._media_operation_key(
-            ctx.session, extra, method, source_sha256, caption
-        )
+        # For a group-room request, once per request and asset, whoever sends
+        # it (the origin, a forwarded thread, a worker) and whatever caption.
         session = getattr(ctx, "session", None)
+        room_scope = await sync_to_async(self._room_media_scope, thread_sensitive=True)(
+            session, chat_id, getattr(ctx, "turn", None)
+        )
+        op_key = self._media_operation_key(
+            ctx.session,
+            extra,
+            method,
+            source_sha256,
+            caption,
+            room_scope=room_scope,
+            asset=(
+                f"attachment:{attachment_row.pk}"
+                if getattr(attachment_row, "pk", None) is not None
+                else f"sha256:{source_sha256}"
+            ),
+        )
         claim, entry = await sync_to_async(self._claim_media, thread_sensitive=True)(
             session, op_key, chat_id, filename, target=target
         )
@@ -3489,19 +3580,74 @@ class TelegramPlugin(BotPlugin):
 
     # -- media upload ledger (at most one upload per operation) ---------------
 
+    def _room_media_scope(self, session, chat_id, turn=None) -> str:
+        """The authenticated group-room request the running call works for
+        (else, outside a call, the one a worker's sealed envelope carries),
+        when the upload goes to that request's room: its upload scope
+        (``_media_operation_key``), else ''."""
+        from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+        from django_ergo.bots.room_replies import call_room_request
+        from django_ergo.bots.room_replies import room_request
+        from django_ergo.bots.room_replies import targets_request
+        from django_ergo.conversation.structured import current_call
+
+        call = current_call.get()
+        if call is not None and getattr(call, "pk", None) is not None:
+            request, _is_origin = call_room_request(call, session)
+        elif (
+            isinstance(turn, dict)
+            and "service_actor" not in turn
+            and UNTRUSTED_ENVELOPE_KEY not in turn
+        ):
+            request = room_request(turn)
+        else:
+            request = None
+        if (
+            request is None
+            or not request.has_slot
+            or request.bot_name != (getattr(self.bot, "name", "") or "")
+            or not targets_request(request, chat_id)
+        ):
+            return ""
+        return f"room:{request.bot_name}:{request.key}"
+
     @staticmethod
-    def _media_operation_key(
-        session, extra: dict, method: str, source_sha256: str, caption: str
+    def _media_operation_key(  # noqa: PLR0913
+        session,
+        extra: dict,
+        method: str,
+        source_sha256: str,
+        caption: str,
+        *,
+        room_scope: str = "",
+        asset: str = "",
     ) -> str:
         """The stable identity of one upload: what, where, and on whose behalf.
 
-        Scoped to the running turn's call, else the running worker, else the
-        conversation, so a retry, a resumed turn or a re-run worker step has
-        the same identity, and a new request (a new turn) is a new operation.
+        For an authenticated group-room request (``room_scope``): the request
+        and the asset (its attachment id, else its content hash) in the room
+        and topic, so the asset it asked for arrives once, whichever turn,
+        thread or worker sends it, with whatever caption or reply options.
+        Otherwise scoped to the running turn's call, else the running worker,
+        else the conversation, so a retry, a resumed turn or a re-run worker
+        step has the same identity, and a new request (a new turn) is a new
+        operation.
         """
         from django_ergo.bots.workers import current_worker
         from django_ergo.conversation.structured import current_call
 
+        if room_scope:
+            identity = json.dumps(
+                {
+                    "scope": room_scope,
+                    "chat_id": extra.get("chat_id"),
+                    "thread": extra.get("message_thread_id"),
+                    "asset": asset or f"sha256:{source_sha256}",
+                },
+                sort_keys=True,
+                default=str,
+            )
+            return hashlib.sha256(identity.encode()).hexdigest()[:32]
         call = current_call.get()
         if call is not None and getattr(call, "pk", None) is not None:
             scope = f"call:{call.pk}"
@@ -4080,6 +4226,11 @@ class TelegramPlugin(BotPlugin):
                 _escalation_still_waiting, thread_sensitive=True
             )(key.split(":", 1)[1]):
                 raise _NoticeNoLongerDueError(key)
+            if key.startswith(ROOM_RETRY_PREFIX):
+                if phase == "followup":
+                    # Its first post may have arrived: never repeated.
+                    raise _NoticeNoLongerDueError(key)
+                return await self._post_queued_room_reply(target, text)
             if (
                 phase == "followup"
                 and key.startswith("delegated_reply:")
@@ -4306,9 +4457,12 @@ class TelegramPlugin(BotPlugin):
 
     async def send_room_text(self, gate: tuple, chat_id, text: str, **extra) -> dict:
         """Post a room request's one reply under its claimed slot: one message
-        (``bound_room_text``), then settle it. A send Telegram definitively
-        refused releases the slot (the next viable reply may post); one with
-        no answer stays uncertain (never resent, never reported as sent)."""
+        (``bound_room_text``), then settle it (``_room_send_outcome``). A send
+        that provably did not post releases the slot (the next viable reply
+        may post; a 429 or a request that never left also marks the error
+        ``room_reply_retry`` with its wait, so a final reply can be queued);
+        any other failure stays uncertain (never resent, never reported as
+        sent)."""
         from asgiref.sync import sync_to_async
 
         from django_ergo.bots.room_replies import bound_room_text
@@ -4318,17 +4472,96 @@ class TelegramPlugin(BotPlugin):
         try:
             sent = await self.send_text(chat_id, bound_room_text(text), **extra)
         except Exception as exc:
-            outcome = "released" if _send_not_posted(exc) else "uncertain"
+            outcome, wait = _room_send_outcome(exc)
             await sync_to_async(settle_room_reply, thread_sensitive=True)(
-                request, attempt, outcome
+                request, attempt, "uncertain" if outcome == "uncertain" else "released"
             )
-            if outcome == "released":
+            if outcome != "uncertain":
                 exc.room_reply_released = True
+            if outcome == "retry":
+                exc.room_reply_retry = wait
             raise
         await sync_to_async(settle_room_reply, thread_sensitive=True)(
             request, attempt, "sent"
         )
         return sent
+
+    async def _queue_room_reply(
+        self, request, target: dict, text: str, wait: int = 0
+    ) -> None:
+        """Keep an origin's final room reply that Telegram refused for now (a
+        429) or that never left (``_room_send_outcome`` ``retry``): a
+        ``TelegramNotice`` (``room_replies.ROOM_RETRY_PREFIX``) the notice
+        sweep posts under the request's slot (``_post_queued_room_reply``).
+        The text is already bounded to one message; the model and its tools
+        never run again."""
+        from asgiref.sync import sync_to_async
+        from django.utils import timezone
+
+        from django_ergo.bots.room_replies import ROOM_RETRY_KIND
+        from django_ergo.bots.room_replies import bound_room_text
+        from django_ergo.bots.room_replies import request_fields
+        from django_ergo.bots.room_replies import room_retry_key
+        from django_ergo.conversation.models import TelegramNotice
+
+        def queue() -> None:
+            TelegramNotice.objects.get_or_create(
+                notice_key=room_retry_key(request),
+                defaults={
+                    "bot_name": getattr(self.bot, "name", "") or "",
+                    "kind": ROOM_RETRY_KIND,
+                    "text": bound_room_text(text),
+                    "notice_target": {
+                        **_notice_target(target),
+                        "room_request": request_fields(request),
+                    },
+                    "notice_retry_at": timezone.now()
+                    + timedelta(seconds=_notice_backoff(1, wait)),
+                },
+            )
+
+        await sync_to_async(queue, thread_sensitive=True)()
+        logger.warning(
+            "Room reply %s not sent now (Telegram refused it for now or it "
+            "never left); queued for the notice sweep",
+            request.key,
+        )
+
+    async def _post_queued_room_reply(self, target: dict, text: str) -> bool:
+        """Post a queued final room reply under its request's slot: claim,
+        send, settle. A slot that is taken or uncertain posts nothing (the
+        notice settles ``suppressed``), so the reply posts at most once."""
+        from asgiref.sync import sync_to_async
+
+        from django_ergo.bots.room_replies import claim_room_reply
+        from django_ergo.bots.room_replies import request_from_fields
+        from django_ergo.bots.room_replies import settle_room_reply
+
+        request = request_from_fields((target or {}).get("room_request"))
+        if request is None or request.bot_name != (getattr(self.bot, "name", "") or ""):
+            msg = "queued room reply without its request"
+            raise _NoticeNoLongerDueError(msg)
+        attempt = await sync_to_async(claim_room_reply, thread_sensitive=True)(request)
+        if attempt is None:
+            msg = f"{request.key} has its reply"
+            raise _NoticeNoLongerDueError(msg)
+        settle = sync_to_async(settle_room_reply, thread_sensitive=True)
+        try:
+            posted = await self.notify_reply_target(target, text)
+        except Exception as exc:
+            outcome, _wait = _room_send_outcome(exc)
+            await settle(
+                request, attempt, "uncertain" if outcome == "uncertain" else "released"
+            )
+            if outcome == "retry" and not isinstance(
+                exc, urllib.error.HTTPError | TelegramNotConfiguredError
+            ):
+                # Never sent (no connection): due again, as a refusal is.
+                msg = f"Telegram room reply not sent ({type(exc).__name__})"
+                raise TelegramRejectedError(msg) from exc
+            raise
+        await settle(request, attempt, "sent" if posted else "released")
+        return posted
 
     def sent_note(self, session, link: dict, sent, kind: str) -> str:
         """Remember a message the bot sent, and say where it went (with its id)."""

@@ -112,7 +112,7 @@ def test_legacy_session_ledger_claim_is_uncertain_and_never_reuploaded(
         "_prepare_media",
         lambda **kw: (b"video", "x.mp4", "video/mp4", "hash", False),
     )
-    monkeypatch.setattr(plugin, "_media_operation_key", lambda *a: key)
+    monkeypatch.setattr(plugin, "_media_operation_key", lambda *a, **k: key)
     with pytest.raises(TelegramDeliveryUncertainError) as exc:
         async_to_sync(plugin.deliver_media)(
             SimpleNamespace(session=session),

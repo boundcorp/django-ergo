@@ -1398,7 +1398,9 @@ def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:
         and is_group_target(target)
         and not origin_failure(message.pk)[0]
     )
-    posting = _record_delegated_reply(plugin, issuer, message, target, text, kept=kept)
+    posting = _record_delegated_reply(
+        plugin, issuer, message, target, text, kept=kept, answered_by=bot.name
+    )
     if posting is None:
         return False
     return bool(async_to_sync(plugin.post_runtime_notice)(*posting))
@@ -1488,6 +1490,7 @@ def _record_delegated_reply(  # noqa: PLR0913
     text: str,
     *,
     kept: bool = False,
+    answered_by: str = "",
 ) -> tuple[str, dict, str] | None:
     """Record the notice and its receipt atomically; what to post now, if any.
 
@@ -1495,6 +1498,10 @@ def _record_delegated_reply(  # noqa: PLR0913
     receipt remains) is never recreated, and a live one is posted only while
     still due (the sweep owns retries). ``kept``: a same-bot handoff's answer
     for a group room, recorded ``kept_in_thread`` and never posted.
+    ``answered_by``: the bot whose session answered; with the issuer it is
+    stored on the row (``notice_target["handoff"]``), so the sweep tells a
+    same-bot answer from a cross-bot one without the live sessions
+    (``room_replies.handoff_notice_kept``).
     """
     from django.utils import timezone
 
@@ -1519,6 +1526,12 @@ def _record_delegated_reply(  # noqa: PLR0913
             plugin.record_notice(key, target, text, kind=DELEGATED_REPLY_KIND)
             record_notice_receipt(**receipt)
             live = TelegramNotice.objects.get(notice_key=key)
+            if answered_by:
+                live.notice_target = {
+                    **(live.notice_target or {}),
+                    "handoff": {"issuer": issuer, "answered_by": answered_by},
+                }
+                live.save(update_fields=["notice_target", "updated_at"])
             if kept:
                 live.notice = KEPT_IN_THREAD
                 live.notice_at = timezone.now()

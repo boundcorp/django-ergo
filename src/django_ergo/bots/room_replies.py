@@ -17,9 +17,13 @@ The rule, for group rooms and topics only (a negative chat id):
   (``claim_room_reply`` / ``settle_room_reply``), a series of append-only
   ``NoticeDeliveryReceipt`` rows (kind ``room_reply``): ``attempt:N`` claims
   it, ``sent:N`` records the post, ``released:N`` gives it back after a send
-  Telegram definitively refused (nothing was posted, so the turn's next text
-  or final reply may post). A send with no answer (a timeout) leaves
-  ``attempt:N`` standing: the outcome is uncertain and nothing resends it.
+  that provably did not post (Telegram's own refusal, a 429, or a request
+  that never left; ``plugins.telegram._room_send_outcome``), so the turn's
+  next text or final reply may post. Any other failure (a gateway 5xx or
+  408, a timeout or reset after sending) leaves ``attempt:N`` standing: the
+  outcome is uncertain and nothing resends it. A final reply refused for
+  now (a 429) or never sent is queued (``ROOM_RETRY_PREFIX``) and the notice
+  sweep posts it later under the same slot, without re-running the model.
   A second text of the turn is refused (and the text tool is no longer
   offered to it); its final reply after a text post is superseded (kept in
   the session). An empty final reply posts nothing.
@@ -28,8 +32,9 @@ The rule, for group rooms and topics only (a negative chat id):
   into the room session, forwarded threads' worker updates and results, a
   delegate's own text message. Its answer stays in its thread or session,
   recorded as ``kept_in_thread`` (``handed_off``). Files and media it was
-  asked for are still delivered (once, as attachments), and its own approval
-  prompt follows the approval rules.
+  asked for are still delivered (once per request and asset, as
+  attachments, whoever sends them), and its own approval prompt follows the
+  approval rules.
 - An approval decision asked in the room is its own request: the completion
   after the decision gets one reply, keyed to the decision
   (``RoomRequest.decision``), for a returned turn too.
@@ -42,6 +47,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
 
@@ -72,6 +78,13 @@ HANDOFF_REFUSAL = (
 # One Telegram message (its limit is 4096 characters).
 ROOM_TEXT_LIMIT = 4096
 ROOM_TEXT_CUT = "\n\n(full reply in the thread)"
+
+# A final room reply Telegram refused for now (429, or never sent): its text,
+# queued as a ``TelegramNotice`` that the notice sweep posts under the same
+# slot (claim, send, settle), so it posts at most once and the model and its
+# tools never run again. Its target keeps the request (``request_fields``).
+ROOM_RETRY_PREFIX = "room_retry:"
+ROOM_RETRY_KIND = "room_reply_retry"
 
 _CLAIM = "attempt:"
 _SENT = "sent:"
@@ -142,6 +155,35 @@ class RoomRequest:
             "call_id": "",
             "service_request_id": "",
         }
+
+
+def room_retry_key(request: RoomRequest) -> str:
+    """The queued retry's ``TelegramNotice.notice_key`` (64 characters max)."""
+    digest = hashlib.sha256(f"{request.bot_name}|{request.key}".encode()).hexdigest()
+    return ROOM_RETRY_PREFIX + digest[:40]
+
+
+def request_fields(request: RoomRequest) -> dict:
+    """A request as JSON, to store on a queued retry."""
+    return asdict(request)
+
+
+def request_from_fields(fields) -> RoomRequest | None:
+    """The request a queued retry stored, if it is well formed."""
+    if not isinstance(fields, dict):
+        return None
+    try:
+        request = RoomRequest(**fields)
+    except TypeError:
+        return None
+    if (
+        not request.bot_name
+        or _int(request.chat_id) is None
+        or not request.has_slot
+        or not (request.message_id is None or _int(request.message_id) is not None)
+    ):
+        return None
+    return request
 
 
 def _int(value) -> int | None:
@@ -362,10 +404,15 @@ def handoff_notice_kept(key: str, target) -> bool:
     """Whether runtime notice ``key`` carries a same-bot handoff's answer to
     a group room, which stays in its thread (queued rows from before this
     rule included), whatever its actor envelope holds (an old alias actor
-    without a message id too). A ``delegated_reply`` is same-bot when its
-    thread message went between two sessions of one bot. A cross-bot answer
-    is not kept: it is the one the room asked for; so is a row whose thread
-    message is gone (posted as before this rule)."""
+    without a message id too). A cross-bot answer is not kept: it is the one
+    the room asked for, and posts once.
+
+    Decided from the row itself: a ``delegated_reply`` records its issuer and
+    the bot that answered (``notice_target["handoff"]``). A row from before
+    that is cross-bot only when its thread message still proves it (it
+    exists, and went between sessions of two different bots); otherwise it
+    is kept (fails closed): a deleted session or thread message never lets a
+    same-bot answer reach the room."""
     from django.core.exceptions import ValidationError
 
     from django_ergo.conversation.models import ThreadMessage
@@ -378,6 +425,12 @@ def handoff_notice_kept(key: str, target) -> bool:
         return False
     if not key.startswith("delegated_reply:"):
         return True
+    handoff = target.get("handoff") if isinstance(target, dict) else None
+    if isinstance(handoff, dict):
+        issuer, answered_by = handoff.get("issuer"), handoff.get("answered_by")
+        if isinstance(issuer, str) and isinstance(answered_by, str) and issuer:
+            return issuer == answered_by or not answered_by
+        return True
     try:
         found = (
             ThreadMessage.objects.filter(pk=key.split(":", 1)[1])
@@ -385,8 +438,11 @@ def handoff_notice_kept(key: str, target) -> bool:
             .first()
         )
     except (ValueError, ValidationError):
-        return False
-    return (
+        return True
+    cross_bot = (
         found is not None
-        and found["sender_session__bot_name"] == found["recipient_session__bot_name"]
+        and bool(found["sender_session__bot_name"])
+        and bool(found["recipient_session__bot_name"])
+        and found["sender_session__bot_name"] != found["recipient_session__bot_name"]
     )
+    return not cross_bot
