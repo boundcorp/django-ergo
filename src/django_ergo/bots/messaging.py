@@ -37,6 +37,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from asgiref.sync import async_to_sync
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -1212,13 +1213,16 @@ def _route_reply(bot: Bot, session: ConversationSession, result: TurnResult) -> 
             text = f"[They ask] {text}"
     else:
         text = f"(no reply: {result.error or 'the turn did not answer'})"
+        # The originating outcome, durably: a group room never hears of it
+        # (``origin_failure``), whichever turn later reports it.
+        message.metadata = {**(message.metadata or {}), HANDOFF_FAILED_KEY: True}
         wakes.delivery_failed(message, result.error)
         from django_ergo.bots.recurring_wakes import delivery_failed
 
         delivery_failed(message, result.error)
     message.status = ThreadMessageStatus.ANSWERED
     message.reply_text = text
-    message.save(update_fields=["status", "reply_text", "updated_at"])
+    message.save(update_fields=["status", "reply_text", "metadata", "updated_at"])
     from django_ergo.bots.recurring_wakes import delivery_finished
 
     delivery_finished(message)
@@ -1240,6 +1244,86 @@ def _route_reply(bot: Bot, session: ConversationSession, result: TurnResult) -> 
             registry=bot.registry,
             question=result.reply.is_question,
         )
+
+
+HANDOFF_FAILED_KEY = "handoff_failed"  # ThreadMessage.metadata: its turn failed
+NO_REPLY_PREFIX = "(no reply: "  # a failed handoff's reply text (older rows)
+
+
+def origin_failure(message_id) -> tuple[str, str]:
+    """Whether the work behind thread message ``message_id`` failed, by its
+    originating outcome, not by how the turn reporting it went.
+
+    ``(reason, incident_key)``, or ``("", "")``. A message carrying a worker
+    (its finished event, an update or a forwarded report) failed when that
+    worker's own status is ``failed`` or ``cancelled``. A handoff failed when
+    its turn ended without a reply (``HANDOFF_FAILED_KEY``, or the
+    "(no reply: ...)" text older rows have) or the message itself is
+    ``FAILED`` (an exhausted budget, via ``fail``); a reply to a handoff
+    counts as the handoff it answers.
+    """
+    if not message_id:
+        return "", ""
+    try:
+        found = (
+            ThreadMessage.objects.filter(pk=message_id)
+            .values("metadata", "reply_text", "in_reply_to_id", "status")
+            .first()
+        )
+    except (ValueError, ValidationError):
+        return "", ""
+    if found is None:
+        return "", ""
+    meta = found["metadata"] or {}
+    if failed := _failed_worker(meta, message_id):
+        return failed
+    for pk, data in (
+        (message_id, found),
+        (
+            found["in_reply_to_id"],
+            ThreadMessage.objects.filter(pk=found["in_reply_to_id"])
+            .values("metadata", "reply_text", "status")
+            .first()
+            if found["in_reply_to_id"]
+            else None,
+        ),
+    ):
+        if data is None:
+            continue
+        if (
+            (data["metadata"] or {}).get(HANDOFF_FAILED_KEY)
+            or str(data["reply_text"] or "").startswith(NO_REPLY_PREFIX)
+            or data["status"] == ThreadMessageStatus.FAILED
+        ):
+            return "delegated handoff failed", f"handoff-failed:{pk}"
+    return "", ""
+
+
+def _failed_worker(meta: dict, message_id) -> tuple[str, str] | None:
+    """``origin_failure`` for a message carrying a worker: by the worker's own
+    status (else the status stamped when it finished)."""
+    from django_ergo.conversation.models import Worker
+    from django_ergo.conversation.models import WorkerStatus
+
+    worker_id = meta.get("worker")
+    status = None
+    if worker_id:
+        try:
+            status = (
+                Worker.objects.filter(pk=worker_id)
+                .values_list("status", flat=True)
+                .first()
+            )
+        except (ValueError, ValidationError):
+            status = None
+    if status is None and meta.get("worker_finished"):
+        status = meta.get("worker_status")
+    if status in (WorkerStatus.FAILED, WorkerStatus.CANCELLED):
+        return (
+            f"background worker {status}",
+            f"worker-failed:{worker_id or message_id}",
+        )
+    return None
 
 
 DELEGATED_REPLY_KIND = "delegated_reply"

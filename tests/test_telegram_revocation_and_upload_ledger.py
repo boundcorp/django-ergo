@@ -343,6 +343,17 @@ def _media_setup(tmp_path, lee_user, monkeypatch):
     return bot, tg, qa, ctx, call
 
 
+def _upload_notes(bot, user) -> list[str]:
+    """The owner's main-chat notes about uncertain uploads kept internal."""
+    main = async_to_sync(bot.main_session)(user)
+    return [
+        block.text
+        for m in main.messages.filter(role="user")
+        for block in m.content_blocks.all()
+        if "uncertain upload" in (block.text or "")
+    ]
+
+
 def _deliver(tg, ctx, call, **kw):
     token = current_call.set(call)
     try:
@@ -369,7 +380,7 @@ def test_upload_timeout_after_accept_is_uncertain_and_not_resent(
     lee,  # noqa: F811
     monkeypatch,
 ):
-    _, tg, qa, ctx, call = _media_setup(tmp_path, lee, monkeypatch)
+    bot, tg, qa, ctx, call = _media_setup(tmp_path, lee, monkeypatch)
 
     async def lost_response():
         msg = "response lost after Telegram accepted the bytes"
@@ -379,15 +390,16 @@ def test_upload_timeout_after_accept_is_uncertain_and_not_resent(
     with pytest.raises(TelegramDeliveryUncertainError, match="may already") as first:
         _deliver(tg, ctx, call)
     assert first.value.state == "uncertain"
-    assert first.value.told is True
+    assert first.value.told is False
+    assert "group room is not told" in str(first.value)
     assert isinstance(first.value.__cause__, TimeoutError)
     [entry] = _ledger(qa).values()
     assert entry["state"] == "uncertain"
-    # The room is told, honestly, in its topic.
-    [notice] = tg.api.messages
-    assert notice["chat_id"] == QA_CHAT_ID
-    assert notice["message_thread_id"] == TOPIC
-    assert "may already be here" in notice["text"]
+    # A group room is never told (background failures stay internal); its
+    # notice is settled under the operation key and the owner noted once.
+    assert tg.api.messages == []
+    assert TelegramMediaDelivery.objects.get().notice == "suppressed"
+    assert len(_upload_notes(bot, lee)) == 1
 
     # The same operation again (a retry, a resumed turn): no second upload.
     tg.api.upload_behavior = None
@@ -396,7 +408,33 @@ def test_upload_timeout_after_accept_is_uncertain_and_not_resent(
     assert again.value.operation_key == first.value.operation_key
     assert again.value.told is False
     assert len(tg.api.uploads) == 1
-    assert len(tg.api.messages) == 1  # told once
+    assert tg.api.messages == []
+    assert async_to_sync(tg.sweep_media_deliveries)() == 0
+    assert len(_upload_notes(bot, lee)) == 1  # noted once
+
+
+@pytest.mark.django_db
+def test_upload_timeout_in_a_private_chat_tells_it_once(tmp_path, lee, monkeypatch):  # noqa: F811
+    """Private chats keep the honest "may already be here" notice."""
+    bot, tg, _qa, ctx, call = _media_setup(tmp_path, lee, monkeypatch)
+
+    async def lost_response():
+        raise TimeoutError
+
+    tg.api.upload_behavior = lost_response
+    dm = {"chat_id": int(LEE_ID)}
+    with pytest.raises(TelegramDeliveryUncertainError) as first:
+        _deliver(tg, ctx, call, reply_target=dm)
+    assert first.value.told is True
+    [notice] = tg.api.messages
+    assert notice["chat_id"] == int(LEE_ID)
+    assert "may already be here" in notice["text"]
+    tg.api.upload_behavior = None
+    with pytest.raises(TelegramDeliveryUncertainError):
+        _deliver(tg, ctx, call, reply_target=dm)
+    assert len(tg.api.uploads) == 1
+    assert len(tg.api.messages) == 1
+    assert _upload_notes(bot, lee) == []
 
 
 @pytest.mark.django_db
@@ -445,7 +483,8 @@ def test_upload_interrupted_between_claim_and_result(tmp_path, lee, monkeypatch)
     assert soon.value.state == "sending"
     assert tg.api.messages == []
 
-    # Later, the stale claim is settled as uncertain, and the room is told once.
+    # Later, the stale claim is settled as uncertain; the group room is not
+    # told (the owner is noted once), and nothing is uploaded again.
     TelegramMediaDelivery.objects.filter(operation_key=key).update(
         claimed_at=timezone.now() - timedelta(hours=1)
     )
@@ -453,11 +492,12 @@ def test_upload_interrupted_between_claim_and_result(tmp_path, lee, monkeypatch)
         _deliver(tg, ctx, call)
     assert later.value.state == "uncertain"
     assert _ledger(qa)[key]["state"] == "uncertain"
-    assert len(tg.api.messages) == 1
+    assert tg.api.messages == []
     with pytest.raises(TelegramDeliveryUncertainError):
         _deliver(tg, ctx, call)
     assert len(tg.api.uploads) == 1
-    assert len(tg.api.messages) == 1
+    assert tg.api.messages == []
+    assert TelegramMediaDelivery.objects.get().notice == "suppressed"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -588,12 +628,8 @@ def test_sessionless_upload_in_a_worker_is_durable_and_not_resent(
         lambda **kw: (b"video-sessionless", "x.mp4", "video/mp4", tmp_path.name, False),
     )
     ctx = SimpleNamespace(session=None)
-    target = {
-        "chat_id": -1005632426809,
-        "room_id": "qa",
-        "message_thread_id": 44,
-        "is_topic_message": True,
-    }
+    target = {"chat_id": int(LEE_ID)}  # a private chat keeps upload notices
+    monkeypatch.setattr(plugin, "user_entry_for", lambda chat_id: None)
     token = current_worker.set("worker-sessionless")
     try:
         for _ in range(2):
@@ -601,12 +637,12 @@ def test_sessionless_upload_in_a_worker_is_durable_and_not_resent(
                 async_to_sync(plugin.deliver_media)(
                     ctx, file_path=tmp_path / "x.mp4", reply_target=target
                 )
-            # No configured room to tell: the error must not claim it was told.
+            # No configured chat to tell: the error must not claim it was told.
             assert exc.value.told is False
             assert "has not been told" in str(exc.value)
     finally:
         current_worker.reset(token)
-    assert attempts == [-1005632426809]
+    assert attempts == [int(LEE_ID)]
     row = TelegramMediaDelivery.objects.get()
     assert (row.state, row.session_id) == ("uncertain", None)
     assert row.notice == "due"  # nowhere to post it yet; never re-uploaded

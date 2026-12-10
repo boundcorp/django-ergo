@@ -54,7 +54,12 @@ def retire_approval(
             return {"call": call_id, "result": "not_found"}
         report = {"call": str(call.pk), "session": str(call.session_id)}
         if call.status != StructuredCallStatus.AWAITING_APPROVAL:
-            return {**report, "result": "not_awaiting_approval", "status": call.status}
+            return {
+                **report,
+                **_settle_stopped(call, dry_run=dry_run),
+                "result": "not_awaiting_approval",
+                "status": call.status,
+            }
         meta = dict(call.metadata or {})
         if "service_actor" in meta:
             return {**report, "result": "refused_service_call"}
@@ -90,6 +95,7 @@ def retire_approval(
             delivery.pop("text", None)  # the prompt text was only kept to retry
             meta[ESCALATION_DELIVERY_KEY] = {**delivery, "status": "retired"}
         call.metadata = meta
+        report["settled_notices"] = _settle_queued_notices(call, save=False)
         call.status = StructuredCallStatus.STOPPED
         call.error = f"Approval retired without running: {reason[:300]}"
         call.error_category = RETIRED_CATEGORY
@@ -139,3 +145,39 @@ def retire_approval(
         if message is not None:
             messaging.fail(message, call.error, notify_sender=False)
     return {**report, "result": "retired"}
+
+
+def _settle_stopped(call, *, dry_run: bool) -> dict:
+    """An already stopped call: an earlier retire (or stop) may have left its
+    notice queued; settle it (not on a dry run)."""
+    if dry_run or call.status != StructuredCallStatus.STOPPED:
+        return {}
+    return {"settled_notices": _settle_queued_notices(call)}
+
+
+def _settle_queued_notices(call, *, save: bool = True) -> int:
+    """Settle the stopped call's queued Telegram notice (its undelivered-approval
+    follow-up) as ``suppressed`` and clear its retry marker, so nothing
+    announces a retired call later. Returns how many notices were settled.
+    ``save=False``: the caller saves ``call.metadata``.
+    """
+    from django_ergo.conversation.models import TelegramNotice
+
+    meta = dict(call.metadata or {})
+    delivery = dict(meta.get(ESCALATION_DELIVERY_KEY) or {})
+    if delivery and (
+        "next_attempt_at" in delivery or delivery.get("persistent_notice") == "due"
+    ):
+        delivery.pop("next_attempt_at", None)
+        if delivery.get("persistent_notice") == "due":
+            delivery["persistent_notice"] = "settled"
+        meta[ESCALATION_DELIVERY_KEY] = delivery
+        call.metadata = meta
+        if save:
+            call.save(update_fields=["metadata", "updated_at"])
+    now = timezone.now()
+    # ``plugins.telegram.SUPPRESSED_NOTICE`` and its queued states.
+    return TelegramNotice.objects.filter(
+        notice_key=f"escalation-undelivered:{call.pk}",
+        notice__in=["due", "followup_due", "unconfirmed"],
+    ).update(notice="suppressed", notice_at=now, notice_retry_at=None, updated_at=now)

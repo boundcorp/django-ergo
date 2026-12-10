@@ -56,6 +56,11 @@ TARGET = {
 }
 
 
+# Upload "may already be here" notices go to private chats only; a group room
+# never gets one (``test_telegram_background_failures_internal``).
+MEDIA_TARGET = {"chat_id": int(LEE_ID)}
+
+
 def _session(name: str) -> ConversationSession:
     user = get_user_model().objects.create_user(username=name)
     return ConversationSession.objects.create(user=user, bot_name=name)
@@ -150,7 +155,7 @@ def _retry(plugin, session, tmp_path):
         async_to_sync(plugin.deliver_media)(
             SimpleNamespace(session=session),
             file_path=tmp_path / "x.mp4",
-            reply_target=TARGET,
+            reply_target=MEDIA_TARGET,
         )
     return exc.value
 
@@ -197,14 +202,16 @@ def test_crash_after_recording_uncertainty_still_posts_notice_once(
     the periodic sweep (or a retry) posts it, once."""
     plugin = TelegramPlugin(bot=SimpleNamespace(name="crashy"))
     plugin._tell_media_uncertain = AsyncMock(return_value=True)
-    plugin._claim_media(None, "2" * 32, QA_CHAT_ID, "x.mp4", target=TARGET)
+    plugin._claim_media(
+        None, "2" * 32, MEDIA_TARGET["chat_id"], "x.mp4", target=MEDIA_TARGET
+    )
     plugin._settle_media(None, "2" * 32, {"state": "uncertain", "reason": "lost"})
     # ... crash here: nothing was posted.
     assert TelegramMediaDelivery.objects.get().notice == "due"
 
     assert async_to_sync(plugin.sweep_media_deliveries)() == 1
     assert async_to_sync(plugin.sweep_media_deliveries)() == 0
-    plugin._tell_media_uncertain.assert_awaited_once_with(TARGET, "x.mp4")
+    plugin._tell_media_uncertain.assert_awaited_once_with(MEDIA_TARGET, "x.mp4")
     assert TelegramMediaDelivery.objects.get().notice == "sent"
 
 
