@@ -2204,6 +2204,8 @@ class TelegramPlugin(BotPlugin):
 
         delivered = 0
         persistent: list[tuple[str, dict]] = []
+        # Nothing else drops dead connections in a long-running process.
+        await self._reset_connections()
         for call in await sync_to_async(due, thread_sensitive=True)():
             integrity_ok, service_row = await sync_to_async(
                 service_intake.verify_call_service_envelope, thread_sensitive=True
@@ -5176,12 +5178,20 @@ class TelegramPlugin(BotPlugin):
     @staticmethod
     async def _reset_connections() -> None:
         """Drop database connections that died (a failover, a restart): this
-        process runs for days, and Django only does it between requests."""
+        process runs for days, and Django only does it between requests.
+
+        Runs on the thread the ORM uses. A connection inside a transaction is
+        in use by a caller, so it is left alone."""
         from asgiref.sync import sync_to_async
-        from django.db import close_old_connections
+        from django.db import connections
+
+        def close_dead() -> None:
+            for conn in connections.all(initialized_only=True):
+                if not conn.in_atomic_block:
+                    conn.close_if_unusable_or_obsolete()
 
         with contextlib.suppress(Exception):
-            await sync_to_async(close_old_connections)()
+            await sync_to_async(close_dead, thread_sensitive=True)()
 
     @_one_snapshot
     async def _failed(self, update: dict, error: Exception) -> None:
@@ -5228,6 +5238,7 @@ class TelegramPlugin(BotPlugin):
         from django_ergo.conversation.models import BotJob
 
         now = timezone.now()
+        await self._reset_connections()
         await BotJob.objects.filter(
             bot_name=self.bot.name,
             target=JOB_TARGET,
