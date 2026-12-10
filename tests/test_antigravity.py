@@ -8,6 +8,7 @@ verified against agy 1.2.11 (``agy -p /usage --output-format json``).
 from __future__ import annotations
 
 import json
+import re
 import time
 from datetime import UTC
 from datetime import datetime
@@ -818,12 +819,12 @@ def test_anything_but_a_plain_slug_is_refused(bad):
 
 
 @pytest.mark.django_db
-def test_worker_start_passes_no_model_or_effort_to_antigravity(tmp_path):
+def test_worker_start_takes_no_model_flags_for_antigravity(tmp_path):
     from tests.test_bot_plugins import orca_bot
 
     _, _, plugin = orca_bot(tmp_path)
-    # Orca refuses --model for antigravity ("does not support launch-time model
-    # selection") and agy has no workspace model setting: agy's default runs.
+    # Ergo hands Orca its own agy terminal (--terminal), which worker-start
+    # can't combine with --model/--effort: agy's flags go on agy's command.
     args = plugin.launch_model_args(
         "id:wt", "antigravity", "antigravity/gemini-4-hydrogen-high", "high"
     )
@@ -833,12 +834,114 @@ def test_worker_start_passes_no_model_or_effort_to_antigravity(tmp_path):
         plugin.launch_model_args(
             "id:wt", "antigravity", "antigravity/--dangerously-skip-permissions", ""
         )
+    with pytest.raises(ValueError, match="not a supported Gemini worker model"):
+        plugin.launch_model_args(
+            "id:wt", "antigravity", "antigravity/gemini-3.8-flash-high", ""
+        )
     assert plugin.launch_model_args("id:wt", "codex", "gpt-6-luna", "high") == [
         "--model",
         "gpt-6-luna",
         "--effort",
         "high",
     ]
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "flags"),
+    [
+        (
+            "antigravity/gemini-4-neon-xhigh",
+            "xhigh",
+            ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"],
+        ),
+        ("gemini-4-carbon-low", "", ["--model", "gemini-4-carbon-low"]),
+        (
+            "antigravity/gemini-4-hydrogen-medium",
+            "max",
+            [
+                "--model",
+                "gemini-4-hydrogen-medium",
+                "--effort",
+                "max",
+            ],
+        ),
+        ("", "low", ["--effort", "low"]),
+        ("", "", []),
+    ],
+)
+def test_agy_launch_flags_are_exactly_the_requested_model_and_effort(
+    model, effort, flags
+):
+    from django_ergo.bots.routing import agy_launch_flags
+
+    assert agy_launch_flags(model, effort) == flags
+
+
+@pytest.mark.parametrize(
+    ("model", "effort", "error"),
+    [
+        ("antigravity/gemini-4-neon-max", "", "not a supported Gemini worker model"),
+        ("antigravity/gemini-4-carbon-xhigh", "", "not a supported Gemini worker"),
+        ("antigravity/claude-opus-5-5-high", "", "not a supported Gemini worker"),
+        ("antigravity/gemini-pro-orchestrator", "", "not a supported Gemini"),
+        ("antigravity/Gemini 4", "", "agy model slug"),
+        ("antigravity/gemini-4-neon-high", "ultra", "agy effort 'ultra'"),
+        ("", "--dangerously-skip-permissions", "agy effort"),
+    ],
+)
+def test_unsupported_agy_model_or_effort_fails_without_a_fallback(model, effort, error):
+    from django_ergo.bots.routing import agy_launch_flags
+    from django_ergo.bots.routing import agy_launch_receipt
+    from django_ergo.bots.routing import agy_launch_refusal
+
+    assert error in agy_launch_refusal(model, effort)
+    with pytest.raises(ValueError, match=re.escape(error)):
+        agy_launch_flags(model, effort)
+    with pytest.raises(ValueError, match=re.escape(error)):
+        agy_launch_receipt(model, effort)
+
+
+def test_agy_worker_models_are_the_gemini_ids_agy_lists():
+    from django_ergo.bots.routing import AGY_WORKER_MODELS
+
+    # `agy models` on agy 1.5.27, 2026-12-10 (Gemini 4 rows only).
+    assert {
+        "gemini-4-neon-low",
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-carbon-low",
+        "gemini-4-carbon-medium",
+        "gemini-4-carbon-high",
+        "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-xhigh",
+    } == AGY_WORKER_MODELS
+
+
+def test_agy_receipt_keeps_launched_and_actual_apart():
+    from django_ergo.bots.routing import agy_launch_receipt
+
+    receipt = agy_launch_receipt("antigravity/gemini-4-neon-xhigh", "xhigh")
+    assert receipt["launch_model"] == "gemini-4-neon-xhigh"
+    assert receipt["launched"] == {
+        "argv": ["agy", "--model", "gemini-4-neon-xhigh", "--effort", "xhigh"],
+        "model": "gemini-4-neon-xhigh",
+        "effort": "xhigh",
+    }
+    # The requested flag is never evidence of what agy actually ran.
+    assert receipt["actual_model"] == "unobserved"
+    assert "gemini" not in receipt["actual_model_provenance"]
+
+    default = agy_launch_receipt("", "")
+    assert default["launch_model"] == "agy default"
+    assert default["launched"] == {
+        "argv": ["agy"],
+        "model": "agy default",
+        "effort": "agy default",
+    }
+    assert default["actual_model"] == "unobserved"
 
 
 @pytest.mark.django_db
@@ -864,12 +967,11 @@ def test_orca_refuses_to_pin_a_google_model_onto_omp(tmp_path):
 
 
 @pytest.mark.django_db
-def test_antigravity_launch_records_agys_default_and_skips_the_omp_guard(
+def test_antigravity_launch_records_its_agy_flags_and_skips_the_omp_guard(
     tmp_path, monkeypatch
 ):
     from types import SimpleNamespace
 
-    from django_ergo.plugins.orca import AGY_DEFAULT_MODEL_RECEIPT
     from tests.test_bot_plugins import orca_bot
 
     _, _, plugin = orca_bot(
@@ -897,14 +999,23 @@ def test_antigravity_launch_records_agys_default_and_skips_the_omp_guard(
     spec = SimpleNamespace(
         agent="antigravity",
         model="antigravity/gemini-4-hydrogen-high",
-        effort="",
+        effort="high",
         title="t",
     )
     handle = plugin._launch_agent(None, spec, "id:wt", "/wt")
     assert handle["selected_model"] == ""
-    assert handle["launch_receipt"] == AGY_DEFAULT_MODEL_RECEIPT
-    assert AGY_DEFAULT_MODEL_RECEIPT["launch_model"] == "agy default"
+    receipt = handle["launch_receipt"]
+    assert receipt["launch_model"] == "gemini-4-hydrogen-high"
+    assert receipt["launched"]["argv"] == [
+        "agy",
+        "--model",
+        "gemini-4-hydrogen-high",
+        "--effort",
+        "high",
+    ]
+    assert receipt["actual_model"] == "unobserved"
     assert dispatched[0][2] == "antigravity"
+    assert dispatched[0][4:] == ("antigravity/gemini-4-hydrogen-high", "high")
 
     # An agy handle never goes through omp's session-log model proof, even
     # one recorded with a selected_model by the previous release.
@@ -1144,6 +1255,39 @@ def test_antigravity_worker_start_waits_for_agys_input_box(tmp_path, monkeypatch
     assert "--model" not in start
     assert receipt["ergoAgyTerminal"] == "term_agy"
     assert not [c for c in calls if c[:2] == ["terminal", "send"]]
+
+
+@pytest.mark.django_db
+def test_requested_model_and_effort_go_on_agys_own_command(tmp_path, monkeypatch):
+    plugin, calls = _agy_dispatch_env(tmp_path, monkeypatch, [AGY_READY, AGY_READY])
+    plugin.dispatch(
+        None,
+        "do it",
+        "id:wt",
+        "antigravity",
+        "t",
+        "antigravity/gemini-4-neon-xhigh",
+        "xhigh",
+    )
+    create = next(c for c in calls if c[:2] == ["terminal", "create"])
+    command = create[create.index("--command") + 1]
+    assert command == "agy --model gemini-4-neon-xhigh --effort xhigh"
+    start = calls[-1]
+    assert start[:2] == ["orchestration", "worker-start"]
+    assert "--model" not in start and "--effort" not in start
+
+
+@pytest.mark.django_db
+def test_an_unsupported_agy_model_fails_before_anything_starts(tmp_path, monkeypatch):
+    plugin, calls = _agy_dispatch_env(tmp_path, monkeypatch, [AGY_READY, AGY_READY])
+    with pytest.raises(ValueError, match="not a supported Gemini worker model"):
+        plugin.dispatch(
+            None, "do it", "id:wt", "antigravity", "t", "gemini-4-neon-max", ""
+        )
+    assert calls == []
+    with pytest.raises(ValueError, match="not a supported Gemini worker model"):
+        plugin.start_agy_terminal("id:wt", "t", "gemini-9-ultra", "")
+    assert calls == []
 
 
 @pytest.mark.django_db

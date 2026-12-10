@@ -91,6 +91,8 @@ from django_ergo.bots.agents import AgentQuestion
 from django_ergo.bots.agents import AgentSpec
 from django_ergo.bots.plugins import BotPlugin
 from django_ergo.bots.registry import closed_to
+from django_ergo.bots.routing import agy_launch_flags
+from django_ergo.bots.routing import agy_launch_receipt
 from django_ergo.bots.tools import BotTool
 from django_ergo.bots.tools import FunctionToolkit
 from django_ergo.bots.tools import bot_tool
@@ -484,18 +486,6 @@ def output_entries(read: dict, chars: int = LOG_CHARS) -> tuple[str, list[dict]]
 
 
 AGY_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")
-
-
-# What an antigravity worker's dispatch receipt says about its model: Orca
-# can't pass one and agy has no per-workspace setting, so agy's own default
-# (the model last chosen with /model on the host) runs, whatever was selected.
-AGY_DEFAULT_MODEL_RECEIPT = {
-    "launch_model": "agy default",
-    "launch_model_provenance": (
-        "not selectable: Orca worker-start takes no --model for antigravity and "
-        "agy has no workspace model setting; agy used its own default model"
-    ),
-}
 
 
 def antigravity_model(model: str) -> str:
@@ -1103,13 +1093,10 @@ class OrcaPlugin(BotPlugin):
             msg = "omp takes effort only together with a model"
             raise ValueError(msg)
         if agent == "antigravity":
-            # Orca's own agent id for Google's unmodified agy CLI. Orca refuses
-            # --model for it ("does not support launch-time model selection"),
-            # and agy has no workspace model setting (its `model` key is only
-            # in the global settings.json), so agy runs its own default model.
-            # The slug is still checked; _launch_agent records the default.
-            if model:
-                antigravity_model(model)
+            # Ergo starts agy itself (start_agy_terminal) and hands Orca that
+            # terminal; worker-start takes no --model/--effort with --terminal,
+            # so agy's own flags go on agy's launch command instead.
+            agy_launch_flags(model, effort)
             return []
         return [
             *(["--model", model] if model else []),
@@ -1128,6 +1115,10 @@ class OrcaPlugin(BotPlugin):
     ) -> tuple[str, str, str, dict]:
         """Create the task and worker: task id, run id, owning mailbox, receipt."""
         from django_ergo.bots.agent_launches import checkpoint
+
+        if agent == "antigravity":
+            # An unknown agy model or effort fails before any Orca task exists.
+            agy_launch_flags(model, effort)
 
         full_spec = spec + "\n\n" + instruction_protocol.CHECKPOINT_GUIDANCE
         # Bound the argv below the per-argument limit on Linux as well as Orca's
@@ -1179,7 +1170,7 @@ class OrcaPlugin(BotPlugin):
             # which agy's transient sign-in screen satisfies. Start agy here, wait
             # for its ready input box, then hand Orca that terminal.
             checkpoint("agy_starting")
-            agy_terminal = self.start_agy_terminal(worktree, title)
+            agy_terminal = self.start_agy_terminal(worktree, title, model, effort)
         from django_ergo.bots.agent_launches import current_worker_start_request_id
 
         request_id = current_worker_start_request_id()
@@ -1255,8 +1246,15 @@ class OrcaPlugin(BotPlugin):
         answered the dialog. agy itself writes this list when trust is accepted."""
         self.seed_folder_trust(worktree, path, "agy")
 
-    def start_agy_terminal(self, worktree: str, title: str) -> str:
+    def start_agy_terminal(
+        self, worktree: str, title: str, model: str = "", effort: str = ""
+    ) -> str:
         """Start agy in a new terminal of ``worktree``; its handle once agy is ready.
+
+        ``model`` and ``effort`` become agy's own ``--model``/``--effort`` flags
+        (checked against ``bots.routing.AGY_WORKER_MODELS``/``AGY_EFFORTS`` first,
+        so an unknown id fails here, before agy runs); without them agy runs its
+        own default.
 
         Ready means agy's signed-in input box ("> Auto mode: ... (shift+tab to
         cycle)") is the bottom of the screen on ``AGY_READY_READS`` reads in a
@@ -1265,6 +1263,7 @@ class OrcaPlugin(BotPlugin):
         "You are currently not signed in. Select login method: > 1. Google
         OAuth"; the paste's Enter hit that menu and the task never arrived.
         Raises (and stops agy) if it isn't ready in time."""
+        flags = agy_launch_flags(model, effort)
         created = self.cli_json(
             [
                 "terminal",
@@ -1274,7 +1273,7 @@ class OrcaPlugin(BotPlugin):
                 "--title",
                 f"agy: {title}"[:80],
                 "--command",
-                "agy",
+                shlex.join(["agy", *flags]),
             ]
         )
         handle = _first_key(created, ("handle", "terminalHandle")) or _first_key(
@@ -1283,6 +1282,13 @@ class OrcaPlugin(BotPlugin):
         if not handle:
             msg = f"Orca made no agy terminal: {json.dumps(created)[:300]}"
             raise ValueError(msg)
+        from django_ergo.bots.agent_launches import record_agy_terminal
+
+        try:
+            record_agy_terminal(handle, model, effort)
+        except Exception:
+            self.stop_agy_terminal(handle)
+            raise
         deadline = time.monotonic() + AGY_READY_TIMEOUT_SECONDS
         ready, last = 0, []
         while True:
@@ -1683,7 +1689,12 @@ class OrcaPlugin(BotPlugin):
         agy_terminal = ""
         if effective_spec.agent == "antigravity":
             checkpoint("agy_starting")
-            agy_terminal = self.start_agy_terminal(worktree, effective_spec.title)
+            agy_terminal = self.start_agy_terminal(
+                worktree,
+                effective_spec.title,
+                effective_spec.model,
+                effective_spec.effort,
+            )
         return chat_tools, launch, agy_terminal
 
     def recover_predispatch_agent(
@@ -1786,7 +1797,11 @@ class OrcaPlugin(BotPlugin):
                 else {}
             ),
             **(
-                {"launch_receipt": AGY_DEFAULT_MODEL_RECEIPT}
+                {
+                    "launch_receipt": agy_launch_receipt(
+                        effective_spec.model, effective_spec.effort
+                    )
+                }
                 if effective_spec.agent == "antigravity"
                 else {}
             ),
@@ -2054,7 +2069,7 @@ class OrcaPlugin(BotPlugin):
                 else {}
             ),
             **(
-                {"launch_receipt": AGY_DEFAULT_MODEL_RECEIPT}
+                {"launch_receipt": agy_launch_receipt(spec.model, spec.effort)}
                 if spec.agent == "antigravity"
                 else {}
             ),

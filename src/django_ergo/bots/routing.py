@@ -127,6 +127,108 @@ def google_agent_refusal(agent: str, model: str = "", provider=None) -> str:
     return ""
 
 
+# The Gemini models an Orca ``antigravity`` worker may launch with ``agy
+# --model``. From ``agy models`` on agy 1.5.27 (2026-12-10); keep it in step
+# with that listing. agy also lists Claude and orchestrator ids; those are not
+# Gemini coding-worker models, so they are left out on purpose.
+AGY_WORKER_MODELS = frozenset(
+    {
+        *(f"gemini-4-neon-{e}" for e in ("low", "medium", "high", "xhigh")),
+        *(f"gemini-4-carbon-{e}" for e in ("low", "medium", "high")),
+        *(f"gemini-4-hydrogen-{e}" for e in ("low", "medium", "high", "xhigh")),
+    }
+)
+# ``agy --help`` (1.5.27): --effort none|low|medium|high|xhigh|max.
+AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
+AGY_DEFAULT = "agy default"
+
+
+def agy_launch_refusal(model: str = "", effort: str = "") -> str:
+    """'' when an Orca agy worker may launch with this model and effort, else why not.
+
+    An unknown id is refused before agy starts, never swapped for another model."""
+    if model:
+        slug = agy_model_slug(model)
+        if not slug:
+            return f"agent antigravity only takes an agy model slug, not {model!r}"
+        if slug not in AGY_WORKER_MODELS:
+            known = ", ".join(sorted(AGY_WORKER_MODELS))
+            return (
+                f"agy model {slug!r} is not a supported Gemini worker model "
+                f"(supported: {known}); no worker was started"
+            )
+    if effort and effort not in AGY_EFFORTS:
+        return (
+            f"agy effort {effort!r} is not one of {', '.join(AGY_EFFORTS)}; "
+            "no worker was started"
+        )
+    return ""
+
+
+def agy_launch_flags(model: str = "", effort: str = "") -> list[str]:
+    """agy's own ``--model``/``--effort`` flags for a checked model and effort."""
+    if refusal := agy_launch_refusal(model, effort):
+        raise ValueError(refusal)
+    slug = agy_model_slug(model) if model else ""
+    return [
+        *(["--model", slug] if slug else []),
+        *(["--effort", effort] if effort else []),
+    ]
+
+
+def agy_launch_plan(model: str = "", effort: str = "") -> dict:
+    """Validated command planned for agy, without asserting a launch."""
+    flags = agy_launch_flags(model, effort)
+    slug = agy_model_slug(model) if model else ""
+    return {
+        "planned": {
+            "argv": ["agy", *flags],
+            "model": slug or AGY_DEFAULT,
+            "effort": effort or AGY_DEFAULT,
+        },
+        "actual_model": "unobserved",
+        "actual_model_provenance": "agy's interactive session reports no model to Ergo",
+    }
+
+
+def agy_launch_receipt(model: str = "", effort: str = "") -> dict:
+    """The dispatch receipt's launch fields for an agy worker.
+
+    ``launched`` is the command accepted for terminal creation, not independent
+    proof of process start. ``actual_model`` is what agy itself reports; its
+    interactive TUI reports nothing to Ergo, so it stays
+    "unobserved" and is never copied from the requested flag."""
+    flags = agy_launch_flags(model, effort)
+    slug = agy_model_slug(model) if model else ""
+    return {
+        "launch_model": slug or AGY_DEFAULT,
+        "launch_model_provenance": (
+            "agy --model flag on the launch command"
+            if slug
+            else "no --model flag: agy chooses its own default model"
+        ),
+        "launch_evidence": "Orca terminal creation returned a handle; process start is not independently observed",
+        "launched": {
+            "argv": ["agy", *flags],
+            "model": slug or AGY_DEFAULT,
+            "effort": effort or AGY_DEFAULT,
+        },
+        "actual_model": "unobserved",
+        "actual_model_provenance": "agy's interactive session reports no model to Ergo",
+    }
+
+
+# Launch-time receipt keys a manager's ``launch_receipt`` may set.
+LAUNCH_RECEIPT_KEYS = (
+    "launch_model",
+    "launch_model_provenance",
+    "launch_evidence",
+    "launched",
+    "actual_model",
+    "actual_model_provenance",
+)
+
+
 def coding_login_store(agent: str, provider: str) -> str:
     """The credential store the selected agent actually opens."""
     if agent == "claude":

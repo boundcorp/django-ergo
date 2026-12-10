@@ -148,6 +148,24 @@ def prepare(state: dict, title: str) -> None:
         intent.save(update_fields=["watch_state", "watch_title", "updated_at"])
 
 
+def record_agy_terminal(handle: str, model: str, effort: str) -> None:
+    """Persist Orca's terminal-creation receipt before any later operation."""
+    active = _current.get()
+    if active is None:
+        return
+    from django_ergo.bots.routing import agy_launch_receipt
+
+    with transaction.atomic():
+        intent = _lock_owned(active.intent_id, active.attempt_id, forbid_dispatch=True)
+        state = dict(intent.watch_state or {})
+        receipt = dict(state.get("dispatch_receipt") or {})
+        receipt.update(agy_launch_receipt(model, effort))
+        state["dispatch_receipt"] = receipt
+        intent.watch_state = state
+        intent.handle = {**(intent.handle or {}), "agy_terminal": handle}
+        intent.save(update_fields=["watch_state", "handle", "updated_at"])
+
+
 def sync_selected_state(agent: str, model: str, effort: str) -> None:
     """Persist normalized selected agent/model/effort into watch_state before worker-start."""
     active = _current.get()
@@ -528,10 +546,12 @@ def _run_recovery(
         }
         launch_receipt = handle.pop("launch_receipt", None)
         if isinstance(launch_receipt, dict):
+            from django_ergo.bots.routing import LAUNCH_RECEIPT_KEYS
+
             state["dispatch_receipt"].update(
                 {
                     key: launch_receipt[key]
-                    for key in ("launch_model", "launch_model_provenance")
+                    for key in LAUNCH_RECEIPT_KEYS
                     if key in launch_receipt
                 }
             )

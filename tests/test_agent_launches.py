@@ -389,11 +389,15 @@ class _FakeOrcaPredispatch:
             "start_count": 0,
         }
 
-    def start_agy(self, worktree, title):
+    def start_agy(self, worktree, title, model="", effort=""):
         self.calls.append(["_agy_start", worktree, title])
+        self.state["agy_flags"] = (model, effort)
         if self.state["agy_fail"]:
             msg = "agy never showed its input box after 90s; no task was sent"
             raise ValueError(msg)
+        from django_ergo.bots.agent_launches import record_agy_terminal
+
+        record_agy_terminal("term_agy_ready", model, effort)
         return "term_agy_ready"
 
     def stop_agy(self, handle):
@@ -593,7 +597,7 @@ def test_stale_caller_fenced_at_worker_start_effect_boundary(predispatch_env):
 
     orig_agy = plugin.start_agy_terminal
 
-    def hijack_during_agy(worktree, title):
+    def hijack_during_agy(worktree, title, model="", effort=""):
         handle = orig_agy(worktree, title)
         intent = AgentLaunch.objects.get(key="fenced-1")
         intent.evidence = {**intent.evidence, "active_attempt_id": "other-owner"}
@@ -1516,3 +1520,103 @@ def test_prep_environment_fenced_before_host_or_worktree_mutations(
     assert mutated == []
     assert state["start_count"] == 0
     assert not any(c[:2] == ["orchestration", "worker-start"] for c in calls)
+
+
+def test_agy_terminal_creation_failure_records_only_plan(predispatch_env, monkeypatch):
+    ctx, plugin, calls, state = predispatch_env
+    monkeypatch.setattr(
+        plugin, "start_agy_terminal", type(plugin).start_agy_terminal.__get__(plugin)
+    )
+    original_cli = plugin.cli_json
+
+    def cli(args):
+        if args[:2] == ["terminal", "create"]:
+            calls.append(args)
+            msg = "terminal creation failed"
+            raise OrcaError(msg)
+        return original_cli(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    with pytest.raises(ValueError, match="terminal creation failed"):
+        plugin.start_worker(
+            ctx,
+            "test",
+            "path:/work",
+            agent="antigravity",
+            model="gemini-4-neon-xhigh",
+            effort="xhigh",
+            launch_key="agy-create-fail",
+        )
+    receipt = AgentLaunch.objects.get(key="agy-create-fail").watch_state[
+        "dispatch_receipt"
+    ]
+    assert receipt["planned"]["argv"] == [
+        "agy",
+        "--model",
+        "gemini-4-neon-xhigh",
+        "--effort",
+        "xhigh",
+    ]
+    assert "launched" not in receipt
+    assert receipt["actual_model"] == "unobserved"
+    assert state["start_count"] == 0
+
+
+def test_agy_confirmed_command_survives_watcher_retry(predispatch_env, monkeypatch):
+    from django_ergo.bots import agent_launches
+    from tests.test_antigravity import AGY_READY
+
+    ctx, plugin, calls, state = predispatch_env
+    monkeypatch.setattr(
+        plugin, "start_agy_terminal", type(plugin).start_agy_terminal.__get__(plugin)
+    )
+    monkeypatch.setattr("django_ergo.plugins.orca.time.sleep", lambda _: None)
+    original_cli = plugin.cli_json
+
+    def cli(args):
+        if args[:2] == ["terminal", "create"]:
+            calls.append(args)
+            assert (
+                args[args.index("--command") + 1]
+                == "agy --model gemini-4-neon-xhigh --effort xhigh"
+            )
+            return {"terminal": {"handle": "term_agy"}}
+        if args[:2] == ["terminal", "read"]:
+            calls.append(args)
+            return {"terminal": {"tail": AGY_READY}}
+        return original_cli(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    original_register = agent_launches.register
+
+    def broken(*args, **kwargs):
+        msg = "watcher failed"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(agent_launches, "register", broken)
+    kwargs = {
+        "agent": "antigravity",
+        "model": "gemini-4-neon-xhigh",
+        "effort": "xhigh",
+        "launch_key": "agy-watch-retry",
+    }
+    with pytest.raises(ValueError, match="watcher failed"):
+        plugin.start_worker(ctx, "test", "path:/work", **kwargs)
+    intent = AgentLaunch.objects.get(key="agy-watch-retry")
+    receipt = intent.watch_state["dispatch_receipt"]
+    assert receipt["planned"] == receipt["launched"]
+    assert receipt["launched"]["argv"] == [
+        "agy",
+        "--model",
+        "gemini-4-neon-xhigh",
+        "--effort",
+        "xhigh",
+    ]
+    assert "terminal creation returned a handle" in receipt["launch_evidence"]
+    assert receipt["actual_model"] == "unobserved"
+    before = list(calls)
+    monkeypatch.setattr(agent_launches, "register", original_register)
+    plugin.start_worker(ctx, "test", "path:/work", **kwargs)
+    assert calls == before
+    assert state["start_count"] == 1
+    assert Worker.objects.get().state["dispatch_receipt"] == receipt

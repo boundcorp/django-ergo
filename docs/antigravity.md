@@ -87,16 +87,47 @@ create (and `terminal close` can't close a background handle), so
 `end_worker` quits agy with two interrupts, which ends its terminal too. The
 handle keeps the terminal as `agy_terminal`.
 
-**The model is agy's default.** Orca's `worker-start` refuses `--model`
-for antigravity ("Agent antigravity does not support launch-time model
-selection"; its help lists `--model` for Claude, Codex and Cursor only). agy
-has no per-workspace model setting: its `model` key exists only in the global
-`~/.gemini/antigravity-cli/settings.json` ("The model you chose with `/model`",
-<https://antigravity.google/docs/cli/reference/>), and Ergo doesn't write
-global config. So Ergo checks the selected slug but launches without it, and
-the worker's dispatch receipt says `launch_model: "agy default"` with the
-reason. A tier that routes `antigravity/<slug>` decides that agy runs, not
-which Gemini model it uses. Ergo never passes `--effort` to agy.
+**The model and effort are agy's own flags.** agy 1.5.27 takes `--model
+<id>` and `--effort none|low|medium|high|xhigh|max` (`agy --help`; Google's
+docs show `agy --model gemini-4-neon-xhigh`,
+<https://antigravity.google/docs/models/>). Orca's `worker-start` can't carry
+them here: the installed Orca's help lists `--model` for Claude, Codex and
+Cursor only, and says neither `--model` nor `--effort` can combine with
+`--terminal`, which Ergo needs for the ready check above. Ergo starts agy
+itself, so `start_agy_terminal` puts the flags on agy's launch command:
+`terminal create --command "agy --model gemini-4-neon-xhigh --effort xhigh"`.
+Nothing wraps or rewrites agy; these are agy's own CLI flags.
+
+- With no model, agy runs its own default (the model last chosen with `/model`)
+  and the receipt says `launch_model: "agy default"`. With no effort, Ergo
+  passes no `--effort`.
+- The model must be in `bots.routing.AGY_WORKER_MODELS`, the Gemini 4 ids
+  `agy models` listed on 2026-12-10 (Neon low to xhigh, Carbon low to high,
+  Hydrogen low to xhigh). Effort must be one of `AGY_EFFORTS`. Anything else
+  fails the launch before an Orca task exists or agy starts
+  (`resolve_launch_route`, then `dispatch`/`start_agy_terminal` again), and
+  is never replaced by another model. When `agy models` lists a new Gemini
+  id, add it to the allowlist.
+- The dispatch receipt keeps these things apart: `requested` (what the caller
+  asked for), `selected` (after tier routing), `planned` (the validated command),
+  `launched` (`argv`, `model`, `effort`: recorded after Orca confirms terminal
+  creation, not proof the process accepted the flags) with `launch_model`, and
+  `actual_model`. The last is what agy itself reports. agy's interactive
+  session reports no model to Ergo, so it stays `"unobserved"`; Ergo never
+  copies the requested flag into it.
+
+Not yet observed: no live worker has run with these flags (Google workers are
+paused until 2026-12-12T22:02:34Z). Whether agy honors `--model` and `--effort`
+in its interactive session is Google's documented behavior, not something Ergo
+has watched happen. Check it with the canary below once the pause ends.
+
+**Canary after the pause.** Start one small Orca worker with
+`agent: antigravity, model: antigravity/gemini-4-hydrogen-low, effort: low`
+and a trivial brief. Then check three things. The Orca terminal's command is
+`agy --model gemini-4-hydrogen-low --effort low`. The worker's
+`dispatch_receipt.launched.argv` matches it. agy's own footer or `/model` shows
+Gemini 4 Hydrogen (Low). Record what agy showed, but leave `actual_model` alone
+until agy reports a model through a supported channel.
 
 Each piece is compliant for these reasons:
 
@@ -138,8 +169,9 @@ refuses or avoids each:
 - **No runtime changes.** Ergo uses the binary Google's installer puts at
   `~/.local/bin/agy`. It uses no patches, no wrappers that rewrite requests, no
   hooks that alter the harness, and no `--dangerously-skip-permissions`. The
-  model argument must be one plain slug (`[a-z0-9][a-z0-9.-]*`), so no flag can
-  be smuggled in through it.
+  model argument must be one plain slug (`[a-z0-9][a-z0-9.-]*`) from the
+  allowlist and the effort one of agy's own levels, so no flag can be smuggled
+  in through either.
 - **One account, one user.** `agy` keeps one login per machine. Ergo models it
   as a single provider (`account: antigravity`, the only value accepted), used
   by Lee's own bots on Lee's devbox. Bots used by other people must not list it.
