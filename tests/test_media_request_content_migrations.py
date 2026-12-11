@@ -11,6 +11,7 @@ import pytest
 from django.db import OperationalError
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
+from django.test import override_settings
 from django.utils import timezone
 
 APP = "django_ergo"
@@ -375,3 +376,138 @@ def test_0073_rollback_drops_its_index_not_an_earlier_schemas():
         ) == [(True,)]
     finally:
         _restore_search_path()
+
+
+def _index_oid(qualified=INDEX):
+    return _fetch(connection, "SELECT to_regclass(%s)::oid", [qualified])[0][0]
+
+
+class DenyMediaMigrations:
+    """A router that keeps migrations off the media model on this database."""
+
+    def allow_migrate(self, db, app_label, model_name=None, **hints):
+        if (app_label, model_name) == (APP, "telegrammediadelivery"):
+            return False
+        return None
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="CONCURRENTLY")
+@pytest.mark.django_db(transaction=True)
+def test_0073_leaves_the_index_alone_when_the_router_denies_rollback():
+    """With the router denying the media model, rollback neither looks up nor
+    drops the index, as Django's AddIndexConcurrently does."""
+    try:
+        MigrationExecutor(connection).migrate([INDEX_MIGRATION])
+        built = _index_oid()
+        assert built is not None
+        with override_settings(DATABASE_ROUTERS=[DenyMediaMigrations()]):
+            MigrationExecutor(connection).migrate([COLUMNS])
+        assert _index_oid() == built
+        assert not _recorded(INDEX_MIGRATION)
+    finally:
+        _restore()
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="CONCURRENTLY")
+@pytest.mark.django_db(transaction=True)
+def test_0073_leaves_the_index_alone_when_the_router_denies_apply():
+    """With the router denying the media model, apply does not inspect,
+    drop or refuse an index of this name: it does nothing."""
+    try:
+        MigrationExecutor(connection).migrate([COLUMNS])
+        _fetch(connection, f"CREATE INDEX {INDEX} ON {TABLE} (room_request)")
+        existing = _index_oid()
+        with override_settings(DATABASE_ROUTERS=[DenyMediaMigrations()]):
+            MigrationExecutor(connection).migrate([INDEX_MIGRATION])
+        assert _index_oid() == existing
+        assert _recorded(INDEX_MIGRATION)
+    finally:
+        # Unrecord 0073 (its rollback drops the index on the table), then
+        # rebuild it the normal way.
+        MigrationExecutor(connection).migrate([COLUMNS])
+        _restore()
+
+
+# A valid PostgreSQL schema name containing a double quote, behind an empty
+# first schema so the table resolves through a later search_path entry.
+QUOTED = 'ergo"later'
+QUOTED_SQL = '"ergo""later"'
+
+
+def _in_a_quoted_schema():
+    _fetch(connection, f"CREATE SCHEMA {FIRST}")
+    _fetch(connection, f"CREATE SCHEMA {QUOTED_SQL}")
+    _fetch(connection, f"ALTER TABLE public.{TABLE} SET SCHEMA {QUOTED_SQL}")
+    _fetch(connection, f"SET search_path = {FIRST}, {QUOTED_SQL}, public")
+    assert _fetch(
+        connection,
+        "SELECT n.nspname FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.oid = to_regclass(%s)",
+        [TABLE],
+    ) == [(QUOTED,)]
+
+
+def _quoted_index():
+    return _fetch(
+        connection,
+        "SELECT indisvalid, indisready, indexrelid FROM pg_index "
+        "WHERE indexrelid = to_regclass(%s)",
+        [f"{QUOTED_SQL}.{INDEX}"],
+    )
+
+
+def _restore_quoted_schema():
+    _fetch(connection, "RESET search_path")
+    if _fetch(connection, "SELECT to_regclass(%s)", [f"{QUOTED_SQL}.{TABLE}"])[0][0]:
+        _fetch(connection, f"ALTER TABLE {QUOTED_SQL}.{TABLE} SET SCHEMA public")
+    _fetch(connection, f"DROP SCHEMA IF EXISTS {QUOTED_SQL} CASCADE")
+    _fetch(connection, f"DROP SCHEMA IF EXISTS {FIRST} CASCADE")
+    _restore()
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="search_path")
+@pytest.mark.django_db(transaction=True)
+def test_0073_rolls_back_in_a_schema_whose_name_has_a_double_quote():
+    try:
+        MigrationExecutor(connection).migrate([COLUMNS])
+        _in_a_quoted_schema()
+        MigrationExecutor(connection).migrate([INDEX_MIGRATION])
+        assert _quoted_index()[0][:2] == (True, True)
+        MigrationExecutor(connection).migrate([COLUMNS])
+        assert _quoted_index() == []
+        assert not _recorded(INDEX_MIGRATION)
+    finally:
+        _restore_quoted_schema()
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="search_path")
+@pytest.mark.django_db(transaction=True)
+def test_0073_rebuilds_an_invalid_index_in_a_schema_whose_name_has_a_double_quote():
+    try:
+        MigrationExecutor(connection).migrate([COLUMNS])
+        _in_a_quoted_schema()
+        writer = _raw()
+        writer.autocommit = False
+        _fetch(writer, f"UPDATE {QUOTED_SQL}.{TABLE} SET filename = filename")
+        try:
+            with _raw() as builder:
+                _fetch(builder, "SET statement_timeout = '300ms'")
+                with pytest.raises(connection.Database.Error):
+                    _fetch(
+                        builder,
+                        f"CREATE INDEX CONCURRENTLY {INDEX} "
+                        f"ON {QUOTED_SQL}.{TABLE} (room_request, content_sha256)",
+                    )
+        finally:
+            writer.rollback()
+            writer.close()
+        [(valid, _, invalid)] = _quoted_index()
+        assert valid is False
+        MigrationExecutor(connection).migrate([INDEX_MIGRATION])
+        [(valid, ready, rebuilt)] = _quoted_index()
+        assert (valid, ready) == (True, True)
+        assert rebuilt != invalid
+        assert _recorded(INDEX_MIGRATION)
+    finally:
+        _restore_quoted_schema()

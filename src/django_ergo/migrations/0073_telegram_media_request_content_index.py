@@ -10,7 +10,9 @@
 # The index lives in the media table's schema (where the unqualified CREATE
 # INDEX puts it), which is not always current_schema(); only an index of this
 # name in that schema and on that table counts, and rollback drops only that
-# one. Other backends build it the ordinary way. Rollback (drops the index,
+# one. Both directions do nothing when the database router denies the media
+# model, as Django's own concurrent index operations do. Other backends build
+# it the ordinary way. Rollback (drops the index,
 # then the columns):
 #   python manage.py migrate django_ergo 0071_external_service_request
 
@@ -66,13 +68,13 @@ class AddIndexConcurrentlyOnPostgres(AddIndexConcurrently):
             return schema, cursor.fetchone()
 
     def _drop(self, schema_editor, schema):
-        schema_editor.execute(
-            "DROP INDEX CONCURRENTLY IF EXISTS %s.%s"
-            % (
-                schema_editor.quote_name(schema),
-                schema_editor.quote_name(self.index.name),
-            )
+        # PostgreSQL identifier quoting, embedded double quotes doubled:
+        # Django's quote_name only wraps the name, so a schema such as
+        # "ergo""later" would produce an unterminated identifier.
+        qualified = ".".join(
+            '"' + part.replace('"', '""') + '"' for part in (schema, self.index.name)
         )
+        schema_editor.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {qualified}")
 
     def database_forwards(self, app_label, schema_editor, from_state, to_state):
         if schema_editor.connection.vendor != "postgresql":
@@ -81,6 +83,10 @@ class AddIndexConcurrentlyOnPostgres(AddIndexConcurrently):
             )
             return
         model = to_state.apps.get_model(app_label, self.model_name)
+        # The router decides before any lookup or DDL, as in Django's own
+        # AddIndexConcurrently: a denied model's index is left alone.
+        if not self.allow_migrate_model(schema_editor.connection.alias, model):
+            return
         schema, existing = self._existing(schema_editor, model)
         if existing is not None:
             valid, on_table, definition, expected = existing
@@ -106,6 +112,8 @@ class AddIndexConcurrentlyOnPostgres(AddIndexConcurrently):
         # table: an unqualified DROP would resolve the name through
         # search_path and could remove another schema's index of this name.
         model = from_state.apps.get_model(app_label, self.model_name)
+        if not self.allow_migrate_model(schema_editor.connection.alias, model):
+            return
         schema, existing = self._existing(schema_editor, model)
         if existing is not None and existing[1]:
             self._drop(schema_editor, schema)
