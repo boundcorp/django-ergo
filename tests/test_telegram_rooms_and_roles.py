@@ -796,12 +796,24 @@ def test_delegation_and_worker_preserve_provenance_no_owner_escalation_and_immut
     assert reply_tm.metadata["telegram_reply_target"]["chat_id"] == QA_CHAT
     assert reply_tm.metadata["telegram_reply_target"]["message_thread_id"] == 42
 
+    # The reply returning into the room session keeps the immutable original
+    # target, and answers there in the session: the request's origin turn
+    # owns the room's one text reply (``bots.room_replies``).
+    StructuredCall.objects.filter(pk=active_call.pk).update(status="completed")
     async_to_sync(bot.ask)(qa_session, reply_tm.text, thread_message=reply_tm)
-    sent = plugin.api.sent()
-    assert len(sent) == 1
-    assert sent[0]["chat_id"] == QA_CHAT
-    assert sent[0]["message_thread_id"] == 42
-    assert sent[0]["reply_parameters"]["message_id"] == 500
+    assert plugin.api.sent() == []
+    return_call = qa_session.structured_calls.filter(
+        metadata__thread_message=str(reply_tm.pk)
+    ).get()
+    kept = return_call.metadata["telegram_reply_target"]
+    assert (kept["chat_id"], kept["message_thread_id"], kept["message_id"]) == (
+        QA_CHAT,
+        42,
+        500,
+    )
+    assert return_call.metadata["telegram_deliveries"]["reply"]["state"] == (
+        "kept_in_thread"
+    )
 
     # Verify worker step saw immutable Gabe actor & QA topic 42 target!
     workers.run(str(worker.pk))
@@ -909,7 +921,7 @@ def test_callbacks_isolate_super_admin_approvals_from_other_allowed_users_and_ro
 @pytest.mark.django_db
 def test_forum_topic_vs_nonforum_reply_threading_and_long_chunk_preservation(tmp_path):
     User.objects.create(username="lee", is_superuser=True)
-    long_reply = "A" * 5000  # forces 2 chunks (> 4096 chars)
+    long_reply = "A" * 5000  # over Telegram's 4096-character limit
     bot, _, plugin = _build_bot(
         tmp_path,
         say(long_reply),
@@ -917,8 +929,9 @@ def test_forum_topic_vs_nonforum_reply_threading_and_long_chunk_preservation(tmp
         replies="auto",
     )
 
-    # 1. Real forum topic (is_topic_message=True, message_thread_id=42):
-    # EVERY chunk must carry message_thread_id=42!
+    # 1. Real forum topic (is_topic_message=True, message_thread_id=42): the
+    # group-room request's one reply is ONE message (cut, with a note), and
+    # it carries message_thread_id=42!
     async_to_sync(plugin.handle_update)(
         _msg_update(
             1,
@@ -930,8 +943,10 @@ def test_forum_topic_vs_nonforum_reply_threading_and_long_chunk_preservation(tmp
         )
     )
     topic_msgs = plugin.api.sent()
-    assert len(topic_msgs) == 2
+    assert len(topic_msgs) == 1
     assert all(m.get("message_thread_id") == 42 for m in topic_msgs)
+    assert len(topic_msgs[0]["text"]) == 4096
+    assert topic_msgs[0]["text"].endswith("(full reply in the thread)")
 
     # 2. Non-forum supergroup threaded reply (is_topic_message=None,
     # message_thread_id=3, reply_to_message={message_id: 3} — live QA shape!):

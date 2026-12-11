@@ -159,9 +159,34 @@ def test_requested_delegated_reply_still_delivered_once(tmp_path, lee):  # noqa:
     sent = _capture(tg)
     target = {"chat_id": QA_CHAT_ID, "room_id": "qa"}
     tg.record_notice("delegated_reply:1", target, "Here is B1.", kind="delegated_reply")
+    # A cross-bot answer: the row records who asked and who answered.
+    _cross_bot("delegated_reply:1")
     assert async_to_sync(tg.sweep_notices)() == 1
     assert async_to_sync(tg.sweep_notices)() == 0
     assert _room_texts(sent) == ["Here is B1."]
+
+
+def _cross_bot(key: str) -> None:
+    row = TelegramNotice.objects.get(notice_key=key)
+    row.notice_target = {
+        **row.notice_target,
+        "handoff": {"issuer": "storytime", "answered_by": "ads"},
+    }
+    row.save()
+
+
+@pytest.mark.django_db
+def test_group_delegated_reply_without_provenance_stays_internal(tmp_path, lee):  # noqa: F811
+    """A row with no recorded provenance and no thread message proving it
+    cross-bot fails closed in a group room (final review of #472, P1-3)."""
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    sent = _capture(tg)
+    target = {"chat_id": QA_CHAT_ID, "room_id": "qa"}
+    tg.record_notice("delegated_reply:1", target, "Here is B1.", kind="delegated_reply")
+    assert async_to_sync(tg.sweep_notices)() == 0
+    assert _room_texts(sent) == []
+    assert TelegramNotice.objects.get().notice == "kept_in_thread"
 
 
 @pytest.mark.django_db
@@ -173,6 +198,7 @@ def test_failing_room_send_does_not_loop(tmp_path, lee):  # noqa: F811
     sent = _capture(tg, fail_room=True)
     target = {"chat_id": QA_CHAT_ID, "room_id": "qa"}
     tg.record_notice("delegated_reply:2", target, "reply", kind="delegated_reply")
+    _cross_bot("delegated_reply:2")
     for _ in range(3):
         TelegramNotice.objects.update(notice_retry_at=None)
         async_to_sync(tg.sweep_notices)()

@@ -2164,6 +2164,13 @@ class TelegramMediaDelivery(models.Model):
     never gets one), kept apart from the upload's so a missed notice is posted
     later. ``notice_attempts`` and ``notice_retry_at`` bound
     and space out its retries.
+
+    ``room_request`` (the group-room request the upload was made for, as its
+    upload scope ``room:<bot>:<request key>``) and ``content_sha256`` (the
+    source file's hash) are its provenance: an upload of the same bytes for
+    the same request is found by them, whatever key it was claimed under.
+    Both are NULL on rows recorded before 0072 (and ``room_request`` on
+    uploads made for no room request).
     """
 
     operation_key = models.CharField(max_length=64, unique=True)
@@ -2187,6 +2194,9 @@ class TelegramMediaDelivery(models.Model):
     notice_at = models.DateTimeField(null=True, blank=True)
     notice_attempts = models.PositiveSmallIntegerField(null=True, blank=True)
     notice_retry_at = models.DateTimeField(null=True, blank=True)
+    # NULL: recorded before 0072 (and, for room_request, made for no request).
+    room_request = models.CharField(max_length=255, null=True, blank=True)  # noqa: DJ001
+    content_sha256 = models.CharField(max_length=64, null=True, blank=True)  # noqa: DJ001
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -2194,6 +2204,10 @@ class TelegramMediaDelivery(models.Model):
         indexes = [
             models.Index(fields=["bot_name", "state", "claimed_at"]),
             models.Index(fields=["bot_name", "notice"]),
+            models.Index(
+                fields=["room_request", "content_sha256"],
+                name="django_ergo_tgmedia_req_sha",
+            ),
         ]
 
     def __str__(self):

@@ -384,17 +384,21 @@ def test_qa_to_admin_room_send_is_refused_work_threads_and_own_room_are_not(
 
 
 @pytest.mark.django_db
-def test_same_bot_forward_final_reply_routes_back_to_the_origin_room_once(
+def test_same_bot_forward_final_reply_stays_in_its_thread_for_a_group_room(
     tmp_path,
     lee,  # noqa: F811
     monkeypatch,
 ):
-    """P2-2: a one-way handoff (``ergo_thread_forward``, or an upward report)
-    from the QA room to Production got no reply back and Production is not a
-    room, so its answer reached nobody. It now posts, durably and once, to
-    the verified actor's own room only; a handoff into a room session (which
-    answers in its own room) or from outside the actor's room does not."""
+    """#466 P2-2 posted a one-way same-bot handoff's answer (``ergo_thread_
+    forward``, or an upward report from the QA room to Production) back to
+    the room. Since #472 the request's origin turn owns the group room's one
+    text reply: the handoff's answer stays in its thread, recorded once as
+    ``kept_in_thread`` (not a failure, no owner note), and never posts. A
+    handoff into a room session or from outside the actor's room records
+    nothing."""
     from types import SimpleNamespace
+
+    from asgiref.sync import async_to_sync
 
     from django_ergo.bots import messaging
     from django_ergo.conversation.models import TelegramNotice
@@ -435,33 +439,33 @@ def test_same_bot_forward_final_reply_routes_back_to_the_origin_room_once(
             session=recipient,
             needs_approval=False,
         )
-        return messaging.route_delegated_reply(bot, result)
+        return message, messaging.route_delegated_reply(bot, result)
 
-    assert answered(qa, production) is True
-    [(key, target, text)] = posted
-    assert (
-        target["room_id"] == "qa"
-        and target["chat_id"] == env["telegram_actor"]["chat_id"]
-    )
-    assert "Done: B1 crest fixed." in text
-    assert "asked via" not in text
-    # Once: a second finish does not post again.
-    message_id = key.split(":", 1)[1]
+    message, routed = answered(qa, production)
+    assert routed is False
+    assert posted == []
+    row = TelegramNotice.objects.get(notice_key=f"delegated_reply:{message.pk}")
+    assert row.notice == "kept_in_thread"
+    assert row.notice_target["chat_id"] == env["telegram_actor"]["chat_id"]
+    # Replayed, and swept: still nothing posts.
     result = SimpleNamespace(
-        call=SimpleNamespace(metadata={"thread_message": message_id}),
+        call=SimpleNamespace(metadata={"thread_message": str(message.pk)}),
         session=production,
         needs_approval=False,
     )
-    posted.clear()
-    TelegramNotice.objects.filter(notice_key=key).update(notice="sent")
     assert messaging.route_delegated_reply(bot, result) is False
-    assert posted == []
+    monkeypatch.undo()
+    tg.api = SimpleNamespace(token="12345:TEST", call=None)  # never called
+    assert async_to_sync(tg.sweep_notices)() == 0
+    row.refresh_from_db()
+    assert row.notice == "kept_in_thread"
 
     # Into a room session (answers there itself), or from a room that is not
-    # the actor's origin: nothing posts.
-    assert answered(qa, admin) is False
-    assert answered(admin, production) is False
-    assert posted == []
+    # the actor's origin: nothing is recorded.
+    count = TelegramNotice.objects.count()
+    assert answered(qa, admin)[1] is False
+    assert answered(admin, production)[1] is False
+    assert TelegramNotice.objects.count() == count
 
 
 # -- one decision, one snapshot: a reload mid-decision is not mixed in ---------

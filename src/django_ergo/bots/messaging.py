@@ -46,6 +46,8 @@ from django_ergo.bots import archival
 from django_ergo.bots import routing_denials
 from django_ergo.bots import wakes
 from django_ergo.bots.admission_drain import execution
+from django_ergo.bots.room_replies import KEPT_IN_THREAD
+from django_ergo.bots.room_replies import is_group_target
 from django_ergo.conversation.budget import ERROR_CATEGORY as BUDGET_ERROR_CATEGORY
 from django_ergo.conversation.budget import NOT_RUN_PREFIX
 from django_ergo.conversation.budget import forbid
@@ -1338,7 +1340,9 @@ def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:
     has no reply back to the sender, and the recipient usually has no
     Telegram plugin of its own, so its answer reached nobody. The same holds
     for a handoff from a room to one of the same bot's non-room chats or
-    threads (``_same_bot_room_handoff``). This posts it,
+    threads (``_same_bot_room_handoff``): in a group room that answer stays
+    in its thread (``kept_in_thread``: the request's origin turn owns the
+    room's one reply, ``bots.room_replies``). Otherwise this posts it,
     durably and once (a ``TelegramNotice`` keyed by the thread message, with
     its ``NoticeDeliveryReceipt`` written in the same transaction), through
     the ISSUING bot's plugin, and only to the room, chat and topic the
@@ -1384,7 +1388,19 @@ def route_delegated_reply(bot: Bot, result: TurnResult) -> bool:
     if len(text) > DELEGATED_REPLY_LIMIT:
         marker = "\n\n[… cut; the full answer is in the thread]"
         text = text[: DELEGATED_REPLY_LIMIT - len(marker)].rstrip() + marker
-    posting = _record_delegated_reply(plugin, issuer, message, target, text)
+    # A same-bot handoff to a group room answers in its thread: the request's
+    # origin turn owns the room's one reply (``bots.room_replies``). Its
+    # answer is recorded ``kept_in_thread``, not posted. A failed one is a
+    # background failure (``origin_failure``: kept internal, owner noted).
+    # A cross-bot answer is the one asked for, and posts once.
+    kept = (
+        issuer == bot.name
+        and is_group_target(target)
+        and not origin_failure(message.pk)[0]
+    )
+    posting = _record_delegated_reply(
+        plugin, issuer, message, target, text, kept=kept, answered_by=bot.name
+    )
     if posting is None:
         return False
     return bool(async_to_sync(plugin.post_runtime_notice)(*posting))
@@ -1466,15 +1482,29 @@ def _delegated_reply_target(env: dict, bot: Bot, message: ThreadMessage) -> dict
     return target
 
 
-def _record_delegated_reply(
-    plugin, issuer: str, message: ThreadMessage, target: dict, text: str
+def _record_delegated_reply(  # noqa: PLR0913
+    plugin,
+    issuer: str,
+    message: ThreadMessage,
+    target: dict,
+    text: str,
+    *,
+    kept: bool = False,
+    answered_by: str = "",
 ) -> tuple[str, dict, str] | None:
     """Record the notice and its receipt atomically; what to post now, if any.
 
     As ``policy_review.announce_refusal``: a notice already pruned (its
     receipt remains) is never recreated, and a live one is posted only while
-    still due (the sweep owns retries and the one honest follow-up).
+    still due (the sweep owns retries). ``kept``: a same-bot handoff's answer
+    for a group room, recorded ``kept_in_thread`` and never posted.
+    ``answered_by``: the bot whose session answered; with the issuer it is
+    stored on the row (``notice_target["handoff"]``), so the sweep tells a
+    same-bot answer from a cross-bot one without the live sessions
+    (``room_replies.handoff_notice_kept``).
     """
+    from django.utils import timezone
+
     from django_ergo.bots.policy_review import has_verified_notice_receipt
     from django_ergo.bots.policy_review import record_notice_receipt
     from django_ergo.conversation.models import TelegramNotice
@@ -1496,9 +1526,25 @@ def _record_delegated_reply(
             plugin.record_notice(key, target, text, kind=DELEGATED_REPLY_KIND)
             record_notice_receipt(**receipt)
             live = TelegramNotice.objects.get(notice_key=key)
+            if answered_by:
+                live.notice_target = {
+                    **(live.notice_target or {}),
+                    "handoff": {"issuer": issuer, "answered_by": answered_by},
+                }
+                live.save(update_fields=["notice_target", "updated_at"])
+            if kept:
+                live.notice = KEPT_IN_THREAD
+                live.notice_at = timezone.now()
+                live.save(update_fields=["notice", "notice_at", "updated_at"])
+                logger.info(
+                    "Kept %s in its thread (%s), not posted to its group room",
+                    key,
+                    KEPT_IN_THREAD,
+                )
+                return None
             return key, dict(live.notice_target or {}), live.text
         record_notice_receipt(**receipt)
-        if live.notice in ("due", "followup_due"):
+        if live.notice in ("due", "followup_due") and not kept:
             return key, dict(live.notice_target or {}), live.text
     return None
 
