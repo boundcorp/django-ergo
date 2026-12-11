@@ -234,3 +234,144 @@ def test_0073_rebuilds_an_invalid_index_of_its_definition():
         assert _recorded(INDEX_MIGRATION)
     finally:
         _restore()
+
+
+# The media table resolves through a later search_path entry (here public,
+# behind an empty first schema), so the unqualified CREATE INDEX puts the
+# index in public while current_schema() is the first schema.
+FIRST = "ergo_first"
+
+
+def _behind_a_first_schema():
+    _fetch(connection, f"CREATE SCHEMA {FIRST}")
+    _fetch(connection, f"SET search_path = {FIRST}, public")
+    assert _fetch(
+        connection,
+        "SELECT current_schema(), n.nspname FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE c.oid = to_regclass(%s)",
+        [TABLE],
+    ) == [(FIRST, "public")]
+
+
+def _public_index():
+    return _fetch(
+        connection,
+        "SELECT indisvalid, indisready, indexrelid FROM pg_index "
+        "WHERE indexrelid = to_regclass(%s)",
+        [f"public.{INDEX}"],
+    )
+
+
+def _restore_search_path():
+    _fetch(connection, "RESET search_path")
+    _fetch(connection, f"DROP SCHEMA IF EXISTS {FIRST} CASCADE")
+    _restore()
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="search_path")
+@pytest.mark.django_db(transaction=True)
+def test_0073_retry_finds_its_index_in_the_tables_later_schema():
+    """With the table in a later search_path schema, a retry after a stop
+    before recording accepts the exact valid index in the table's schema."""
+    try:
+        _seed(MigrationExecutor(connection).migrate([COLUMNS]))
+        _behind_a_first_schema()
+        record = MigrationExecutor.record_migration
+
+        def stop_before_recording(executor, app_label, name, forward=True):
+            if (app_label, name) == INDEX_MIGRATION and forward:
+                raise StoppedBeforeRecordingError
+            return record(executor, app_label, name, forward)
+
+        with (
+            patch.object(MigrationExecutor, "record_migration", stop_before_recording),
+            pytest.raises(StoppedBeforeRecordingError),
+        ):
+            MigrationExecutor(connection).migrate([INDEX_MIGRATION])
+        [(valid, ready, built)] = _public_index()
+        assert (valid, ready) == (True, True)
+        assert not _recorded(INDEX_MIGRATION)
+
+        connection.close()
+        _fetch(connection, f"SET search_path = {FIRST}, public")
+        MigrationExecutor(connection).migrate([INDEX_MIGRATION])
+        assert _public_index() == [(True, True, built)]
+        assert _recorded(INDEX_MIGRATION)
+    finally:
+        _restore_search_path()
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="search_path")
+@pytest.mark.django_db(transaction=True)
+def test_0073_rebuilds_an_invalid_index_in_the_tables_later_schema():
+    try:
+        MigrationExecutor(connection).migrate([COLUMNS])
+        _behind_a_first_schema()
+        writer = _raw()
+        writer.autocommit = False
+        _fetch(writer, f"UPDATE public.{TABLE} SET filename = filename")
+        try:
+            with _raw() as builder:
+                _fetch(builder, "SET statement_timeout = '300ms'")
+                with pytest.raises(connection.Database.Error):
+                    _fetch(
+                        builder,
+                        f"CREATE INDEX CONCURRENTLY {INDEX} "
+                        f"ON public.{TABLE} (room_request, content_sha256)",
+                    )
+        finally:
+            writer.rollback()
+            writer.close()
+        [(valid, _, invalid)] = _public_index()
+        assert valid is False
+        MigrationExecutor(connection).migrate([INDEX_MIGRATION])
+        [(valid, ready, rebuilt)] = _public_index()
+        assert (valid, ready) == (True, True)
+        assert rebuilt != invalid
+        assert _recorded(INDEX_MIGRATION)
+    finally:
+        _restore_search_path()
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="search_path")
+@pytest.mark.django_db(transaction=True)
+def test_0073_ignores_a_same_named_index_in_an_earlier_schema():
+    """An unrelated index of this name in a schema ahead of the table's does
+    not block a fresh apply, and is left alone."""
+    try:
+        MigrationExecutor(connection).migrate([COLUMNS])
+        _behind_a_first_schema()
+        _fetch(connection, f"CREATE TABLE {FIRST}.other_table (name text)")
+        _fetch(connection, f"CREATE INDEX {INDEX} ON {FIRST}.other_table (name)")
+        MigrationExecutor(connection).migrate([INDEX_MIGRATION])
+        assert _public_index()[0][:2] == (True, True)
+        assert _recorded(INDEX_MIGRATION)
+        assert _fetch(
+            connection, "SELECT to_regclass(%s) IS NOT NULL", [f"{FIRST}.{INDEX}"]
+        ) == [(True,)]
+    finally:
+        _restore_search_path()
+
+
+@pytest.mark.skipif(connection.vendor != "postgresql", reason="search_path")
+@pytest.mark.django_db(transaction=True)
+def test_0073_rollback_drops_its_index_not_an_earlier_schemas():
+    """Rolling 0073 back drops the index on the media table in the table's
+    schema, not a same-named index that search_path finds first."""
+    try:
+        MigrationExecutor(connection).migrate([COLUMNS])
+        _behind_a_first_schema()
+        MigrationExecutor(connection).migrate([INDEX_MIGRATION])
+        assert _public_index()[0][:2] == (True, True)
+        _fetch(connection, f"CREATE TABLE {FIRST}.other_table (name text)")
+        _fetch(connection, f"CREATE INDEX {INDEX} ON {FIRST}.other_table (name)")
+
+        MigrationExecutor(connection).migrate([COLUMNS])
+        assert _public_index() == []
+        assert not _recorded(INDEX_MIGRATION)
+        assert _fetch(
+            connection, "SELECT to_regclass(%s) IS NOT NULL", [f"{FIRST}.{INDEX}"]
+        ) == [(True,)]
+    finally:
+        _restore_search_path()
