@@ -141,6 +141,35 @@ AGY_WORKER_MODELS = frozenset(
 # ``agy --help`` (1.5.27): --effort none|low|medium|high|xhigh|max.
 AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 AGY_DEFAULT = "agy default"
+GROK_WORKER_MODELS = frozenset({"grok-4.6", "grok-4.7"})
+
+
+def grok_model_slug(model: str) -> str:
+    """The slug of an omp Grok selector (``xai-oauth/<slug>``), else ""."""
+    head, sep, slug = str(model or "").partition("/")
+    if not sep or head != "xai-oauth" or not slug or "/" in slug:
+        return ""
+    return slug
+
+
+def grok_launch_refusal(model: str = "") -> str:
+    """'' when an omp Grok worker may launch with this model, else why not.
+
+    An unknown id is refused before omp starts, never swapped for another model.
+    Both grok-4.6 (this host's xai-oauth default) and grok-4.7 are catalog ids;
+    the caller keeps the one it named."""
+    if not model:
+        return ""
+    slug = grok_model_slug(model)
+    if not slug:
+        return f"omp Grok workers take xai-oauth/<model>, not {model!r}"
+    if slug not in GROK_WORKER_MODELS:
+        known = ", ".join(sorted(GROK_WORKER_MODELS))
+        return (
+            f"omp model {slug!r} is not a supported Grok worker model "
+            f"(supported: {known}); no worker was started"
+        )
+    return ""
 
 
 def agy_launch_refusal(model: str = "", effort: str = "") -> str:
@@ -826,6 +855,7 @@ def pick_agent(  # noqa: C901
         and p.enabled
         and p.name not in off
         and not google_agent_refusal(c.agent, c.model, p)
+        and not (p.type == "omp" and grok_launch_refusal(c.model))
     ]
     if not candidates:
         msg = f"No subscription provider in the {tier!r} agents tier"

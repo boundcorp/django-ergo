@@ -245,7 +245,8 @@ providers:
     account: xai-oauth
 agents:
   low:
-    - {agent: omp, model: xai-oauth/grok-4.7, provider: xai-oauth}
+    - {agent: omp, model: xai-oauth/grok-4.6, provider: xai-oauth}
+    # grok-4.7 is also a supported xai-oauth catalog id; do not swap a named 4.6.
     # Retain the existing low-tier Claude/Codex worker candidates here.
 ```
 

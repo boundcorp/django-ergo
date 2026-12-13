@@ -537,7 +537,7 @@ def grok_workers(monkeypatch):
     data["agents"]["low"] = [
         {"agent": "claude", "model": "claude-sonnet-5-5", "provider": "claude"},
         {"agent": "codex", "model": "gpt-6-luna", "provider": "chatgpt"},
-        {"agent": "omp", "model": "xai-oauth/grok-4", "provider": "xai-oauth"},
+        {"agent": "omp", "model": "xai-oauth/grok-4.6", "provider": "xai-oauth"},
     ]
     original_which = shutil.which
     monkeypatch.setattr(
@@ -570,7 +570,7 @@ def test_underused_grok_subscription_wins_only_for_eligible_workers(
     assert (choice.agent, choice.provider, choice.model) == (
         "omp",
         "xai-oauth",
-        "xai-oauth/grok-4",
+        "xai-oauth/grok-4.6",
     )
     # Local managers cannot run omp, even when Grok has the freshest budget.
     local = pick_agent(grok_workers, tier, ("claude", "codex"))
