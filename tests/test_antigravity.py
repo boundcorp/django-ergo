@@ -31,6 +31,8 @@ from django_ergo.bots.usage_sync import sync_usage
 from django_ergo.conversation.models import ProviderUsage
 from django_ergo.conversation.models import UsageSync
 from django_ergo.plugins import agent_usage_scan
+from django_ergo.plugins.agy_child_path import agy_child_argv
+from django_ergo.plugins.agy_child_path import agy_child_command
 from django_ergo.plugins.orca import antigravity_model
 
 from .test_bot_routing import PROVIDERS
@@ -926,7 +928,7 @@ def test_agy_receipt_keeps_launched_and_actual_apart():
     receipt = agy_launch_receipt("antigravity/gemini-4-neon-xhigh", "xhigh")
     assert receipt["launch_model"] == "gemini-4-neon-xhigh"
     assert receipt["launched"] == {
-        "argv": ["agy", "--model", "gemini-4-neon-xhigh", "--effort", "xhigh"],
+        "argv": agy_child_argv(["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]),
         "model": "gemini-4-neon-xhigh",
         "effort": "xhigh",
     }
@@ -937,7 +939,7 @@ def test_agy_receipt_keeps_launched_and_actual_apart():
     default = agy_launch_receipt("", "")
     assert default["launch_model"] == "agy default"
     assert default["launched"] == {
-        "argv": ["agy"],
+        "argv": agy_child_argv([]),
         "model": "agy default",
         "effort": "agy default",
     }
@@ -1242,7 +1244,7 @@ def test_antigravity_worker_start_waits_for_agys_input_box(tmp_path, monkeypatch
     )
     *_, receipt = plugin.dispatch(None, "do it", "id:wt", "antigravity", "t")
     create = next(c for c in calls if c[:2] == ["terminal", "create"])
-    assert create[create.index("--command") + 1] == "agy"
+    assert create[create.index("--command") + 1] == agy_child_command([])
     assert create[create.index("--worktree") + 1] == "id:wt"
     reads = [c for c in calls if c[:2] == ["terminal", "read"]]
     assert len(reads) == 6  # two ready screens in a row, never just one
@@ -1271,7 +1273,9 @@ def test_requested_model_and_effort_go_on_agys_own_command(tmp_path, monkeypatch
     )
     create = next(c for c in calls if c[:2] == ["terminal", "create"])
     command = create[create.index("--command") + 1]
-    assert command == "agy --model gemini-4-neon-xhigh --effort xhigh"
+    assert command == agy_child_command(
+        ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]
+    )
     start = calls[-1]
     assert start[:2] == ["orchestration", "worker-start"]
     assert "--model" not in start and "--effort" not in start
