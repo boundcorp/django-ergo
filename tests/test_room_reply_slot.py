@@ -227,6 +227,7 @@ def test_p1_1_timed_out_send_stays_uncertain_and_is_never_resent(flaky):
 @pytest.mark.django_db
 def test_p1_1_failed_handoff_stays_internal_and_takes_no_reply(qa):  # noqa: F811
     bot, tg, room, env = qa
+    tg.replies = "auto"
     origin = _call(room, env)
     failed = _forward(room, _thread(bot, room, "B1"), env)
     # The B1 handoff's turn ended without a reply: a background failure.
@@ -347,6 +348,9 @@ def test_p1_6_completion_after_a_decision_gets_one_reply(qa, replies):  # noqa: 
         _send_text(bot, room, env, "Checking; this needs approval.")
     # Lee approved in the room; the call resumed and finished.
     _decided(origin)
+    if replies == "tool":
+        with _turn(origin):
+            _send_text(bot, room, env, "Approved and done: B2 paused.")
     _finish(origin)
     _deliver(tg, origin, "Approved and done: B2 paused.", env["telegram_reply_target"])
     _deliver(tg, origin, "Approved and done: B2 paused.", env["telegram_reply_target"])
@@ -415,10 +419,16 @@ def test_p1_8_request_through_a_legacy_alias_gets_one_reply(qa):  # noqa: F811
 
 @pytest.mark.django_db
 def test_p1_9_rooms_only_tool_mode_final_reply_posts_once(qa):  # noqa: F811
+    """Under ``replies: tool``, a rooms-only bot stays quiet on final-only text;
+    under ``replies: auto``, it posts once."""
     _bot, tg, room, env = qa
     tg.policy = None  # rooms only (#468)
     assert tg.replies == "tool"
     origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
+    _deliver(tg, origin, "Done: B1 crest fixed.", env["telegram_reply_target"])
+    assert _texts(tg) == []
+
+    tg.replies = "auto"
     _deliver(tg, origin, "Done: B1 crest fixed.", env["telegram_reply_target"])
     _deliver(tg, origin, "Done: B1 crest fixed.", env["telegram_reply_target"])
     assert _texts(tg) == ["Done: B1 crest fixed."]
@@ -520,17 +530,18 @@ def test_rereview_p1_1_forward_answers_never_post_so_a_rejection_costs_nothing(
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("replies", ["auto", "tool"])
-def test_rereview_p1_2_return_turn_upload_does_not_short_circuit_the_slot(
+def test_rereview_p1_2_return_turn_upload_closes_the_reply_slot(
     qa,  # noqa: F811
     replies,
 ):
-    """A return turn completing a decision uploads the requested file, then
-    gives its text: both are delivered, once (8c473f2c's per-call
-    ``already_sent`` check dropped the text)."""
+    """A delivered file closes the turn's reply in both ``auto`` and ``tool``
+    modes so no extra commentary text follows the attachment."""
     bot, tg, room, env = qa
     tg.replies = replies
-    origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
-    _deliver(tg, origin, "Asked B1 for the cut.", env["telegram_reply_target"])
+    origin = _call(room, env)
+    with _turn(origin):
+        _send_text(bot, room, env, "Asked B1 for the cut.")
+    _finish(origin)
     back = _return_into_room(bot, room, env)
     turn = _call(room, env, thread_message=str(back.pk))
     _decided(turn)
@@ -544,14 +555,16 @@ def test_rereview_p1_2_return_turn_upload_does_not_short_circuit_the_slot(
         _after_turn(tg, room, turn, "Approved: here is B1 v6.")
 
     assert [u["filename"] for u in tg.api.uploads] == ["b1-v6.mp4"]
-    assert _texts(tg) == ["Asked B1 for the cut.", "Approved: here is B1 v6."]
+    assert _texts(tg) == ["Asked B1 for the cut."]
 
 
 @pytest.mark.django_db
 def test_rereview_p1_2_return_turn_without_a_decision_posts_only_its_file(qa):  # noqa: F811
     bot, tg, room, env = qa
-    origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
-    _deliver(tg, origin, "Asked B1 for the cut.", env["telegram_reply_target"])
+    origin = _call(room, env)
+    with _turn(origin):
+        _send_text(bot, room, env, "Asked B1 for the cut.")
+    _finish(origin)
     back = _return_into_room(bot, room, env)
     turn = _call(room, env, thread_message=str(back.pk))
     cut = save_session_file(room, "b1-v6.mp4", b"video", media_type="video/mp4")
@@ -592,6 +605,7 @@ def test_rereview_p1_4_sweep_before_the_origin_delivers_takes_nothing(qa):  # no
     """The origin's model call is complete before its final reply is
     delivered; a sweep in between posts nothing, and the final posts once."""
     bot, tg, room, env = qa
+    tg.replies = "auto"
     origin = _call(room, env)
     forward = _forward(room, _thread(bot, room, "B1"), env)
     _answer(bot, forward, "B1 re-cut started.")
@@ -610,6 +624,7 @@ def test_rereview_p1_4_sweep_before_the_origin_delivers_takes_nothing(qa):  # no
 @pytest.mark.django_db
 def test_rereview_p1_5_legacy_due_row_while_the_origin_runs_is_kept(qa):  # noqa: F811
     bot, tg, room, env = qa
+    tg.replies = "auto"
     origin = _call(room, env)
     forward = _forward(room, _thread(bot, room, "B1"), env)
     tg.record_notice(
@@ -721,6 +736,9 @@ def test_rereview_p1_7_decision_on_a_returned_turn_gets_its_completion(
     back = _return_into_room(bot, room, env)
     turn = _call(room, env, thread_message=str(back.pk))
     _decided(turn)  # B1's answer asked a decision in the room; Lee approved
+    if replies == "tool":
+        with _turn(turn):
+            _send_text(bot, room, env, "Approved: B1 v6 published.")
     _finish(turn)
     for _ in range(2):
         if path == "after_turn":
@@ -746,6 +764,7 @@ def test_rereview_p1_7_decision_on_a_returned_turn_gets_its_completion(
 @pytest.mark.django_db
 def test_forum_topic_origin_reply_posts_once_in_its_topic(qa):  # noqa: F811
     bot, tg, room, _env = qa
+    tg.replies = "auto"
     message = {
         **_msg(QA_CHAT_ID, LEE_ID),
         "is_topic_message": True,

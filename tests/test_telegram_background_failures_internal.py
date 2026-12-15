@@ -100,6 +100,7 @@ def test_delegated_worker_failure_stays_internal(tmp_path, lee):  # noqa: F811
 def test_failed_requested_turn_sends_reply_text_but_not_the_error(tmp_path, lee):  # noqa: F811
     bot = _bot(tmp_path)
     tg: TelegramPlugin = bot.plugin("telegram")
+    tg.replies = "auto"
     sent = _capture(tg, dm_closed=False)
     qa = _qa_session(lee, bot)
     target = _env(bot, GABE_ID)["telegram_reply_target"]
@@ -391,6 +392,7 @@ def test_failed_worker_with_a_successful_reporting_turn_stays_internal(
 
     worker.status = "completed"
     worker.save(update_fields=["status"])
+    tg.replies = "auto"
     done = _result(
         qa,
         lee,

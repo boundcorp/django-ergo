@@ -25,8 +25,9 @@ The rule, for group rooms and topics only (a negative chat id):
   now (a 429) or never sent is queued (``ROOM_RETRY_PREFIX``) and the notice
   sweep posts it later under the same slot, without re-running the model.
   A second text of the turn is refused (and the text tool is no longer
-  offered to it); its final reply after a text post is superseded (kept in
-  the session). An empty final reply posts nothing.
+  offered to it); its final reply after a text post or a delivered file
+  (``close_room_reply``) is superseded (kept in the session). An empty final
+  reply posts nothing.
 - Work the request handed off never posts text to the room: a same-bot
   forward or new_work thread, what it delegates on, a thread reply returning
   into the room session, forwarded threads' worker updates and results, a
@@ -395,6 +396,16 @@ def settle_room_reply(request: RoomRequest, attempt: int | None, outcome: str) -
     if prefix == _RELEASED and slot_state(request) != ("held", attempt):
         return
     record_notice_receipt(**request.receipt(f"{prefix}{attempt}"))
+
+
+def close_room_reply(request: RoomRequest) -> bool:
+    """Close a free room reply slot after a tool media delivery so no trailing
+    commentary text follows it. No-op when the slot is already held or sent."""
+    attempt = claim_room_reply(request)
+    if attempt is None:
+        return False
+    settle_room_reply(request, attempt, "sent")
+    return True
 
 
 # -- handed-off work's notices ------------------------------------------------

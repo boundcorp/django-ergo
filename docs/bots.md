@@ -2752,7 +2752,11 @@ These database locks protect storage, not distributed intake order.
 it came from. With `replies: tool` it stays in the app, and the bot writes
 to Telegram with `ergo_telegram_message` (text, and `reply: true` to quote
 the latest Telegram message), which sends to the chat that last wrote to
-this conversation. `ergo_telegram_file(attachment_id, caption, reply, session_id)`
+this conversation. In group rooms under `replies: tool`, a turn's final
+text and background job completions are never auto-posted; only explicit
+tool sends reach the room. Delivering a file via `ergo_telegram_file` or
+`deliver_media` closes the turn's reply in any mode so no trailing
+commentary text follows it. `ergo_telegram_file(attachment_id, caption, reply, session_id)`
 sends a saved file by ID or filename: images as photos, videos as videos, and
 other files as documents. It uses the current session unless `session_id` names
 another session owned by the same user; cross-session access requires the

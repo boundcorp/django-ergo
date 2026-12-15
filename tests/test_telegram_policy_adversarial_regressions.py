@@ -652,7 +652,7 @@ def test_p0_ux1_after_turn_surfaces_worker_completions_updates_and_errors(
     bot, _, plugin = _build_bot(
         tmp_path,
         say("ok"),
-        replies="tool",
+        replies="auto",
         notify_delegations=False,
     )
     qa = ConversationSession.objects.create(
@@ -959,7 +959,7 @@ def test_p0_ux3_and_p1_de3_lee_only_escalation_non_blocking_and_authenticated_re
         say("Hey Ryan, QA status is green!"),
         # Turn 1 resumed (after Lee approves in DM!): finishes cleanly
         say("Lee approved it — ep01-final is locked!"),
-        replies="tool",
+        replies="auto",
         notify_delegations=False,
     )
     # Wrap super_admin_action to record ctx.approval_decision on execution
