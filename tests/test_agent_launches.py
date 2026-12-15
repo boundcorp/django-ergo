@@ -63,7 +63,9 @@ def launch_env(tmp_path, monkeypatch, workers):  # noqa: F811
     session = async_to_sync(bot.main_session)(user)
     ctx = ToolContext(bot=bot, session=session, user=user)
     monkeypatch.setattr("django_ergo.bots.routing.coding_login_error", lambda _: "")
-    monkeypatch.setattr(plugin, "resolved_worktree", lambda _: ("id:worktree", "/work"))
+    monkeypatch.setattr(
+        plugin, "resolved_worktree", lambda _: ("id:worktree::/work", "/work")
+    )
     monkeypatch.setattr(plugin, "mailbox", lambda *_: ("mailbox", "run"))
     calls = []
     stored = {}

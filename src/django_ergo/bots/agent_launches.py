@@ -15,6 +15,7 @@ pass a durable ``--retry-request`` ID to Orca ``worker-start``.
 from __future__ import annotations
 
 import json
+import posixpath
 import time
 from contextvars import ContextVar
 from dataclasses import asdict
@@ -160,6 +161,18 @@ def require_admitted_route(spec) -> None:
     require_admitted_selection(spec.agent, spec.model, spec.effort)
 
 
+def _normalize_reuse_workspace(spec, manager, intent, original, request):
+    # Workspace aliases do not change the task, but must resolve to the exact
+    # original checkout. Never compare only repository prefixes.
+    if request["spec"].get("workspace") != original.get("workspace"):
+        resolved, _ = manager.plugin.resolved_worktree(spec.workspace)
+        prior = (intent.handle or {}).get("worktree")
+        if not prior:
+            prior, _ = manager.plugin.resolved_worktree(original.get("workspace", ""))
+        if same_worktree(resolved, prior):
+            request["spec"]["workspace"] = original["workspace"]
+
+
 def reuse_worker(ctx, spec, manager):
     """Reuse means keep the existing dispatch and context; never send a new task.
 
@@ -182,6 +195,7 @@ def reuse_worker(ctx, spec, manager):
     for key in ("selection_kind", "selection_reason", "reuse_worker_id"):
         original.setdefault(key, "")
         request["spec"].setdefault(key, "")
+    _normalize_reuse_workspace(spec, manager, intent, original, request)
     if request["spec"] != original or request["scope"] != intent.request.get("scope"):
         msg = "Reuse requires the exact same task, worktree, capability, pin and scope"
         raise ValueError(msg)
@@ -772,25 +786,32 @@ def _run_recovery(
 
 
 def canonical_workspace(selector: str | None) -> str | None:
-    """One fence/lock identity per Orca worktree: ``id:W`` without ``::path``.
+    """Keep Orca's repo AND worktree path; the prefix alone is a repo id.
 
-    ``id:W::/path`` and a ``path:/path`` alias resolved to ``id:W`` name the same
-    worktree, so they must share one advisory lock and one durable fence.
+    Legacy opaque ids remain distinct from composite ids: missing path evidence
+    is never enough to equate two worktrees in the same repository.
     """
     if not selector or not selector.startswith("id:"):
         return None
-    return selector.partition("::")[0]
+    repo, sep, path = selector.partition("::")
+    if not sep:
+        return repo if repo != "id:" else None
+    if not path.startswith("/"):
+        return None
+    return f"{repo}::{posixpath.normpath(path)}"
 
 
 def same_worktree(observed, launched) -> bool:
-    """Orca's worktree id and the launch handle's name the same worktree,
-    whichever spelling each uses (``id:W``, ``id:W::/path``, ``W``). Missing
-    evidence on either side is never a match."""
+    """Compare full composite identities or equal legacy opaque ids, never repos."""
 
-    def identity(value) -> str:
-        return str(value or "").removeprefix("id:").partition("::")[0]
+    def identity(value):
+        if not value:
+            return None
+        value = str(value)
+        return canonical_workspace(value if value.startswith("id:") else f"id:{value}")
 
-    return bool(identity(observed)) and identity(observed) == identity(launched)
+    left, right = identity(observed), identity(launched)
+    return left is not None and left == right
 
 
 def _no_effect_admission_failure(other: AgentLaunch) -> bool:
@@ -829,23 +850,45 @@ def _holds_fence(other: AgentLaunch) -> bool:
 
 
 def _fence_candidates(scope: dict, workspace: str, workspace_id: str):
-    from django.db.models import Q
-
-    return (
-        AgentLaunch.objects.filter(
-            request__scope__environment=scope.get("environment"),
-            request__scope__files_host=scope.get("files_host"),
-        )
-        .filter(
-            Q(evidence__workspace_identity=workspace_id)
-            | Q(handle__worktree=workspace_id)
-            | Q(handle__worktree__startswith=f"{workspace_id}::")
-            | Q(request__spec__workspace=workspace)
-            | Q(request__spec__workspace=workspace_id)
-            | Q(request__spec__workspace__startswith=f"{workspace_id}::")
-        )
-        .select_related("worker")
-    )
+    # Old #477 evidence stored only id:<repo>. Reconstruct from the actual
+    # handle/request instead; never let that lossy evidence merge worktrees.
+    rows = AgentLaunch.objects.filter(
+        request__scope__environment=scope.get("environment"),
+        request__scope__files_host=scope.get("files_host"),
+    ).select_related("worker")
+    for row in rows.iterator():
+        handle = (row.handle or {}).get("worktree")
+        requested = (row.request or {}).get("spec", {}).get("workspace")
+        recorded = (row.evidence or {}).get("workspace_identity")
+        identities = [handle, requested, recorded]
+        concrete = [v for v in identities if v and "::" in v]
+        if concrete:
+            if any(same_worktree(v, workspace_id) for v in concrete):
+                yield row
+            continue
+        # Pre-composite journals may contain only a path alias. It names the
+        # same host checkout regardless of the incoming selector's spelling.
+        paths = [v[5:] for v in identities if v and v.startswith("path:/")]
+        target_path = workspace_id.partition("::")[2]
+        if paths:
+            if target_path and any(posixpath.normpath(v) == target_path for v in paths):
+                yield row
+            continue
+        # An actually pathless legacy journal remains uncertain for its repo;
+        # do not silently release it merely because the new selector has a path.
+        if any(same_worktree(v, workspace_id) for v in identities) or (
+            "::" in workspace_id
+            and any(
+                v
+                in {
+                    workspace_id.partition("::")[0],
+                    workspace_id.partition("::")[0][3:],
+                }
+                for v in identities
+                if v
+            )
+        ):
+            yield row
 
 
 def verify_external_release(intent: AgentLaunch, plugin) -> bool:

@@ -228,6 +228,9 @@ def test_live_same_task_reuse_fences_identity_scope_capability_and_liveness(
         plugin.environment = "other"
     elif change == "worktree":
         spec = replace(spec, workspace="path:/other")
+        monkeypatch.setattr(
+            plugin, "resolved_worktree", lambda _: ("id:worktree::/other", "/other")
+        )
     elif change == "capability":
         spec = replace(spec, tier="large")
     elif change == "brief":
@@ -471,10 +474,12 @@ def test_equivalent_worktree_spellings_share_one_fence(launch_env, monkeypatch):
     from django_ergo.bots.agent_launches import canonical_workspace
 
     ctx, plugin, calls, _ = launch_env
-    assert canonical_workspace("id:worktree::/work") == "id:worktree"
+    assert canonical_workspace("id:worktree::/work") == "id:worktree::/work"
     assert canonical_workspace("path:/work") is None
     start(launch_env, "one")
-    assert AgentLaunch.objects.get().evidence["workspace_identity"] == "id:worktree"
+    assert (
+        AgentLaunch.objects.get().evidence["workspace_identity"] == "id:worktree::/work"
+    )
     # The real resolver keeps an id: selector (with its ::path) without Orca.
     monkeypatch.setattr(
         plugin, "resolved_worktree", type(plugin).resolved_worktree.__get__(plugin)
@@ -696,8 +701,8 @@ def test_stale_refusal_names_the_sync_error_and_supported_refresh():
 def test_reuse_compares_canonical_worktree_identity():
     from django_ergo.bots.agent_launches import same_worktree
 
-    assert same_worktree("worktree", "id:worktree::/work")
-    assert same_worktree("id:worktree::/work", "id:worktree")
+    assert same_worktree("worktree::/work", "id:worktree::/work")
+    assert not same_worktree("id:worktree::/work", "id:worktree")
     assert not same_worktree("other", "id:worktree")
     # Missing evidence never matches, even against a missing handle.
     assert not same_worktree(None, None)
@@ -990,3 +995,56 @@ def test_unavailable_database_never_hides_the_stale_refusal(monkeypatch):
     message = routing.stale_usage_refusal("claude", {})
     assert message.startswith("claude usage missing")
     assert "refresh subscription usage" in message
+
+
+# Real Orca ids are repo::absolute-path, NOT opaque per-worktree ids.
+REPO = "0ea08456-22be-4112-831d-3cac16446bfd"
+ROOT = "/home/dev/orca/workspaces/storytime"
+
+
+@pytest.mark.parametrize("status", ["cancelled", "uncertain"])
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.django_db(transaction=True)
+def test_real_repo_paths_do_not_cross_fence(launch_env, monkeypatch, status, legacy):
+    ctx, plugin, calls, _ = launch_env
+    first = f"id:{REPO}::{ROOT}/old"
+    second = f"id:{REPO}::{ROOT}/review-280-a66d773"
+    monkeypatch.setattr(plugin, "resolved_worktree", lambda _: (first, f"{ROOT}/old"))
+    start(launch_env, "old")
+    row = AgentLaunch.objects.get()
+    if legacy:
+        row.evidence = {**row.evidence, "workspace_identity": f"id:{REPO}"}
+    if status == "cancelled":
+        row.worker.status = WorkerStatus.CANCELLED
+        row.worker.save(update_fields=["status"])
+    else:
+        row.worker = None
+        row.status = "recovery_needed"
+    row.save()
+    monkeypatch.setattr(
+        plugin, "resolved_worktree", lambda _: (second, f"{ROOT}/review-280-a66d773")
+    )
+    start(launch_env, "different")
+    assert AgentLaunch.objects.count() == 2
+    before = len(calls)
+    # Both original and normalized aliases still exclude a second launch.
+    monkeypatch.setattr(
+        plugin, "resolved_worktree", lambda _: (first + "/../old/", f"{ROOT}/old")
+    )
+    with pytest.raises(ValueError, match="Workspace already has an active"):
+        start(launch_env, "same")
+    # Failed/cancelled inspection may perform read-only worker-show but no start.
+    assert not any(c[:2] == ["orchestration", "worker-start"] for c in calls[before:])
+
+
+def test_real_composite_identity_and_legacy_comparison():
+    from django_ergo.bots.agent_launches import canonical_workspace
+    from django_ergo.bots.agent_launches import same_worktree
+
+    first = f"{REPO}::{ROOT}/one"
+    assert canonical_workspace(f"id:{first}/../one/") == f"id:{first}"
+    assert same_worktree(first, f"id:{first}")
+    assert not same_worktree(first, f"id:{REPO}::{ROOT}/two")
+    assert not same_worktree(REPO, f"id:{first}")
+    assert same_worktree("legacy-opaque", "id:legacy-opaque")
+    assert canonical_workspace(f"id:{REPO}::relative") is None
