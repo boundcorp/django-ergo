@@ -794,7 +794,8 @@ def canonical_workspace(selector: str | None) -> str | None:
     if not selector or not selector.startswith("id:"):
         return None
     repo, sep, path = selector.partition("::")
-    if not sep:
+    if not sep or not path:
+        # Orca also accepts the legacy opaque form with an empty :: suffix.
         return repo if repo != "id:" else None
     if not path.startswith("/"):
         return None
@@ -861,7 +862,8 @@ def _fence_candidates(scope: dict, workspace: str, workspace_id: str):
         requested = (row.request or {}).get("spec", {}).get("workspace")
         recorded = (row.evidence or {}).get("workspace_identity")
         identities = [handle, requested, recorded]
-        concrete = [v for v in identities if v and "::" in v]
+        # Only a populated repo::path is concrete; id:<repo>:: is opaque legacy.
+        concrete = [v for v in identities if v and v.partition("::")[2]]
         if concrete:
             if any(same_worktree(v, workspace_id) for v in concrete):
                 yield row
