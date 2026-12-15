@@ -67,6 +67,10 @@ CODING_PROVIDERS = frozenset(
 CODING_AGENTS = ("claude", "codex", "omp", "antigravity")
 # Worker-only provider type -> the one agent that may run its subscription.
 WORKER_AGENTS = {"omp": "omp", "antigravity": "antigravity"}
+# A subscription with a native coding CLI runs only on that CLI (developer
+# policy, as scoped Orca enforces): omp is for worker-only subscriptions
+# without one (xai-oauth). There is no user-authorization exception today.
+NATIVE_CLI = {"anthropic": "claude", "openai": "codex", "openai-codex": "codex"}
 
 # agy model slugs, the same shape Orca passes to ``--model`` (plugins.orca.AGY_MODEL).
 _AGY_SLUG = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")
@@ -292,6 +296,24 @@ def coding_provider(provider) -> str:
         "omp": provider.account,
         "antigravity": provider.account,
     }.get(provider.type, "")
+
+
+def native_cli_violation(agent: str, model: str, provider=None) -> str:
+    """Why ``agent`` may not run ``model``: Claude and OpenAI subscriptions
+    (named by the model's namespace or by the provider that backs the route)
+    run only on their own CLI. Empty when the route is allowed."""
+    head, sep, _ = (model or "").partition("/")
+    namespaces = {head} if sep else set()
+    if provider is not None:
+        namespaces.add(coding_provider(provider))
+    for namespace in sorted(namespaces):
+        required = NATIVE_CLI.get(namespace)
+        if required and agent and agent != required:
+            return (
+                f"{namespace} subscriptions run only on their native CLI "
+                f"({required}), never {agent}"
+            )
+    return ""
 
 
 class Limit(BaseModel):
@@ -825,8 +847,6 @@ def stale_usage_refusal(provider: str, usage: dict, model: str = "") -> str:
     """Why a coding subscription's quota evidence can't admit a launch, with the
     last usage-sync error and the supported refresh. Freshness is a hard gate:
     the reading's age, a missing window or a failed sync each refuse."""
-    from django_ergo.conversation.models import UsageSync
-
     now = time.time()
     details = getattr(usage, "windows", usage).get(provider, {})
     names = applicable_usage(provider, usage, model)
@@ -849,7 +869,23 @@ def stale_usage_refusal(provider: str, usage: dict, model: str = "") -> str:
             if ages and len(ages) == len(names)
             else f"{provider} usage has no observation time"
         )
-    sync = UsageSync.objects.filter(pk=1).first()
+    error = last_usage_sync_error(provider)
+    sync_note = f"; last usage sync error: {error[:200]}" if error else ""
+    return f"{state}{sync_note}; {USAGE_REFRESH_HINT}"
+
+
+def last_usage_sync_error(provider: str) -> str:
+    """The last usage sync's error for ``provider`` (diagnostic only: the
+    refusal it annotates stands whether or not the database can say why).
+    Runs the ORM."""
+    from django.db import DatabaseError
+
+    from django_ergo.conversation.models import UsageSync
+
+    try:
+        sync = UsageSync.objects.filter(pk=1).first()
+    except DatabaseError:  # unmigrated or unreachable: no diagnostic
+        return ""
     error = ""
     if sync is not None:
         error = sync.error or ""
@@ -860,8 +896,21 @@ def stale_usage_refusal(provider: str, usage: dict, model: str = "") -> str:
                 and account.get("error")
             ):
                 error = account["error"]
-    sync_note = f"; last usage sync error: {error[:200]}" if error else ""
-    return f"{state}{sync_note}; {USAGE_REFRESH_HINT}"
+    return error
+
+
+def gemini_coding_block(provider: str, usage: dict) -> str:
+    """The Gemini gate, with the same actionable freshness refusal as
+    Claude/Codex: why, the last sync error and how to refresh."""
+    block = gemini_weekly_block(provider, usage)
+    if block.endswith(("usage missing", "usage stale", "pace unavailable")):
+        error = last_usage_sync_error(provider)
+        sync_note = f"; last usage sync error: {error[:200]}" if error else ""
+        return (
+            f"{block} (readings older than {USAGE_STALE_SECONDS}s or missing "
+            f"refuse){sync_note}; {USAGE_REFRESH_HINT}"
+        )
+    return block
 
 
 def coding_usage_block(  # noqa: PLR0911
@@ -874,7 +923,7 @@ def coding_usage_block(  # noqa: PLR0911
     if candidate.agent == "antigravity":
         if provider.workers_paused():
             return "Google workers paused by provider configuration"
-        return gemini_weekly_block(candidate.provider, usage)
+        return gemini_coding_block(candidate.provider, usage)
     for name, used in applicable_usage(
         candidate.provider, usage, candidate.model
     ).items():
@@ -915,6 +964,8 @@ def candidate_receipts(candidates, providers, usage, rules, agents=()):
             c.agent, c.model, provider
         ):
             guard = "model outside admitted coding routes"
+        elif violation := native_cli_violation(c.agent, c.model, provider):
+            guard = violation
         elif provider.worker_only and not provider.available:
             guard = "worker CLI unavailable"
         else:
@@ -1031,6 +1082,7 @@ def pick_agent(
         and p.enabled
         and p.name not in off
         and not google_agent_refusal(c.agent, c.model, p)
+        and not native_cli_violation(c.agent, c.model, p)
     ]
     if not candidates:
         msg = f"No subscription provider in the {tier!r} agents tier"

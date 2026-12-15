@@ -17,6 +17,7 @@ from django_ergo.conversation.models import AgentLaunch
 from django_ergo.conversation.models import Worker
 from django_ergo.conversation.models import WorkerStatus
 from tests.test_agent_launches import launch_env  # noqa: F401
+from tests.test_agent_launches import predispatch_env  # noqa: F401
 from tests.test_agent_launches import start
 from tests.test_bot_workers import workers  # noqa: F401
 
@@ -250,6 +251,7 @@ def test_offline_audit_deduplicates_and_preserves_unknown_actual_model_and_billi
         "launch_id": "one",
         "requested": {"agent": "codex"},
         "billing_mode": "subscription",
+        "guard_outcome": "admitted",
     }
     result = audit([record, record])
     assert result["observed"] == 1 and result["remaining"] == 19
@@ -686,3 +688,305 @@ def test_stale_refusal_names_the_sync_error_and_supported_refresh():
     assert message.startswith("claude usage missing")
     assert "login expired" in message
     assert "ergonaut.sync_provider_usage" in message
+
+
+# -- #477 final review corrections ---------------------------------------------
+
+
+def test_reuse_compares_canonical_worktree_identity():
+    from django_ergo.bots.agent_launches import same_worktree
+
+    assert same_worktree("worktree", "id:worktree::/work")
+    assert same_worktree("id:worktree::/work", "id:worktree")
+    assert not same_worktree("other", "id:worktree")
+    # Missing evidence never matches, even against a missing handle.
+    assert not same_worktree(None, None)
+    assert not same_worktree("", "id:worktree")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_external_release_requires_orca_to_name_the_exact_dispatch(
+    launch_env, monkeypatch
+):
+    _, plugin, _, _ = launch_env
+    start(launch_env, "one")
+    Worker.objects.update(status=WorkerStatus.FAILED)
+    first = AgentLaunch.objects.get()
+    original = plugin.cli_json
+    shown = {"dispatch": {"status": "failed", "assignee_handle": "term-1"}}
+
+    def cli(args):
+        if args[:2] == ["orchestration", "worker-show"]:
+            return shown
+        if args[:2] == ["terminal", "show"]:
+            msg = "terminal_handle_stale"
+            raise ValueError(msg)
+        return original(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    # Settled and gone, but Orca's answer names no dispatch (or another one).
+    for dispatch in (None, "ctx_other"):
+        if dispatch is None:
+            shown["dispatch"].pop("id", None)
+        else:
+            shown["dispatch"]["id"] = dispatch
+        with pytest.raises(ValueError, match="Workspace already has an active"):
+            start(launch_env, "two")
+        first.refresh_from_db()
+        assert "external_release" not in first.evidence
+    shown["dispatch"]["id"] = first.handle["dispatch"]
+    start(launch_env, "two")
+    first.refresh_from_db()
+    assert first.evidence["external_release"]["dispatch"] == first.handle["dispatch"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_pre_policy_gpt_pin_recovers_end_to_end_with_unchanged_request(
+    predispatch_env,
+):
+    """A journal written before selection reasons existed (a bare codex pin)
+    recovers through ``recover()`` as a continuation of itself; its stored
+    request and spec hash stay exactly as journaled."""
+    from django_ergo.bots.agent_launches import _build_request
+    from tests.test_agent_launches import _fail_agy_predispatch
+
+    ctx, plugin, _, state = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env, key="pre-policy-gpt")
+    # Rewrite the journal as the pre-policy code stored a GPT pin.
+    spec = {
+        **intent.request["spec"],
+        "agent": "codex",
+        "model": "gpt-5.3-codex",
+        "tier": "",
+    }
+    for optional in ("selection_kind", "selection_reason", "reuse_worker_id"):
+        spec.pop(optional, None)
+    request, digest = _build_request(
+        ctx,
+        agents.AgentSpec(
+            **{k: v for k, v in spec.items() if k != "launch_key"},
+        ),
+        plugin.manager,
+        "pre-policy-gpt",
+    )
+    assert "selection_kind" not in request["spec"]
+    intent.request, intent.spec_hash = request, digest
+    intent.save(update_fields=["request", "spec_hash", "updated_at"])
+    stored = json.dumps(intent.request, sort_keys=True), intent.spec_hash
+
+    state["agy_fail"] = False
+    recovered = plugin.recover_launch(ctx, "pre-policy-gpt")
+    assert recovered["orca"]["task"] == intent.handle["task"]
+    intent.refresh_from_db()
+    assert (json.dumps(intent.request, sort_keys=True), intent.spec_hash) == stored
+    worker = Worker.objects.get(pk=intent.worker_id)
+    receipt = worker.state["dispatch_receipt"]
+    assert receipt["selected"]["agent"] == "codex"
+    assert receipt["selected"]["model"] == "gpt-5.3-codex"
+    assert receipt["pin"]["kind"] == "continuation"
+
+
+def test_audit_counts_actual_launches_and_refusals_separately():
+    from django_ergo.bots.launch_audit import NATIVE_CLI
+
+    assert NATIVE_CLI == routing.NATIVE_CLI  # the offline mirror stays in step
+    admitted = {
+        "launch_id": "ok",
+        "guard_outcome": "admitted",
+        "requested": {"tier": "medium"},
+        "selected": {"agent": "claude", "model": "claude-sonnet-5-5"},
+    }
+    refusal = {
+        "launch_id": "no",
+        "guard_outcome": "refused",
+        "guard_reason": "claude usage stale",
+        "requested": {"agent": "omp", "model": "anthropic/claude-sonnet-5-5"},
+    }
+    omp_on_openai = {
+        "launch_id": "bad",
+        "guard_outcome": "admitted",
+        "requested": {"agent": "omp", "model": "openai-codex/gpt-5.3-codex"},
+        "selected": {"agent": "omp", "model": "openai-codex/gpt-5.3-codex"},
+    }
+    unknown = {"launch_id": "?"}
+    result = audit([refusal, admitted, unknown, omp_on_openai], limit=2)
+    assert (result["observed"], result["remaining"]) == (2, 0)
+    assert (result["refused"], result["unclassified"]) == (1, 1)
+    assert "guard_outcome" not in result["refusals"][0]["unknown"]
+    assert result["refusals"][0]["violations"] == ["native_cli_violation"]
+    assert result["refused_violations"] == 1
+    assert "guard_outcome" in result["unclassified_records"][0]["unknown"]
+    assert [r["launch_id"] for r in result["launches"]] == ["ok", "bad"]
+    assert result["launches"][1]["violations"] == [
+        "explicit_gpt_reason_missing",
+        "native_cli_violation",
+    ]
+    assert result["violations"] == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_export_keeps_refusals_out_of_the_twenty_with_bounded_request_fields(
+    launch_env,
+):
+    for row in __import__(
+        "django_ergo.conversation.models", fromlist=["ProviderUsage"]
+    ).ProviderUsage.objects.all():
+        row.windows["weekly"]["used"] = 100
+        row.save()
+    with pytest.raises(ValueError, match="exhausted"):
+        start(launch_env, "refused", brief="PRIVATE_REFUSED_BRIEF")
+    refused = AgentLaunch.objects.get()
+    output = StringIO()
+    call_command(
+        "audit_agent_launches",
+        since="2020-01-01T00:00:00Z",
+        session=str(refused.session_id),
+        bot=refused.bot_name,
+        stdout=output,
+    )
+    exported = output.getvalue()
+    assert "PRIVATE_REFUSED_BRIEF" not in exported
+    result = json.loads(exported)
+    assert (result["observed"], result["refused"], result["remaining"]) == (0, 1, 20)
+    record = result["refusals"][0]
+    # The request as stored (a defaulted tier is resolved later, in routing).
+    assert record["requested"] == {"tier": "", "agent": "", "model": "", "effort": ""}
+    assert "guard_outcome" not in record["unknown"]
+
+
+@pytest.mark.django_db
+def test_omp_is_refused_on_claude_and_openai_subscriptions_on_every_route():
+    """Native-CLI rule: explicit (legacy and pool) and tier routes never run a
+    Claude or OpenAI subscription through omp; xai-oauth stays omp's."""
+    from django_ergo.bots import pools
+    from django_ergo.bots.pool_config import Pool
+    from django_ergo.bots.providers import Providers
+
+    cfg = Providers.from_dict(
+        {
+            "providers": {
+                "claude": {
+                    "type": "claude",
+                    "transport": "cli",
+                    "models": ["claude-sonnet-5-5"],
+                },
+                "anthropic": {
+                    "type": "claude",
+                    "transport": "cli",
+                    "models": ["claude-sonnet-5-5"],
+                },
+                "chatgpt": {
+                    "type": "openai",
+                    "transport": "cli",
+                    "models": ["gpt-5.3-codex"],
+                },
+                "xai-oauth": {
+                    "type": "omp",
+                    "transport": "cli",
+                    "account": "xai-oauth",
+                },
+            },
+            "agents": {
+                "medium": [
+                    {
+                        "agent": "omp",
+                        "provider": "claude",
+                        "model": "anthropic/claude-sonnet-5-5",
+                    },
+                    {
+                        "agent": "omp",
+                        "provider": "chatgpt",
+                        "model": "openai-codex/gpt-5.3-codex",
+                    },
+                ]
+            },
+        }
+    )
+    legacy = pools.legacy_pool(cfg.providers)
+    pool = Pool(name="subs", routes=("claude/*", "anthropic/*", "chatgpt/*"))
+    for the_pool in (legacy, pool):
+        for model in (
+            "anthropic/claude-sonnet-5-5",
+            "openai-codex/gpt-5.3-codex",
+            "claude/claude-sonnet-5-5",
+            "chatgpt/gpt-5.3-codex",
+        ):
+            assert pools._match_explicit(cfg, the_pool, "", "omp", model) == []
+        # A bare model name with omp can only be a worker-only route.
+        assert {
+            c.provider
+            for c in pools._match_explicit(
+                cfg, the_pool, "", "omp", "claude-sonnet-5-5"
+            )
+        } <= {"xai-oauth"}
+    # The native CLI still matches (whatever the provider alias is called).
+    assert {
+        (c.agent, c.provider)
+        for c in pools._match_explicit(
+            cfg, legacy, "", "", "anthropic/claude-sonnet-5-5"
+        )
+    } == {("claude", "claude"), ("claude", "anthropic")}
+    for model in ("anthropic/x", "openai/gpt-6", "openai-codex/gpt-5.3-codex"):
+        assert "native CLI" in routing.native_cli_violation("omp", model)
+    assert routing.native_cli_violation("omp", "xai-oauth/grok-4.7") == ""
+    assert routing.native_cli_violation(
+        "omp", "x", cfg.providers["chatgpt"]
+    ).startswith("openai-codex")
+    assert (
+        routing.native_cli_violation(
+            "omp", "xai-oauth/grok-4.7", cfg.providers["xai-oauth"]
+        )
+        == ""
+    )
+    # A tier listing omp on Claude/OpenAI has no candidate at all.
+    with pytest.raises(ValueError, match="No subscription provider"):
+        routing.pick_agent(cfg, "medium")
+    # Derived (implicit) candidates are only ever the native CLIs.
+    assert {c.agent for c in routing.implicit_agent_candidates(cfg)} == {
+        "claude",
+        "codex",
+    }
+
+
+@pytest.mark.django_db
+def test_gemini_freshness_refusal_is_actionable():
+    from django_ergo.bots.providers import Providers
+    from django_ergo.conversation.models import UsageSync
+
+    UsageSync.objects.create(
+        pk=1,
+        accounts={
+            "antigravity": {"error": "agy quota read failed", "targets": ["google-ai"]}
+        },
+    )
+    found = Providers.from_dict(
+        {"providers": {"google-ai": {"type": "antigravity", "transport": "cli"}}}
+    )
+    choice = routing.AgentChoice(
+        "antigravity", "antigravity/gemini-4-neon-high", "google-ai"
+    )
+    message = routing.coding_usage_block(choice, found, routing.current_usage())
+    assert message.startswith("google-ai Gemini weekly usage missing")
+    assert "agy quota read failed" in message
+    assert "ergonaut.sync_provider_usage" in message
+
+
+def test_unavailable_database_never_hides_the_stale_refusal(monkeypatch):
+    """The sync-error lookup is diagnostic only: a database error drops the
+    note, never the hard freshness refusal."""
+    from django.db import DatabaseError
+
+    class Broken:
+        def filter(self, **_):
+            msg = "relation does not exist"
+            raise DatabaseError(msg)
+
+    from django_ergo.conversation.models import UsageSync
+
+    # conftest stubs the diagnostic for tests without a database; run it.
+    monkeypatch.undo()
+    monkeypatch.setattr(UsageSync, "objects", Broken())
+    assert routing.last_usage_sync_error("claude") == ""
+    message = routing.stale_usage_refusal("claude", {})
+    assert message.startswith("claude usage missing")
+    assert "refresh subscription usage" in message

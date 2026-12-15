@@ -215,7 +215,7 @@ def reuse_worker(ctx, spec, manager):
         or (dispatch.get("runId") or dispatch.get("run_id") or projection.get("runId"))
         != handle.get("run")
         or dispatch.get("status") not in {"running", "dispatched", "accepted"}
-        or workspace != handle.get("worktree")
+        or not same_worktree(workspace, handle.get("worktree"))
         or (
             liveness.get("verdict") != "live"
             and observed.get("status") not in {"alive", "running", "live"}
@@ -782,6 +782,17 @@ def canonical_workspace(selector: str | None) -> str | None:
     return selector.partition("::")[0]
 
 
+def same_worktree(observed, launched) -> bool:
+    """Orca's worktree id and the launch handle's name the same worktree,
+    whichever spelling each uses (``id:W``, ``id:W::/path``, ``W``). Missing
+    evidence on either side is never a match."""
+
+    def identity(value) -> str:
+        return str(value or "").removeprefix("id:").partition("::")[0]
+
+    return bool(identity(observed)) and identity(observed) == identity(launched)
+
+
 def _no_effect_admission_failure(other: AgentLaunch) -> bool:
     # A terminated admission failure without a phase has performed no Orca
     # effects; an in-flight or uncertain start must continue to fence writers.
@@ -871,7 +882,9 @@ def verify_external_release(intent: AgentLaunch, plugin) -> bool:
     except Exception:  # noqa: BLE001 — unreadable state keeps the fence
         return False
     if (
-        shown_dispatch.get("id", dispatch) != dispatch
+        # Release needs Orca to name this exact dispatch; a response without
+        # an id proves nothing about it.
+        shown_dispatch.get("id") != dispatch
         or status not in SETTLED_DISPATCH
         or any(state not in ("exited", "gone") for state in terminals)
     ):

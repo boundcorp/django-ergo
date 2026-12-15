@@ -2992,7 +2992,7 @@ class OrcaPlugin(BotPlugin):
                 },
                 "model": {
                     "type": "string",
-                    "description": "Model id or provider/model selector (for omp, e.g. anthropic/claude-sonnet-5-5)",
+                    "description": "Model id or provider/model selector (for omp, a worker-only subscription such as xai-oauth/grok-4.7; Claude and OpenAI models run only on claude and codex)",
                 },
                 "effort": {
                     "type": "string",
@@ -3004,7 +3004,8 @@ class OrcaPlugin(BotPlugin):
                         "Pick agent, model and effort for a configured agents tier in "
                         "providers.yaml (including custom names) from a subscription "
                         "with the best safe pace score; prefer tier over provider pins "
-                        "(default medium; preserves explicit pins and required capabilities)"
+                        "(default medium; an agent or model given with a tier must be one "
+                        "of that tier's candidates, effort may only rise)"
                     ),
                 },
                 "supersedes_worker_id": {

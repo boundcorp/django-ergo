@@ -378,6 +378,12 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
     spec.model = check(ctx.bot, spec.model, AGENT)  # before any side effect
     providers = found.routing_providers(ctx, spec)
     # Scope/privacy refusals (above) come first; then the pin's own rules.
+    from django_ergo.bots.routing import native_cli_violation
+
+    if violation := native_cli_violation(spec.agent, spec.model):
+        # Claude and OpenAI subscriptions run only on their own CLIs; no
+        # authenticated user authorization for another harness exists.
+        raise ValueError(violation)
     if pinned and explicit_gpt(spec.agent, spec.model):
         if (
             spec.selection_kind not in SELECTION_KINDS
@@ -521,19 +527,6 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             if has_metered and not has_non_metered:
                 msg = f"Subscription-only recovery refuses metered provider {prefix!r}"
                 raise ValueError(msg)
-            if (
-                spec.agent == "omp"
-                and prefix == "openai"
-                and not any(
-                    p.name == "openai" and not getattr(p, "metered", False)
-                    for p in providers.providers.values()
-                )
-            ):
-                msg = (
-                    "Subscription-only recovery refuses metered openai/ prefix "
-                    "for omp (use openai-codex/)"
-                )
-                raise ValueError(msg)
     if refusal := google_agent_refusal(spec.agent, spec.model, bound):
         raise ValueError(refusal)
     if spec.agent == "antigravity":
@@ -543,6 +536,10 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
         ):
             msg = "Google workers paused by provider configuration"
             raise ValueError(msg)
+    from django_ergo.bots.routing import native_cli_violation
+
+    if violation := native_cli_violation(spec.agent, spec.model, bound):
+        raise ValueError(violation)
     if spec.agent == "omp":
         from django_ergo.bots.routing import CODING_PROVIDERS
 
@@ -958,9 +955,15 @@ def agent_toolkit(bot: Bot, ctx: ToolContext):  # noqa: C901
                 "type": "string",
                 "description": "Pick agent, model and effort for a configured agents "
                 "tier in providers.yaml (including custom names) from a subscription "
-                "with the best safe pace score (replaces agent, model and effort)",
+                "with the best safe pace score (default medium; an agent or model "
+                "given with a tier must be one of that tier's candidates, effort may "
+                "only rise)",
             },
-            "agent": {"type": "string", "description": "codex, claude or omp"},
+            "agent": {
+                "type": "string",
+                "description": "codex or claude (each on its own subscription), or "
+                "omp for a worker-only subscription without a native CLI (xai-oauth)",
+            },
             "model": {
                 "type": "string",
                 "description": "Model id or provider/model selector",

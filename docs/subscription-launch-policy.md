@@ -14,9 +14,18 @@ such provider refuses with an actionable reason; a native CLI default is never
 launched without subscription admission. An agent the manager can't run is
 refused before any comparison.
 
+Claude and OpenAI subscriptions run only on their native CLIs (`claude` and
+`codex`), on every route: explicit and tier launches, legacy deployments and
+pools, implicit medium derivation, and recovery. `omp` is admitted only for
+worker-only subscriptions without a native CLI (for example `xai-oauth`); omp
+with an `anthropic/`, `openai/` or `openai-codex/` model, or on a `claude`/
+`openai` provider, refuses before any Orca effect. No user-authorization
+exception exists; the offline auditor flags any such launch as
+`native_cli_violation`.
+
 Automatic GPT selection is valid when its admitted subscription wins the
 comparison. A forced GPT agent/model (`codex`, a `gpt-` model, or an `openai/`
-or `openai-codex/` model through omp) requires `selection_kind` (`user_pin`,
+or `openai-codex/` model) requires `selection_kind` (`user_pin`,
 `capability`, or `continuation`) and a concrete `selection_reason`. A `user_pin`
 also needs an existing authenticated owner message. That proves message origin,
 not semantic permission: the tool never fabricates a user choice. `continuation`
@@ -49,8 +58,17 @@ refuses that candidate. Deployed Ergonaut syncs every 300 seconds
 refused, no coding launch starts on any bot that shares the usage table; the
 refusal names the provider, the reading's age, the last usage-sync error for
 that account, and the supported refresh (the Routing page's Refresh, or the
-`ergonaut.sync_provider_usage` task). Exhausted, logged-out or unknown
-subscriptions are never treated as fresh or spare.
+`ergonaut.sync_provider_usage` task); Gemini (agy) freshness refusals say the
+same. Reading that last sync error is diagnostic only: when the database
+can't answer, the note is dropped and the refusal stands. Exhausted,
+logged-out or unknown subscriptions are never treated as fresh or spare.
+
+A capability tier given together with a model that is not one of that tier's
+candidates is a mismatch (`pin_out_of_pool`), never pool exhaustion, so it
+never triggers rollover. A pool holding subscription routes never falls back
+to its own paid routes, even under a manager that could confine and bound
+metered spend; a paid route runs only as the owner's separate choice (a paid
+pool, or a pin naming it), and its receipt records it as metered.
 
 The Orca manager offers `antigravity` only where its plugin config lists it.
 
@@ -121,8 +139,12 @@ python manage.py audit_agent_launches --since BASELINE_ISO_WITH_TIMEZONE \
 PYTHONPATH=src python -m django_ergo.bots.launch_audit natural-launches.jsonl
 ```
 
-The exporter takes the first twenty journal rows after that baseline in creation
-order and scopes them to one chat and bot. It excludes briefs, capability tokens and
+The exporter takes the first twenty actual (admitted) launches after that
+baseline in creation order, scoped to one chat and bot; refused admissions in
+the same window are exported too but counted separately (`refused`), and rows
+without a recorded outcome are `unclassified`, never launches. A refusal's
+`requested` falls back to the stored request's tier/agent/model/effort. It
+excludes briefs, capability tokens and
 credentials. Treat the export as private operational evidence: workspace and
 scope references remain visible. Refresh that same bounded export as normal
 launches settle; do not move the baseline to hide exceptions. Reuse events stay
@@ -134,7 +156,7 @@ pin/reason/authority, every candidate's applicable windows and freshness, guard
 outcome, selection explanation, requested/accepted arguments, actual-model
 provenance and billing verification. The offline auditor deduplicates journals,
 reports progress toward twenty, identifies missing explicit-GPT reason or user
-pin authority, and keeps missing evidence unknown. Billing is unverified even
+pin authority, omp running a Claude/OpenAI model (`native_cli_violation`), and keeps missing evidence unknown. Billing is unverified even
 when route metadata says subscription. Interactive agy actual model stays
 unobserved; an Omp session-log observation can populate actual model separately
 from launch flags. No new model requests are made by either command.
@@ -195,7 +217,7 @@ coding-login repurpose is required for this native whole-turn design.
 ## Review and rollback
 
 This branch is for code, offline tests, the scoped epic and a draft PR only.
-PR #475 stays on HOLD and #474 is untouched. No merge, rollout or restart is
+PR #475 is merged (`87abbb7b`) and live; #474 is untouched. No merge, rollout or restart is
 performed. Before activation rollback means closing the draft; after any future
 separately approved activation, revert this branch's commits through the normal
 reviewed deployment process. No data migration is introduced.

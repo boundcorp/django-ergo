@@ -57,6 +57,27 @@ def fresh_usage(*providers: str, now: float | None = None) -> None:
         )
 
 
+def fresh_usage_snapshot(*providers: str, now: float | None = None):
+    """The ``routing.current_usage()`` value fresh_usage would record, without
+    the database (for tests that mock ``current_usage``)."""
+    from django_ergo.bots import routing
+
+    now = time.time() if now is None else now
+    usage = routing._Usage()
+    for name in providers:
+        for window, used, resets_at in (
+            ("weekly", 10, now + 3 * 86400),
+            ("five_hour", 1, now + 4 * 3600),
+        ):
+            usage.setdefault(name, {})[window] = float(used)
+            usage.windows.setdefault(name, {})[window] = {
+                "used": used,
+                "resets_at": resets_at,
+                "observed_at": now,
+            }
+    return usage
+
+
 def subscribe(monkeypatch, config: dict | None = None, *, record: bool = True):
     """Every bot sees these subscription CLIs, logged in, with fresh usage
     (``record=False`` leaves the usage rows to a test with database access)."""

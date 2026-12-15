@@ -706,7 +706,8 @@ unchanged for `stall_minutes` (a frozen spinner counts; idle with its own
 background shells or monitors running doesn't) each reach the chat once as an
 escalation with that line. Busy stays quiet. `BotPlugin.worker_log` reads a worker's full recent output on
 demand (Orca: up to 50 transcript messages or 400 screen lines). `model` and `effort` go to Orca's
-`--model`/`--effort`, except for `agent: omp`, which Orca can't give a model
+`--model`/`--effort`, except for `agent: omp` (worker-only subscriptions such
+as `xai-oauth`; never a Claude or OpenAI model), which Orca can't give a model
 at launch: the plugin writes the worktree's `.omp/config.yml`
 (`modelRoles`, git-ignored by its own folder) and omp picks it up. Every
 chat role (`default`, `smol`, `task` subagents and the rest) is set to that
@@ -948,7 +949,9 @@ manager)` asks the manager to start the agent and starts a polling Worker,
   are independent. Restart Ergonaut and its bot workers after editing
   providers.yaml (see [Routing by tier](building-bots.md#routing-by-tier)).
   Routing picks only among the tier's candidates the manager runs (list
-  `claude` and `codex` candidates for `local_shell`, `omp` for Orca), so a
+  `claude` and `codex` candidates; `omp` only for worker-only subscriptions
+  such as `xai-oauth`, since Claude and OpenAI subscriptions run only on their
+  native CLIs and omp candidates on them are refused), so a
   used-up subscription falls back to another one. `manager` is needed only when the
   chat has more than one.
   Without `tier` or `model` the launch uses the `medium` capability, never the

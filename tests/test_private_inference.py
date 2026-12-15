@@ -48,6 +48,7 @@ from django_ergo.conversation.runtime import get_default_engine_spec
 from django_ergo.conversation.runtime import run_workflow_task
 from django_ergo.pricing import exact_price
 from django_ergo.pricing import price_for
+from tests.coding_subscriptions import fresh_usage_snapshot
 
 User = get_user_model()
 
@@ -532,7 +533,10 @@ def test_agent_tiers_skip_private_models(found, monkeypatch):
         "_eligible_coding_logins",
         lambda _providers, candidates, _tier, _errors=None: candidates,
     )
-    monkeypatch.setattr(routing, "current_usage", dict)
+    # Coding launches need fresh subscription quota (hard gate).
+    monkeypatch.setattr(
+        routing, "current_usage", lambda: fresh_usage_snapshot("subscription")
+    )
     monkeypatch.setattr(routing, "active_rules", lambda r: routing.RoutingRules())
     found.routing.agents["small"] = [
         routing.AgentChoice(agent="omp", model=KIMI, provider="subscription"),
@@ -1320,7 +1324,10 @@ def test_models_list_shows_a_public_bot_its_tiers_and_routing_picks(found, monke
         "_eligible_coding_logins",
         lambda _providers, candidates, _tier, _errors=None: candidates,
     )
-    monkeypatch.setattr(routing, "current_usage", dict)
+    # Coding launches need fresh subscription quota (hard gate).
+    monkeypatch.setattr(
+        routing, "current_usage", lambda: fresh_usage_snapshot("subscription")
+    )
     monkeypatch.setattr(routing, "active_rules", lambda r: routing.RoutingRules())
     found.routing.agents["small"] = [
         routing.AgentChoice(

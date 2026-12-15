@@ -502,19 +502,33 @@ def test_orca_start_worker_watches_the_dispatch_and_reports_back(  # noqa: PLR09
     from django_ergo.conversation.models import ThreadMessage
     from tests.test_bot_plugins import orca_bot
 
-    # ChatGPT for automatic picks; the Anthropic subscription backs the omp
-    # pin below (omp spends that account's quota, so it is gated on it).
+    # ChatGPT for automatic picks; a worker-only xai-oauth subscription (no
+    # native CLI of its own) backs the omp pin below. Claude and OpenAI
+    # subscriptions run only on their native CLIs, never through omp.
     subscribe(
         monkeypatch,
-        {"providers": CONFIG["providers"], "agents": CODEX_ONLY["agents"]},
+        {
+            "providers": {
+                **CONFIG["providers"],
+                "xai-oauth": {
+                    "type": "omp",
+                    "transport": "cli",
+                    "account": "xai-oauth",
+                },
+            },
+            "agents": CODEX_ONLY["agents"],
+        },
     )
     import time
 
     from django_ergo.conversation.models import UsageSync
 
+    monkeypatch.setattr(
+        "django_ergo.bots.providers.shutil.which", lambda name: f"/usr/bin/{name}"
+    )
     # omp's own login health is its account's latest usage report.
     UsageSync.objects.create(
-        pk=1, accounts={"anthropic": {"error": "", "fetched_at": time.time()}}
+        pk=1, accounts={"xai-oauth": {"error": "", "fetched_at": time.time()}}
     )
     bot, _, plugin = orca_bot(tmp_path)
     calls = []
@@ -609,12 +623,25 @@ def test_orca_start_worker_watches_the_dispatch_and_reports_back(  # noqa: PLR09
             (root, folder, name, data)
         ),
     )
+    # omp never runs a Claude or OpenAI subscription, before any Orca effect.
+    before_refusal = list(calls)
+    for refused in ("anthropic/claude-sonnet-5-5", "openai-codex/gpt-5.3-codex"):
+        with pytest.raises(ValueError, match="native CLI"):
+            plugin.start_worker(
+                ctx,
+                "Omp task",
+                "id:repo-3::/home/dev/p/site",
+                agent="omp",
+                model=refused,
+                effort="high",
+            )
+    assert calls == before_refusal
     plugin.start_worker(
         ctx,
         "Omp task",
         "id:repo-3::/home/dev/p/site",
         agent="omp",
-        model="anthropic/claude-sonnet-5-5",
+        model="xai-oauth/grok-4.7",
         effort="high",
     )
     omp_start = [c for c in calls if c[1:3] == ["orchestration", "worker-start"]][-1]
@@ -625,17 +652,17 @@ def test_orca_start_worker_watches_the_dispatch_and_reports_back(  # noqa: PLR09
             ".omp",
             "config.yml",
             b"retry:\n  modelFallback: false\nprewalk:\n  enabled: false\nadvisor:\n  enabled: false\nmodelRoles:\n"
-            b'  default: "anthropic/claude-sonnet-5-5:high"\n'
-            b'  smol: "anthropic/claude-sonnet-5-5"\n'
-            b'  slow: "anthropic/claude-sonnet-5-5:high"\n'
-            b'  vision: "anthropic/claude-sonnet-5-5"\n'
-            b'  plan: "anthropic/claude-sonnet-5-5:high"\n'
-            b'  commit: "anthropic/claude-sonnet-5-5"\n'
-            b'  tiny: "anthropic/claude-sonnet-5-5"\n'
-            b'  memory: "anthropic/claude-sonnet-5-5"\n'
-            b'  task: "anthropic/claude-sonnet-5-5:high"\n'
-            b'  advisor: "anthropic/claude-sonnet-5-5:high"\n'
-            b'  widget: "anthropic/claude-sonnet-5-5"\n',
+            b'  default: "xai-oauth/grok-4.7:high"\n'
+            b'  smol: "xai-oauth/grok-4.7"\n'
+            b'  slow: "xai-oauth/grok-4.7:high"\n'
+            b'  vision: "xai-oauth/grok-4.7"\n'
+            b'  plan: "xai-oauth/grok-4.7:high"\n'
+            b'  commit: "xai-oauth/grok-4.7"\n'
+            b'  tiny: "xai-oauth/grok-4.7"\n'
+            b'  memory: "xai-oauth/grok-4.7"\n'
+            b'  task: "xai-oauth/grok-4.7:high"\n'
+            b'  advisor: "xai-oauth/grok-4.7:high"\n'
+            b'  widget: "xai-oauth/grok-4.7"\n',
         ),
         ("/home/dev/p/site", ".omp", ".gitignore", b"*\n"),
     ]

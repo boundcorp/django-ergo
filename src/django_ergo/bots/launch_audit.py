@@ -6,6 +6,12 @@ import argparse
 import json
 from pathlib import Path
 
+# Mirrors bots.routing.NATIVE_CLI (this auditor runs without Django): Claude
+# and OpenAI subscriptions run only on their native CLI.
+NATIVE_CLI = {"anthropic": "claude", "openai": "codex", "openai-codex": "codex"}
+# Bounded request fields an export may carry (never the brief).
+REQUEST_FIELDS = ("tier", "agent", "model", "effort")
+
 
 def project_launch(row):
     """Export only bounded policy evidence, never task briefs or credentials."""
@@ -26,7 +32,10 @@ def project_launch(row):
         "reuse": evidence.get("reuse") or receipt.get("reuse"),
         "pin": receipt.get("pin"),
         "selection": receipt.get("selection") or evidence.get("routing_failure"),
-        "requested": receipt.get("requested"),
+        # A refused admission never wrote a receipt: fall back to the stored
+        # request's bounded routing fields.
+        "requested": receipt.get("requested")
+        or {key: spec.get(key, "") for key in REQUEST_FIELDS},
         "selected": receipt.get("selected"),
         # The executed command wins: agy's canonical child argv (``launched``)
         # over a worker-start that only handed Orca a ready terminal.
@@ -57,9 +66,25 @@ def project_launch(row):
     }
 
 
-def audit(records, limit=20):  # noqa: C901
+def guard_outcome(record) -> str:
+    """``admitted`` (an actual launch), ``refused`` or ``unknown``."""
+    outcome = record.get("guard_outcome")
+    return outcome if outcome in {"admitted", "refused"} else "unknown"
+
+
+def native_cli_violation(agent, model) -> bool:
+    namespace, separator, _ = (model or "").partition("/")
+    required = NATIVE_CLI.get(namespace) if separator else None
+    return bool(agent and required and agent != required)
+
+
+def audit(records, limit=20):  # noqa: C901, PLR0912
+    """The first ``limit`` actual (admitted) launches; refusals are counted
+    separately and never fill the target."""
     seen = set()
     launches = []
+    refused = []
+    unclassified = []
     for record in records:
         identity = record.get("launch_id")
         if not identity or identity in seen:
@@ -104,24 +129,40 @@ def audit(records, limit=20):  # noqa: C901
             violations.append("user_pin_authority_missing")
         if record.get("billing_mode") == "metered":
             violations.append("paid_route")
-        if record.get("guard_outcome") != "admitted":
+        if any(
+            native_cli_violation(side.get("agent"), side.get("model"))
+            for side in (requested, selected)
+        ):
+            violations.append("native_cli_violation")
+        outcome = guard_outcome(record)
+        if outcome == "unknown":
             unknown.append("guard_outcome")
-        launches.append(
-            {
-                **record,
-                "selected": selected,
-                "unknown": unknown,
-                "violations": violations,
-            }
-        )
+        entry = {
+            **record,
+            "selected": selected,
+            "unknown": unknown,
+            "violations": violations,
+        }
+        if outcome == "refused":
+            refused.append(entry)
+            continue
+        if outcome == "unknown":
+            unclassified.append(entry)
+            continue
+        launches.append(entry)
         if len(launches) >= limit:
             break
     return {
         "target": limit,
         "observed": len(launches),
         "remaining": max(0, limit - len(launches)),
+        "refused": len(refused),
+        "unclassified": len(unclassified),
         "violations": sum(bool(r["violations"]) for r in launches),
+        "refused_violations": sum(bool(r["violations"]) for r in refused),
         "launches": launches,
+        "refusals": refused,
+        "unclassified_records": unclassified,
     }
 
 

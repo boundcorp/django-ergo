@@ -173,7 +173,7 @@ def test_fable_window_only_blocks_fable_models_for_chats_and_agents():
     data["providers"]["claude"]["models"].append("claude-fable-5-1")
     data["tiers"]["large"] = ["claude/claude-fable-5-1", "claude/claude-opus-5-5"]
     data["agents"]["large"] = [
-        {"agent": "omp", "provider": "claude", "model": f"anthropic/{model}"}
+        {"agent": "claude", "provider": "claude", "model": model}
         for model in ("claude-fable-5-1", "claude-opus-5-5")
     ]
     data["routing"]["limits"].append(
@@ -198,7 +198,7 @@ def test_fable_window_only_blocks_fable_models_for_chats_and_agents():
         == "claude/claude-opus-5-5"
     )
     assert pick_agent(providers, "large") == AgentChoice(
-        agent="omp", model="anthropic/claude-opus-5-5", provider="claude"
+        agent="claude", model="claude-opus-5-5", provider="claude"
     )
     report = routing.routing_report(providers)
     high = next(t for t in report["tiers"] if t["name"] == "large")
@@ -213,7 +213,7 @@ def test_fable_window_only_blocks_fable_models_for_chats_and_agents():
         "claude", {"weekly_fable": {"used": 100, "resets_at": soon(48)}}
     )
     assert pick_model(providers, "large") == "claude/claude-opus-5-5"
-    assert pick_agent(providers, "large").model == "anthropic/claude-opus-5-5"
+    assert pick_agent(providers, "large").model == "claude-opus-5-5"
     record_usage_windows(
         "claude", {"weekly_fable": {"used": 99, "resets_at": time.time() - 1}}
     )
@@ -277,6 +277,10 @@ def test_an_agent_tier_picks_only_what_the_manager_runs():
     assert pick_agent(providers, "large", ("claude", "codex")).agent == "codex"
     with pytest.raises(ValueError, match="this manager runs kimi"):
         pick_agent(providers, "large", ("kimi",))
+    # The tier's omp entry on the Claude subscription is never a candidate:
+    # Claude subscriptions run only on the claude CLI.
+    with pytest.raises(ValueError, match="this manager runs omp"):
+        pick_agent(providers, "large", ("omp",))
 
 
 @pytest.mark.django_db

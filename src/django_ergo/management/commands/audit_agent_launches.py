@@ -1,4 +1,7 @@
-"""Read-only export of the first twenty natural launches after a baseline."""
+"""Read-only export of the first twenty natural launches after a baseline.
+
+Actual (admitted) launches fill the twenty; refused admissions in the same
+window are exported and counted separately, up to a bounded scan."""
 
 import json
 
@@ -8,8 +11,12 @@ from django.utils.dateparse import parse_datetime
 from django.utils.timezone import is_naive
 
 from django_ergo.bots.launch_audit import audit
+from django_ergo.bots.launch_audit import guard_outcome
 from django_ergo.bots.launch_audit import project_launch
 from django_ergo.conversation.models import AgentLaunch
+
+TARGET = 20
+MAX_ROWS = 500  # refusals and unknowns scanned alongside the twenty launches
 
 
 class Command(BaseCommand):
@@ -41,9 +48,15 @@ class Command(BaseCommand):
                 bot_name=options["bot"],
             )
             .select_related("worker")
-            .order_by("created_at", "pk")[:20]
+            .order_by("created_at", "pk")[:MAX_ROWS]
         )
-        records = [project_launch(row) for row in rows]
+        records, launched = [], 0
+        for row in rows:
+            record = project_launch(row)
+            records.append(record)
+            launched += guard_outcome(record) == "admitted"
+            if launched >= TARGET:
+                break
         if options["jsonl"]:
             for record in records:
                 self.stdout.write(json.dumps(record))

@@ -29,6 +29,10 @@ def _provider_switches_without_db(request, monkeypatch):
         DB_FIXTURES & set(request.fixturenames)
     ):
         monkeypatch.setattr("django_ergo.bots.pools.disabled_providers", set)
+        # The stale-usage refusal's sync-error diagnostic reads the database.
+        monkeypatch.setattr(
+            "django_ergo.bots.routing.last_usage_sync_error", lambda provider: ""
+        )
         monkeypatch.setattr(
             "django_ergo.bots.pools.paid_dispatch_problem", lambda **kwargs: ""
         )

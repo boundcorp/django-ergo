@@ -1037,6 +1037,15 @@ def test_subscription_fallback_refuses_paid_and_unauthenticated_paths(
             plugin.recover_launch(
                 ctx,
                 "sub-fallback-guard",
+                agent="codex",
+                model="openai/gpt-5",
+                reason="try paid api",
+            )
+        # omp never runs an OpenAI model at all (native-CLI rule).
+        with pytest.raises(ValueError, match="native CLI"):
+            plugin.recover_launch(
+                ctx,
+                "sub-fallback-guard",
                 agent="omp",
                 model="openai/gpt-5",
                 reason="try paid api",
@@ -1568,22 +1577,27 @@ def test_legacy_aliased_metered_provider_refused_for_subscription_fallback(
     )
     with monkeypatch.context() as mp:
         mp.setattr(plugin.manager, "routing_providers", lambda _ctx, _spec: aliased)
-        with pytest.raises(ValueError, match="metered"):
-            plugin.recover_launch(
-                ctx,
-                "aliased-metered",
-                agent="omp",
-                model="openai/gpt-5",
-                reason="aliased metered openai",
-            )
-        with pytest.raises(ValueError, match="metered"):
-            plugin.recover_launch(
-                ctx,
-                "aliased-metered",
-                agent="omp",
-                model="anthropic/claude-sonnet-5-5",
-                reason="aliased metered anthropic",
-            )
+        for agent, model in (
+            ("codex", "openai/gpt-5"),
+            ("claude", "anthropic/claude-sonnet-5-5"),
+        ):
+            with pytest.raises(ValueError, match="metered"):
+                plugin.recover_launch(
+                    ctx,
+                    "aliased-metered",
+                    agent=agent,
+                    model=model,
+                    reason=f"aliased metered {model}",
+                )
+            # Through omp, the native-CLI rule refuses first.
+            with pytest.raises(ValueError, match="native CLI"):
+                plugin.recover_launch(
+                    ctx,
+                    "aliased-metered",
+                    agent="omp",
+                    model=model,
+                    reason=f"aliased metered {model}",
+                )
     assert calls == before
 
 

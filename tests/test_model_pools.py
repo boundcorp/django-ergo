@@ -816,6 +816,114 @@ def test_omp_is_refused_on_a_metered_route(user):
     assert "omp" in str(refused.value)
 
 
+MIXED = POOLS.replace(
+    "    routes: [openai, anthropic]\n",
+    "    routes: [openai, anthropic, claude]\n"
+    "    agents:\n"
+    "      medium:\n"
+    "        - {agent: claude, model: claude-opus-5-5, provider: claude}\n"
+    "        - {agent: codex, model: gpt-6.1-sol, provider: openai}\n",
+)
+
+
+@pytest.mark.django_db
+def test_mixed_pool_never_falls_back_from_subscription_to_paid(user, monkeypatch):
+    """Even with a (future) manager that confines and bounds spend, a pool
+    holding subscription routes never picks its paid routes automatically."""
+    import time
+
+    assert MIXED != POOLS
+    fund(parse_providers(MIXED), user)
+    _, found = registry_of(MIXED)
+    bot = found["devbox"]
+    session = chat(bot, user, pool="paid")
+    now = time.time()
+    usage = routing._Usage()
+    window = {"used": 100.0, "resets_at": now + 86400, "observed_at": now}
+    usage["claude"] = {"weekly": 100.0}
+    usage.windows["claude"] = {"weekly": window}
+    monkeypatch.setattr(routing, "current_usage", lambda now=None: usage)
+    receipt: dict = {}
+    with pytest.raises(pools.PoolRefusal) as refused:
+        pools.select_agent(
+            bot,
+            session,
+            tier="medium",
+            confinable=True,
+            spend_bounded=True,
+            receipt=receipt,
+        )
+    assert refused.value.code == pools.EXHAUSTED
+    assert "claude weekly exhausted" in str(refused.value)
+    assert any(
+        r["route"] == "openai/gpt-6.1-sol"
+        and "never an automatic fallback" in r["reason"]
+        for r in refused.value.rejected
+    )
+    assert not InferenceRequest.objects.exists()  # nothing reserved
+    assert {c["provider"] for c in receipt["candidates"]} == {"claude"}
+    # Fresh Claude quota: the subscription route is picked, never the paid one.
+    fresh_coding_usage(monkeypatch, "claude")
+    decision = pools.select_agent(
+        bot, session, tier="medium", confinable=True, spend_bounded=True
+    )
+    assert (decision.choice.provider, decision.billing) == ("claude", "subscription")
+    # Naming the paid route is the owner's own choice: admitted on its own,
+    # with an honest receipt.
+    receipt = {}
+    decision = pools.select_agent(
+        bot,
+        session,
+        model="openai/gpt-6.1-sol",
+        agent="codex",
+        confinable=True,
+        spend_bounded=True,
+        receipt=receipt,
+    )
+    assert decision.metered and decision.choice.provider == "openai"
+    (paid,) = receipt["candidates"]
+    assert paid["billing"] == "metered"
+    assert paid["guard"].startswith("eligible (paid route")
+
+
+@pytest.mark.django_db
+def test_a_model_outside_the_requested_tier_is_a_mismatch_not_exhaustion(
+    user, monkeypatch
+):
+    fresh_coding_usage(monkeypatch)
+    _, found = registry_of()
+    bot = found["devbox"]
+    session = chat(bot, user)
+    # claude-sonnet-5-5 is a subscription model, but not a medium agent.
+    with pytest.raises(pools.PoolRefusal) as refused:
+        pools.select_agent(bot, session, tier="medium", model="claude-sonnet-5-5")
+    assert refused.value.code == pools.PIN_OUT_OF_POOL
+    assert "exhausted" not in str(refused.value)
+
+
+@pytest.mark.django_db
+def test_pool_routes_refuse_omp_on_claude_and_openai_subscriptions(user, monkeypatch):
+    fresh_coding_usage(monkeypatch)
+    text = POOLS.replace(
+        "    routes: [claude, chatgpt, xai-oauth]\n",
+        "    routes: [claude, chatgpt, xai-oauth]\n"
+        "    agents:\n"
+        "      medium:\n"
+        "        - {agent: omp, model: anthropic/claude-opus-5-5, provider: claude}\n"
+        "        - {agent: omp, model: openai-codex/gpt-6.1-sol, provider: chatgpt}\n",
+    )
+    _, found = registry_of(text)
+    bot = found["devbox"]
+    session = chat(bot, user)
+    with pytest.raises(pools.PoolRefusal) as refused:
+        pools.select_agent(bot, session, tier="medium")
+    assert refused.value.code == pools.NO_ROUTE
+    assert all("native CLI" in r["reason"] for r in refused.value.rejected)
+    for model in ("anthropic/claude-opus-5-5", "openai-codex/gpt-6.1-sol"):
+        with pytest.raises(pools.PoolRefusal, match="native CLI"):
+            pools.select_agent(bot, session, model=model, agent="omp")
+
+
 def test_local_shell_confines_env_and_flags(tmp_path, monkeypatch):
     from django_ergo.plugins.local_shell import LocalShellPlugin
 
