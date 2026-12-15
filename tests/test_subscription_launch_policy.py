@@ -1068,3 +1068,13 @@ def test_opaque_legacy_target_matches_its_own_row_despite_path_alias(launch_env)
     row.request["spec"]["workspace"] = f"path:{ROOT}/old"
     row.save()
     assert list(_fence_candidates(scope, f"path:{ROOT}/elsewhere", other)) == []
+
+
+def test_empty_suffix_legacy_identity_is_opaque_not_a_composite():
+    from django_ergo.bots.agent_launches import canonical_workspace
+    from django_ergo.bots.agent_launches import same_worktree
+
+    opaque = "id:00000000-0000-0000-0000-000000000000"
+    assert canonical_workspace(opaque + "::") == opaque
+    assert same_worktree(opaque + "::", opaque)
+    assert not same_worktree(opaque + "::", opaque + "::/different")

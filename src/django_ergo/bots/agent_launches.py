@@ -794,7 +794,8 @@ def canonical_workspace(selector: str | None) -> str | None:
     if not selector or not selector.startswith("id:"):
         return None
     repo, sep, path = selector.partition("::")
-    if not sep:
+    if not sep or not path:
+        # Orca also accepts the legacy opaque form with an empty :: suffix.
         return repo if repo != "id:" else None
     if not path.startswith("/"):
         return None
