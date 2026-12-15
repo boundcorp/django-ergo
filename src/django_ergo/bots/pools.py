@@ -2557,7 +2557,7 @@ def _agent_route(providers: Providers, choice: AgentChoice) -> tuple[str, str]:
     return choice.provider, choice.model
 
 
-def _match_explicit(
+def _match_explicit(  # noqa: C901
     providers: Providers, pool: Pool, tier: str, agent: str, model: str
 ) -> list[AgentChoice]:
     """Pool routes an explicit coding model (CLI name or provider/model) names."""
@@ -2572,8 +2572,12 @@ def _match_explicit(
             continue
         else:
             name = model
+            if provider.worker_only and agent != routing.WORKER_AGENTS.get(
+                provider.type
+            ):
+                continue
         if provider.worker_only:
-            if not sep or not pool.contains(provider.name, name):
+            if not pool.contains(provider.name, name):
                 continue
             bound = routing.WORKER_AGENTS.get(provider.type)
             if not bound:
@@ -2610,8 +2614,8 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
 ) -> Decision | None:
     """The coding agent route for a launch in the active pool, or PoolRefusal.
     ``providers`` is a manager's restricted view (scoped Orca), intersected
-    with the pool. Returns None in a legacy deployment for an explicit model
-    (the caller keeps today's explicit-model handling). Runs the ORM."""
+    with the pool. Legacy explicit models pass the same coding-subscription
+    admission as tier choices. Runs the ORM."""
     bot_providers = bot.providers
     scoped = providers if providers is not None else bot_providers
     privacy = privacy_for(bot, session)
@@ -2637,23 +2641,34 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if bot_providers.pools.legacy:
         if issue := paid_dispatch_problem(legacy=True):
             raise PoolRefusal(NO_CODING_ROUTE, issue, consumer=CODING)
-        if not tier:
-            if model:
-                matches = _match_explicit(
-                    bot_providers,
-                    legacy_pool(bot_providers.providers),
-                    "",
-                    agent,
-                    model,
-                )
-                off = disabled_providers()
-                if matches and all(
-                    not provider_enabled(bot_providers.providers[c.provider], off)
-                    for c in matches
-                ):
-                    msg = f"Coding model {model!r}: its provider is switched off"
-                    raise PoolRefusal(PROVIDER_DISABLED, msg, consumer=CODING)
-            return None
+        tier = tier or ("" if model else "medium")
+        if model:
+            matches = _match_explicit(
+                scoped, legacy_pool(scoped.providers), "", agent, model
+            )
+            if tier:
+                admitted = scoped.routing.agents.get(tier_of(tier), [])
+                matches = [
+                    a
+                    for a in admitted
+                    if any(
+                        c.provider == a.provider
+                        and c.agent == a.agent
+                        and c.model == a.model
+                        for c in matches
+                    )
+                ]
+            if not matches:
+                msg = f"Coding model {model!r} has no admitted subscription route for the requested capability (metered/unlisted routes refused)"
+                raise PoolRefusal(NO_CODING_ROUTE, msg, consumer=CODING)
+            # Explicit choices retain their exact model, but run every subscription gate.
+            tier = "explicit"
+            scoped = replace(
+                scoped,
+                routing=replace(
+                    scoped.routing, agents={**scoped.routing.agents, tier: matches}
+                ),
+            )
         # An explicit agent narrows the tier, as in a pool (routing.prefer
         # and pace only choose among what the request allows).
         runnable = (
@@ -2842,6 +2857,32 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
             msg = f"No coding route in pool {view.title!r} can launch ({reasons})"
             raise PoolRefusal(code, msg, pool=view.name, rejected=rejected)
         usage = routing.current_usage()
+        usage = routing.gemini_usage_only(
+            usage, {c.provider for c in eligible if c.agent == "antigravity"}
+        )
+        rules = routing.active_rules(bot_providers.routing)
+        compared = list(eligible)
+        eligible = [
+            c
+            for c in eligible
+            if not routing.coding_usage_block(c, bot_providers, usage)
+        ]
+        if receipt is not None:
+            receipt["candidates"] = routing.candidate_receipts(
+                compared, bot_providers, usage, rules
+            )
+        if model:
+            matches = _match_explicit(bot_providers, view.pool, "", agent, model)
+            eligible = [
+                c
+                for c in eligible
+                if any(
+                    c.provider == a.provider
+                    and c.agent == a.agent
+                    and c.model == a.model
+                    for a in matches
+                )
+            ]
         picked = routing.choose(
             eligible,
             lambda c: c.provider,

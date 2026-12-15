@@ -1,0 +1,132 @@
+"""Offline audit of exported launch receipts. No provider/Orca/model calls."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+
+def project_launch(row):
+    """Export only bounded policy evidence, never task briefs or credentials."""
+    request = row.request or {}
+    spec = request.get("spec") or {}
+    state = (row.worker.state if row.worker_id else row.watch_state) or {}
+    evidence = row.evidence or {}
+    handle = row.handle or {}
+    receipt = state.get("dispatch_receipt") or {}
+    return {
+        "launch_id": str(row.pk),
+        "created_at": row.created_at.isoformat(),
+        "task": handle.get("task"),
+        "dispatch": handle.get("dispatch"),
+        "scope": request.get("scope"),
+        "worktree": handle.get("worktree") or spec.get("workspace"),
+        "required_tier": receipt.get("required_tier"),
+        "reuse": evidence.get("reuse") or receipt.get("reuse"),
+        "pin": receipt.get("pin"),
+        "selection": receipt.get("selection") or evidence.get("routing_failure"),
+        "requested": receipt.get("requested"),
+        "selected": receipt.get("selected"),
+        "requested_argv": evidence.get("requested_argv"),
+        "accepted_argv": evidence.get("accepted_argv"),
+        "argv_provenance": evidence.get("argv_provenance", "unknown"),
+        "planned": receipt.get("planned"),
+        "launched": receipt.get("launched"),
+        "actual_model": receipt.get("actual_model"),
+        "actual_model_provenance": receipt.get("actual_model_provenance", "unknown"),
+        "launch_model": receipt.get("launch_model"),
+        "launch_model_provenance": receipt.get("launch_model_provenance", "unknown"),
+        "billing_mode": receipt.get("billing_mode", "unknown"),
+        "billing_mode_provenance": receipt.get("billing_mode_provenance", "unknown"),
+        "billing_verified": False,
+        "guard_outcome": receipt.get("guard_outcome")
+        or ("refused" if evidence.get("admission_refusal") else "unknown"),
+        "guard_reason": evidence.get("admission_refusal"),
+        "status": row.status,
+        "failure_types": [
+            attempt.get("error_type")
+            for attempt in evidence.get("terminated_attempts", [])
+        ],
+    }
+
+
+def audit(records, limit=20):  # noqa: C901
+    seen = set()
+    launches = []
+    for record in records:
+        identity = record.get("launch_id")
+        if not identity or identity in seen:
+            continue
+        seen.add(identity)
+        selection = record.get("selection") or {}
+        unknown = [
+            name
+            for name in (
+                "task",
+                "scope",
+                "worktree",
+                "required_tier",
+                "requested_argv",
+                "accepted_argv",
+            )
+            if not record.get(name)
+        ]
+        if record.get("actual_model") in (None, "", "unobserved", "unknown"):
+            unknown.append("actual_model")
+        if not record.get("billing_verified"):
+            unknown.append("billing_verification")
+        if not selection.get("candidates"):
+            unknown.append("candidate_evidence")
+        pin = record.get("pin") or {}
+        selected = record.get("selected") or {}
+        requested = record.get("requested") or {}
+        explicit_gpt = (
+            requested.get("agent") == "codex"
+            or "gpt-" in requested.get("model", "").lower()
+        )
+        violations = []
+        if explicit_gpt and (
+            not pin.get("reason")
+            or pin.get("kind") not in {"user_pin", "capability", "continuation"}
+        ):
+            violations.append("explicit_gpt_reason_missing")
+        if pin.get("kind") == "user_pin" and not pin.get("authority"):
+            violations.append("user_pin_authority_missing")
+        if record.get("billing_mode") == "metered":
+            violations.append("paid_route")
+        if record.get("guard_outcome") != "admitted":
+            unknown.append("guard_outcome")
+        launches.append(
+            {
+                **record,
+                "selected": selected,
+                "unknown": unknown,
+                "violations": violations,
+            }
+        )
+        if len(launches) >= limit:
+            break
+    return {
+        "target": limit,
+        "observed": len(launches),
+        "remaining": max(0, limit - len(launches)),
+        "violations": sum(bool(r["violations"]) for r in launches),
+        "launches": launches,
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "input", type=Path, help="JSONL exported from natural launch journals"
+    )
+    args = parser.parse_args()
+    records = [
+        json.loads(line) for line in args.input.read_text().splitlines() if line.strip()
+    ]
+    print(json.dumps(audit(records), indent=2))  # noqa: T201
+
+
+if __name__ == "__main__":
+    main()

@@ -34,6 +34,21 @@ def legacy_pace_tests_without_login_state(monkeypatch):
     )
 
 
+@pytest.fixture(autouse=True)
+def known_subscription_usage(request):
+    if request.node.name in {
+        "test_agents_use_subscriptions_only",
+        "test_an_agent_tier_picks_only_what_the_manager_runs",
+        "test_remote_agent_does_not_require_provider_cli_on_host",
+        "test_agent_picks_are_logged",
+    }:
+        # Tests may replace these readings to exercise specific windows.
+        for provider in ("claude", "chatgpt", "xai-oauth"):
+            record_usage_windows(
+                provider, {"weekly": {"used": 0, "resets_at": time.time() + 6 * 86400}}
+            )
+
+
 PROVIDERS = f"""
 default: auto/medium
 providers:

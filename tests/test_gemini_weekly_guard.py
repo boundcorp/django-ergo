@@ -95,6 +95,8 @@ def test_config_and_automatic_selection(monkeypatch):
     monkeypatch.setattr(routing, "_eligible_coding_logins", lambda _p, c, _t, _e: c)
     monkeypatch.setattr(routing, "active_rules", lambda r: r.rules)
     usage = routing._Usage()
+    usage["claude"] = {"weekly": 40}
+    usage.windows["claude"] = {"weekly": weekly(now, 40)}
     usage["google-ai"] = {"weekly": 20, "five_hour": 1}
     usage.windows["google-ai"] = {
         "weekly": weekly(now, 20),
@@ -137,16 +139,36 @@ def test_explicit_worker_pause_without_model_and_pinned(monkeypatch):
     from django_ergo.bots import agents
     from django_ergo.bots import model_choice
     from django_ergo.bots import pools
+    from django_ergo.bots import routing
 
     provider = Provider(
         name="google-ai", type="antigravity", worker_pause_until=time.time() + 60
     )
-    providers = SimpleNamespace(providers={"google-ai": provider})
+    providers = SimpleNamespace(
+        providers={"google-ai": provider}, routing=routing.Routing()
+    )
     ctx = SimpleNamespace(bot=SimpleNamespace(providers=providers), session=object())
     manager = agents.AgentManager()
     manager.agents = ("antigravity",)
     monkeypatch.setattr(model_choice, "check", lambda _bot, model, _kind: model)
-    monkeypatch.setattr(pools, "select_agent", lambda *a, **k: None)
+    monkeypatch.setattr(routing, "current_usage", routing._Usage)
+    monkeypatch.setattr(routing, "active_rules", lambda r: r.rules)
+    monkeypatch.setattr(
+        pools,
+        "select_agent",
+        lambda *a, **k: pools.Decision(
+            consumer="coding",
+            pool="legacy",
+            route="google-ai/gemini-4-neon-high",
+            billing="subscription",
+            legacy=True,
+            choice=routing.AgentChoice(
+                agent="antigravity",
+                provider="google-ai",
+                model=k.get("model") or "antigravity/gemini-4-neon-high",
+            ),
+        ),
+    )
     for model in ("", "antigravity/gemini-4-neon-high"):
         spec = agents.AgentSpec(
             brief="test", workspace="test", agent="antigravity", model=model
@@ -163,13 +185,32 @@ def _orca_agy_route(monkeypatch, provider):
     from django_ergo.bots import pools
     from django_ergo.bots import routing
 
-    providers = SimpleNamespace(providers={"google-ai": provider})
+    providers = SimpleNamespace(
+        providers={"google-ai": provider}, routing=routing.Routing()
+    )
     ctx = SimpleNamespace(bot=SimpleNamespace(providers=providers), session=object())
     manager = agents.AgentManager()
     manager.name = "orca"
     manager.agents = ("antigravity",)
     monkeypatch.setattr(model_choice, "check", lambda _bot, model, _kind: model)
-    monkeypatch.setattr(pools, "select_agent", lambda *a, **k: None)
+    monkeypatch.setattr(routing, "current_usage", routing._Usage)
+    monkeypatch.setattr(routing, "active_rules", lambda r: r.rules)
+    monkeypatch.setattr(
+        pools,
+        "select_agent",
+        lambda *a, **k: pools.Decision(
+            consumer="coding",
+            pool="legacy",
+            route="google-ai/gemini-4-neon-high",
+            billing="subscription",
+            legacy=True,
+            choice=routing.AgentChoice(
+                agent="antigravity",
+                provider="google-ai",
+                model=k.get("model") or "antigravity/gemini-4-neon-high",
+            ),
+        ),
+    )
     monkeypatch.setattr(routing, "coding_login_error", lambda _store: "")
     return ctx, manager
 
@@ -235,7 +276,11 @@ def test_agy_route_receipt_keeps_requested_selected_launched_and_actual_apart(
 
     default = agents.AgentSpec(brief="test", workspace="test", agent="antigravity")
     _, _, state, _ = agents.resolve_launch_route(ctx, default, manager)
-    assert state["dispatch_receipt"]["planned"]["argv"] == ["agy"]
+    assert state["dispatch_receipt"]["planned"]["argv"] == [
+        "agy",
+        "--model",
+        "gemini-4-neon-high",
+    ]
     assert "launched" not in state["dispatch_receipt"]
 
     unknown = agents.AgentSpec(

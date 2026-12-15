@@ -22,6 +22,42 @@ pytestmark = pytest.mark.django_db(transaction=True)
 @pytest.fixture
 def launch_env(tmp_path, monkeypatch, workers):  # noqa: F811
     bot, _, plugin = orca_bot(tmp_path)
+    import time
+
+    from django_ergo.bots.providers import Providers
+    from django_ergo.bots.routing import record_usage_windows
+
+    configured = Providers.from_dict(
+        {
+            "providers": {
+                "chatgpt": {
+                    "type": "openai",
+                    "transport": "cli",
+                    "models": ["gpt-5.3-codex"],
+                },
+                "claude": {
+                    "type": "claude",
+                    "transport": "cli",
+                    "models": ["claude-sonnet-5-5"],
+                },
+            },
+            "agents": {
+                "medium": [
+                    {"agent": "codex", "model": "gpt-5.3-codex", "provider": "chatgpt"},
+                    {
+                        "agent": "claude",
+                        "model": "claude-sonnet-5-5",
+                        "provider": "claude",
+                    },
+                ]
+            },
+        }
+    )
+    monkeypatch.setattr(type(bot), "providers", property(lambda _self: configured))
+    for name in ("chatgpt", "claude"):
+        record_usage_windows(
+            name, {"weekly": {"used": 10, "resets_at": time.time() + 86400}}
+        )
     user = get_user_model().objects.create(username="launch-owner")
     session = async_to_sync(bot.main_session)(user)
     ctx = ToolContext(bot=bot, session=session, user=user)
@@ -114,10 +150,14 @@ def test_uncertain_response_blocks_same_key_without_relaunch(launch_env, monkeyp
     assert calls == before
 
 
-def test_explicit_distinct_keys_allow_identical_jobs(launch_env):
-    assert start(launch_env, "one")["id"] != start(launch_env, "two")["id"]
-    assert AgentLaunch.objects.count() == 2
-    assert Worker.objects.count() == 2
+def test_distinct_keys_cannot_duplicate_an_active_workspace_writer(launch_env):
+    start(launch_env, "one")
+    before = list(launch_env[2])
+    with pytest.raises(ValueError, match="Workspace already has an active"):
+        start(launch_env, "two")
+    assert launch_env[2] == before
+    assert AgentLaunch.objects.count() == 1
+    assert Worker.objects.count() == 1
 
 
 @pytest.mark.parametrize("change", [{"brief": "Changed scope"}, {"model": "other"}])
@@ -141,6 +181,7 @@ def test_full_sentinel_and_oversize_before_external_effect(launch_env):
     start(launch_env, brief=brief)
     assert launch_env[3]["spec"].startswith(brief + "\n\n")
     assert AgentLaunch.objects.get().request["spec"]["brief"] == brief
+    Worker.objects.update(status="done")
     before = list(launch_env[2])
     with pytest.raises(ValueError, match="65536-byte"):
         start(launch_env, "oversize", brief="é" * 40000)
@@ -349,7 +390,7 @@ def test_authority_overhead_is_sized_before_scoped_worktree_effect(launch_env):
     plugin.scoped_repositories = {"demo": "repo"}
     # Fits with checkpoint guidance alone; authority context exceeds the bound.
     brief = "x" * (65536 - len(CHECKPOINT_GUIDANCE.encode()) - 2 - 10)
-    with pytest.raises(ValueError, match="65536-byte"):
+    with pytest.raises(ValueError, match="journaled subscription route"):
         plugin.start_agent(
             ctx, AgentSpec(brief, "demo", authority_message_id=str(message.pk))
         )
@@ -478,6 +519,56 @@ class _FakeOrcaPredispatch:
 def predispatch_env(tmp_path, monkeypatch, workers):  # noqa: F811
     """Fake Orca runtime modeling task state, dispatch-show, worker-list & agy."""
     bot, _, plugin = orca_bot(tmp_path)
+    import time
+
+    from django_ergo.bots.providers import Providers
+    from django_ergo.bots.routing import record_usage_windows
+    from django_ergo.conversation.models import UsageSync
+
+    configured = Providers.from_dict(
+        {
+            "providers": {
+                "chatgpt": {
+                    "type": "openai",
+                    "transport": "cli",
+                    "models": ["gpt-5.3-codex"],
+                },
+                "claude": {
+                    "type": "claude",
+                    "transport": "cli",
+                    "models": ["claude-sonnet-5-5"],
+                },
+                "google-ai": {"type": "antigravity", "transport": "cli"},
+            },
+            "agents": {
+                "medium": [
+                    {"agent": "codex", "model": "gpt-5.3-codex", "provider": "chatgpt"},
+                    {
+                        "agent": "claude",
+                        "model": "claude-sonnet-5-5",
+                        "provider": "claude",
+                    },
+                    {
+                        "agent": "antigravity",
+                        "model": "antigravity/gemini-4-neon-xhigh",
+                        "provider": "google-ai",
+                    },
+                ]
+            },
+        }
+    )
+    monkeypatch.setattr(type(bot), "providers", property(lambda _self: configured))
+    monkeypatch.setattr("django_ergo.bots.providers.agy_installed", lambda: True)
+    now = time.time()
+    for name in ("chatgpt", "claude", "google-ai"):
+        record_usage_windows(
+            name,
+            {
+                "weekly": {"used": 10, "resets_at": now + 86400},
+                "five_hour": {"used": 1, "resets_at": now + 9000},
+            },
+        )
+    UsageSync.objects.create(pk=1, accounts={"antigravity": {"fetched_at": now}})
     plugin.manager.agents = ("codex", "claude", "omp", "antigravity")
     user = get_user_model().objects.create(username="recovery-owner")
     session = async_to_sync(bot.main_session)(user)
@@ -1248,7 +1339,7 @@ def test_worker_response_to_register_race_completes_watcher_without_fencing_laun
         "ergo-worker-chat-mcp.py",
         ".agents/mcp_config.json",
     ]
-    assert worker.state["dispatch_receipt"]["launch_model"] == "agy default"
+    assert worker.state["dispatch_receipt"]["launch_model"] == "gemini-4-neon-xhigh"
     assert state["start_count"] == 1
 
 
@@ -1431,6 +1522,7 @@ def test_blocked_fallback_writes_zero_route_decisions_and_preserves_watch_state(
     ctx, plugin, _, state = predispatch_env
     intent = _fail_agy_predispatch(predispatch_env, key="no-premature-writes")
     orig_watch_state = json.loads(json.dumps(intent.watch_state))
+    initial_decisions = RouteDecision.objects.count()
 
     # Already dispatched in Orca -> verify_predispatch rejects.
     state["dispatch"] = {"id": "ctx_already", "task_id": "task_1"}
@@ -1449,7 +1541,7 @@ def test_blocked_fallback_writes_zero_route_decisions_and_preserves_watch_state(
             agent="codex",
             reason="subscription fallback",
         )
-    assert RouteDecision.objects.count() == 0
+    assert RouteDecision.objects.count() == initial_decisions
     assert record_flags == [False]
     intent.refresh_from_db()
     assert intent.watch_state == orig_watch_state

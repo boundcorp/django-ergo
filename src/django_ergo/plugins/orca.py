@@ -349,6 +349,9 @@ def _set_launch_model(ctx, model: str, provenance: str) -> None:
     receipt = dict(ctx.state.get("dispatch_receipt") or {})
     receipt["launch_model"] = model
     receipt["launch_model_provenance"] = provenance
+    if provenance == "omp session log":
+        receipt["actual_model"] = model
+        receipt["actual_model_provenance"] = provenance
     ctx.state["dispatch_receipt"] = receipt
 
 
@@ -1115,7 +1118,9 @@ class OrcaPlugin(BotPlugin):
     ) -> tuple[str, str, str, dict]:
         """Create the task and worker: task id, run id, owning mailbox, receipt."""
         from django_ergo.bots.agent_launches import checkpoint
+        from django_ergo.bots.agent_launches import require_admitted_selection
 
+        require_admitted_selection(agent, model, effort)
         if agent == "antigravity":
             # An unknown agy model or effort fails before any Orca task exists.
             agy_launch_flags(model, effort)
@@ -1212,6 +1217,7 @@ class OrcaPlugin(BotPlugin):
             checkpoint(
                 "worker_start",
                 handle=ws_handle or None,
+                requested_argv=args,
                 **({"worker_start_request_id": request_id} if request_id else {}),
             )
         except Exception:
@@ -1230,7 +1236,12 @@ class OrcaPlugin(BotPlugin):
         known = {"dispatch": dispatch_id} if dispatch_id else {}
         if "nativeUsageIdentity" in receipt:
             known["nativeUsageIdentity"] = receipt["nativeUsageIdentity"]
-        checkpoint("worker_response", handle=known)
+        checkpoint(
+            "worker_response",
+            handle=known,
+            accepted_argv=args if dispatch_id else None,
+            argv_provenance="worker-start returned dispatch identity; model acceptance unverified",
+        )
         return receipt
 
     def seed_claude_trust(self, worktree: str, path: str) -> None:
@@ -1406,6 +1417,9 @@ class OrcaPlugin(BotPlugin):
         authority_message_id: str = "",
         supersedes_worker_id: str = "",
         launch_key: str = "",
+        selection_kind: str = "",
+        selection_reason: str = "",
+        reuse_worker_id: str = "",
     ) -> dict:
         """``orca_start_worker``: ``bots.agents.start`` on this plugin's manager."""
         from django_ergo.bots import agents
@@ -1424,6 +1438,9 @@ class OrcaPlugin(BotPlugin):
                 authority_message_id,
                 supersedes_worker_id,
                 launch_key,
+                selection_kind=selection_kind,
+                selection_reason=selection_reason,
+                reuse_worker_id=reuse_worker_id,
             ),
             self.manager.name,
         )
@@ -1741,6 +1758,9 @@ class OrcaPlugin(BotPlugin):
             verified["mailbox"],
         )
         worktree, worktree_path = verified["worktree"], verified["path"]
+        from django_ergo.bots.agent_launches import require_admitted_route
+
+        require_admitted_route(effective_spec)
         chat_tools, launch, agy_terminal = self._prepare_recovery_environment(
             ctx, effective_spec, worktree, worktree_path
         )
@@ -1810,6 +1830,9 @@ class OrcaPlugin(BotPlugin):
         }
 
     def start_agent(self, ctx: ToolContext, spec: AgentSpec) -> dict:
+        from django_ergo.bots.agent_launches import require_admitted_route
+
+        require_admitted_route(spec)
         # Size the complete authority context before creating even a worktree.
         brief, _, _ = self.launch_context(ctx, spec)
         if (
@@ -2920,7 +2943,7 @@ class OrcaPlugin(BotPlugin):
                 },
                 "agent": {
                     "type": "string",
-                    "description": "Optional agent pin: codex, claude, omp or antigravity (default codex without a tier)",
+                    "description": "Optional agent pin: codex, claude, omp or antigravity; default uses medium capability and subscription pace",
                 },
                 "title": {
                     "type": "string",
@@ -2940,7 +2963,7 @@ class OrcaPlugin(BotPlugin):
                         "Pick agent, model and effort for a configured agents tier in "
                         "providers.yaml (including custom names) from a subscription "
                         "with the best safe pace score; prefer tier over provider pins "
-                        "(replaces agent, model and effort)"
+                        "(default medium; preserves explicit pins and required capabilities)"
                     ),
                 },
                 "supersedes_worker_id": {
@@ -2950,6 +2973,19 @@ class OrcaPlugin(BotPlugin):
                 "launch_key": {
                     "type": "string",
                     "description": "Request identity: retry the same key and original arguments for recovery; distinct intended jobs need distinct keys",
+                },
+                "selection_kind": {
+                    "type": "string",
+                    "enum": ["user_pin", "capability", "continuation"],
+                    "description": "Reason category required for explicit GPT selection",
+                },
+                "selection_reason": {
+                    "type": "string",
+                    "description": "Concrete reason for exceptional selection; a user pin also needs authenticated authority",
+                },
+                "reuse_worker_id": {
+                    "type": "string",
+                    "description": "Reuse a live exact same-task worker; all original arguments and scope must match. Never interrupts or starts a duplicate.",
                 },
                 "authority_message_id": {
                     "type": "string",
@@ -2971,6 +3007,9 @@ class OrcaPlugin(BotPlugin):
             authority_message_id: str = "",
             supersedes_worker_id: str = "",
             launch_key: str = "",
+            selection_kind: str = "",
+            selection_reason: str = "",
+            reuse_worker_id: str = "",
         ) -> dict:
             return plugin.start_worker(
                 ctx,
@@ -2984,6 +3023,9 @@ class OrcaPlugin(BotPlugin):
                 authority_message_id,
                 supersedes_worker_id,
                 launch_key,
+                selection_kind,
+                selection_reason,
+                reuse_worker_id,
             )
 
         @bot_tool(
@@ -3062,7 +3104,9 @@ class OrcaAgents(AgentManager):
 
     def __init__(self, plugin: OrcaPlugin):
         self.plugin = plugin
-        self.agents = tuple(plugin.config.get("agents") or ("codex", "claude", "omp"))
+        self.agents = tuple(
+            plugin.config.get("agents") or ("codex", "claude", "omp", "antigravity")
+        )
         if plugin.scoped_repositories is not None:
             self.agents = tuple(plugin.config.get("agents") or ("omp",))
             if not set(self.agents) <= {"claude", "codex", "omp"}:

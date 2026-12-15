@@ -65,6 +65,9 @@ class AgentSpec:
     # Set by bots.pools for a metered route: the one provider key and model the
     # launched process may use (a manager that can't enforce it refuses).
     confinement: dict | None = None
+    selection_kind: str = ""
+    selection_reason: str = ""
+    reuse_worker_id: str = ""
 
 
 def authority_reference(ctx, message_id):
@@ -286,6 +289,10 @@ def start(ctx: ToolContext, spec: AgentSpec, manager: str = "") -> Worker:
 
     check(ctx.bot, spec.model, AGENT)  # a private model refuses before any side effect
     found = manager_for(ctx.bot, manager, ctx)
+    if spec.reuse_worker_id:
+        from django_ergo.bots.agent_launches import reuse_worker
+
+        return reuse_worker(ctx, spec, found)
     if found.name == "orca":
         from django_ergo.bots.agent_launches import launch
 
@@ -341,25 +348,74 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
         "effort": spec.effort,
     }
     routing_receipt: dict = {}
+    pinned = bool(spec.model or spec.agent)
+    if pinned and (spec.agent == "codex" or "gpt-" in spec.model.lower()):
+        if (
+            spec.selection_kind not in {"user_pin", "capability", "continuation"}
+            or not spec.selection_reason.strip()
+        ):
+            msg = "Explicit GPT selection requires selection_kind (user_pin/capability/continuation) and selection_reason"
+            raise ValueError(msg)
+        if spec.selection_kind == "user_pin" and authority is None:
+            msg = "A user pin requires an authenticated authority_message_id"
+            raise ValueError(msg)
+        if spec.selection_kind == "continuation" and not supersedes:
+            from django_ergo.conversation.models import AgentLaunch
+
+            if (
+                not spec.launch_key
+                or not AgentLaunch.objects.filter(
+                    session=ctx.session, bot_name=ctx.bot.name, key=spec.launch_key
+                ).exists()
+            ):
+                msg = "Continuation requires a scoped previous worker or existing launch journal"
+                raise ValueError(msg)
+    if not spec.model and not spec.tier:
+        spec.tier = "medium"
     spec.model = check(ctx.bot, spec.model, AGENT)  # before any side effect
     providers = found.routing_providers(ctx, spec)
+
+    # A pin is an exception to the ranking, never an exception to hard gates.
+    if pinned:
+        from django_ergo.bots import routing
+
+        comparison_tier = routing.tier_of(spec.tier or "medium")
+        usage = routing.current_usage()
+        compared = providers.routing.agents.get(comparison_tier, [])
+        usage = routing.gemini_usage_only(
+            usage, {c.provider for c in compared if c.agent == "antigravity"}
+        )
+        routing_receipt["comparison"] = routing.candidate_receipts(
+            compared,
+            providers,
+            usage,
+            routing.active_rules(providers.routing),
+            found.agents,
+        )
 
     # The active pool (and privacy) decide: a tier picks within the pool, an
     # explicit model must be one of its routes, a metered route needs a
     # manager that can confine it and a reserved per-launch budget.
-    decision = pools.select_agent(
-        ctx.bot,
-        ctx.session,
-        tier=spec.tier,
-        model=spec.model,
-        agent=spec.agent,
-        manager_agents=found.agents,
-        confinable=found.metered_confinement if allow_metered else False,
-        spend_bounded=found.metered_spend_bound if allow_metered else False,
-        providers=providers,
-        receipt=routing_receipt,
-        record=record_pick,
-    )
+    try:
+        decision = pools.select_agent(
+            ctx.bot,
+            ctx.session,
+            tier=spec.tier,
+            model=spec.model,
+            agent=spec.agent,
+            manager_agents=found.agents,
+            confinable=found.metered_confinement if allow_metered else False,
+            spend_bounded=found.metered_spend_bound if allow_metered else False,
+            providers=providers,
+            receipt=routing_receipt,
+            record=record_pick,
+        )
+    except ValueError:
+        from django_ergo.bots.agent_launches import record_routing_failure
+
+        record_routing_failure(routing_receipt)
+        raise
+
     if (
         not allow_metered
         and decision is not None
@@ -372,9 +428,17 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
         msg = "Subscription-only recovery refuses metered/paid routes"
         raise ValueError(msg)
     choice = decision.choice if decision is not None else None
+    if choice is None:
+        msg = "Coding launch requires an admitted subscription routing decision"
+        raise ValueError(msg)
     if choice is not None:
+        if spec.tier and spec.effort and choice.effort and spec.effort != choice.effort:
+            msg = "Explicit effort conflicts with the required capability tier"
+            raise ValueError(msg)
         spec.agent, spec.model = choice.agent, choice.model
-        spec.effort = choice.effort or spec.effort
+        spec.effort = (
+            spec.effort if pinned and spec.effort else choice.effort or spec.effort
+        )
         check(ctx.bot, spec.model, AGENT)
     spec.confinement = (
         pools.confinement(ctx.bot, decision)
@@ -483,6 +547,21 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
         "seen": [],
         "dispatch_receipt": {
             "requested": requested,
+            "required_tier": requested["tier"]
+            or ("medium" if not requested["model"] else "explicit"),
+            "pin": {
+                "kind": spec.selection_kind,
+                "reason": spec.selection_reason,
+                "authority": authority,
+                "semantics_verified": False,
+            }
+            if pinned
+            else None,
+            "reuse": {"outcome": "new", "worker_id": None},
+            "guard_outcome": "admitted",
+            "accepted_argv": None,
+            "actual_model": None,
+            "actual_model_provenance": "unobserved",
             "selected": {
                 "agent": spec.agent,
                 "model": spec.model,
@@ -490,7 +569,7 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             },
             "selection": routing_receipt
             if choice is not None
-            else {"reason": "explicit or manager default"},
+            else {"reason": "no admitted routing decision"},
             **launch_model_fields,
             "billing_mode": decision.billing
             if decision is not None and not decision.legacy
@@ -852,6 +931,19 @@ def agent_toolkit(bot: Bot, ctx: ToolContext):  # noqa: C901
                 "type": "string",
                 "description": "Orca request identity: reuse this exact key and unchanged arguments for recovery; use a new key only for an intentionally distinct job",
             },
+            "selection_kind": {
+                "type": "string",
+                "enum": ["user_pin", "capability", "continuation"],
+                "description": "Reason category for an exceptional explicit GPT selection",
+            },
+            "selection_reason": {
+                "type": "string",
+                "description": "Concrete reason for explicit selection; never infer a user pin",
+            },
+            "reuse_worker_id": {
+                "type": "string",
+                "description": "Prefer an existing live worker for the exact same task, scope, worktree and capability; refuses mismatches",
+            },
             "authority_message_id": {
                 "type": "string",
                 "description": "Optional authenticated user message in this chat; context only",
@@ -873,6 +965,9 @@ def agent_toolkit(bot: Bot, ctx: ToolContext):  # noqa: C901
         authority_message_id: str = "",
         supersedes_worker_id: str = "",
         launch_key: str = "",
+        selection_kind: str = "",
+        selection_reason: str = "",
+        reuse_worker_id: str = "",
     ) -> dict:
         check_spacing(brief, "brief")
         spec = AgentSpec(
@@ -886,6 +981,9 @@ def agent_toolkit(bot: Bot, ctx: ToolContext):  # noqa: C901
             authority_message_id,
             supersedes_worker_id,
             launch_key,
+            selection_kind=selection_kind,
+            selection_reason=selection_reason,
+            reuse_worker_id=reuse_worker_id,
         )
         worker = start(ctx, spec, manager)
         out = {

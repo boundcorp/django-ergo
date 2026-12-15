@@ -595,7 +595,10 @@ def usage_fresh(provider: str, usage: dict, model: str = "", now: float | None =
     for name in names:
         window = details.get(name)
         observed = window.get("observed_at") if isinstance(window, dict) else None
-        if observed is None or now - observed > USAGE_STALE_SECONDS:
+        if (
+            not isinstance(observed, int | float)
+            or not 0 <= now - observed <= USAGE_STALE_SECONDS
+        ):
             return False
     return True
 
@@ -687,21 +690,22 @@ def choose(  # noqa: PLR0913 - preserve custom-router/current contract, add cand
 
     from django_ergo.settings import api_settings
 
-    custom = getattr(api_settings, "MODEL_ROUTER", None)
-    if custom:
-        router = import_string(custom) if isinstance(custom, str) else custom
-        picked = router(candidates, usage, rules, current)
-        if picked is not None and picked not in candidates:
-            # A router picks among the candidates it was given; anything else
-            # (another provider, a private model) would bypass the tier.
-            msg = f"MODEL_ROUTER returned {picked!r}, which isn't one of its candidates"
-            raise ValueError(msg)
-        return picked
+    # Custom policy can choose only after the common hard gates and soft caps.
     safe = [c for c in candidates if not pace_block(provider_of(c), usage, model_of(c))]
     ok = [c for c in safe if not over_limit(provider_of(c), usage, rules, model_of(c))]
     eligible = ok or safe
     if not eligible:
         return None
+    custom = getattr(api_settings, "MODEL_ROUTER", None)
+    if custom:
+        router = import_string(custom) if isinstance(custom, str) else custom
+        picked = router(
+            eligible, usage, rules, current if current in eligible else None
+        )
+        if picked is not None and picked not in eligible:
+            msg = f"MODEL_ROUTER returned {picked!r}, which isn't one of its eligible candidates"
+            raise ValueError(msg)
+        return picked
     clock = time.time()  # All candidates share one instant, including exact ties.
     eligible = preferred(ok, provider_of, usage, rules, model_of, clock) or eligible
     picked = max(
@@ -804,7 +808,96 @@ def _eligible_coding_logins(
     return healthy
 
 
-def pick_agent(  # noqa: C901
+def coding_usage_block(  # noqa: PLR0911
+    candidate: AgentChoice, providers: Providers, usage: dict
+) -> str:
+    """Coding launches need fresh subscription evidence, including explicit pins."""
+    provider = providers.providers[candidate.provider]
+    if provider.metered or provider.transport != "cli":
+        return "coding launch requires a subscription CLI"
+    if candidate.agent == "antigravity":
+        if provider.workers_paused():
+            return "Google workers paused by provider configuration"
+        return gemini_weekly_block(candidate.provider, usage)
+    for name, used in applicable_usage(
+        candidate.provider, usage, candidate.model
+    ).items():
+        if used >= EXHAUSTED_PERCENT:
+            return f"{candidate.provider} {name} exhausted"
+    if not usage_fresh(candidate.provider, usage, candidate.model):
+        return f"{candidate.provider} usage missing or stale"
+    details = getattr(usage, "windows", usage).get(candidate.provider, {})
+    now = time.time()
+    for name in applicable_usage(candidate.provider, usage, candidate.model):
+        window = details.get(name) or {}
+        values = [window.get(key) for key in ("used", "resets_at")]
+        if not all(
+            isinstance(value, int | float) and math.isfinite(value) for value in values
+        ):
+            return f"{candidate.provider} {name} quota timing unavailable"
+        if not 0 <= window["used"] <= EXHAUSTED_PERCENT or window["resets_at"] <= now:
+            return f"{candidate.provider} {name} quota invalid or expired"
+    return pace_block(candidate.provider, usage, candidate.model)
+
+
+def candidate_receipts(candidates, providers, usage, rules, agents=()):
+    """Bounded quota and admission evidence for every listed capability candidate."""
+    if not candidates:
+        return []
+    now = time.time()
+    details = getattr(usage, "windows", usage)
+    off = switched_off()
+    receipts = []
+    for c in candidates:
+        provider = providers.providers.get(c.provider)
+        guard = ""
+        if provider is None or not provider.enabled or c.provider in off:
+            guard = "provider missing or disabled"
+        elif agents and c.agent not in agents:
+            guard = "manager does not support this agent"
+        elif providers.is_private(c.model) or google_agent_refusal(
+            c.agent, c.model, provider
+        ):
+            guard = "model outside admitted coding routes"
+        elif provider.worker_only and not provider.available:
+            guard = "worker CLI unavailable"
+        else:
+            try:
+                _eligible_coding_logins(providers, [c], "audit")
+            except ValueError as exc:
+                guard = str(exc)
+            if not guard:
+                guard = coding_usage_block(c, providers, usage)
+        receipts.append(
+            {
+                "provider": c.provider,
+                "agent": c.agent,
+                "model": c.model,
+                "guard": guard or "eligible",
+                "soft_cap": why_over(c.provider, usage, rules, c.model),
+                "score": pace_score(c.provider, usage, rules, c.model, now=now),
+                "fresh": usage_fresh(c.provider, usage, c.model, now),
+                "windows": [
+                    {
+                        "name": name if name in WINDOW_NAMES else "other",
+                        **{
+                            key: (details.get(c.provider, {}).get(name) or {}).get(key)
+                            for key in (
+                                "used",
+                                "observed_at",
+                                "resets_at",
+                                "period_seconds",
+                            )
+                        },
+                    }
+                    for name in applicable_usage(c.provider, usage, c.model)
+                ],
+            }
+        )
+    return receipts
+
+
+def pick_agent(
     providers: Providers,
     tier: str,
     agents: tuple[str, ...] = (),
@@ -819,6 +912,17 @@ def pick_agent(  # noqa: C901
     if not listed:
         msg = f"providers.yaml has no {tier!r} tier under agents"
         raise ValueError(msg)
+    usage = current_usage()
+    usage = gemini_usage_only(
+        usage, {c.provider for c in listed if c.agent == "antigravity"}
+    )
+    rules = active_rules(routing)
+    if receipt is not None:
+        receipt.update(
+            source="provider_usage",
+            selected_at=time.time(),
+            candidates=candidate_receipts(listed, providers, usage, rules, agents),
+        )
     off = switched_off()
     candidates = [
         c
@@ -849,29 +953,13 @@ def pick_agent(  # noqa: C901
         candidates = runnable
     login_errors: list[str] = []
     candidates = _eligible_coding_logins(providers, candidates, tier, login_errors)
-    usage = current_usage()
-    google_providers = {c.provider for c in candidates if c.agent == "antigravity"}
-    usage = gemini_usage_only(usage, google_providers)
-    google_errors = []
-    eligible = []
-    for candidate in candidates:
-        if candidate.agent == "antigravity":
-            reason = (
-                "Google workers paused by provider configuration"
-                if providers.providers[candidate.provider].workers_paused()
-                else gemini_weekly_block(candidate.provider, usage)
-            )
-            if reason:
-                google_errors.append(reason)
-                continue
-        eligible.append(candidate)
-    candidates = eligible
+    errors = [coding_usage_block(c, providers, usage) for c in candidates]
+    candidates = [c for c, error in zip(candidates, errors, strict=True) if not error]
     if not candidates:
         raise ValueError(
             f"No safe subscription in the {tier!r} agents tier; "
-            + "; ".join(dict.fromkeys(google_errors))
+            + "; ".join(dict.fromkeys(login_errors + errors))
         )
-    rules = active_rules(routing)
     picked = choose(
         candidates,
         lambda c: c.provider,
@@ -896,6 +984,7 @@ def pick_agent(  # noqa: C901
         receipt.update(
             {
                 "source": "provider_usage",
+                "explanation": pick_reason(picked.provider, usage, rules, picked.model),
                 "selected_at": now,
                 "reason": (
                     "custom router; reason unavailable"

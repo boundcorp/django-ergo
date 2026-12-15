@@ -3,8 +3,9 @@
 `ergo_agent_start` and `orca_start_worker` accept `launch_key`. Choose a stable,
 explicit key before a new Orca job and retain the exact original arguments.
 A retry with that same key in the same chat and bot cannot call the external
-launch again. Distinct explicit keys intentionally permit identical jobs; there
-is no content-based deduplication. Omitting the key creates a fresh request with
+launch again. A new key cannot duplicate an active or uncertain journaled writer
+in the same canonical unscoped worktree. Prefer verified same-task reuse using
+`reuse_worker_id`; see [subscription launch policy](subscription-launch-policy.md). Omitting the key creates a fresh request with
 a generated key, returned on success or in a recovery error. Never omit/change
 the key when retrying a failed request.
 

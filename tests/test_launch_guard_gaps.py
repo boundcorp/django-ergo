@@ -19,6 +19,18 @@ from django_ergo.plugins.orca_trust import seed_agy_trust
 from django_ergo.plugins.orca_trust import seed_trust
 
 
+@pytest.fixture(autouse=True)
+def known_quota_for_login_tests(request):
+    if request.node.get_closest_marker("django_db"):
+        from django_ergo.bots.routing import record_usage_windows
+
+        now = datetime.now(UTC).timestamp()
+        for provider in ("anthropic", "xai-oauth"):
+            record_usage_windows(
+                provider, {"weekly": {"used": 10, "resets_at": now + 86400}}
+            )
+
+
 @pytest.mark.parametrize(
     ("agent", "provider", "store"),
     [
@@ -151,7 +163,7 @@ def test_native_agent_uses_cli_health_even_if_omp_store_failed(monkeypatch):
         ("omp", "xai-oauth/grok-4.7", "omp/xai-oauth"),
     ],
 )
-def test_explicit_orca_start_checks_login_before_side_effects(
+def test_direct_orca_start_requires_journal_before_side_effects(
     monkeypatch, agent, model, store
 ):
     from django_ergo.bots.agents import AgentSpec
@@ -161,7 +173,7 @@ def test_explicit_orca_start_checks_login_before_side_effects(
     monkeypatch.setattr(
         "django_ergo.bots.routing.coding_login_error", lambda store: "login expired"
     )
-    with pytest.raises(ValueError, match=f"{store}: login expired"):
+    with pytest.raises(ValueError, match="journaled subscription route"):
         plugin.start_agent(None, AgentSpec("Fix", "worktree", agent, model))
 
 
