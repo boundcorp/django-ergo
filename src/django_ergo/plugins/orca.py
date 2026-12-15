@@ -1042,6 +1042,19 @@ class OrcaPlugin(BotPlugin):
         session.metadata = meta
         return handle, run_id
 
+    epoch = staticmethod(_epoch)
+
+    def worker_show_full(self, dispatch: str) -> dict:
+        """``worker-show`` with the full projection; older Orca prints it by
+        default and doesn't know ``--full``."""
+        args = ["orchestration", "worker-show", "--dispatch", dispatch]
+        try:
+            return self.cli_json([*args, "--full"])
+        except OrcaError as exc:
+            if "Unknown flag --full" not in str(exc):
+                raise
+            return self.cli_json(args)
+
     def resolved_worktree(self, selector: str) -> tuple[str, str | None]:
         """Resolve the stable Orca selector and, when encoded, its host path."""
         if selector.startswith("id:"):
@@ -1120,10 +1133,10 @@ class OrcaPlugin(BotPlugin):
         from django_ergo.bots.agent_launches import checkpoint
         from django_ergo.bots.agent_launches import require_admitted_selection
 
-        require_admitted_selection(agent, model, effort)
         if agent == "antigravity":
             # An unknown agy model or effort fails before any Orca task exists.
             agy_launch_flags(model, effort)
+        require_admitted_selection(agent, model, effort)
 
         full_spec = spec + "\n\n" + instruction_protocol.CHECKPOINT_GUIDANCE
         # Bound the argv below the per-argument limit on Linux as well as Orca's
@@ -1195,11 +1208,19 @@ class OrcaPlugin(BotPlugin):
             *launch,
         ]
         ws_handle = {"agy_terminal": agy_terminal} if agy_terminal else None
+        launch_argv = None
+        if agent == "antigravity":
+            from django_ergo.plugins.agy_child_path import agy_child_argv
+
+            # #475's canonical child argv is what runs agy; worker-start only
+            # hands Orca the ready terminal and carries no model or effort.
+            launch_argv = agy_child_argv(agy_launch_flags(model, effort))
         receipt = self._invoke_worker_start(
             args,
             agy_terminal=agy_terminal,
             ws_handle=ws_handle,
             request_id=request_id,
+            launch_argv=launch_argv,
         )
         return task_id, run_id, mailbox, receipt
 
@@ -1210,14 +1231,19 @@ class OrcaPlugin(BotPlugin):
         agy_terminal: str,
         ws_handle: dict | None,
         request_id: str,
+        launch_argv: list[str] | None = None,
     ) -> dict:
+        """``launch_argv``: the agent's own command when worker-start doesn't
+        carry it (agy's canonical child argv); else worker-start's argv is it."""
         from django_ergo.bots.agent_launches import checkpoint
 
+        requested = launch_argv if launch_argv is not None else args
         try:
             checkpoint(
                 "worker_start",
                 handle=ws_handle or None,
-                requested_argv=args,
+                requested_argv=requested,
+                orca_worker_start_argv=args,
                 **({"worker_start_request_id": request_id} if request_id else {}),
             )
         except Exception:
@@ -1239,8 +1265,13 @@ class OrcaPlugin(BotPlugin):
         checkpoint(
             "worker_response",
             handle=known,
-            accepted_argv=args if dispatch_id else None,
-            argv_provenance="worker-start returned dispatch identity; model acceptance unverified",
+            accepted_argv=requested if dispatch_id else None,
+            argv_provenance=(
+                "agy canonical child argv (agy_child_argv); worker-start returned "
+                "dispatch identity; model acceptance unverified"
+                if launch_argv is not None
+                else "worker-start returned dispatch identity; model acceptance unverified"
+            ),
         )
         return receipt
 
@@ -1792,11 +1823,19 @@ class OrcaPlugin(BotPlugin):
             **({"chat_tools": list(chat_tools)} if chat_tools else {}),
             **({"agy_terminal": agy_terminal} if agy_terminal else {}),
         }
+        launch_argv = None
+        if effective_spec.agent == "antigravity":
+            from django_ergo.plugins.agy_child_path import agy_child_argv
+
+            launch_argv = agy_child_argv(
+                agy_launch_flags(effective_spec.model, effective_spec.effort)
+            )
         receipt = self._invoke_worker_start(
             args,
             agy_terminal=agy_terminal,
             ws_handle=ws_handle,
             request_id=request_id,
+            launch_argv=launch_argv,
         )
         dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
         if not dispatch_id:
@@ -1832,8 +1871,8 @@ class OrcaPlugin(BotPlugin):
     def start_agent(self, ctx: ToolContext, spec: AgentSpec) -> dict:
         from django_ergo.bots.agent_launches import require_admitted_route
 
-        require_admitted_route(spec)
         # Size the complete authority context before creating even a worktree.
+        # Every check up to require_admitted_route is free of side effects.
         brief, _, _ = self.launch_context(ctx, spec)
         if (
             len(
@@ -1859,6 +1898,7 @@ class OrcaPlugin(BotPlugin):
             if spec.agent not in self.manager.agents or not spec.model:
                 msg = "Scoped launch requires an allowed agent and admitted subscription model"
                 raise ValueError(msg)
+            require_admitted_route(spec)
             if spec.agent in {"claude", "codex"}:
                 spec.model = spec.model.partition("/")[2] or spec.model
             from django_ergo.bots.agent_launches import sync_selected_state
@@ -1909,6 +1949,7 @@ class OrcaPlugin(BotPlugin):
             except Exception as exc:
                 msg = f"Scoped launch failed; retained worktree {selector} ({path}) for review: {exc}"
                 raise ValueError(msg) from exc
+        require_admitted_route(spec)
         worktree, worktree_path = self.resolved_worktree(spec.workspace)
         return self._launch_agent(ctx, spec, worktree, worktree_path)
 
@@ -2955,7 +2996,7 @@ class OrcaPlugin(BotPlugin):
                 },
                 "effort": {
                     "type": "string",
-                    "description": "Reasoning effort (needs model)",
+                    "description": "Reasoning effort: the same or higher than the capability tier's; lower refuses",
                 },
                 "tier": {
                     "type": "string",
@@ -2977,7 +3018,7 @@ class OrcaPlugin(BotPlugin):
                 "selection_kind": {
                     "type": "string",
                     "enum": ["user_pin", "capability", "continuation"],
-                    "description": "Reason category required for explicit GPT selection",
+                    "description": "Reason category required for explicit GPT selection; continuation needs supersedes_worker_id or a same-key retry of an existing launch",
                 },
                 "selection_reason": {
                     "type": "string",
@@ -3104,9 +3145,9 @@ class OrcaAgents(AgentManager):
 
     def __init__(self, plugin: OrcaPlugin):
         self.plugin = plugin
-        self.agents = tuple(
-            plugin.config.get("agents") or ("codex", "claude", "omp", "antigravity")
-        )
+        # antigravity runs only where the plugin config lists it (Google
+        # workers need their own installed, signed-in CLI on the host).
+        self.agents = tuple(plugin.config.get("agents") or ("codex", "claude", "omp"))
         if plugin.scoped_repositories is not None:
             self.agents = tuple(plugin.config.get("agents") or ("omp",))
             if not set(self.agents) <= {"claude", "codex", "omp"}:

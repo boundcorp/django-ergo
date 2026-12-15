@@ -11,6 +11,8 @@ import pytest
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 
+from tests.coding_subscriptions import fresh_usage
+from tests.coding_subscriptions import subscribe
 from tests.test_bot_workers import workers  # noqa: F401 — fixture
 from tests.test_bots import make_bot
 
@@ -94,11 +96,33 @@ def yaml_for(tmp_path: Path) -> str:
     """
 
 
+# Subscription CLIs without a model list: the derived medium candidates run
+# each CLI's own default model, still behind every subscription hard gate.
+LOCAL_SUBSCRIPTIONS = {
+    "providers": {
+        "claude": {"type": "claude", "transport": "cli"},
+        "chatgpt": {"type": "openai", "transport": "cli"},
+    }
+}
+
+
+@pytest.fixture(autouse=True)
+def coding_subscriptions(monkeypatch):
+    """Launches need admitted subscriptions; ``setup`` records fresh usage."""
+    subscribe(monkeypatch, LOCAL_SUBSCRIPTIONS, record=False)
+
+
 def setup(tmp_path):
     from django_ergo.bots.agents import agent_toolkit
+    from django_ergo.bots.routing import record_usage_windows
     from django_ergo.bots.tools import ToolContext
 
     bot, _ = make_bot(tmp_path, yaml_text=yaml_for(tmp_path), name="ads")
+    fresh_usage("claude", "chatgpt")
+    # ChatGPT is further through its week, so unpinned jobs pace onto Claude.
+    record_usage_windows(
+        "chatgpt", {"weekly": {"used": 60, "resets_at": time.time() + 6 * 86400}}
+    )
     user = get_user_model().objects.create(username="lee")
     session = async_to_sync(bot.main_session)(user)
     ctx = ToolContext(bot=bot, session=session, user=user)
@@ -573,7 +597,13 @@ def test_exited_codex_question_needs_explicit_new_run(tmp_path, workers, legacy_
     started = json.loads(
         kit.execute_tool(
             "ergo_agent_start",
-            {"brief": "Prepare files", "workspace": "job", "agent": "codex"},
+            {
+                "brief": "Prepare files",
+                "workspace": "job",
+                "agent": "codex",
+                "selection_kind": "capability",
+                "selection_reason": "the job's files are a Codex exec run",
+            },
         )
     )
     folder = tmp_path / "jobs" / "job"
@@ -892,7 +922,13 @@ def test_codex_jobs_count_only_owned_runs_not_matching_native_sessions(
     started = json.loads(
         kit.execute_tool(
             "ergo_agent_start",
-            {"brief": "Render the cut", "workspace": "cut", "agent": "codex"},
+            {
+                "brief": "Render the cut",
+                "workspace": "cut",
+                "agent": "codex",
+                "selection_kind": "capability",
+                "selection_reason": "usage ownership test needs a Codex run",
+            },
         )
     )
     folder = tmp_path / "jobs" / "cut"

@@ -163,7 +163,7 @@ def test_native_agent_uses_cli_health_even_if_omp_store_failed(monkeypatch):
         ("omp", "xai-oauth/grok-4.7", "omp/xai-oauth"),
     ],
 )
-def test_direct_orca_start_requires_journal_before_side_effects(
+def test_explicit_orca_start_checks_login_before_side_effects(
     monkeypatch, agent, model, store
 ):
     from django_ergo.bots.agents import AgentSpec
@@ -173,6 +173,10 @@ def test_direct_orca_start_requires_journal_before_side_effects(
     monkeypatch.setattr(
         "django_ergo.bots.routing.coding_login_error", lambda store: "login expired"
     )
+    with pytest.raises(ValueError, match=f"{store}: login expired"):
+        plugin.start_agent(None, AgentSpec("Fix", "worktree", agent, model))
+    # A healthy login still can't bypass the admitted journal route.
+    monkeypatch.setattr("django_ergo.bots.routing.coding_login_error", lambda _: "")
     with pytest.raises(ValueError, match="journaled subscription route"):
         plugin.start_agent(None, AgentSpec("Fix", "worktree", agent, model))
 

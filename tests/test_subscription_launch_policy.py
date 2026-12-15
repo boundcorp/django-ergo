@@ -15,6 +15,7 @@ from django_ergo.bots import routing
 from django_ergo.bots.launch_audit import audit
 from django_ergo.conversation.models import AgentLaunch
 from django_ergo.conversation.models import Worker
+from django_ergo.conversation.models import WorkerStatus
 from tests.test_agent_launches import launch_env  # noqa: F401
 from tests.test_agent_launches import start
 from tests.test_bot_workers import workers  # noqa: F401
@@ -231,7 +232,7 @@ def test_live_same_task_reuse_fences_identity_scope_capability_and_liveness(
     elif change == "brief":
         spec = replace(spec, brief="Unrelated task")
     elif change == "settled":
-        Worker.objects.filter(pk=first["id"]).update(status="done")
+        Worker.objects.filter(pk=first["id"]).update(status=WorkerStatus.COMPLETED)
     monkeypatch.setattr(plugin, "cli_json", lambda args: shown)
     if change:
         with pytest.raises(ValueError, match="."):
@@ -404,3 +405,284 @@ def test_failed_watcher_does_not_prove_external_writer_stopped(launch_env):
     with pytest.raises(ValueError, match="Workspace already has an active"):
         start(launch_env, "two")
     assert AgentLaunch.objects.count() == 1
+
+
+# -- #477 review corrections --------------------------------------------------
+
+
+@pytest.mark.django_db(transaction=True)
+def test_completed_writer_releases_its_workspace(launch_env):
+    start(launch_env, "one")
+    Worker.objects.update(status=WorkerStatus.COMPLETED)
+    start(launch_env, "two")
+    assert AgentLaunch.objects.count() == Worker.objects.count() == 2
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("status", [WorkerStatus.FAILED, WorkerStatus.CANCELLED])
+def test_failed_or_cancelled_writer_releases_only_after_verified_external_stop(
+    launch_env, monkeypatch, status
+):
+    _, plugin, _, _ = launch_env
+    start(launch_env, "one")
+    Worker.objects.update(status=status)
+    first = AgentLaunch.objects.get()
+    original = plugin.cli_json
+    orca = {"dispatch": "running", "terminal": "live"}
+
+    def cli(args):
+        if args[:2] == ["orchestration", "worker-show"]:
+            return {
+                "dispatch": {
+                    "id": first.handle["dispatch"],
+                    "status": orca["dispatch"],
+                    "assignee_handle": "term-1",
+                }
+            }
+        if args[:2] == ["terminal", "show"]:
+            if orca["terminal"] == "gone":
+                msg = "terminal_handle_stale"
+                raise ValueError(msg)
+            return {"terminal": {"connected": True, "paneRuntimeId": 7}}
+        return original(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    # Orca still runs the dispatch, then it settled but its agent still runs.
+    for dispatch, terminal in (("running", "live"), ("failed", "live")):
+        orca.update(dispatch=dispatch, terminal=terminal)
+        with pytest.raises(ValueError, match="Workspace already has an active"):
+            start(launch_env, "two")
+        first.refresh_from_db()
+        assert "external_release" not in first.evidence
+    orca.update(dispatch="failed", terminal="gone")
+    start(launch_env, "two")
+    first.refresh_from_db()
+    release = first.evidence["external_release"]
+    assert release["verified"] is True
+    assert release["dispatch_status"] == "failed"
+    assert release["terminals"] == ["gone"]
+    assert Worker.objects.exclude(status=status).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_equivalent_worktree_spellings_share_one_fence(launch_env, monkeypatch):
+    from django_ergo.bots.agent_launches import canonical_workspace
+
+    ctx, plugin, calls, _ = launch_env
+    assert canonical_workspace("id:worktree::/work") == "id:worktree"
+    assert canonical_workspace("path:/work") is None
+    start(launch_env, "one")
+    assert AgentLaunch.objects.get().evidence["workspace_identity"] == "id:worktree"
+    # The real resolver keeps an id: selector (with its ::path) without Orca.
+    monkeypatch.setattr(
+        plugin, "resolved_worktree", type(plugin).resolved_worktree.__get__(plugin)
+    )
+    before = list(calls)
+    with pytest.raises(ValueError, match="Workspace already has an active"):
+        plugin.start_worker(
+            ctx, "Fix one thing", "id:worktree::/work", launch_key="two"
+        )
+    assert calls == before
+
+
+@pytest.mark.django_db(transaction=True)
+def test_continuation_with_a_fresh_launch_key_is_not_lineage(launch_env):
+    with pytest.raises(ValueError, match="not prior lineage"):
+        start(
+            launch_env,
+            "fresh-key",
+            agent="codex",
+            selection_kind="continuation",
+            selection_reason="continuing",
+        )
+    assert not launch_env[2]
+    assert not Worker.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_continuation_of_a_previous_chat_worker_is_lineage(launch_env):
+    first = start(launch_env, "one")
+    Worker.objects.update(status=WorkerStatus.COMPLETED)
+    start(
+        launch_env,
+        "two",
+        agent="codex",
+        selection_kind="continuation",
+        selection_reason="same PR follow-up on the codex worker's branch",
+        supersedes_worker_id=first["id"],
+    )
+    receipt = AgentLaunch.objects.get(key="two").watch_state["dispatch_receipt"]
+    assert receipt["pin"]["kind"] == "continuation"
+    assert receipt["selected"]["agent"] == "codex"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_only_a_claimed_existing_journal_is_prior_lineage(launch_env):
+    from django_ergo.bots import agent_launches as al
+
+    start(launch_env, "one")
+    row = AgentLaunch.objects.get()
+    token = al._current.set(al._ActiveLaunch(row.pk, "attempt", "request"))
+    try:
+        assert al.preexisting_lineage("one") is None
+    finally:
+        al._current.reset(token)
+    token = al._current.set(
+        al._ActiveLaunch(row.pk, "attempt", "request", preexisting=True)
+    )
+    try:
+        assert al.preexisting_lineage("one").pk == row.pk
+        assert al.preexisting_lineage("other") is None
+    finally:
+        al._current.reset(token)
+    token = al._continuing.set(row.pk)
+    try:
+        assert al.preexisting_lineage("one").pk == row.pk
+    finally:
+        al._continuing.reset(token)
+
+
+def test_pre_policy_gpt_pin_recovers_as_continuation_of_its_own_journal():
+    from types import SimpleNamespace
+
+    from django_ergo.bots.agent_launches import _legacy_pin_compat
+
+    intent = SimpleNamespace(key="old-key")
+    for pin in ({"agent": "codex"}, {"model": "gpt-5.3-codex"}):
+        recovered = _legacy_pin_compat(agents.AgentSpec("b", "w", **pin), intent)
+        assert recovered.selection_kind == "continuation"
+        assert "old-key" in recovered.selection_reason
+    claude = agents.AgentSpec("b", "w", agent="claude")
+    assert _legacy_pin_compat(claude, intent) is claude
+    stated = agents.AgentSpec(
+        "b", "w", agent="codex", selection_kind="capability", selection_reason="r"
+    )
+    assert _legacy_pin_compat(stated, intent) is stated
+
+
+def test_openai_models_without_gpt_prefix_are_explicit_gpt():
+    assert agents.explicit_gpt("omp", "openai-codex/o9")
+    assert agents.explicit_gpt("codex", "")
+    assert not agents.explicit_gpt("claude", "claude-sonnet-5-5")
+
+
+def _orca_shows_worktree(monkeypatch, plugin):
+    """Claude launches seed folder trust through Orca's read-only worktree show."""
+    original = plugin.cli_json
+
+    def cli(args):
+        if args[:2] == ["worktree", "show"]:
+            return {"id": "worktree", "path": "/work"}
+        return original(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    monkeypatch.setattr(plugin, "seed_claude_trust", lambda *_: None)
+
+
+def _claude_medium(monkeypatch, bot, effort="medium"):
+    from django_ergo.bots.providers import Providers
+
+    configured = Providers.from_dict(
+        {
+            "providers": {
+                "claude": {
+                    "type": "claude",
+                    "transport": "cli",
+                    "models": ["claude-sonnet-5-5"],
+                },
+            },
+            "agents": {
+                "medium": [
+                    {
+                        "agent": "claude",
+                        "model": "claude-sonnet-5-5",
+                        "provider": "claude",
+                        "effort": effort,
+                    }
+                ]
+            },
+        }
+    )
+    monkeypatch.setattr(type(bot), "providers", property(lambda _self: configured))
+
+
+@pytest.mark.django_db(transaction=True)
+def test_effort_may_rise_above_but_never_below_the_capability(launch_env, monkeypatch):
+    _claude_medium(monkeypatch, launch_env[0].bot)
+    _orca_shows_worktree(monkeypatch, launch_env[1])
+    with pytest.raises(ValueError, match="never downgraded"):
+        start(launch_env, "low", effort="low")
+    assert not launch_env[2]
+    start(launch_env, "high", effort="high")
+    receipt = AgentLaunch.objects.get(key="high").watch_state["dispatch_receipt"]
+    assert receipt["selected"]["effort"] == "high"
+    assert receipt["selection"]["effort_choice"]["capability_effort"] == "medium"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_bot_without_agents_tier_derives_gated_subscription_candidates(
+    launch_env, monkeypatch
+):
+    from django_ergo.bots.providers import Providers
+
+    configured = Providers.from_dict(
+        {
+            "providers": {
+                "chatgpt": {
+                    "type": "openai",
+                    "transport": "cli",
+                    "models": ["gpt-house-1"],
+                },
+                "claude": {
+                    "type": "claude",
+                    "transport": "cli",
+                    "models": ["claude-house-1"],
+                },
+            }
+        }
+    )
+    monkeypatch.setattr(
+        type(launch_env[0].bot), "providers", property(lambda _self: configured)
+    )
+    _orca_shows_worktree(monkeypatch, launch_env[1])
+    # Models outside the default catalog: providers.yaml derives no agents tier.
+    assert not configured.routing.agents.get("medium")
+    start(launch_env)
+    receipt = AgentLaunch.objects.get().watch_state["dispatch_receipt"]
+    assert receipt["required_tier"] == "medium"
+    assert receipt["selection"]["tier_source"].startswith("derived")
+    assert {c["provider"] for c in receipt["selection"]["candidates"]} == {
+        "chatgpt",
+        "claude",
+    }
+    assert all(c["guard"] == "eligible" for c in receipt["selection"]["candidates"])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_bot_without_any_subscription_never_launches_a_native_default(
+    launch_env, monkeypatch
+):
+    from django_ergo.bots.providers import Providers
+
+    monkeypatch.setattr(
+        type(launch_env[0].bot), "providers", property(lambda _self: Providers())
+    )
+    with pytest.raises(ValueError, match="never launched without subscription"):
+        start(launch_env)
+    assert not launch_env[2]
+    assert not Worker.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_stale_refusal_names_the_sync_error_and_supported_refresh():
+    from django_ergo.conversation.models import UsageSync
+
+    UsageSync.objects.create(
+        pk=1,
+        error="",
+        accounts={"anthropic": {"error": "login expired", "targets": ["claude"]}},
+    )
+    message = routing.stale_usage_refusal("claude", routing.current_usage())
+    assert message.startswith("claude usage missing")
+    assert "login expired" in message
+    assert "ergonaut.sync_provider_usage" in message

@@ -73,6 +73,26 @@ and live model/runtime acceptance are not claimed. Existing fixtures that
 assumed unmeasured native defaults were updated to supply fresh quota/configuration;
 stale-window expectations now enforce refusal or use another eligible subscription.
 
+## Independent review corrections (#477 review: P0 1, P1 4, P2 5)
+
+- The workspace fence releases on a `completed` watcher. A `failed` or
+  `cancelled` watcher holds it until read-only Orca evidence (settled dispatch,
+  every agent terminal exited or gone) is recorded as `external_release`.
+  Fence and lock identity is canonical `id:<worktree>`.
+- Bots without `agents.medium` derive medium candidates from their
+  `claude`/`openai` subscription CLIs under the same hard gates; with none, the
+  launch refuses with an actionable reason (no native default bypass).
+- Freshness stays a hard gate; its refusal names the reading's age, the last
+  usage-sync error and the supported refresh.
+- `continuation` needs `supersedes_worker_id` or a journal that existed before
+  the call; pre-policy GPT pins recover as continuation of their own journal.
+- Effort may meet or exceed the tier's, never go below it. Antigravity is
+  offered only where configured. Agy receipts record #475's `agy_child_argv`.
+- The wider serial run found and fixed further regressions (model pools, bot
+  workers, launch guard gaps). The finding-by-finding mapping, exact counts
+  and main baselines are in the untracked `review-resolution.md` handed to the
+  coordinator.
+
 ## Configuration and supported Gemini transport
 
 The read-only configuration reference already lists Google alongside Claude and

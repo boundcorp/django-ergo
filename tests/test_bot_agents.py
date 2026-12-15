@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import time
 
 import pytest
 from asgiref.sync import async_to_sync
@@ -10,6 +11,8 @@ from django_ergo.bots.agents import AgentCheck
 from django_ergo.bots.agents import AgentManager
 from django_ergo.bots.agents import AgentQuestion
 from django_ergo.bots.plugins import BotPlugin
+from tests.coding_subscriptions import fresh_usage
+from tests.coding_subscriptions import subscribe
 from tests.test_bot_workers import workers  # noqa: F401 — fixture
 from tests.test_bots import make_bot
 
@@ -75,11 +78,18 @@ def asked(worker_id: str, *question_ids: str) -> None:
     worker.save(update_fields=["state"])
 
 
+@pytest.fixture(autouse=True)
+def coding_subscriptions(monkeypatch):
+    """Launches need admitted subscriptions; ``setup`` records fresh usage."""
+    subscribe(monkeypatch, record=False)
+
+
 def setup(tmp_path):
     from django_ergo.bots.agents import agent_toolkit
     from django_ergo.bots.tools import ToolContext
 
     bot, _ = make_bot(tmp_path, yaml_text=YAML, name="shop")
+    fresh_usage("claude", "chatgpt")
     user = get_user_model().objects.create(username="agents")
     session = async_to_sync(bot.main_session)(user)
     ctx = ToolContext(bot=bot, session=session, user=user)
@@ -410,8 +420,15 @@ def test_a_failed_or_stopped_agent(tmp_path, workers):  # noqa: F811
             "ergo_agent_start", {"brief": "x", "workspace": "site", "agent": "omp"}
         )
 
+    # No native manager default: the medium capability picks the best-paced
+    # admitted subscription (Claude is further through its week here).
+    from django_ergo.bots.routing import record_usage_windows
+
+    record_usage_windows(
+        "claude", {"weekly": {"used": 60, "resets_at": time.time() + 6 * 86400}}
+    )
     failing = start(kit, {"brief": "Break", "workspace": "site"})
-    assert manager.started[-1].agent == "codex"  # the manager's default
+    assert manager.started[-1].agent == "codex"
     manager.checks = [AgentCheck("failed", error="tests are red")]
     assert w.run(failing["id"], bot.registry) == "failed"
     assert "tests are red" in Worker.objects.get(pk=failing["id"]).error
@@ -523,7 +540,16 @@ def test_a_manager_launch_receipt_names_the_model_that_really_runs(
         }
 
     manager.start = start_with_receipt
-    started = start(toolkit, {"brief": "Work", "agent": "codex", "workspace": "site"})
+    started = start(
+        toolkit,
+        {
+            "brief": "Work",
+            "agent": "codex",
+            "workspace": "site",
+            "selection_kind": "capability",
+            "selection_reason": "receipt test needs the Codex CLI",
+        },
+    )
     worker = Worker.objects.get(pk=started["id"])
     receipt = worker.state["dispatch_receipt"]
     assert receipt["launch_model"] == "agy default"

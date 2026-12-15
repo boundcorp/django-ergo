@@ -263,24 +263,21 @@ def test_agy_route_receipt_keeps_requested_selected_launched_and_actual_apart(
         "model": "antigravity/gemini-4-neon-xhigh",
         "effort": "xhigh",
     }
-    assert receipt["planned"]["argv"] == [
-        "agy",
-        "--model",
-        "gemini-4-neon-xhigh",
-        "--effort",
-        "xhigh",
-    ]
+    from django_ergo.plugins.agy_child_path import agy_child_argv
+
+    # #475: the canonical child argv is the one recorded and executed.
+    assert receipt["planned"]["argv"] == agy_child_argv(
+        ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]
+    )
     assert "launched" not in receipt
     assert "launch_model" not in receipt
     assert receipt["actual_model"] == "unobserved"
 
     default = agents.AgentSpec(brief="test", workspace="test", agent="antigravity")
     _, _, state, _ = agents.resolve_launch_route(ctx, default, manager)
-    assert state["dispatch_receipt"]["planned"]["argv"] == [
-        "agy",
-        "--model",
-        "gemini-4-neon-high",
-    ]
+    assert state["dispatch_receipt"]["planned"]["argv"] == agy_child_argv(
+        ["--model", "gemini-4-neon-high"]
+    )
     assert "launched" not in state["dispatch_receipt"]
 
     unknown = agents.AgentSpec(

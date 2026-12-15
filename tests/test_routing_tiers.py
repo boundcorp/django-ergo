@@ -409,10 +409,14 @@ def test_dispatch_receipt_links_selection_without_claiming_billing(catalog, tmp_
     )
     stale: dict = {}
     pick_agent(registry.providers, "medium", receipt=stale)
-    assert (
-        next(c for c in stale["candidates"] if c["provider"] == "anthropic")["guard"]
-        == "anthropic usage missing or stale"
-    )
+    guard = next(c for c in stale["candidates"] if c["provider"] == "anthropic")[
+        "guard"
+    ]
+    # Freshness is hard and the refusal says why and how to refresh.
+    assert guard.startswith("anthropic usage stale (oldest reading")
+    assert "limit 900s" in guard
+    assert "ergonaut.sync_provider_usage" in guard
+    assert "never treated as spare capacity" in guard
     assert stale["windows"][0]["fresh"] is True
     pinned = start(
         toolkit,

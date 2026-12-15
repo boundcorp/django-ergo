@@ -1132,15 +1132,21 @@ def test_r13_orca_launch_journals_its_pool_receipt_once(launch_env, monkeypatch)
     selected = []
 
     def select_agent(bot, session, **kwargs):
+        from django_ergo.bots.routing import AgentChoice
+
         selected.append(kwargs)
+        # Every real coding Decision carries the admitted choice it routes to.
         return pools.Decision(
             consumer=pools.CODING,
             pool="subs",
-            route="claude/claude-opus-5-5",
-            provider="claude",
-            model="claude-opus-5-5",
+            route="chatgpt/gpt-5.3-codex",
+            provider="chatgpt",
+            model="gpt-5.3-codex",
             receipt_id="receipt-1",
             legacy=False,
+            choice=AgentChoice(
+                agent="codex", model="gpt-5.3-codex", provider="chatgpt"
+            ),
         )
 
     monkeypatch.setattr(pools, "select_agent", select_agent)

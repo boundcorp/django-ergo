@@ -951,6 +951,15 @@ manager)` asks the manager to start the agent and starts a polling Worker,
   `claude` and `codex` candidates for `local_shell`, `omp` for Orca), so a
   used-up subscription falls back to another one. `manager` is needed only when the
   chat has more than one.
+  Without `tier` or `model` the launch uses the `medium` capability, never the
+  manager's native default; a bot with no `agents.medium` derives medium
+  candidates from its `claude`/`openai` subscription CLI providers. Every
+  launch, pinned or not, needs a logged-in subscription with fresh usage (see
+  [Subscription launch policy](subscription-launch-policy.md)). `effort` may
+  match or exceed the tier's, never go below it. Forcing GPT (`agent: codex`,
+  a GPT model) needs `selection_kind` (`user_pin`, `capability`,
+  `continuation`) and `selection_reason`; `reuse_worker_id` returns a live
+  same-task worker instead of starting another.
   Worker-only Grok subscriptions use `type: omp`, `transport: cli`,
   `account: xai-oauth` and explicit `agent: omp` / `xai-oauth/<model>`
   worker entries. They cannot list chat models or be a chat tier/default;

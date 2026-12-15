@@ -128,6 +128,20 @@ def environment(monkeypatch):
     )
 
 
+def fresh_coding_usage(monkeypatch, *providers):
+    """Coding launches need fresh subscription quota (a hard gate); chat
+    routing in this module keeps the unmeasured default."""
+    import time
+
+    now = time.time()
+    usage = routing._Usage()
+    for name in providers or ("claude", "chatgpt", "xai-oauth"):
+        window = {"used": 10.0, "resets_at": now + 3 * 86400, "observed_at": now}
+        usage[name] = {"weekly": 10.0}
+        usage.windows[name] = {"weekly": window}
+    monkeypatch.setattr(routing, "current_usage", lambda now=None: usage)
+
+
 def exhaust(monkeypatch, *providers):
     usage = {name: {"weekly": 100} for name in providers}
     monkeypatch.setattr(routing, "current_usage", lambda now=None: usage)
@@ -647,7 +661,8 @@ def test_guard_rereads_the_grant_at_send_time(user):
 
 
 @pytest.mark.django_db
-def test_switched_off_provider_is_excluded_everywhere(user):
+def test_switched_off_provider_is_excluded_everywhere(user, monkeypatch):
+    fresh_coding_usage(monkeypatch)
     _, found = registry_of()
     bot = found["devbox"]
     providers = bot.providers
@@ -679,7 +694,8 @@ def test_switched_off_provider_is_excluded_everywhere(user):
 
 
 @pytest.mark.django_db
-def test_coding_inherits_the_active_pool(user):
+def test_coding_inherits_the_active_pool(user, monkeypatch):
+    fresh_coding_usage(monkeypatch)
     fund(parse_providers(POOLS), user)
     _, found = registry_of()
     bot = found["devbox"]
@@ -765,7 +781,8 @@ def test_agents_start_refuses_metered_coding_before_any_launch(user, monkeypatch
 
 
 @pytest.mark.django_db
-def test_explicit_coding_model_must_be_in_the_pool(user):
+def test_explicit_coding_model_must_be_in_the_pool(user, monkeypatch):
+    fresh_coding_usage(monkeypatch)
     fund(parse_providers(POOLS), user)
     _, found = registry_of()
     bot = found["devbox"]

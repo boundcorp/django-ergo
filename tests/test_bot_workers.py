@@ -7,6 +7,10 @@ import pytest
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 
+from tests.coding_subscriptions import CODEX_ONLY
+from tests.coding_subscriptions import CONFIG
+from tests.coding_subscriptions import admitted_launch
+from tests.coding_subscriptions import subscribe
 from tests.test_bots import make_bot
 from tests.test_bots import say
 
@@ -498,6 +502,20 @@ def test_orca_start_worker_watches_the_dispatch_and_reports_back(  # noqa: PLR09
     from django_ergo.conversation.models import ThreadMessage
     from tests.test_bot_plugins import orca_bot
 
+    # ChatGPT for automatic picks; the Anthropic subscription backs the omp
+    # pin below (omp spends that account's quota, so it is gated on it).
+    subscribe(
+        monkeypatch,
+        {"providers": CONFIG["providers"], "agents": CODEX_ONLY["agents"]},
+    )
+    import time
+
+    from django_ergo.conversation.models import UsageSync
+
+    # omp's own login health is its account's latest usage report.
+    UsageSync.objects.create(
+        pk=1, accounts={"anthropic": {"error": "", "fetched_at": time.time()}}
+    )
     bot, _, plugin = orca_bot(tmp_path)
     calls = []
     state = {"status": "dispatched", "inbox": []}
@@ -577,8 +595,9 @@ def test_orca_start_worker_watches_the_dispatch_and_reports_back(  # noqa: PLR09
         "run": "run_1",
     }
 
-    # A second worker in the same chat reuses its mailbox and Run.
-    plugin.start_worker(ctx, "Another task", "id:repo::/home/dev/p/site")
+    # A second worker in the same chat reuses its mailbox and Run. It works
+    # in its own worktree: a running writer fences its worktree.
+    plugin.start_worker(ctx, "Another task", "id:repo-2::/home/dev/p/site")
     assert sum(c[1:3] == ["terminal", "create"] for c in calls) == 1
 
     # omp takes its model from the worktree, not from Orca's --model.
@@ -593,7 +612,7 @@ def test_orca_start_worker_watches_the_dispatch_and_reports_back(  # noqa: PLR09
     plugin.start_worker(
         ctx,
         "Omp task",
-        "id:repo::/home/dev/p/site",
+        "id:repo-3::/home/dev/p/site",
         agent="omp",
         model="anthropic/claude-sonnet-5-5",
         effort="high",
@@ -622,7 +641,7 @@ def test_orca_start_worker_watches_the_dispatch_and_reports_back(  # noqa: PLR09
     ]
     with pytest.raises(ValueError, match="Omp coding workers require"):
         plugin.start_worker(
-            ctx, "x", "id:repo::/home/dev/p/site", agent="omp", effort="high"
+            ctx, "x", "id:repo-4::/home/dev/p/site", agent="omp", effort="high"
         )
 
     worker_id = started["id"]
@@ -718,7 +737,9 @@ def test_orca_start_worker_watches_the_dispatch_and_reports_back(  # noqa: PLR09
             {"worktree": {"id": "repo::/home/dev/p/site"}},
             "id:repo::/home/dev/p/site",
         ),
-        (ValueError("worktree show unavailable"), "path:/home/dev/p/site"),
+        # No canonical identity: the duplicate-writer fence can't hold, so
+        # the launch refuses before any Orca effect instead of guessing.
+        (ValueError("worktree show unavailable"), None),
     ],
     ids=["missing-path", "show-error"],
 )
@@ -730,6 +751,7 @@ def test_orca_start_worker_skips_usage_without_a_worktree_path(
     from django_ergo.conversation.models import Worker
     from tests.test_bot_plugins import orca_bot
 
+    subscribe(monkeypatch, CODEX_ONLY)  # coding launches need a subscription
     bot, _, plugin = orca_bot(tmp_path)
     user = get_user_model().objects.create(username="no-usage-path")
     session = async_to_sync(bot.main_session)(user)
@@ -753,6 +775,11 @@ def test_orca_start_worker_skips_usage_without_a_worktree_path(
     monkeypatch.setattr(plugin, "dispatch", dispatch)
     monkeypatch.setattr("django_ergo.plugins.orca.subprocess.run", reject_scan)
 
+    if expected_worktree is None:
+        with pytest.raises(ValueError, match="Canonical worktree identity unavailable"):
+            plugin.start_worker(ctx, "Count tokens", "path:/home/dev/p/site")
+        assert dispatched == []
+        return
     started = plugin.start_worker(ctx, "Count tokens", "path:/home/dev/p/site")
 
     assert dispatched == [expected_worktree]
@@ -770,6 +797,7 @@ def test_orca_start_worker_uses_path_encoded_in_id_selector(
     from django_ergo.conversation.models import Worker
     from tests.test_bot_plugins import orca_bot
 
+    subscribe(monkeypatch, CODEX_ONLY)  # coding launches need a subscription
     bot, _, plugin = orca_bot(tmp_path)
     user = get_user_model().objects.create(username="id-worktree")
     session = async_to_sync(bot.main_session)(user)
@@ -814,6 +842,7 @@ def test_orca_start_worker_skips_usage_for_id_selector_without_path(
     from django_ergo.conversation.models import Worker
     from tests.test_bot_plugins import orca_bot
 
+    subscribe(monkeypatch, CODEX_ONLY)  # coding launches need a subscription
     bot, _, plugin = orca_bot(tmp_path)
     user = get_user_model().objects.create(username="id-without-path")
     session = async_to_sync(bot.main_session)(user)
@@ -850,6 +879,7 @@ def test_orca_stale_mailbox_failure_does_not_reissue_launch(
     from django_ergo.bots.tools import ToolContext
     from tests.test_bot_plugins import orca_bot
 
+    subscribe(monkeypatch, CODEX_ONLY)  # coding launches need a subscription
     bot, _, plugin = orca_bot(tmp_path)
     calls = []
     fixed = {
@@ -923,6 +953,7 @@ def test_orca_watch_fails_a_worker_whose_agent_terminal_is_gone(
     from django_ergo.plugins import orca
     from tests.test_bot_plugins import orca_bot
 
+    subscribe(monkeypatch, CODEX_ONLY)  # coding launches need a subscription
     bot, _, plugin = orca_bot(tmp_path)
     terminal = {"show": {"terminal": {"connected": True, "paneRuntimeId": 7}}}
     fixed = {
@@ -1276,6 +1307,7 @@ def test_a_finished_event_names_output_files_without_hashes():
     assert json.loads(result_for_chat({"a": 1})) == {"a": 1}
 
 
+@pytest.mark.django_db(transaction=True)
 def test_orca_dispatch_verifies_the_complete_brief_before_launch(tmp_path, monkeypatch):
     from tests.test_bot_plugins import orca_bot
 
@@ -1298,12 +1330,13 @@ def test_orca_dispatch_verifies_the_complete_brief_before_launch(tmp_path, monke
     monkeypatch.setattr(plugin, "mailbox", lambda *_: ("mailbox", "run"))
     monkeypatch.setattr(plugin, "cli_json", cli)
     brief = "long requirement\n" * 2000 + "ACCEPTANCE_SENTINEL"
-    plugin.dispatch(None, brief, "worktree", "codex", "title")
+    with admitted_launch("cto", "codex"):
+        plugin.dispatch(None, brief, "worktree", "codex", "title")
     assert task_spec.startswith(brief + "\n\n")
     assert any(c[:2] == ["orchestration", "worker-start"] for c in calls)
 
     calls.clear()
-    with pytest.raises(ValueError, match="65536-byte"):
+    with admitted_launch("cto", "codex"), pytest.raises(ValueError, match="65536-byte"):
         plugin.dispatch(None, "é" * 40000, "worktree", "codex", "title")
     assert calls == []
 
@@ -1314,6 +1347,9 @@ def test_orca_dispatch_verifies_the_complete_brief_before_launch(tmp_path, monke
         return cli(args)
 
     monkeypatch.setattr(plugin, "cli_json", truncated)
-    with pytest.raises(ValueError, match="could not be verified"):
+    with (
+        admitted_launch("cto", "codex"),
+        pytest.raises(ValueError, match="could not be verified"),
+    ):
         plugin.dispatch(None, brief, "worktree", "codex", "title")
     assert not any(c[:2] == ["orchestration", "worker-start"] for c in calls)

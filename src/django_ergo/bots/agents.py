@@ -70,6 +70,27 @@ class AgentSpec:
     reuse_worker_id: str = ""
 
 
+SELECTION_KINDS = frozenset({"user_pin", "capability", "continuation"})
+
+
+EFFORT_ORDER = ("none", "low", "medium", "high", "xhigh", "max")
+
+
+def effort_rank(effort: str) -> int:
+    """Order of reasoning efforts; an unknown name ranks lowest (never an upgrade)."""
+    return EFFORT_ORDER.index(effort) if effort in EFFORT_ORDER else -1
+
+
+def explicit_gpt(agent: str, model: str) -> bool:
+    """A forced OpenAI/GPT coding route, whichever CLI would run it."""
+    lowered = (model or "").lower()
+    return (
+        agent == "codex"
+        or "gpt-" in lowered
+        or lowered.partition("/")[0] in {"openai", "openai-codex"}
+    )
+
+
 def authority_reference(ctx, message_id):
     """Resolve direct authenticated owner messages in the current chat only."""
     if not message_id:
@@ -349,9 +370,17 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
     }
     routing_receipt: dict = {}
     pinned = bool(spec.model or spec.agent)
-    if pinned and (spec.agent == "codex" or "gpt-" in spec.model.lower()):
+    # No model and no tier means the default medium capability: a bot without
+    # an agents.medium tier derives candidates from its subscription CLIs.
+    tier_defaulted = not spec.model and not spec.tier
+    if tier_defaulted:
+        spec.tier = "medium"
+    spec.model = check(ctx.bot, spec.model, AGENT)  # before any side effect
+    providers = found.routing_providers(ctx, spec)
+    # Scope/privacy refusals (above) come first; then the pin's own rules.
+    if pinned and explicit_gpt(spec.agent, spec.model):
         if (
-            spec.selection_kind not in {"user_pin", "capability", "continuation"}
+            spec.selection_kind not in SELECTION_KINDS
             or not spec.selection_reason.strip()
         ):
             msg = "Explicit GPT selection requires selection_kind (user_pin/capability/continuation) and selection_reason"
@@ -360,20 +389,24 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             msg = "A user pin requires an authenticated authority_message_id"
             raise ValueError(msg)
         if spec.selection_kind == "continuation" and not supersedes:
-            from django_ergo.conversation.models import AgentLaunch
+            from django_ergo.bots.agent_launches import preexisting_lineage
 
-            if (
-                not spec.launch_key
-                or not AgentLaunch.objects.filter(
-                    session=ctx.session, bot_name=ctx.bot.name, key=spec.launch_key
-                ).exists()
-            ):
-                msg = "Continuation requires a scoped previous worker or existing launch journal"
+            if preexisting_lineage(spec.launch_key) is None:
+                msg = (
+                    "Continuation requires supersedes_worker_id naming this chat's "
+                    "previous worker, or a same-key retry/recovery of a launch "
+                    "journal that existed before this call (a new launch_key is "
+                    "not prior lineage)"
+                )
                 raise ValueError(msg)
-    if not spec.model and not spec.tier:
-        spec.tier = "medium"
-    spec.model = check(ctx.bot, spec.model, AGENT)  # before any side effect
-    providers = found.routing_providers(ctx, spec)
+    if spec.agent and found.agents and spec.agent not in found.agents:
+        # Refuse an agent this manager can't run before routing compares tiers.
+        msg = f"{found.name} runs {', '.join(found.agents)}, not {spec.agent!r}"
+        raise ValueError(msg)
+    if spec.agent == "omp" and not requested["tier"] and "/" not in spec.model:
+        # omp has no subscription of its own to default to.
+        msg = "Omp coding workers require an explicit allowed provider/model"
+        raise ValueError(msg)
 
     # A pin is an exception to the ranking, never an exception to hard gates.
     if pinned:
@@ -409,6 +442,7 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             providers=providers,
             receipt=routing_receipt,
             record=record_pick,
+            implicit_tier=tier_defaulted,
         )
     except ValueError:
         from django_ergo.bots.agent_launches import record_routing_failure
@@ -432,13 +466,23 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
         msg = "Coding launch requires an admitted subscription routing decision"
         raise ValueError(msg)
     if choice is not None:
-        if spec.tier and spec.effort and choice.effort and spec.effort != choice.effort:
-            msg = "Explicit effort conflicts with the required capability tier"
-            raise ValueError(msg)
+        if spec.effort and choice.effort and spec.effort != choice.effort:
+            if spec.tier and effort_rank(spec.effort) < effort_rank(choice.effort):
+                msg = (
+                    f"Effort {spec.effort!r} is below the {spec.tier!r} capability's "
+                    f"{choice.effort!r}; a required capability is never downgraded "
+                    "(omit effort, or ask for the same or higher)"
+                )
+                raise ValueError(msg)
+            routing_receipt["effort_choice"] = {
+                "capability_effort": choice.effort,
+                "requested_effort": spec.effort,
+                "reason": "requested effort at or above the required capability"
+                if spec.tier
+                else "explicit pin keeps its requested effort",
+            }
         spec.agent, spec.model = choice.agent, choice.model
-        spec.effort = (
-            spec.effort if pinned and spec.effort else choice.effort or spec.effort
-        )
+        spec.effort = spec.effort or choice.effort
         check(ctx.bot, spec.model, AGENT)
     spec.confinement = (
         pools.confinement(ctx.bot, decision)
@@ -921,7 +965,10 @@ def agent_toolkit(bot: Bot, ctx: ToolContext):  # noqa: C901
                 "type": "string",
                 "description": "Model id or provider/model selector",
             },
-            "effort": {"type": "string", "description": "Reasoning effort"},
+            "effort": {
+                "type": "string",
+                "description": "Reasoning effort: the same or higher than the capability tier's; lower refuses",
+            },
             "manager": {"type": "string", "enum": names},
             "supersedes_worker_id": {
                 "type": "string",
@@ -934,7 +981,7 @@ def agent_toolkit(bot: Bot, ctx: ToolContext):  # noqa: C901
             "selection_kind": {
                 "type": "string",
                 "enum": ["user_pin", "capability", "continuation"],
-                "description": "Reason category for an exceptional explicit GPT selection",
+                "description": "Reason category for an exceptional explicit GPT selection; continuation needs supersedes_worker_id or a same-key retry of an existing launch",
             },
             "selection_reason": {
                 "type": "string",

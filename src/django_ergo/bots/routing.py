@@ -486,10 +486,16 @@ def gemini_weekly_block(provider: str, usage: dict, now: float | None = None) ->
 
 
 def gemini_usage_only(usage: _Usage, providers: set[str]) -> _Usage:
-    """Only the Gemini quota group is used for Gemini worker candidates."""
+    """Only the Gemini quota group is used for Gemini worker candidates.
+
+    Custom routers and tests may hand a plain ``{provider: {window: used}}``
+    dict; without Gemini candidates it passes through unchanged."""
+    if not providers:
+        return usage
+    windows = getattr(usage, "windows", {})
     scoped = _Usage()
     scoped.update(usage)
-    scoped.windows.update(usage.windows)
+    scoped.windows.update(windows)
     for provider in providers:
         scoped[provider] = {
             k: v
@@ -498,7 +504,7 @@ def gemini_usage_only(usage: _Usage, providers: set[str]) -> _Usage:
         }
         scoped.windows[provider] = {
             k: v
-            for k, v in usage.windows.get(provider, {}).items()
+            for k, v in windows.get(provider, {}).items()
             if k in {"weekly", "five_hour"}
         }
     return scoped
@@ -703,7 +709,7 @@ def choose(  # noqa: PLR0913 - preserve custom-router/current contract, add cand
             eligible, usage, rules, current if current in eligible else None
         )
         if picked is not None and picked not in eligible:
-            msg = f"MODEL_ROUTER returned {picked!r}, which isn't one of its eligible candidates"
+            msg = f"MODEL_ROUTER returned {picked!r}, which isn't one of its candidates (it is offered only hard-gate-eligible ones)"
             raise ValueError(msg)
         return picked
     clock = time.time()  # All candidates share one instant, including exact ties.
@@ -808,6 +814,56 @@ def _eligible_coding_logins(
     return healthy
 
 
+USAGE_REFRESH_HINT = (
+    "refresh subscription usage (Ergonaut Routing page Refresh, or the "
+    "ergonaut.sync_provider_usage task) and retry; unknown or stale usage is "
+    "never treated as spare capacity"
+)
+
+
+def stale_usage_refusal(provider: str, usage: dict, model: str = "") -> str:
+    """Why a coding subscription's quota evidence can't admit a launch, with the
+    last usage-sync error and the supported refresh. Freshness is a hard gate:
+    the reading's age, a missing window or a failed sync each refuse."""
+    from django_ergo.conversation.models import UsageSync
+
+    now = time.time()
+    details = getattr(usage, "windows", usage).get(provider, {})
+    names = applicable_usage(provider, usage, model)
+    if not names:
+        state = (
+            f"{provider} usage missing (no current quota window; a window past "
+            "its reset stays unknown until the next sync)"
+        )
+    else:
+        ages = [
+            now - observed
+            for name in names
+            if isinstance(
+                observed := (details.get(name) or {}).get("observed_at"), int | float
+            )
+        ]
+        state = (
+            f"{provider} usage stale (oldest reading {int(max(ages))}s old, "
+            f"limit {USAGE_STALE_SECONDS}s)"
+            if ages and len(ages) == len(names)
+            else f"{provider} usage has no observation time"
+        )
+    sync = UsageSync.objects.filter(pk=1).first()
+    error = ""
+    if sync is not None:
+        error = sync.error or ""
+        for account in (sync.accounts or {}).values():
+            if (
+                isinstance(account, dict)
+                and provider in (account.get("targets") or [])
+                and account.get("error")
+            ):
+                error = account["error"]
+    sync_note = f"; last usage sync error: {error[:200]}" if error else ""
+    return f"{state}{sync_note}; {USAGE_REFRESH_HINT}"
+
+
 def coding_usage_block(  # noqa: PLR0911
     candidate: AgentChoice, providers: Providers, usage: dict
 ) -> str:
@@ -825,7 +881,7 @@ def coding_usage_block(  # noqa: PLR0911
         if used >= EXHAUSTED_PERCENT:
             return f"{candidate.provider} {name} exhausted"
     if not usage_fresh(candidate.provider, usage, candidate.model):
-        return f"{candidate.provider} usage missing or stale"
+        return stale_usage_refusal(candidate.provider, usage, candidate.model)
     details = getattr(usage, "windows", usage).get(candidate.provider, {})
     now = time.time()
     for name in applicable_usage(candidate.provider, usage, candidate.model):
@@ -897,20 +953,54 @@ def candidate_receipts(candidates, providers, usage, rules, agents=()):
     return receipts
 
 
+IMPLICIT_AGENT_FOR = {"claude": "claude", "openai": "codex"}
+
+
+def implicit_agent_candidates(providers: Providers) -> list[AgentChoice]:
+    """Default-capability candidates for a bot whose providers.yaml has no
+    ``agents`` tier: each enabled subscription CLI provider's own coding CLI at
+    its first listed model (the pools' derivation for legacy deployments). They
+    pass exactly the same hard gates as configured candidates."""
+    return [
+        AgentChoice(
+            agent=IMPLICIT_AGENT_FOR[p.type],
+            model=next(iter(p.models), ""),
+            provider=p.name,
+            effort=DEFAULT_EFFORT,
+        )
+        for p in providers.providers.values()
+        if p.type in IMPLICIT_AGENT_FOR and p.transport == "cli" and not p.metered
+    ]
+
+
 def pick_agent(
     providers: Providers,
     tier: str,
     agents: tuple[str, ...] = (),
     *,
     receipt: dict | None = None,
+    implicit: bool = False,
 ) -> AgentChoice:
     """A coding agent, model and effort for ``tier``, on a subscription only.
-    ``agents`` (a manager's) keeps the candidates it can run; empty means any."""
+    ``agents`` (a manager's) keeps the candidates it can run; empty means any.
+    ``implicit`` (a defaulted, not requested, tier) derives candidates from the
+    subscription CLI providers when providers.yaml lists no such tier."""
     tier = tier_of(tier)
     routing = providers.routing
     listed = routing.agents.get(tier)
+    derived = False
+    if not listed and implicit:
+        listed = implicit_agent_candidates(providers)
+        derived = bool(listed)
     if not listed:
-        msg = f"providers.yaml has no {tier!r} tier under agents"
+        msg = f"providers.yaml has no {tier!r} tier under agents" + (
+            " and no subscription CLI provider (claude or openai type, transport "
+            "cli) to derive one from; add an agents.medium tier or such a "
+            "provider. A native CLI default is never launched without "
+            "subscription admission"
+            if implicit
+            else ""
+        )
         raise ValueError(msg)
     usage = current_usage()
     usage = gemini_usage_only(
@@ -922,6 +1012,11 @@ def pick_agent(
             source="provider_usage",
             selected_at=time.time(),
             candidates=candidate_receipts(listed, providers, usage, rules, agents),
+            tier_source=(
+                "derived from subscription CLI providers (no agents tier configured)"
+                if derived
+                else f"providers.yaml agents.{tier}"
+            ),
         )
     off = switched_off()
     candidates = [

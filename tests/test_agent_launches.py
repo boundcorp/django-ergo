@@ -10,6 +10,7 @@ from django_ergo.bots.tools import ToolContext
 from django_ergo.bots.workers import WorkerStarter
 from django_ergo.conversation.models import AgentLaunch
 from django_ergo.conversation.models import Worker
+from django_ergo.conversation.models import WorkerStatus
 from django_ergo.plugins.agy_child_path import agy_child_argv
 from django_ergo.plugins.agy_child_path import agy_child_command
 from django_ergo.plugins.orca import OrcaError
@@ -181,7 +182,7 @@ def test_full_sentinel_and_oversize_before_external_effect(launch_env):
     start(launch_env, brief=brief)
     assert launch_env[3]["spec"].startswith(brief + "\n\n")
     assert AgentLaunch.objects.get().request["spec"]["brief"] == brief
-    Worker.objects.update(status="done")
+    Worker.objects.update(status=WorkerStatus.COMPLETED)
     before = list(launch_env[2])
     with pytest.raises(ValueError, match="65536-byte"):
         start(launch_env, "oversize", brief="é" * 40000)
@@ -390,7 +391,7 @@ def test_authority_overhead_is_sized_before_scoped_worktree_effect(launch_env):
     plugin.scoped_repositories = {"demo": "repo"}
     # Fits with checkpoint guidance alone; authority context exceeds the bound.
     brief = "x" * (65536 - len(CHECKPOINT_GUIDANCE.encode()) - 2 - 10)
-    with pytest.raises(ValueError, match="journaled subscription route"):
+    with pytest.raises(ValueError, match="65536-byte"):
         plugin.start_agent(
             ctx, AgentSpec(brief, "demo", authority_message_id=str(message.pk))
         )

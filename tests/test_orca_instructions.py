@@ -15,6 +15,7 @@ from django_ergo.bots.tools import ToolContext
 from django_ergo.conversation.models import ThreadMessage
 from django_ergo.conversation.models import Worker
 from django_ergo.plugins import orca_instructions as protocol
+from tests.coding_subscriptions import subscribe
 from tests.test_bot_plugins import orca_bot
 from tests.test_bot_workers import workers  # noqa: F401
 
@@ -24,6 +25,9 @@ pytestmark = pytest.mark.django_db(transaction=True)
 @pytest.fixture
 def instruction_worker(tmp_path, monkeypatch, workers):  # noqa: F811
     bot, _, plugin = orca_bot(tmp_path, config="approve_changes: false")
+    subscribe(monkeypatch)
+    # Orca's read-only `worktree show` resolves the selector to its stable id.
+    monkeypatch.setattr(plugin, "resolved_worktree", lambda _: ("id:site", None))
     user = get_user_model().objects.create(username="instruction-owner")
     session = async_to_sync(bot.main_session)(user)
     ctx = ToolContext(bot=bot, session=session, user=user)

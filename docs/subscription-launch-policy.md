@@ -4,14 +4,33 @@ Scoped epic: [#476](https://github.com/boundcorp/django-ergo/issues/476).
 
 Ordinary `ergo_agent_start` and `orca_start_worker` requests without a model use
 `medium` capability. A configured custom tier or agent constraint remains binding;
-no route silently downgrades the capability to find spare quota. Automatic GPT
-selection is valid when its admitted subscription wins the comparison. A forced
-GPT agent/model requires `selection_kind` (`user_pin`, `capability`, or
-`continuation`) and a concrete `selection_reason`. A `user_pin` also needs an
-existing authenticated owner message. That proves message origin, not semantic
-permission: the tool never fabricates a user choice. Continuation references bind
-to the same-chat previous worker or original launch journal; recovery records its
-actual supplied reason as continuation of that journal.
+no route silently downgrades the capability to find spare quota. A bot whose
+providers.yaml has no `agents.medium` tier (including `local_shell` bots and
+library consumers) still gets automatic selection: its medium candidates are
+derived from every enabled subscription CLI provider of type `claude` or
+`openai` (that CLI at its first listed model, or the CLI's own default when the
+provider lists none), and they pass exactly the same hard gates. A bot with no
+such provider refuses with an actionable reason; a native CLI default is never
+launched without subscription admission. An agent the manager can't run is
+refused before any comparison.
+
+Automatic GPT selection is valid when its admitted subscription wins the
+comparison. A forced GPT agent/model (`codex`, a `gpt-` model, or an `openai/`
+or `openai-codex/` model through omp) requires `selection_kind` (`user_pin`,
+`capability`, or `continuation`) and a concrete `selection_reason`. A `user_pin`
+also needs an existing authenticated owner message. That proves message origin,
+not semantic permission: the tool never fabricates a user choice. `continuation`
+must prove pre-existing same-task lineage: `supersedes_worker_id` naming this
+chat's previous worker, or a same-key retry/recovery of a journal that existed
+before the call. A fresh `launch_key` creates its journal before routing runs, so
+that journal is never accepted as its own lineage. Recovery of a GPT pin
+journaled before these reasons existed re-admits as continuation of its own
+journal (its stored request and hash are unchanged).
+
+Effort follows the capability: omit it to take the tier's effort, or ask for
+the same or a higher effort (recorded as `effort_choice` in the receipt). A
+lower effort than the required tier's refuses. An explicit pin keeps its
+requested effort.
 
 Every coding launch, including a legacy explicit model and verified pre-dispatch
 recovery, passes subscription, enabled, login-health, fresh applicable quota,
@@ -22,13 +41,30 @@ candidate instead of deadlocking. Short-window pace and exhaustion remain hard.
 Custom routers receive only the surviving candidates and cannot return an
 excluded model. There is no paid fallback. Unknown timing is not spare capacity.
 
+Quota freshness is a hard gate for every coding subscription, by the owner's
+decision: missing usage, a reading older than 15 minutes, a window without
+`used`/`resets_at`, or one past its reset (until the next sync records it)
+refuses that candidate. Deployed Ergonaut syncs every 300 seconds
+(`ERGONAUT_USAGE_SYNC_SECONDS`), well inside the limit. When every candidate is
+refused, no coding launch starts on any bot that shares the usage table; the
+refusal names the provider, the reading's age, the last usage-sync error for
+that account, and the supported refresh (the Routing page's Refresh, or the
+`ergonaut.sync_provider_usage` task). Exhausted, logged-out or unknown
+subscriptions are never treated as fresh or spare.
+
+The Orca manager offers `antigravity` only where its plugin config lists it.
+
 Pins retain their exact admitted model. A supplied capability tier intersects
 that pin, and conflicting configured effort refuses rather than weakening the
 tier. Receipts include the full capability comparison, pin origin/reason,
 candidate admission results and window timing, selected flags, and separate
 runtime-model/billing provenance. Raw quota extension fields and account labels
-are excluded from the receipt. An argv accepted by Orca is not independently
-verified model acceptance or billing.
+are excluded from the receipt. For antigravity, `requested_argv` and
+`accepted_argv` are #475's canonical `agy_child_argv` (the command that runs
+agy, with its model and effort); Orca's own `worker-start` arguments are kept
+separately as `orca_worker_start_argv`, and the auditor prefers the receipt's
+`launched.argv`. An argv accepted by Orca is not independently verified model
+acceptance or billing.
 
 ## Reuse and writer fencing
 
@@ -50,9 +86,18 @@ A retained terminal alone is not proof of suitable live work.
 
 Unscoped starts resolve the worktree using Orca's read-only interface, then take
 a PostgreSQL transaction advisory lock over execution environment, files host and
-canonical workspace. The committed journal fences a second start, including a
-different key or chat, while its watcher is active/failed/cancelled or its external disposition
-is uncertain. No worker is interrupted. Scoped repository aliases generate
+canonical workspace. The canonical identity is `id:<worktree>`: `id:W::/path`
+and a `path:` alias resolved to `id:W` share one lock and one fence. The
+committed journal fences a second start, including a different key or chat,
+while its watcher is queued/running or its external disposition is uncertain.
+A `completed` watcher (Orca settled the dispatch and its terminal was released)
+frees the workspace. A `failed` or `cancelled` watcher does not prove the agent
+stopped: the next start into that workspace reads Orca (`worker-show`, then
+`terminal show` for the agent terminal and any agy terminal) and records
+`external_release` on the old journal only when the dispatch is settled and
+every terminal has exited or is gone. Until then the fence holds, and the
+refusal says what releases it. No worker is interrupted or stopped by this
+check. Scoped repository aliases generate
 separate worktrees; their same-task reuse still requires the original journal.
 This fence covers Ergo journaled launches, not arbitrary terminal processes or
 unmanaged Orca jobs; it cannot establish ownership of an unjournaled writer.

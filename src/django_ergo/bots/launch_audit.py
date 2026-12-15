@@ -28,9 +28,15 @@ def project_launch(row):
         "selection": receipt.get("selection") or evidence.get("routing_failure"),
         "requested": receipt.get("requested"),
         "selected": receipt.get("selected"),
+        # The executed command wins: agy's canonical child argv (``launched``)
+        # over a worker-start that only handed Orca a ready terminal.
         "requested_argv": evidence.get("requested_argv"),
-        "accepted_argv": evidence.get("accepted_argv"),
-        "argv_provenance": evidence.get("argv_provenance", "unknown"),
+        "accepted_argv": (receipt.get("launched") or {}).get("argv")
+        or evidence.get("accepted_argv"),
+        "orca_worker_start_argv": evidence.get("orca_worker_start_argv"),
+        "argv_provenance": "launched.argv (agy_child_argv)"
+        if (receipt.get("launched") or {}).get("argv")
+        else evidence.get("argv_provenance", "unknown"),
         "planned": receipt.get("planned"),
         "launched": receipt.get("launched"),
         "actual_model": receipt.get("actual_model"),
@@ -81,9 +87,12 @@ def audit(records, limit=20):  # noqa: C901
         pin = record.get("pin") or {}
         selected = record.get("selected") or {}
         requested = record.get("requested") or {}
+        # Mirrors bots.agents.explicit_gpt; this auditor runs without Django.
+        requested_model = (requested.get("model") or "").lower()
         explicit_gpt = (
             requested.get("agent") == "codex"
-            or "gpt-" in requested.get("model", "").lower()
+            or "gpt-" in requested_model
+            or requested_model.partition("/")[0] in {"openai", "openai-codex"}
         )
         violations = []
         if explicit_gpt and (

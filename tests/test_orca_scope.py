@@ -24,6 +24,7 @@ from django_ergo.conversation.models import UsageSync
 from django_ergo.conversation.models import Worker
 from django_ergo.plugins.orca_scope import admitted_providers
 from django_ergo.plugins.orca_scope import host_check
+from tests.coding_subscriptions import fresh_usage
 from tests.test_bot_plugins import orca_bot
 from tests.test_bot_workers import workers  # noqa: F401
 from tests.test_bots import make_bot
@@ -244,6 +245,9 @@ def scoped(tmp_path, monkeypatch, execution_host, workers):  # noqa: F811
             }
         },
     )
+    # Coding launches need fresh subscription quota (a hard gate); the windows
+    # below are well behind pace, so routing policy decides as before.
+    fresh_usage("claude", "chatgpt")
     bot, _, plugin = orca_bot(
         tmp_path,
         config="executable: orca-test, files_host: '', scoped_repositories: {demo: 'name:demo'}, agents: [claude, codex, omp]",
