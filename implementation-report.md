@@ -1,10 +1,12 @@
 # Subscription launch policy implementation
 
 Base: `119ebf4aecb9eda93fde4df66a5fb67325d123d8`. Branch:
-`subscription-pace-launch-policy`. The earlier Gemini-only commit `f2700cc5`
+`leewardbound/subscription-pace-launch-policy`. The earlier Gemini-only commit `f2700cc5`
 is retained and completed by the successor changes. Scoped epic:
 https://github.com/boundcorp/django-ergo/issues/476 (related lifecycle epic #317).
-Draft PR URL and final commit identifiers are recorded after creation below.
+Draft PR: https://github.com/boundcorp/django-ergo/pull/477.
+Implementation commit: `2f47c3ee`; initial Gemini scoring commit: `f2700cc5`.
+The report/PR linkage is a separate documentation-only completion commit.
 
 ## Implemented behavior
 
@@ -64,7 +66,9 @@ PYTHONPATH="$PWD/src" /tmp/ergo-fix-venv/bin/python -m pytest -q \
 
 Final bounded run: **196 passed in 54.88 seconds**. The only warning is the
 existing platformdirs `XDG_RUNTIME_DIR` fallback. Ruff lint/format and
-`git diff --check` passed on all changed Python files. The whole repository test suite
+`git diff --check` passed on all changed Python files. Repository pre-commit
+hooks passed, and configured-exclusion lint/format passed for all 757 tracked
+Python files eligible under the repository configuration. The whole repository test suite
 and live model/runtime acceptance are not claimed. Existing fixtures that
 assumed unmeasured native defaults were updated to supply fresh quota/configuration;
 stale-window expectations now enforce refusal or use another eligible subscription.
@@ -124,3 +128,10 @@ Before activation rollback is closing the draft; after any future separately
 approved activation, revert this branch's commits through normal review/deployment.
 There is no schema/data migration. Review and separately authorized activation,
 plus the next twenty natural observations, remain future work.
+
+## Delivery state
+
+Draft PR #477 is open against unchanged main `119ebf4a`, linked to scoped epic
+#476. Both implementation commits are pushed; the final report/linkage commit
+only updates this artifact. Local validation is complete; GitHub checks may
+still be running. No activation or live launch observation is claimed.
