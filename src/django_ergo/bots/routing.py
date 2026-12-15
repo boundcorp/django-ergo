@@ -451,7 +451,10 @@ def applicable_usage(provider: str, usage: dict, model: str = "") -> dict:
 
 
 def gemini_weekly_block(provider: str, usage: dict, now: float | None = None) -> str:
-    """Require fresh Gemini windows and enforce weekly and short-window pace."""
+    """Require fresh Gemini windows and enforce exhaustion and short-window pace.
+
+    Weekly pace is scored alongside other providers rather than excluding Google.
+    """
     now = time.time() if now is None else now
     details = getattr(usage, "windows", usage).get(provider, {})
     for name, seconds in (("weekly", WEEK_SECONDS), ("five_hour", 18000)):
@@ -477,8 +480,7 @@ def gemini_weekly_block(provider: str, usage: dict, now: float | None = None) ->
         if used >= EXHAUSTED_PERCENT:
             return f"{provider} Gemini {name} exhausted"
         pace = window_pace({**window, "period_seconds": seconds}, now=now)
-        margin = 0 if name == "weekly" else SHORT_PACE_MARGIN
-        if pace["pace_delta"] < -margin:
+        if name == "five_hour" and pace["pace_delta"] < -SHORT_PACE_MARGIN:
             return f"{provider} Gemini {name} ahead of pace"
     return ""
 

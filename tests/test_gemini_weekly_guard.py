@@ -31,7 +31,7 @@ def test_gemini_pace_and_other_group():
     }
     scoped = routing.gemini_usage_only(usage, {"google-ai"})
     assert set(scoped["google-ai"]) == {"weekly", "five_hour"}
-    assert "ahead of pace" in routing.gemini_weekly_block("google-ai", scoped, now)
+    assert not routing.gemini_weekly_block("google-ai", scoped, now)
     scoped.windows["google-ai"]["weekly"] = weekly(now, 20)
     assert not routing.gemini_weekly_block("google-ai", scoped, now)
 
@@ -89,6 +89,7 @@ def test_config_and_automatic_selection(monkeypatch):
     )
     google = providers.providers["google-ai"]
     assert google.worker_pause_until == 1797112954
+    google.worker_pause_until = now + 60
     monkeypatch.setattr("django_ergo.bots.providers.agy_installed", lambda: True)
     monkeypatch.setattr(routing, "switched_off", lambda: set())
     monkeypatch.setattr(routing, "_eligible_coding_logins", lambda _p, c, _t, _e: c)
@@ -106,7 +107,26 @@ def test_config_and_automatic_selection(monkeypatch):
     assert routing.pick_agent(providers, "medium").agent == "antigravity"
     usage.windows["google-ai"]["weekly"] = weekly(now, 95)
     usage["google-ai"]["weekly"] = 95
+    providers.routing.rules.prefer = []
     assert routing.pick_agent(providers, "medium").agent == "claude"
+
+
+def test_all_ahead_google_competes_on_weekly_pace(monkeypatch):
+    now = time.time()
+    usage = routing._Usage()
+    usage["google-ai"] = {"weekly": 40, "five_hour": 1}
+    usage["claude"] = {"weekly": 60}
+    usage.windows["google-ai"] = {
+        "weekly": weekly(now, 40, elapsed=0.3),
+        "five_hour": {"used": 1, "observed_at": now, "resets_at": now + 9000},
+    }
+    usage.windows["claude"] = {"weekly": weekly(now, 60, elapsed=0.3)}
+    assert not routing.gemini_weekly_block("google-ai", usage, now)
+    monkeypatch.setattr(routing.time, "time", lambda: now)
+    assert (
+        routing.choose(["google-ai", "claude"], str, usage, routing.RoutingRules())
+        == "google-ai"
+    )
 
 
 def test_explicit_worker_pause_without_model_and_pinned(monkeypatch):
