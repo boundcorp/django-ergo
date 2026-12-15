@@ -862,7 +862,8 @@ def _fence_candidates(scope: dict, workspace: str, workspace_id: str):
         requested = (row.request or {}).get("spec", {}).get("workspace")
         recorded = (row.evidence or {}).get("workspace_identity")
         identities = [handle, requested, recorded]
-        concrete = [v for v in identities if v and "::" in v]
+        # Only a populated repo::path is concrete; id:<repo>:: is opaque legacy.
+        concrete = [v for v in identities if v and v.partition("::")[2]]
         if concrete:
             if any(same_worktree(v, workspace_id) for v in concrete):
                 yield row

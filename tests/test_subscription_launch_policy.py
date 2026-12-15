@@ -1078,3 +1078,23 @@ def test_empty_suffix_legacy_identity_is_opaque_not_a_composite():
     assert canonical_workspace(opaque + "::") == opaque
     assert same_worktree(opaque + "::", opaque)
     assert not same_worktree(opaque + "::", opaque + "::/different")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_empty_suffix_handle_still_uses_recorded_path_alias(launch_env):
+    from django_ergo.bots.agent_launches import _fence_candidates
+    from django_ergo.bots.agent_launches import same_worktree
+
+    start(launch_env, "empty-suffix")
+    row = AgentLaunch.objects.get()
+    row.handle = {**row.handle, "worktree": "id:R::"}
+    row.request["spec"]["workspace"] = "path:/one"
+    row.evidence = {**row.evidence, "workspace_identity": "id:R"}
+    row.save()
+    scope = row.request["scope"]
+    assert [r.pk for r in _fence_candidates(scope, "id:R::/one", "id:R::/one")] == [
+        row.pk
+    ]
+    assert list(_fence_candidates(scope, "id:R::/two", "id:R::/two")) == []
+    assert not same_worktree("id:R::", "id:R::/one")
+    assert same_worktree("id:R::", "id:R")
