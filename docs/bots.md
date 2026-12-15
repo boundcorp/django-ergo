@@ -706,7 +706,8 @@ unchanged for `stall_minutes` (a frozen spinner counts; idle with its own
 background shells or monitors running doesn't) each reach the chat once as an
 escalation with that line. Busy stays quiet. `BotPlugin.worker_log` reads a worker's full recent output on
 demand (Orca: up to 50 transcript messages or 400 screen lines). `model` and `effort` go to Orca's
-`--model`/`--effort`, except for `agent: omp`, which Orca can't give a model
+`--model`/`--effort`, except for `agent: omp` (worker-only subscriptions such
+as `xai-oauth`; never a Claude or OpenAI model), which Orca can't give a model
 at launch: the plugin writes the worktree's `.omp/config.yml`
 (`modelRoles`, git-ignored by its own folder) and omp picks it up. Every
 chat role (`default`, `smol`, `task` subagents and the rest) is set to that
@@ -948,9 +949,20 @@ manager)` asks the manager to start the agent and starts a polling Worker,
   are independent. Restart Ergonaut and its bot workers after editing
   providers.yaml (see [Routing by tier](building-bots.md#routing-by-tier)).
   Routing picks only among the tier's candidates the manager runs (list
-  `claude` and `codex` candidates for `local_shell`, `omp` for Orca), so a
+  `claude` and `codex` candidates; `omp` only for worker-only subscriptions
+  such as `xai-oauth`, since Claude and OpenAI subscriptions run only on their
+  native CLIs and omp candidates on them are refused), so a
   used-up subscription falls back to another one. `manager` is needed only when the
   chat has more than one.
+  Without `tier` or `model` the launch uses the `medium` capability, never the
+  manager's native default; a bot with no `agents.medium` derives medium
+  candidates from its `claude`/`openai` subscription CLI providers. Every
+  launch, pinned or not, needs a logged-in subscription with fresh usage (see
+  [Subscription launch policy](subscription-launch-policy.md)). `effort` may
+  match or exceed the tier's, never go below it. Forcing GPT (`agent: codex`,
+  a GPT model) needs `selection_kind` (`user_pin`, `capability`,
+  `continuation`) and `selection_reason`; `reuse_worker_id` returns a live
+  same-task worker instead of starting another.
   Worker-only Grok subscriptions use `type: omp`, `transport: cli`,
   `account: xai-oauth` and explicit `agent: omp` / `xai-oauth/<model>`
   worker entries. They cannot list chat models or be a chat tier/default;

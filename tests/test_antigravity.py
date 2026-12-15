@@ -34,6 +34,7 @@ from django_ergo.plugins import agent_usage_scan
 from django_ergo.plugins.agy_child_path import agy_child_argv
 from django_ergo.plugins.agy_child_path import agy_child_command
 from django_ergo.plugins.orca import antigravity_model
+from tests.coding_subscriptions import admitted_launch
 
 from .test_bot_routing import PROVIDERS
 
@@ -515,11 +516,10 @@ def test_explicit_agent_or_model_wins_over_the_preference(monkeypatch, agy_insta
     # ... an explicit agent narrows the tier to it ...
     decision = pools.select_agent(bot, session, tier="low", agent="codex")
     assert decision.choice.agent == "codex"
-    # ... and an explicit model is not routed at all.
-    assert (
-        pools.select_agent(bot, session, model="claude-sonnet-5-5", agent="claude")
-        is None
-    )
+    # ... and an explicit model keeps its exact model over the preference,
+    # admitted through the same subscription hard gates.
+    pinned = pools.select_agent(bot, session, model="claude-sonnet-5-5", agent="claude")
+    assert (pinned.choice.agent, pinned.choice.model) == ("claude", "claude-sonnet-5-5")
 
 
 @pytest.mark.django_db
@@ -1008,13 +1008,9 @@ def test_antigravity_launch_records_its_agy_flags_and_skips_the_omp_guard(
     assert handle["selected_model"] == ""
     receipt = handle["launch_receipt"]
     assert receipt["launch_model"] == "gemini-4-hydrogen-high"
-    assert receipt["launched"]["argv"] == [
-        "agy",
-        "--model",
-        "gemini-4-hydrogen-high",
-        "--effort",
-        "high",
-    ]
+    assert receipt["launched"]["argv"] == agy_child_argv(
+        ["--model", "gemini-4-hydrogen-high", "--effort", "high"]
+    )
     assert receipt["actual_model"] == "unobserved"
     assert dispatched[0][2] == "antigravity"
     assert dispatched[0][4:] == ("antigravity/gemini-4-hydrogen-high", "high")
@@ -1242,7 +1238,14 @@ def test_antigravity_worker_start_waits_for_agys_input_box(tmp_path, monkeypatch
         monkeypatch,
         [AGY_BARE_BOX, AGY_SIGNED_OUT, AGY_READY, AGY_SIGNED_OUT, AGY_READY, AGY_READY],
     )
-    *_, receipt = plugin.dispatch(None, "do it", "id:wt", "antigravity", "t")
+    with admitted_launch("cto", "antigravity") as intent:
+        *_, receipt = plugin.dispatch(None, "do it", "id:wt", "antigravity", "t")
+    intent.refresh_from_db()
+    # The journal records the canonical agy child argv that runs, not the
+    # worker-start that only hands Orca the ready terminal (#475).
+    assert intent.evidence["requested_argv"] == agy_child_argv([])
+    assert intent.evidence["accepted_argv"] == agy_child_argv([])
+    assert intent.evidence["orca_worker_start_argv"] == calls[-1]
     create = next(c for c in calls if c[:2] == ["terminal", "create"])
     assert create[create.index("--command") + 1] == agy_child_command([])
     assert create[create.index("--worktree") + 1] == "id:wt"
@@ -1262,15 +1265,18 @@ def test_antigravity_worker_start_waits_for_agys_input_box(tmp_path, monkeypatch
 @pytest.mark.django_db
 def test_requested_model_and_effort_go_on_agys_own_command(tmp_path, monkeypatch):
     plugin, calls = _agy_dispatch_env(tmp_path, monkeypatch, [AGY_READY, AGY_READY])
-    plugin.dispatch(
-        None,
-        "do it",
-        "id:wt",
-        "antigravity",
-        "t",
-        "antigravity/gemini-4-neon-xhigh",
-        "xhigh",
-    )
+    with admitted_launch(
+        "cto", "antigravity", "antigravity/gemini-4-neon-xhigh", "xhigh"
+    ):
+        plugin.dispatch(
+            None,
+            "do it",
+            "id:wt",
+            "antigravity",
+            "t",
+            "antigravity/gemini-4-neon-xhigh",
+            "xhigh",
+        )
     create = next(c for c in calls if c[:2] == ["terminal", "create"])
     command = create[create.index("--command") + 1]
     assert command == agy_child_command(
@@ -1301,7 +1307,10 @@ def test_agy_that_never_gets_ready_gets_no_task(tmp_path, monkeypatch):
     clock = iter(range(0, 10_000, 30))
     monkeypatch.setattr(orca_module.time, "monotonic", lambda: next(clock))
     plugin, calls = _agy_dispatch_env(tmp_path, monkeypatch, [])
-    with pytest.raises(ValueError, match="isn't signed in.*no task was sent"):
+    with (
+        admitted_launch("cto", "antigravity"),
+        pytest.raises(ValueError, match="isn't signed in.*no task was sent"),
+    ):
         plugin.dispatch(None, "do it", "id:wt", "antigravity", "t")
     assert not [c for c in calls if c[:2] == ["orchestration", "worker-start"]]
     sends = [c for c in calls if c[:2] == ["terminal", "send"]]
@@ -1324,7 +1333,7 @@ def test_a_failed_worker_start_stops_the_agy_it_started(tmp_path, monkeypatch):
         return fake(args)
 
     monkeypatch.setattr(plugin, "cli_json", cli)
-    with pytest.raises(OrcaError):
+    with admitted_launch("cto", "antigravity"), pytest.raises(OrcaError):
         plugin.dispatch(None, "do it", "id:wt", "antigravity", "t")
     assert len([c for c in calls if c[:2] == ["terminal", "send"]]) == 2
 

@@ -32,6 +32,10 @@ if TYPE_CHECKING:
     from uuid import UUID
 
 MAX_KEY_LENGTH = 200
+REUSE_LIVENESS_SECONDS = 300
+# Orca dispatch statuses after which Orca no longer runs the dispatch (mirrors
+# plugins.orca.SETTLED; bots must not import plugins at module level).
+SETTLED_DISPATCH = ("completed", "failed", "cancelled", "abandoned")
 # Phases strictly after task-create returned a task_id and strictly before
 # worker_start committed. Any earlier phase lacks a fenceable Orca task; any
 # later phase may have invoked worker-start and must fail closed.
@@ -68,6 +72,9 @@ class _ActiveLaunch:
     intent_id: UUID
     attempt_id: str
     worker_start_request_id: str
+    # True only when the journal existed before this call (same-key retry or
+    # recovery). A journal created by this very call is not prior lineage.
+    preexisting: bool = False
 
 
 @dataclass(frozen=True)
@@ -79,6 +86,177 @@ class _RecoveryContext:
 
 
 _current: ContextVar[_ActiveLaunch | None] = ContextVar("agent_launch", default=None)
+# The pre-existing journal an explicit recovery is validating a fallback for,
+# before it claims the journal (dry-run admission runs outside ``_current``).
+_continuing: ContextVar[UUID | None] = ContextVar("agent_continuing", default=None)
+
+
+def require_admitted_selection(agent: str, model: str, effort: str) -> None:
+    """Internal launch methods cannot silently use a native CLI's defaults."""
+    active = _current.get()
+    if active is None:
+        msg = "Launch through agents.start with a journaled subscription route"
+        raise LaunchFencedError(msg)
+    with transaction.atomic():
+        intent = _lock_owned(active.intent_id, active.attempt_id, forbid_dispatch=True)
+        state = intent.watch_state or {}
+        receipt = state.get("dispatch_receipt") or {}
+        selected = receipt.get("selected") or {}
+        # Scoped native managers strip only the namespace, after admission.
+        expected = selected.get("model", "")
+        if agent in {"codex", "claude"}:
+            expected = expected.partition("/")[2] or expected
+        admitted = (
+            model.partition("/")[2] or model if agent in {"codex", "claude"} else model
+        )
+        if receipt.get("guard_outcome") != "admitted" or (
+            selected.get("agent"),
+            expected,
+            selected.get("effort"),
+        ) != (agent, admitted, effort):
+            msg = "Launch selection differs from the admitted journal route"
+            raise LaunchFencedError(msg)
+
+
+def preexisting_lineage(key: str) -> AgentLaunch | None:
+    """The same-task journal this call continues, if it existed before the call.
+
+    A fresh launch key creates its journal before routing runs, so the mere
+    existence of a row for ``key`` proves nothing: only a journal claimed by a
+    same-key retry or recovery counts as prior same-task lineage.
+    """
+    if not key:
+        return None
+    active = _current.get()
+    if active is not None and active.preexisting:
+        return AgentLaunch.objects.filter(pk=active.intent_id, key=key).first()
+    continuing = _continuing.get()
+    if active is None and continuing is not None:
+        return AgentLaunch.objects.filter(pk=continuing, key=key).first()
+    return None
+
+
+def _legacy_pin_compat(spec, intent: AgentLaunch):
+    """A GPT pin journaled before selection reasons existed recovers as itself.
+
+    The stored request (and its hash) stays untouched; only the in-memory spec
+    used for re-admission states that it continues its own original journal.
+    """
+    from django_ergo.bots.agents import explicit_gpt
+
+    if spec.selection_kind or not explicit_gpt(spec.agent, spec.model):
+        return spec
+    return replace(
+        spec,
+        selection_kind="continuation",
+        selection_reason=(
+            f"recovery of launch journal {intent.key} admitted before explicit "
+            "GPT selection reasons were required"
+        ),
+    )
+
+
+def require_admitted_route(spec) -> None:
+    require_admitted_selection(spec.agent, spec.model, spec.effort)
+
+
+def reuse_worker(ctx, spec, manager):
+    """Reuse means keep the existing dispatch and context; never send a new task.
+
+    Callers can send scoped continuation guidance using the existing instruction
+    protocol. Reuse never grants authority or interrupts a running writer.
+    """
+    if manager.name != "orca":
+        msg = "Worker reuse requires the Orca launch journal"
+        raise ValueError(msg)
+    intent = AgentLaunch.objects.filter(
+        worker_id=spec.reuse_worker_id, session=ctx.session, bot_name=ctx.bot.name
+    ).first()
+    if intent is None:
+        msg = "Reuse worker has no same-chat task identity"
+        raise ValueError(msg)
+    original = dict((intent.request or {}).get("spec") or {})
+    candidate = replace(spec, reuse_worker_id="", launch_key=intent.key)
+    request, _ = _build_request(ctx, candidate, manager, intent.key)
+    # Old journal rows may predate these optional fields.
+    for key in ("selection_kind", "selection_reason", "reuse_worker_id"):
+        original.setdefault(key, "")
+        request["spec"].setdefault(key, "")
+    if request["spec"] != original or request["scope"] != intent.request.get("scope"):
+        msg = "Reuse requires the exact same task, worktree, capability, pin and scope"
+        raise ValueError(msg)
+    worker = intent.worker
+    handle = intent.handle or {}
+    if not worker.active or not handle.get("dispatch"):
+        msg = "Reuse worker is settled or lacks a dispatch"
+        raise ValueError(msg)
+    # The manager owns its CLI's dialects (``--full`` on current Orca).
+    shown = manager.plugin.worker_show_full(handle["dispatch"])
+    _epoch = manager.plugin.epoch
+    dispatch = shown.get("dispatch") or {}
+    observed = shown.get("observation") or {}
+    remote_worker = shown.get("worker") or {}
+    projection = shown.get("projection") or {}
+    liveness = projection.get("liveness") or {}
+    # Current supported full output uses camelCase; older hosts expose DB names.
+    checked = (
+        _epoch(liveness.get("observedAt"))
+        or _epoch((projection.get("evidence") or {}).get("lastObservedAt"))
+        or _epoch(dispatch.get("last_heartbeat_at"))
+    )
+    workspace = (
+        remote_worker.get("worktreeId")
+        or remote_worker.get("worktree_id")
+        or (projection.get("workspace") or {}).get("id")
+    )
+    if (
+        dispatch.get("id") != handle["dispatch"]
+        or (dispatch.get("taskId") or dispatch.get("task_id")) != handle.get("task")
+        or (dispatch.get("runId") or dispatch.get("run_id") or projection.get("runId"))
+        != handle.get("run")
+        or dispatch.get("status") not in {"running", "dispatched", "accepted"}
+        or not same_worktree(workspace, handle.get("worktree"))
+        or (
+            liveness.get("verdict") != "live"
+            and observed.get("status") not in {"alive", "running", "live"}
+        )
+        or checked is None
+        or not 0 <= time.time() - checked <= REUSE_LIVENESS_SECONDS
+    ):
+        msg = "Reuse refused: stale or mismatched dispatch/task/run/worktree/liveness evidence"
+        raise ValueError(msg)
+    # Lock again after the read so a completed local watcher cannot be reused.
+    with transaction.atomic():
+        row = AgentLaunch.objects.select_for_update().get(pk=intent.pk)
+        if row.worker_id != worker.pk or row.handle != intent.handle:
+            msg = "Reuse ownership changed during liveness verification"
+            raise LaunchFencedError(msg)
+        worker.refresh_from_db()
+        if not worker.active:
+            msg = "Reuse worker settled during verification"
+            raise LaunchFencedError(msg)
+        evidence = dict(row.evidence or {})
+        evidence["reuse"] = {
+            "worker_id": str(worker.pk),
+            "dispatch": handle["dispatch"],
+            "checked_at": time.time(),
+            "outcome": "same_task_live",
+            "context_delivery": "existing instruction protocol required for new guidance",
+        }
+        row.evidence = evidence
+        row.save(update_fields=["evidence", "updated_at"])
+    return worker
+
+
+def record_routing_failure(receipt):
+    active = _current.get()
+    if active is not None:
+        with transaction.atomic():
+            intent = _lock_owned(
+                active.intent_id, active.attempt_id, forbid_dispatch=True
+            )
+            intent.evidence = {**(intent.evidence or {}), "routing_failure": receipt}
+            intent.save(update_fields=["evidence", "updated_at"])
 
 
 def current_worker_start_request_id() -> str:
@@ -286,6 +464,11 @@ def _build_request(ctx, spec, manager, key: str) -> tuple[dict, str]:
             "executable": manager.plugin.executable,
         },
     }
+    # New optional metadata must not change the digest of pre-existing journals
+    # when omitted; same-key retry and startup recovery retain their old identity.
+    for optional in ("selection_kind", "selection_reason", "reuse_worker_id"):
+        if not request["spec"].get(optional):
+            request["spec"].pop(optional, None)
     request["spec"]["launch_key"] = key
     digest = sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
     return request, digest
@@ -360,7 +543,11 @@ def _claim_existing(
         intent.status = "recovering"
         intent.evidence = evidence
         intent.save(update_fields=["status", "evidence", "updated_at"])
-        return "recover", intent, _ActiveLaunch(intent.pk, attempt_id, request_id)
+        return (
+            "recover",
+            intent,
+            _ActiveLaunch(intent.pk, attempt_id, request_id, preexisting=True),
+        )
 
 
 def _mark_attempt_failed(active: _ActiveLaunch, exc: Exception) -> AgentLaunch:
@@ -377,6 +564,8 @@ def _mark_attempt_failed(active: _ActiveLaunch, exc: Exception) -> AgentLaunch:
         )
         if owns_active or owns_watch_reg:
             phase = evidence.get("phase", "")
+            if not phase and isinstance(exc, ValueError):
+                evidence["admission_refusal"] = str(exc)[:600]
             terminated = list(evidence.get("terminated_attempts") or [])
             terminated.append(
                 {
@@ -424,6 +613,8 @@ def _build_fallback_candidate(orig_spec, fallback: ProviderFallback):
             effort=fallback.effort,
             tier=fallback.tier,
             confinement=None,
+            selection_kind="continuation",
+            selection_reason=fallback.reason,
         )
     if fallback.agent or fallback.model:
         switching_agent = bool(fallback.agent and fallback.agent != orig_spec.agent)
@@ -438,11 +629,15 @@ def _build_fallback_candidate(orig_spec, fallback: ProviderFallback):
             else ("" if switching_agent or fallback.model else orig_spec.effort),
             tier="",
             confinement=None,
+            selection_kind="continuation",
+            selection_reason=fallback.reason,
         )
     return replace(
         orig_spec,
         effort=fallback.effort,
         confinement=None,
+        selection_kind="continuation",
+        selection_reason=fallback.reason,
     )
 
 
@@ -495,7 +690,7 @@ def _run_recovery(
         effective_spec = (
             _build_fallback_candidate(plan.orig_spec, plan.fallback)
             if plan.fallback is not None and plan.fallback.active
-            else replace(plan.orig_spec, confinement=None)
+            else _legacy_pin_compat(replace(plan.orig_spec, confinement=None), intent)
         )
         resolved: dict = {}
 
@@ -576,14 +771,231 @@ def _run_recovery(
         _current.reset(token)
 
 
+def canonical_workspace(selector: str | None) -> str | None:
+    """One fence/lock identity per Orca worktree: ``id:W`` without ``::path``.
+
+    ``id:W::/path`` and a ``path:/path`` alias resolved to ``id:W`` name the same
+    worktree, so they must share one advisory lock and one durable fence.
+    """
+    if not selector or not selector.startswith("id:"):
+        return None
+    return selector.partition("::")[0]
+
+
+def same_worktree(observed, launched) -> bool:
+    """Orca's worktree id and the launch handle's name the same worktree,
+    whichever spelling each uses (``id:W``, ``id:W::/path``, ``W``). Missing
+    evidence on either side is never a match."""
+
+    def identity(value) -> str:
+        return str(value or "").removeprefix("id:").partition("::")[0]
+
+    return bool(identity(observed)) and identity(observed) == identity(launched)
+
+
+def _no_effect_admission_failure(other: AgentLaunch) -> bool:
+    # A terminated admission failure without a phase has performed no Orca
+    # effects; an in-flight or uncertain start must continue to fence writers.
+    return (
+        other.status == "recovery_needed"
+        and not (other.evidence or {}).get("phase")
+        and not (other.handle or {}).get("task")
+        and not (other.handle or {}).get("dispatch")
+    )
+
+
+def _holds_fence(other: AgentLaunch) -> bool:
+    """Whether an existing journal still claims its workspace for a writer.
+
+    A ``completed`` watcher observed Orca settle the dispatch (and released its
+    terminal), so it frees the workspace. A ``failed`` or ``cancelled`` watcher
+    is not proof that the external agent stopped: it keeps the fence until
+    ``verify_external_release`` records Orca's settled dispatch and a stopped
+    agent terminal. Anything else (queued, running, launching, uncertain) fences.
+    """
+    from django_ergo.conversation.models import WorkerStatus
+
+    if _no_effect_admission_failure(other):
+        return False
+    worker = other.worker
+    if worker is None:
+        return True
+    if worker.status == WorkerStatus.COMPLETED:
+        return False
+    if worker.status in (WorkerStatus.FAILED, WorkerStatus.CANCELLED):
+        release = (other.evidence or {}).get("external_release") or {}
+        return release.get("verified") is not True
+    return True
+
+
+def _fence_candidates(scope: dict, workspace: str, workspace_id: str):
+    from django.db.models import Q
+
+    return (
+        AgentLaunch.objects.filter(
+            request__scope__environment=scope.get("environment"),
+            request__scope__files_host=scope.get("files_host"),
+        )
+        .filter(
+            Q(evidence__workspace_identity=workspace_id)
+            | Q(handle__worktree=workspace_id)
+            | Q(handle__worktree__startswith=f"{workspace_id}::")
+            | Q(request__spec__workspace=workspace)
+            | Q(request__spec__workspace=workspace_id)
+            | Q(request__spec__workspace__startswith=f"{workspace_id}::")
+        )
+        .select_related("worker")
+    )
+
+
+def verify_external_release(intent: AgentLaunch, plugin) -> bool:
+    """Record verified release of a failed/cancelled worker's external process.
+
+    Read-only Orca evidence only: the dispatch must be settled and every agent
+    terminal it used must have exited or be gone. Nothing is stopped here; on
+    any doubt (no dispatch, unreadable or live state) the fence stays.
+    """
+    from django_ergo.conversation.models import WorkerStatus
+
+    worker = intent.worker
+    handle = intent.handle or {}
+    dispatch = handle.get("dispatch")
+    if (
+        worker is None
+        or worker.status not in (WorkerStatus.FAILED, WorkerStatus.CANCELLED)
+        or not dispatch
+    ):
+        return False
+    try:
+        shown = plugin.cli_json(
+            ["orchestration", "worker-show", "--dispatch", dispatch]
+        )
+        shown_dispatch = shown.get("dispatch") or {}
+        status = str(shown_dispatch.get("status") or "")
+        terminals = [plugin.agent_terminal(shown)[0]]
+        if handle.get("agy_terminal"):
+            terminals.append(
+                plugin.agent_terminal(
+                    {"worker": {"agent_terminal_handle": handle["agy_terminal"]}}
+                )[0]
+            )
+    except Exception:  # noqa: BLE001 — unreadable state keeps the fence
+        return False
+    if (
+        # Release needs Orca to name this exact dispatch; a response without
+        # an id proves nothing about it.
+        shown_dispatch.get("id") != dispatch
+        or status not in SETTLED_DISPATCH
+        or any(state not in ("exited", "gone") for state in terminals)
+    ):
+        return False
+    with transaction.atomic():
+        row = AgentLaunch.objects.select_for_update().get(pk=intent.pk)
+        if (row.handle or {}).get("dispatch") != dispatch:
+            return False
+        row.evidence = {
+            **(row.evidence or {}),
+            "external_release": {
+                "verified": True,
+                "dispatch": dispatch,
+                "dispatch_status": status,
+                "terminals": terminals,
+                "worker_status": worker.status,
+                "checked_at": time.time(),
+            },
+        }
+        row.save(update_fields=["evidence", "updated_at"])
+    return True
+
+
+def _release_settled_fences(request, workspace_id, plugin) -> None:
+    """Before admission, verify failed/cancelled holders that may have released."""
+    from django_ergo.conversation.models import WorkerStatus
+
+    if request["scope"].get("repositories") is not None or not workspace_id:
+        return
+    for other in _fence_candidates(
+        request["scope"], request["spec"]["workspace"], workspace_id
+    ):
+        if (
+            other.worker is not None
+            and other.worker.status in (WorkerStatus.FAILED, WorkerStatus.CANCELLED)
+            and _holds_fence(other)
+        ):
+            verify_external_release(other, plugin)
+
+
+def _fence_workspace(ctx, request, key, workspace_id):
+    """Serialize competing starts for one explicit workspace on its execution host.
+
+    PostgreSQL transaction locks cover different chats/bots as well as retry keys.
+    SQLite's write transaction provides its coarse database serialization.
+    The journal remains the durable fence after the transaction releases.
+    """
+    from django.db import connection
+
+    scope = request["scope"]
+    workspace = request["spec"]["workspace"]
+    # Scoped aliases create a new generated worktree, so never claim the alias
+    # as an exclusive existing workspace.
+    if scope.get("repositories") is not None:
+        return None
+    identity = [scope.get("environment"), scope.get("files_host"), workspace_id]
+    if connection.vendor == "postgresql":
+        lock_id = int.from_bytes(
+            sha256(json.dumps(identity).encode()).digest()[:8], signed=True
+        )
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_try_advisory_xact_lock(%s)", [lock_id])
+            if not cursor.fetchone()[0]:
+                msg = "Workspace launch admission is already in progress; retain the existing request"
+                raise LaunchFencedError(msg)
+    for other in _fence_candidates(scope, workspace, workspace_id):
+        if (
+            other.session_id == ctx.session.pk
+            and other.bot_name == ctx.bot.name
+            and other.key == key
+        ):
+            continue
+        if not _holds_fence(other):
+            continue
+        msg = (
+            "Workspace already has an active or uncertain launch; reuse the "
+            "same-task worker in its original chat or recover its original key "
+            "before another start (a failed or cancelled worker releases the "
+            "workspace once Orca shows its dispatch settled and its agent "
+            "terminal stopped)"
+        )
+        raise LaunchFencedError(msg)
+    return workspace_id
+
+
 def launch(ctx, spec, manager, execute):
     key = spec.launch_key or str(uuid4())
     request, digest = _build_request(ctx, spec, manager, key)
     attempt_id = str(uuid4())
     request_id = f"ergo-ws-{uuid4().hex[:20]}"
+    existing = AgentLaunch.objects.filter(
+        session=ctx.session, bot_name=ctx.bot.name, key=key
+    ).exists()
+    # Resolve aliases through Orca's read-only interface before the transaction.
+    workspace_identity = None
+    if not existing and manager.plugin.scoped_repositories is None:
+        resolved, _path = manager.plugin.resolved_worktree(spec.workspace)
+        workspace_identity = canonical_workspace(resolved)
+        if not workspace_identity:
+            msg = (
+                "Canonical worktree identity unavailable (Orca `worktree show` did "
+                "not resolve this selector); refusing an unfenced launch. Pass an "
+                "`id:` worktree selector or retry when Orca answers."
+            )
+            raise LaunchFencedError(msg)
+        _release_settled_fences(request, workspace_identity, manager.plugin)
     # durable=True refuses an outer transaction that could roll back an intent
     # after an external effect. No transaction is held during Orca commands.
     with transaction.atomic(durable=True):
+        if not existing:
+            _fence_workspace(ctx, request, key, workspace_identity)
         intent, created = AgentLaunch.objects.get_or_create(
             session=ctx.session,
             bot_name=ctx.bot.name,
@@ -593,6 +1005,7 @@ def launch(ctx, spec, manager, execute):
                 "spec_hash": digest,
                 "handle": {"launch_key": key},
                 "evidence": {
+                    "workspace_identity": workspace_identity,
                     "approval_reference": _approval_ref(ctx),
                     "automatically_approved": ctx.auto_approved,
                     "active_attempt_id": attempt_id,
@@ -601,6 +1014,9 @@ def launch(ctx, spec, manager, execute):
                 },
             },
         )
+        if created and existing:
+            msg = "Original launch journal disappeared during retry; refusing a replacement"
+            raise LaunchFencedError(msg)
     if not created:
         if intent.spec_hash != digest:
             msg = "launch_key already binds a different spec or authorization scope"
@@ -671,9 +1087,13 @@ def recover(ctx, key: str, manager, *, fallback: ProviderFallback | None = None)
         # Validate subscription fallback BEFORE acquiring the recovery claim so
         # an invalid or metered fallback never mutates journal state or writes
         # RouteDecision rows.
-        effective_spec, fallback_entry = _prepare_fallback(
-            ctx, orig_spec, manager, fallback
-        )
+        token = _continuing.set(intent.pk)
+        try:
+            effective_spec, fallback_entry = _prepare_fallback(
+                ctx, orig_spec, manager, fallback
+            )
+        finally:
+            _continuing.reset(token)
         plan = _RecoveryContext(
             orig_spec=orig_spec,
             effective_spec=effective_spec,

@@ -31,7 +31,7 @@ def test_gemini_pace_and_other_group():
     }
     scoped = routing.gemini_usage_only(usage, {"google-ai"})
     assert set(scoped["google-ai"]) == {"weekly", "five_hour"}
-    assert "ahead of pace" in routing.gemini_weekly_block("google-ai", scoped, now)
+    assert not routing.gemini_weekly_block("google-ai", scoped, now)
     scoped.windows["google-ai"]["weekly"] = weekly(now, 20)
     assert not routing.gemini_weekly_block("google-ai", scoped, now)
 
@@ -89,11 +89,14 @@ def test_config_and_automatic_selection(monkeypatch):
     )
     google = providers.providers["google-ai"]
     assert google.worker_pause_until == 1797112954
+    google.worker_pause_until = now + 60
     monkeypatch.setattr("django_ergo.bots.providers.agy_installed", lambda: True)
     monkeypatch.setattr(routing, "switched_off", lambda: set())
     monkeypatch.setattr(routing, "_eligible_coding_logins", lambda _p, c, _t, _e: c)
     monkeypatch.setattr(routing, "active_rules", lambda r: r.rules)
     usage = routing._Usage()
+    usage["claude"] = {"weekly": 40}
+    usage.windows["claude"] = {"weekly": weekly(now, 40)}
     usage["google-ai"] = {"weekly": 20, "five_hour": 1}
     usage.windows["google-ai"] = {
         "weekly": weekly(now, 20),
@@ -106,7 +109,26 @@ def test_config_and_automatic_selection(monkeypatch):
     assert routing.pick_agent(providers, "medium").agent == "antigravity"
     usage.windows["google-ai"]["weekly"] = weekly(now, 95)
     usage["google-ai"]["weekly"] = 95
+    providers.routing.rules.prefer = []
     assert routing.pick_agent(providers, "medium").agent == "claude"
+
+
+def test_all_ahead_google_competes_on_weekly_pace(monkeypatch):
+    now = time.time()
+    usage = routing._Usage()
+    usage["google-ai"] = {"weekly": 40, "five_hour": 1}
+    usage["claude"] = {"weekly": 60}
+    usage.windows["google-ai"] = {
+        "weekly": weekly(now, 40, elapsed=0.3),
+        "five_hour": {"used": 1, "observed_at": now, "resets_at": now + 9000},
+    }
+    usage.windows["claude"] = {"weekly": weekly(now, 60, elapsed=0.3)}
+    assert not routing.gemini_weekly_block("google-ai", usage, now)
+    monkeypatch.setattr(routing.time, "time", lambda: now)
+    assert (
+        routing.choose(["google-ai", "claude"], str, usage, routing.RoutingRules())
+        == "google-ai"
+    )
 
 
 def test_explicit_worker_pause_without_model_and_pinned(monkeypatch):
@@ -117,16 +139,36 @@ def test_explicit_worker_pause_without_model_and_pinned(monkeypatch):
     from django_ergo.bots import agents
     from django_ergo.bots import model_choice
     from django_ergo.bots import pools
+    from django_ergo.bots import routing
 
     provider = Provider(
         name="google-ai", type="antigravity", worker_pause_until=time.time() + 60
     )
-    providers = SimpleNamespace(providers={"google-ai": provider})
+    providers = SimpleNamespace(
+        providers={"google-ai": provider}, routing=routing.Routing()
+    )
     ctx = SimpleNamespace(bot=SimpleNamespace(providers=providers), session=object())
     manager = agents.AgentManager()
     manager.agents = ("antigravity",)
     monkeypatch.setattr(model_choice, "check", lambda _bot, model, _kind: model)
-    monkeypatch.setattr(pools, "select_agent", lambda *a, **k: None)
+    monkeypatch.setattr(routing, "current_usage", routing._Usage)
+    monkeypatch.setattr(routing, "active_rules", lambda r: r.rules)
+    monkeypatch.setattr(
+        pools,
+        "select_agent",
+        lambda *a, **k: pools.Decision(
+            consumer="coding",
+            pool="legacy",
+            route="google-ai/gemini-4-neon-high",
+            billing="subscription",
+            legacy=True,
+            choice=routing.AgentChoice(
+                agent="antigravity",
+                provider="google-ai",
+                model=k.get("model") or "antigravity/gemini-4-neon-high",
+            ),
+        ),
+    )
     for model in ("", "antigravity/gemini-4-neon-high"):
         spec = agents.AgentSpec(
             brief="test", workspace="test", agent="antigravity", model=model
@@ -143,13 +185,32 @@ def _orca_agy_route(monkeypatch, provider):
     from django_ergo.bots import pools
     from django_ergo.bots import routing
 
-    providers = SimpleNamespace(providers={"google-ai": provider})
+    providers = SimpleNamespace(
+        providers={"google-ai": provider}, routing=routing.Routing()
+    )
     ctx = SimpleNamespace(bot=SimpleNamespace(providers=providers), session=object())
     manager = agents.AgentManager()
     manager.name = "orca"
     manager.agents = ("antigravity",)
     monkeypatch.setattr(model_choice, "check", lambda _bot, model, _kind: model)
-    monkeypatch.setattr(pools, "select_agent", lambda *a, **k: None)
+    monkeypatch.setattr(routing, "current_usage", routing._Usage)
+    monkeypatch.setattr(routing, "active_rules", lambda r: r.rules)
+    monkeypatch.setattr(
+        pools,
+        "select_agent",
+        lambda *a, **k: pools.Decision(
+            consumer="coding",
+            pool="legacy",
+            route="google-ai/gemini-4-neon-high",
+            billing="subscription",
+            legacy=True,
+            choice=routing.AgentChoice(
+                agent="antigravity",
+                provider="google-ai",
+                model=k.get("model") or "antigravity/gemini-4-neon-high",
+            ),
+        ),
+    )
     monkeypatch.setattr(routing, "coding_login_error", lambda _store: "")
     return ctx, manager
 
@@ -202,20 +263,21 @@ def test_agy_route_receipt_keeps_requested_selected_launched_and_actual_apart(
         "model": "antigravity/gemini-4-neon-xhigh",
         "effort": "xhigh",
     }
-    assert receipt["planned"]["argv"] == [
-        "agy",
-        "--model",
-        "gemini-4-neon-xhigh",
-        "--effort",
-        "xhigh",
-    ]
+    from django_ergo.plugins.agy_child_path import agy_child_argv
+
+    # #475: the canonical child argv is the one recorded and executed.
+    assert receipt["planned"]["argv"] == agy_child_argv(
+        ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]
+    )
     assert "launched" not in receipt
     assert "launch_model" not in receipt
     assert receipt["actual_model"] == "unobserved"
 
     default = agents.AgentSpec(brief="test", workspace="test", agent="antigravity")
     _, _, state, _ = agents.resolve_launch_route(ctx, default, manager)
-    assert state["dispatch_receipt"]["planned"]["argv"] == ["agy"]
+    assert state["dispatch_receipt"]["planned"]["argv"] == agy_child_argv(
+        ["--model", "gemini-4-neon-high"]
+    )
     assert "launched" not in state["dispatch_receipt"]
 
     unknown = agents.AgentSpec(

@@ -362,8 +362,10 @@ def test_agent_launch_defers_and_existing_external_watcher_continues(
 ):
     from django_ergo.bots import agents
     from django_ergo.bots.tools import ToolContext
+    from tests.coding_subscriptions import subscribe
     from tests.test_bot_agents import setup
 
+    subscribe(monkeypatch, record=False)  # setup records fresh usage
     bot, session, manager, _kit = setup(tmp_path)
     ctx = ToolContext(bot=bot, session=session, user=session.user)
     monkeypatch.setattr(workers, "_publish", lambda *a: None)
@@ -378,7 +380,11 @@ def test_agent_launch_defers_and_existing_external_watcher_continues(
             return agents.start(
                 ctx,
                 agents.AgentSpec(
-                    brief="local fixture only", agent="codex", workspace=str(tmp_path)
+                    brief="local fixture only",
+                    agent="codex",
+                    workspace=str(tmp_path),
+                    selection_kind="capability",
+                    selection_reason="admission test pins the Codex CLI",
                 ),
                 "box",
             )

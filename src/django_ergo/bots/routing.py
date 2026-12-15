@@ -67,6 +67,10 @@ CODING_PROVIDERS = frozenset(
 CODING_AGENTS = ("claude", "codex", "omp", "antigravity")
 # Worker-only provider type -> the one agent that may run its subscription.
 WORKER_AGENTS = {"omp": "omp", "antigravity": "antigravity"}
+# A subscription with a native coding CLI runs only on that CLI (developer
+# policy, as scoped Orca enforces): omp is for worker-only subscriptions
+# without one (xai-oauth). There is no user-authorization exception today.
+NATIVE_CLI = {"anthropic": "claude", "openai": "codex", "openai-codex": "codex"}
 
 # agy model slugs, the same shape Orca passes to ``--model`` (plugins.orca.AGY_MODEL).
 _AGY_SLUG = re.compile(r"[a-z0-9][a-z0-9.-]{0,79}")
@@ -294,6 +298,24 @@ def coding_provider(provider) -> str:
     }.get(provider.type, "")
 
 
+def native_cli_violation(agent: str, model: str, provider=None) -> str:
+    """Why ``agent`` may not run ``model``: Claude and OpenAI subscriptions
+    (named by the model's namespace or by the provider that backs the route)
+    run only on their own CLI. Empty when the route is allowed."""
+    head, sep, _ = (model or "").partition("/")
+    namespaces = {head} if sep else set()
+    if provider is not None:
+        namespaces.add(coding_provider(provider))
+    for namespace in sorted(namespaces):
+        required = NATIVE_CLI.get(namespace)
+        if required and agent and agent != required:
+            return (
+                f"{namespace} subscriptions run only on their native CLI "
+                f"({required}), never {agent}"
+            )
+    return ""
+
+
 class Limit(BaseModel):
     provider: str = Field(description="Provider name from providers.yaml, or * for all")
     window: str = Field(
@@ -451,7 +473,10 @@ def applicable_usage(provider: str, usage: dict, model: str = "") -> dict:
 
 
 def gemini_weekly_block(provider: str, usage: dict, now: float | None = None) -> str:
-    """Require fresh Gemini windows and enforce weekly and short-window pace."""
+    """Require fresh Gemini windows and enforce exhaustion and short-window pace.
+
+    Weekly pace is scored alongside other providers rather than excluding Google.
+    """
     now = time.time() if now is None else now
     details = getattr(usage, "windows", usage).get(provider, {})
     for name, seconds in (("weekly", WEEK_SECONDS), ("five_hour", 18000)):
@@ -477,17 +502,22 @@ def gemini_weekly_block(provider: str, usage: dict, now: float | None = None) ->
         if used >= EXHAUSTED_PERCENT:
             return f"{provider} Gemini {name} exhausted"
         pace = window_pace({**window, "period_seconds": seconds}, now=now)
-        margin = 0 if name == "weekly" else SHORT_PACE_MARGIN
-        if pace["pace_delta"] < -margin:
+        if name == "five_hour" and pace["pace_delta"] < -SHORT_PACE_MARGIN:
             return f"{provider} Gemini {name} ahead of pace"
     return ""
 
 
 def gemini_usage_only(usage: _Usage, providers: set[str]) -> _Usage:
-    """Only the Gemini quota group is used for Gemini worker candidates."""
+    """Only the Gemini quota group is used for Gemini worker candidates.
+
+    Custom routers and tests may hand a plain ``{provider: {window: used}}``
+    dict; without Gemini candidates it passes through unchanged."""
+    if not providers:
+        return usage
+    windows = getattr(usage, "windows", {})
     scoped = _Usage()
     scoped.update(usage)
-    scoped.windows.update(usage.windows)
+    scoped.windows.update(windows)
     for provider in providers:
         scoped[provider] = {
             k: v
@@ -496,7 +526,7 @@ def gemini_usage_only(usage: _Usage, providers: set[str]) -> _Usage:
         }
         scoped.windows[provider] = {
             k: v
-            for k, v in usage.windows.get(provider, {}).items()
+            for k, v in windows.get(provider, {}).items()
             if k in {"weekly", "five_hour"}
         }
     return scoped
@@ -593,7 +623,10 @@ def usage_fresh(provider: str, usage: dict, model: str = "", now: float | None =
     for name in names:
         window = details.get(name)
         observed = window.get("observed_at") if isinstance(window, dict) else None
-        if observed is None or now - observed > USAGE_STALE_SECONDS:
+        if (
+            not isinstance(observed, int | float)
+            or not 0 <= now - observed <= USAGE_STALE_SECONDS
+        ):
             return False
     return True
 
@@ -685,21 +718,22 @@ def choose(  # noqa: PLR0913 - preserve custom-router/current contract, add cand
 
     from django_ergo.settings import api_settings
 
-    custom = getattr(api_settings, "MODEL_ROUTER", None)
-    if custom:
-        router = import_string(custom) if isinstance(custom, str) else custom
-        picked = router(candidates, usage, rules, current)
-        if picked is not None and picked not in candidates:
-            # A router picks among the candidates it was given; anything else
-            # (another provider, a private model) would bypass the tier.
-            msg = f"MODEL_ROUTER returned {picked!r}, which isn't one of its candidates"
-            raise ValueError(msg)
-        return picked
+    # Custom policy can choose only after the common hard gates and soft caps.
     safe = [c for c in candidates if not pace_block(provider_of(c), usage, model_of(c))]
     ok = [c for c in safe if not over_limit(provider_of(c), usage, rules, model_of(c))]
     eligible = ok or safe
     if not eligible:
         return None
+    custom = getattr(api_settings, "MODEL_ROUTER", None)
+    if custom:
+        router = import_string(custom) if isinstance(custom, str) else custom
+        picked = router(
+            eligible, usage, rules, current if current in eligible else None
+        )
+        if picked is not None and picked not in eligible:
+            msg = f"MODEL_ROUTER returned {picked!r}, which isn't one of its candidates (it is offered only hard-gate-eligible ones)"
+            raise ValueError(msg)
+        return picked
     clock = time.time()  # All candidates share one instant, including exact ties.
     eligible = preferred(ok, provider_of, usage, rules, model_of, clock) or eligible
     picked = max(
@@ -802,21 +836,239 @@ def _eligible_coding_logins(
     return healthy
 
 
-def pick_agent(  # noqa: C901
+USAGE_REFRESH_HINT = (
+    "refresh subscription usage (Ergonaut Routing page Refresh, or the "
+    "ergonaut.sync_provider_usage task) and retry; unknown or stale usage is "
+    "never treated as spare capacity"
+)
+
+
+def stale_usage_refusal(provider: str, usage: dict, model: str = "") -> str:
+    """Why a coding subscription's quota evidence can't admit a launch, with the
+    last usage-sync error and the supported refresh. Freshness is a hard gate:
+    the reading's age, a missing window or a failed sync each refuse."""
+    now = time.time()
+    details = getattr(usage, "windows", usage).get(provider, {})
+    names = applicable_usage(provider, usage, model)
+    if not names:
+        state = (
+            f"{provider} usage missing (no current quota window; a window past "
+            "its reset stays unknown until the next sync)"
+        )
+    else:
+        ages = [
+            now - observed
+            for name in names
+            if isinstance(
+                observed := (details.get(name) or {}).get("observed_at"), int | float
+            )
+        ]
+        state = (
+            f"{provider} usage stale (oldest reading {int(max(ages))}s old, "
+            f"limit {USAGE_STALE_SECONDS}s)"
+            if ages and len(ages) == len(names)
+            else f"{provider} usage has no observation time"
+        )
+    error = last_usage_sync_error(provider)
+    sync_note = f"; last usage sync error: {error[:200]}" if error else ""
+    return f"{state}{sync_note}; {USAGE_REFRESH_HINT}"
+
+
+def last_usage_sync_error(provider: str) -> str:
+    """The last usage sync's error for ``provider`` (diagnostic only: the
+    refusal it annotates stands whether or not the database can say why).
+    Runs the ORM."""
+    from django.db import DatabaseError
+
+    from django_ergo.conversation.models import UsageSync
+
+    try:
+        sync = UsageSync.objects.filter(pk=1).first()
+    except DatabaseError:  # unmigrated or unreachable: no diagnostic
+        return ""
+    error = ""
+    if sync is not None:
+        error = sync.error or ""
+        for account in (sync.accounts or {}).values():
+            if (
+                isinstance(account, dict)
+                and provider in (account.get("targets") or [])
+                and account.get("error")
+            ):
+                error = account["error"]
+    return error
+
+
+def gemini_coding_block(provider: str, usage: dict) -> str:
+    """The Gemini gate, with the same actionable freshness refusal as
+    Claude/Codex: why, the last sync error and how to refresh."""
+    block = gemini_weekly_block(provider, usage)
+    if block.endswith(("usage missing", "usage stale", "pace unavailable")):
+        error = last_usage_sync_error(provider)
+        sync_note = f"; last usage sync error: {error[:200]}" if error else ""
+        return (
+            f"{block} (readings older than {USAGE_STALE_SECONDS}s or missing "
+            f"refuse){sync_note}; {USAGE_REFRESH_HINT}"
+        )
+    return block
+
+
+def coding_usage_block(  # noqa: PLR0911
+    candidate: AgentChoice, providers: Providers, usage: dict
+) -> str:
+    """Coding launches need fresh subscription evidence, including explicit pins."""
+    provider = providers.providers[candidate.provider]
+    if provider.metered or provider.transport != "cli":
+        return "coding launch requires a subscription CLI"
+    if candidate.agent == "antigravity":
+        if provider.workers_paused():
+            return "Google workers paused by provider configuration"
+        return gemini_coding_block(candidate.provider, usage)
+    for name, used in applicable_usage(
+        candidate.provider, usage, candidate.model
+    ).items():
+        if used >= EXHAUSTED_PERCENT:
+            return f"{candidate.provider} {name} exhausted"
+    if not usage_fresh(candidate.provider, usage, candidate.model):
+        return stale_usage_refusal(candidate.provider, usage, candidate.model)
+    details = getattr(usage, "windows", usage).get(candidate.provider, {})
+    now = time.time()
+    for name in applicable_usage(candidate.provider, usage, candidate.model):
+        window = details.get(name) or {}
+        values = [window.get(key) for key in ("used", "resets_at")]
+        if not all(
+            isinstance(value, int | float) and math.isfinite(value) for value in values
+        ):
+            return f"{candidate.provider} {name} quota timing unavailable"
+        if not 0 <= window["used"] <= EXHAUSTED_PERCENT or window["resets_at"] <= now:
+            return f"{candidate.provider} {name} quota invalid or expired"
+    return pace_block(candidate.provider, usage, candidate.model)
+
+
+def candidate_receipts(candidates, providers, usage, rules, agents=()):
+    """Bounded quota and admission evidence for every listed capability candidate."""
+    if not candidates:
+        return []
+    now = time.time()
+    details = getattr(usage, "windows", usage)
+    off = switched_off()
+    receipts = []
+    for c in candidates:
+        provider = providers.providers.get(c.provider)
+        guard = ""
+        if provider is None or not provider.enabled or c.provider in off:
+            guard = "provider missing or disabled"
+        elif agents and c.agent not in agents:
+            guard = "manager does not support this agent"
+        elif providers.is_private(c.model) or google_agent_refusal(
+            c.agent, c.model, provider
+        ):
+            guard = "model outside admitted coding routes"
+        elif violation := native_cli_violation(c.agent, c.model, provider):
+            guard = violation
+        elif provider.worker_only and not provider.available:
+            guard = "worker CLI unavailable"
+        else:
+            try:
+                _eligible_coding_logins(providers, [c], "audit")
+            except ValueError as exc:
+                guard = str(exc)
+            if not guard:
+                guard = coding_usage_block(c, providers, usage)
+        receipts.append(
+            {
+                "provider": c.provider,
+                "agent": c.agent,
+                "model": c.model,
+                "guard": guard or "eligible",
+                "soft_cap": why_over(c.provider, usage, rules, c.model),
+                "score": pace_score(c.provider, usage, rules, c.model, now=now),
+                "fresh": usage_fresh(c.provider, usage, c.model, now),
+                "windows": [
+                    {
+                        "name": name if name in WINDOW_NAMES else "other",
+                        **{
+                            key: (details.get(c.provider, {}).get(name) or {}).get(key)
+                            for key in (
+                                "used",
+                                "observed_at",
+                                "resets_at",
+                                "period_seconds",
+                            )
+                        },
+                    }
+                    for name in applicable_usage(c.provider, usage, c.model)
+                ],
+            }
+        )
+    return receipts
+
+
+IMPLICIT_AGENT_FOR = {"claude": "claude", "openai": "codex"}
+
+
+def implicit_agent_candidates(providers: Providers) -> list[AgentChoice]:
+    """Default-capability candidates for a bot whose providers.yaml has no
+    ``agents`` tier: each enabled subscription CLI provider's own coding CLI at
+    its first listed model (the pools' derivation for legacy deployments). They
+    pass exactly the same hard gates as configured candidates."""
+    return [
+        AgentChoice(
+            agent=IMPLICIT_AGENT_FOR[p.type],
+            model=next(iter(p.models), ""),
+            provider=p.name,
+            effort=DEFAULT_EFFORT,
+        )
+        for p in providers.providers.values()
+        if p.type in IMPLICIT_AGENT_FOR and p.transport == "cli" and not p.metered
+    ]
+
+
+def pick_agent(
     providers: Providers,
     tier: str,
     agents: tuple[str, ...] = (),
     *,
     receipt: dict | None = None,
+    implicit: bool = False,
 ) -> AgentChoice:
     """A coding agent, model and effort for ``tier``, on a subscription only.
-    ``agents`` (a manager's) keeps the candidates it can run; empty means any."""
+    ``agents`` (a manager's) keeps the candidates it can run; empty means any.
+    ``implicit`` (a defaulted, not requested, tier) derives candidates from the
+    subscription CLI providers when providers.yaml lists no such tier."""
     tier = tier_of(tier)
     routing = providers.routing
     listed = routing.agents.get(tier)
+    derived = False
+    if not listed and implicit:
+        listed = implicit_agent_candidates(providers)
+        derived = bool(listed)
     if not listed:
-        msg = f"providers.yaml has no {tier!r} tier under agents"
+        msg = f"providers.yaml has no {tier!r} tier under agents" + (
+            " and no subscription CLI provider (claude or openai type, transport "
+            "cli) to derive one from; add an agents.medium tier or such a "
+            "provider. A native CLI default is never launched without "
+            "subscription admission"
+            if implicit
+            else ""
+        )
         raise ValueError(msg)
+    usage = current_usage()
+    usage = gemini_usage_only(
+        usage, {c.provider for c in listed if c.agent == "antigravity"}
+    )
+    rules = active_rules(routing)
+    if receipt is not None:
+        receipt.update(
+            source="provider_usage",
+            selected_at=time.time(),
+            candidates=candidate_receipts(listed, providers, usage, rules, agents),
+            tier_source=(
+                "derived from subscription CLI providers (no agents tier configured)"
+                if derived
+                else f"providers.yaml agents.{tier}"
+            ),
+        )
     off = switched_off()
     candidates = [
         c
@@ -830,6 +1082,7 @@ def pick_agent(  # noqa: C901
         and p.enabled
         and p.name not in off
         and not google_agent_refusal(c.agent, c.model, p)
+        and not native_cli_violation(c.agent, c.model, p)
     ]
     if not candidates:
         msg = f"No subscription provider in the {tier!r} agents tier"
@@ -847,29 +1100,13 @@ def pick_agent(  # noqa: C901
         candidates = runnable
     login_errors: list[str] = []
     candidates = _eligible_coding_logins(providers, candidates, tier, login_errors)
-    usage = current_usage()
-    google_providers = {c.provider for c in candidates if c.agent == "antigravity"}
-    usage = gemini_usage_only(usage, google_providers)
-    google_errors = []
-    eligible = []
-    for candidate in candidates:
-        if candidate.agent == "antigravity":
-            reason = (
-                "Google workers paused by provider configuration"
-                if providers.providers[candidate.provider].workers_paused()
-                else gemini_weekly_block(candidate.provider, usage)
-            )
-            if reason:
-                google_errors.append(reason)
-                continue
-        eligible.append(candidate)
-    candidates = eligible
+    errors = [coding_usage_block(c, providers, usage) for c in candidates]
+    candidates = [c for c, error in zip(candidates, errors, strict=True) if not error]
     if not candidates:
         raise ValueError(
             f"No safe subscription in the {tier!r} agents tier; "
-            + "; ".join(dict.fromkeys(google_errors))
+            + "; ".join(dict.fromkeys(login_errors + errors))
         )
-    rules = active_rules(routing)
     picked = choose(
         candidates,
         lambda c: c.provider,
@@ -894,6 +1131,7 @@ def pick_agent(  # noqa: C901
         receipt.update(
             {
                 "source": "provider_usage",
+                "explanation": pick_reason(picked.provider, usage, rules, picked.model),
                 "selected_at": now,
                 "reason": (
                     "custom router; reason unavailable"

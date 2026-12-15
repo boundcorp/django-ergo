@@ -2557,23 +2557,36 @@ def _agent_route(providers: Providers, choice: AgentChoice) -> tuple[str, str]:
     return choice.provider, choice.model
 
 
-def _match_explicit(
+def _match_explicit(  # noqa: C901
     providers: Providers, pool: Pool, tier: str, agent: str, model: str
 ) -> list[AgentChoice]:
     """Pool routes an explicit coding model (CLI name or provider/model) names."""
     out = []
     head, sep, tail = model.partition("/")
     for provider in providers.providers.values():
-        if (sep and head == provider.name) or (
-            sep and provider.worker_only and head == provider.account
+        if (
+            (sep and head == provider.name)
+            or (sep and provider.worker_only and head == provider.account)
+            # A canonical subscription selector (anthropic/…, openai-codex/…)
+            # names the CLI provider that subscription backs.
+            or (
+                sep
+                and not provider.worker_only
+                and provider.transport == "cli"
+                and head == routing.coding_provider(provider)
+            )
         ):
             name = tail
         elif sep:
             continue
         else:
             name = model
+            if provider.worker_only and agent != routing.WORKER_AGENTS.get(
+                provider.type
+            ):
+                continue
         if provider.worker_only:
-            if not sep or not pool.contains(provider.name, name):
+            if not pool.contains(provider.name, name):
                 continue
             bound = routing.WORKER_AGENTS.get(provider.type)
             if not bound:
@@ -2587,7 +2600,16 @@ def _match_explicit(
             mapped = {"claude": "claude", "openai": "codex"}.get(provider.type, "")
             if not mapped:
                 continue
-            choice = AgentChoice(agent=mapped, model=name, provider=provider.name)
+            # A canonical selector keeps its exact form: scoped managers admit
+            # and strip that namespace themselves after routing.
+            canonical = (
+                sep
+                and head != provider.name
+                and head == routing.coding_provider(provider)
+            )
+            choice = AgentChoice(
+                agent=mapped, model=model if canonical else name, provider=provider.name
+            )
         if agent and choice.agent != agent:
             continue
         out.append(choice)
@@ -2607,11 +2629,12 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
     providers: Providers | None = None,
     receipt: dict | None = None,
     record: bool = True,
+    implicit_tier: bool = False,
 ) -> Decision | None:
     """The coding agent route for a launch in the active pool, or PoolRefusal.
     ``providers`` is a manager's restricted view (scoped Orca), intersected
-    with the pool. Returns None in a legacy deployment for an explicit model
-    (the caller keeps today's explicit-model handling). Runs the ORM."""
+    with the pool. Legacy explicit models pass the same coding-subscription
+    admission as tier choices. Runs the ORM."""
     bot_providers = bot.providers
     scoped = providers if providers is not None else bot_providers
     privacy = privacy_for(bot, session)
@@ -2634,26 +2657,39 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 origin=privacy.names,
             )
         raise refusal
+    if agent and model and (violation := routing.native_cli_violation(agent, model)):
+        raise PoolRefusal(NO_CODING_ROUTE, f"Coding model {model!r}: {violation}")
     if bot_providers.pools.legacy:
         if issue := paid_dispatch_problem(legacy=True):
             raise PoolRefusal(NO_CODING_ROUTE, issue, consumer=CODING)
-        if not tier:
-            if model:
-                matches = _match_explicit(
-                    bot_providers,
-                    legacy_pool(bot_providers.providers),
-                    "",
-                    agent,
-                    model,
-                )
-                off = disabled_providers()
-                if matches and all(
-                    not provider_enabled(bot_providers.providers[c.provider], off)
-                    for c in matches
-                ):
-                    msg = f"Coding model {model!r}: its provider is switched off"
-                    raise PoolRefusal(PROVIDER_DISABLED, msg, consumer=CODING)
-            return None
+        tier = tier or ("" if model else "medium")
+        if model:
+            matches = _match_explicit(
+                scoped, legacy_pool(scoped.providers), "", agent, model
+            )
+            if tier:
+                admitted = scoped.routing.agents.get(tier_of(tier), [])
+                matches = [
+                    a
+                    for a in admitted
+                    if any(
+                        c.provider == a.provider
+                        and c.agent == a.agent
+                        and c.model == a.model
+                        for c in matches
+                    )
+                ]
+            if not matches:
+                msg = f"Coding model {model!r} has no admitted subscription route for the requested capability (metered/unlisted routes refused)"
+                raise PoolRefusal(NO_CODING_ROUTE, msg, consumer=CODING)
+            # Explicit choices retain their exact model, but run every subscription gate.
+            tier = "explicit"
+            scoped = replace(
+                scoped,
+                routing=replace(
+                    scoped.routing, agents={**scoped.routing.agents, tier: matches}
+                ),
+            )
         # An explicit agent narrows the tier, as in a pool (routing.prefer
         # and pace only choose among what the request allows).
         runnable = (
@@ -2661,7 +2697,13 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
             if agent
             else manager_agents
         )
-        choice = routing.pick_agent(scoped, tier, runnable, receipt=receipt)
+        choice = routing.pick_agent(
+            scoped,
+            tier,
+            runnable,
+            receipt=receipt,
+            implicit=implicit_tier and tier == "medium" and not model,
+        )
         legacy = legacy_pool(bot_providers.providers)
         decision = Decision(
             consumer=CODING,
@@ -2815,7 +2857,28 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         }
                     )
                     continue
+                if violation := routing.native_cli_violation(
+                    choice.agent, choice.model, provider
+                ):
+                    rejected.append(
+                        {"route": ref, "code": NO_ROUTE, "reason": violation}
+                    )
+                    continue
                 subscription.append(choice)
+        if subscription and metered:
+            # A paid route is the owner's separate choice (a paid pool, or a
+            # pin naming it), never an automatic fallback from this pool's
+            # subscription routes, whatever the manager can confine.
+            rejected.extend(
+                {
+                    "route": "/".join(_agent_route(bot_providers, c)),
+                    "code": NO_ROUTE,
+                    "reason": "paid route is never an automatic fallback for "
+                    "subscription routes; pick a paid pool or pin it",
+                }
+                for c in metered
+            )
+            metered = []
         if subscription:
             errors: list[str] = []
             try:
@@ -2841,7 +2904,63 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
             )
             msg = f"No coding route in pool {view.title!r} can launch ({reasons})"
             raise PoolRefusal(code, msg, pool=view.name, rejected=rejected)
+        if model:
+            matches = _match_explicit(bot_providers, view.pool, "", agent, model)
+            pinned = [
+                c
+                for c in eligible
+                if any(
+                    c.provider == a.provider
+                    and c.agent == a.agent
+                    and c.model == a.model
+                    for a in matches
+                )
+            ]
+            if not pinned:
+                # A pin outside the requested capability is a mismatch, not
+                # exhaustion: it never rolls the launch over to another pool.
+                msg = (
+                    f"Coding model {model!r} is not a {the_tier or 'coding'!r} "
+                    f"route that can launch in pool {view.title!r}; pick a model "
+                    "from that tier, or omit the tier or the model"
+                )
+                raise PoolRefusal(
+                    PIN_OUT_OF_POOL, msg, pool=view.name, rejected=rejected
+                )
+            eligible = pinned
         usage = routing.current_usage()
+        usage = routing.gemini_usage_only(
+            usage, {c.provider for c in eligible if c.agent == "antigravity"}
+        )
+        rules = routing.active_rules(bot_providers.routing)
+        compared = list(eligible)
+        # Subscription routes need fresh, unexhausted quota. A metered route
+        # here already passed confinement and spend-bound admission above
+        # (the owner picked a paid pool); it is never a subscription fallback.
+        blocked = [
+            ""
+            if bot_providers.providers[c.provider].metered
+            else routing.coding_usage_block(c, bot_providers, usage)
+            for c in eligible
+        ]
+        usage_reasons = [reason for reason in blocked if reason]
+        eligible = [
+            c for c, reason in zip(eligible, blocked, strict=True) if not reason
+        ]
+        if receipt is not None:
+            receipt["candidates"] = [
+                {
+                    **r,
+                    "billing": METERED,
+                    "guard": "eligible (paid route in an owner-picked pool: "
+                    "confined and spend-bounded)",
+                }
+                if bot_providers.providers[r["provider"]].metered
+                else {**r, "billing": SUBSCRIPTION}
+                for r in routing.candidate_receipts(
+                    compared, bot_providers, usage, rules
+                )
+            ]
         picked = routing.choose(
             eligible,
             lambda c: c.provider,
@@ -2852,7 +2971,10 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
         if picked is None:
             reasons = "; ".join(
                 dict.fromkeys(
-                    routing.pace_block(c.provider, usage, c.model) for c in eligible
+                    reason
+                    for reason in usage_reasons
+                    + [routing.pace_block(c.provider, usage, c.model) for c in eligible]
+                    if reason
                 )
             )
             msg = f"Pool {view.title!r} is exhausted for coding ({reasons})."

@@ -378,11 +378,13 @@ google:
 ### Worker pace and temporary pauses
 
 Automatic agy worker selection requires fresh Gemini weekly and five-hour usage
-with valid reset times. The weekly used fraction must not exceed the elapsed
-fraction; the five-hour window independently blocks exhaustion and usage more
+with valid reset times. Weekly pace is scored alongside other subscription
+candidates; the five-hour window independently blocks exhaustion and usage more
 than ten percentage points ahead of pace. Other agy quota groups do not score
 Gemini. Missing, stale, or expired Gemini windows fail closed. Explicit model
-requests retain their normal behavior, except during an operator pause.
+requests pass the same gates and retain their exact admitted model. See the
+[draft launch policy](subscription-launch-policy.md) for default tiers, pin
+provenance, reuse and natural-launch auditing.
 
 To pause new agy workers until a specific time, set `worker_pause_until` on the
 `type: antigravity` provider in `providers.yaml` to a timezone-aware ISO 8601

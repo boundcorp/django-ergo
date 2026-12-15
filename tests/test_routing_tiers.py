@@ -63,6 +63,31 @@ def legacy_routing_without_login_state(request, monkeypatch):
         )
 
 
+@pytest.fixture(autouse=True)
+def known_quota_for_capability_tests(request):
+    if (
+        request.node.get_closest_marker("django_db")
+        and request.node.name
+        != "test_coding_router_excludes_broken_login_even_with_stale_pace"
+    ):
+        import time
+
+        from django_ergo.bots.routing import record_usage_windows
+
+        now = time.time()
+        for provider in ("anthropic", "openai-codex"):
+            record_usage_windows(
+                provider,
+                {
+                    "weekly": {
+                        "used": 0,
+                        "resets_at": now + 6 * 86400,
+                        "observed_at": now,
+                    }
+                },
+            )
+
+
 def test_defaults_use_configured_subscription_catalog(catalog):
     providers = Providers.from_dict(catalog)
     small = ["anthropic/claude-haiku-5-5", "openai-codex/gpt-6-luna"]
@@ -133,7 +158,13 @@ def test_coding_router_excludes_broken_login_even_with_stale_pace(catalog, monke
             "openai-codex": {"error": "", "fetched_at": time.time()},
         },
     )
+    from django_ergo.bots.routing import record_usage_windows
+
+    record_usage_windows(
+        "openai-codex", {"weekly": {"used": 10, "resets_at": time.time() + 86400}}
+    )
     assert pick_agent(providers, "low").provider == "openai-codex"
+    ProviderUsage.objects.filter(provider="openai-codex").delete()
     ProviderUsage.objects.create(
         provider="openai-codex",
         windows={"weekly": {"used": 100, "observed_at": time.time()}},
@@ -378,12 +409,21 @@ def test_dispatch_receipt_links_selection_without_claiming_billing(catalog, tmp_
     )
     stale: dict = {}
     pick_agent(registry.providers, "medium", receipt=stale)
-    assert stale["windows"][0]["fresh"] is False
-    assert "pace unavailable" in stale["reason"]
+    guard = next(c for c in stale["candidates"] if c["provider"] == "anthropic")[
+        "guard"
+    ]
+    # Freshness is hard and the refusal says why and how to refresh.
+    assert guard.startswith("anthropic usage stale (oldest reading")
+    assert "limit 900s" in guard
+    assert "ergonaut.sync_provider_usage" in guard
+    assert "never treated as spare capacity" in guard
+    assert stale["windows"][0]["fresh"] is True
     pinned = start(
         toolkit,
         {
             "brief": "Pinned work",
+            "selection_kind": "capability",
+            "selection_reason": "Exercise the explicitly required CLI model",
             "workspace": "site",
             "agent": "codex",
             "model": "gpt-6-sol",
@@ -427,11 +467,25 @@ def test_receipt_uses_only_applicable_windows_and_safe_labels(catalog, monkeypat
     )
     receipt = {}
     picked = pick_agent(Providers.from_dict(catalog), "medium", receipt=receipt)
+    assert picked.agent == "codex"  # stale applicable windows cannot be bypassed
+    record_usage_windows(
+        "anthropic",
+        {
+            "private-account-label": {
+                "used": 5,
+                "period_seconds": 604800,
+                "resets_at": now + 3600,
+                "observed_at": now,
+            }
+        },
+    )
+    receipt = {}
+    picked = pick_agent(Providers.from_dict(catalog), "medium", receipt=receipt)
     assert picked.model == "claude-sonnet-5-5"
     assert len(receipt["windows"]) == 2
     assert {w["name"] for w in receipt["windows"]} == {"weekly", "other"}
     assert "private-account-label" not in str(receipt)
-    assert next(w for w in receipt["windows"] if w["name"] == "other")["fresh"] is False
+    assert next(w for w in receipt["windows"] if w["name"] == "other")["fresh"] is True
 
     # Custom routing still sees the numeric contract; its choice isn't
     # explained as a decision made by the built-in pace scorer.
