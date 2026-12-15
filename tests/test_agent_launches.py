@@ -10,6 +10,8 @@ from django_ergo.bots.tools import ToolContext
 from django_ergo.bots.workers import WorkerStarter
 from django_ergo.conversation.models import AgentLaunch
 from django_ergo.conversation.models import Worker
+from django_ergo.plugins.agy_child_path import agy_child_argv
+from django_ergo.plugins.agy_child_path import agy_child_command
 from django_ergo.plugins.orca import OrcaError
 from tests.test_bot_plugins import orca_bot
 from tests.test_bot_workers import workers  # noqa: F401
@@ -1550,13 +1552,9 @@ def test_agy_terminal_creation_failure_records_only_plan(predispatch_env, monkey
     receipt = AgentLaunch.objects.get(key="agy-create-fail").watch_state[
         "dispatch_receipt"
     ]
-    assert receipt["planned"]["argv"] == [
-        "agy",
-        "--model",
-        "gemini-4-neon-xhigh",
-        "--effort",
-        "xhigh",
-    ]
+    assert receipt["planned"]["argv"] == agy_child_argv(
+        ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]
+    )
     assert "launched" not in receipt
     assert receipt["actual_model"] == "unobserved"
     assert state["start_count"] == 0
@@ -1576,9 +1574,8 @@ def test_agy_confirmed_command_survives_watcher_retry(predispatch_env, monkeypat
     def cli(args):
         if args[:2] == ["terminal", "create"]:
             calls.append(args)
-            assert (
-                args[args.index("--command") + 1]
-                == "agy --model gemini-4-neon-xhigh --effort xhigh"
+            assert args[args.index("--command") + 1] == agy_child_command(
+                ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]
             )
             return {"terminal": {"handle": "term_agy"}}
         if args[:2] == ["terminal", "read"]:
@@ -1605,13 +1602,9 @@ def test_agy_confirmed_command_survives_watcher_retry(predispatch_env, monkeypat
     intent = AgentLaunch.objects.get(key="agy-watch-retry")
     receipt = intent.watch_state["dispatch_receipt"]
     assert receipt["planned"] == receipt["launched"]
-    assert receipt["launched"]["argv"] == [
-        "agy",
-        "--model",
-        "gemini-4-neon-xhigh",
-        "--effort",
-        "xhigh",
-    ]
+    assert receipt["launched"]["argv"] == agy_child_argv(
+        ["--model", "gemini-4-neon-xhigh", "--effort", "xhigh"]
+    )
     assert "terminal creation returned a handle" in receipt["launch_evidence"]
     assert receipt["actual_model"] == "unobserved"
     before = list(calls)

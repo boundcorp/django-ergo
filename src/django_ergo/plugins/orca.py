@@ -1263,6 +1263,8 @@ class OrcaPlugin(BotPlugin):
         "You are currently not signed in. Select login method: > 1. Google
         OAuth"; the paste's Enter hit that menu and the task never arrived.
         Raises (and stops agy) if it isn't ready in time."""
+        from django_ergo.plugins.agy_child_path import agy_child_command
+
         flags = agy_launch_flags(model, effort)
         created = self.cli_json(
             [
@@ -1273,7 +1275,7 @@ class OrcaPlugin(BotPlugin):
                 "--title",
                 f"agy: {title}"[:80],
                 "--command",
-                shlex.join(["agy", *flags]),
+                agy_child_command(flags),
             ]
         )
         handle = _first_key(created, ("handle", "terminalHandle")) or _first_key(

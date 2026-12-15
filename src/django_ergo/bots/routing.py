@@ -178,11 +178,13 @@ def agy_launch_flags(model: str = "", effort: str = "") -> list[str]:
 
 def agy_launch_plan(model: str = "", effort: str = "") -> dict:
     """Validated command planned for agy, without asserting a launch."""
+    from django_ergo.plugins.agy_child_path import agy_child_argv
+
     flags = agy_launch_flags(model, effort)
     slug = agy_model_slug(model) if model else ""
     return {
         "planned": {
-            "argv": ["agy", *flags],
+            "argv": agy_child_argv(flags),
             "model": slug or AGY_DEFAULT,
             "effort": effort or AGY_DEFAULT,
         },
@@ -198,6 +200,8 @@ def agy_launch_receipt(model: str = "", effort: str = "") -> dict:
     proof of process start. ``actual_model`` is what agy itself reports; its
     interactive TUI reports nothing to Ergo, so it stays
     "unobserved" and is never copied from the requested flag."""
+    from django_ergo.plugins.agy_child_path import agy_child_argv
+
     flags = agy_launch_flags(model, effort)
     slug = agy_model_slug(model) if model else ""
     return {
@@ -209,7 +213,7 @@ def agy_launch_receipt(model: str = "", effort: str = "") -> dict:
         ),
         "launch_evidence": "Orca terminal creation returned a handle; process start is not independently observed",
         "launched": {
-            "argv": ["agy", *flags],
+            "argv": agy_child_argv(flags),
             "model": slug or AGY_DEFAULT,
             "effort": effort or AGY_DEFAULT,
         },
