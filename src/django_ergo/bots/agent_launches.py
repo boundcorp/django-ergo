@@ -870,8 +870,10 @@ def _fence_candidates(scope: dict, workspace: str, workspace_id: str):
         # same host checkout regardless of the incoming selector's spelling.
         paths = [v[5:] for v in identities if v and v.startswith("path:/")]
         target_path = workspace_id.partition("::")[2]
-        if paths:
-            if target_path and any(posixpath.normpath(v) == target_path for v in paths):
+        # Only a composite target can be compared with a path alias; an
+        # opaque legacy target falls through to exact legacy matching below.
+        if paths and target_path:
+            if any(posixpath.normpath(v) == target_path for v in paths):
                 yield row
             continue
         # An actually pathless legacy journal remains uncertain for its repo;

@@ -1048,3 +1048,23 @@ def test_real_composite_identity_and_legacy_comparison():
     assert not same_worktree(REPO, f"id:{first}")
     assert same_worktree("legacy-opaque", "id:legacy-opaque")
     assert canonical_workspace(f"id:{REPO}::relative") is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_opaque_legacy_target_matches_its_own_row_despite_path_alias(launch_env):
+    from django_ergo.bots.agent_launches import _fence_candidates
+
+    start(launch_env, "legacy")
+    row = AgentLaunch.objects.get()
+    row.handle = {**row.handle, "worktree": "id:W"}
+    row.request["spec"]["workspace"] = "path:/work"
+    row.evidence = {**row.evidence, "workspace_identity": "id:W"}
+    row.save()
+    scope = row.request["scope"]
+    assert [r.pk for r in _fence_candidates(scope, "path:/work", "id:W")] == [row.pk]
+    # A lossy repo-only legacy id never blocks a different composite worktree.
+    other = f"id:W::{ROOT}/elsewhere"
+    row.handle = {**row.handle, "worktree": "id:W"}
+    row.request["spec"]["workspace"] = f"path:{ROOT}/old"
+    row.save()
+    assert list(_fence_candidates(scope, f"path:{ROOT}/elsewhere", other)) == []
