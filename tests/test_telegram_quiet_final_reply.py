@@ -1,5 +1,5 @@
 """Deterministic quiet delivery for Telegram group rooms (``replies: tool``)
-and closing the reply after a delivered file in any mode.
+and file delivery, which leaves the room's one text reply available.
 
 Exercises the real durable intake (``accept`` -> ``process``), turn execution
 (stubbed model, real tool dispatch), ``deliver``, ``deliver_media``, and
@@ -26,6 +26,7 @@ from django_ergo.conversation.models import StructuredCall
 from django_ergo.conversation.models import StructuredCallStatus
 from django_ergo.conversation.models import ThreadMessage
 from django_ergo.plugins.telegram import DELIVERIES_KEY
+from django_ergo.plugins.telegram import _resume_confirmation
 from tests.test_bot_plugins import FakeTelegram
 from tests.test_bot_plugins import claude_tool
 from tests.test_bot_plugins import make_bot
@@ -283,115 +284,185 @@ def test_quiet_room_explicit_message_tool_posts_exactly_once(tmp_path):
 # -- 5: Requested file + final text "Attached." -> file only, 0 text ---------
 
 
-@pytest.mark.django_db
-@pytest.mark.parametrize("replies", ["tool", "auto"])
-@pytest.mark.parametrize(
-    "tool_name",
-    ["ergo_telegram_file", "deliver_custom_artifact"],
-)
-def test_requested_file_plus_final_text_sends_file_only(
-    tmp_path, settings, replies, tool_name
-):
-    """Both ``ergo_telegram_file`` and direct ``deliver_media`` callers close
-    the reply in both ``tool`` and ``auto`` modes so trailing commentary text
-    like ``"Attached."`` never posts."""
-    settings.MEDIA_ROOT = tmp_path / "media"
-    User.objects.create(username="lee", is_superuser=True)
-    bot, _engine, plugin = _build_room_bot(
-        tmp_path,
-        say("unused"),
-        replies=replies,
-    )
-    qa_session = async_to_sync(plugin.session_for)(
-        {"id": LEE_ID}, {"id": QUIET_CHAT, "type": "supergroup"}
-    )
-    cut = save_session_file(
-        qa_session, "b1-cut.mp4", b"\x00\x00\x00\x18ftypmp42", media_type="video/mp4"
-    )
-    # Re-create with the attachment ID ready for the stubbed tool call.
-    bot, _engine, plugin = _build_room_bot(
-        tmp_path / f"{replies}-{tool_name}",
-        claude_tool(
-            tool_name,
-            {"attachment_id": str(cut.id), "caption": "B1 cut"},
-            tool_id="file1",
-        ),
-        say("Attached."),
-        replies=replies,
-    )
+def _seeded_files(tmp_path, *names, replies="tool", chat=None):
+    """Attachments saved in the chat's session before the scripted turn."""
+    bot, _engine, plugin = _build_room_bot(tmp_path / "seed", say("x"), replies=replies)
+    if chat is None:
+        session = async_to_sync(plugin.session_for)(
+            {"id": LEE_ID}, {"id": QUIET_CHAT, "type": "supergroup"}
+        )
+    else:
+        session = async_to_sync(bot.main_session)(chat)
+    return session, [
+        save_session_file(
+            session, name, b"%PDF-1.4 " + name.encode(), media_type="application/pdf"
+        )
+        for name in names
+    ]
 
+
+def _file(attachment, *, tool="ergo_telegram_file", tool_id="file1"):
+    return claude_tool(tool, {"attachment_id": str(attachment.id)}, tool_id=tool_id)
+
+
+def _message(text, tool_id="msg1"):
+    return claude_tool("ergo_telegram_message", {"text": text}, tool_id=tool_id)
+
+
+def _ask(plugin, update_id=20):
     job = _intake(
         plugin,
-        _group_update(
-            20,
-            text="@StorytimeBot send the B1 cut",
-            sender_id=LEE_ID,
-            message_id=220,
-        ),
+        _group_update(update_id, text="@StorytimeBot send the cut", sender_id=LEE_ID),
     )
-
     assert job.status == "completed"
-    assert len(plugin.api.uploads) == 1
-    assert plugin.api.uploads[0]["filename"] == "b1-cut.mp4"
-    assert plugin.api.uploads[0]["params"]["chat_id"] == QUIET_CHAT
-    assert len(plugin.api.sent()) == 0
 
-    call = (
-        StructuredCall.objects.filter(session=qa_session)
-        .order_by("-created_at")
-        .first()
-    )
-    assert call is not None
-    # deliver_media recorded call_id in telegram_sent AND closed the room reply slot.
-    sent_entries = plugin.sent_messages(qa_session)
-    assert any(
-        entry.get("call_id") == str(call.pk) and entry.get("kind") == "video"
-        for entry in sent_entries
-    )
-    req = room_request(call.metadata)
-    assert req is not None
-    assert slot_state(req)[0] == "sent"
-    if replies == "auto":
-        assert call.metadata[DELIVERIES_KEY]["reply"]["state"] == "superseded"
+
+def _texts(plugin):
+    return [m["text"] for m in plugin.api.sent()]
+
+
+def _filenames(plugin):
+    return [u["filename"] for u in plugin.api.uploads]
+
+
+# -- 5: Requested files in a quiet room ---------------------------------------
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("replies", ["tool", "auto"])
-def test_multiple_requested_files_all_deliver_and_suppress_final_text(
-    tmp_path, settings, replies
-):
-    """Closing the reply slot after the first file never blocks additional
-    requested files in the same turn, while still suppressing trailing text."""
+@pytest.mark.parametrize("tool", ["ergo_telegram_file", "deliver_custom_artifact"])
+def test_quiet_room_file_then_final_text_sends_file_only(tmp_path, settings, tool):
     settings.MEDIA_ROOT = tmp_path / "media"
     User.objects.create(username="lee", is_superuser=True)
-    _bot, _engine, plugin0 = _build_room_bot(
-        tmp_path / "seed", say("x"), replies=replies
-    )
-    qa_session = async_to_sync(plugin0.session_for)(
-        {"id": LEE_ID}, {"id": QUIET_CHAT, "type": "supergroup"}
-    )
-    f1 = save_session_file(
-        qa_session, "frame1.png", b"\x89PNGone", media_type="image/png"
-    )
-    f2 = save_session_file(
-        qa_session, "frame2.png", b"\x89PNGtwo", media_type="image/png"
-    )
-
+    session, [cut] = _seeded_files(tmp_path, "cut.pdf")
     _bot, _engine, plugin = _build_room_bot(
-        tmp_path / f"multi-{replies}",
-        claude_tool("ergo_telegram_file", {"attachment_id": str(f1.id)}, tool_id="f1"),
-        claude_tool("ergo_telegram_file", {"attachment_id": str(f2.id)}, tool_id="f2"),
+        tmp_path / "run", _file(cut, tool=tool), say("Attached.")
+    )
+
+    _ask(plugin)
+
+    assert _filenames(plugin) == ["cut.pdf"]
+    assert _texts(plugin) == []
+    call = StructuredCall.objects.filter(session=session).latest("created_at")
+    assert any(
+        entry.get("call_id") == str(call.pk) and entry.get("kind") == "document"
+        for entry in plugin.sent_messages(session)
+    )
+    assert slot_state(room_request(call.metadata))[0] == "free"
+
+
+@pytest.mark.django_db
+def test_quiet_room_file_then_explicit_answer_sends_both_once(tmp_path, settings):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    User.objects.create(username="lee", is_superuser=True)
+    _session, [cut] = _seeded_files(tmp_path, "cut.pdf")
+    _bot, _engine, plugin = _build_room_bot(
+        tmp_path / "run",
+        _file(cut),
+        _message("Page 3 is wrong; should I fix it?"),
+        say("Attached."),
+    )
+
+    _ask(plugin)
+
+    assert _filenames(plugin) == ["cut.pdf"]
+    assert _texts(plugin) == ["Page 3 is wrong; should I fix it?"]
+
+
+@pytest.mark.django_db
+def test_quiet_room_partial_failure_answer_posts_once(tmp_path, settings):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    User.objects.create(username="lee", is_superuser=True)
+    _session, [cut] = _seeded_files(tmp_path, "cut.pdf")
+    _bot, _engine, plugin = _build_room_bot(
+        tmp_path / "run",
+        _file(cut),
+        claude_tool("ergo_telegram_file", {"attachment_id": "gone.pdf"}, tool_id="f2"),
+        _message("Only one file was sent; gone.pdf is missing."),
+        say("Done."),
+    )
+
+    _ask(plugin)
+
+    assert _filenames(plugin) == ["cut.pdf"]
+    assert _texts(plugin) == ["Only one file was sent; gone.pdf is missing."]
+
+
+@pytest.mark.django_db
+def test_quiet_room_multiple_and_repeated_files_upload_once_each(tmp_path, settings):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    User.objects.create(username="lee", is_superuser=True)
+    session, [one, two] = _seeded_files(tmp_path, "one.pdf", "two.pdf")
+    _bot, _engine, plugin = _build_room_bot(
+        tmp_path / "run",
+        _file(one, tool_id="f1"),
+        _file(two, tool_id="f2"),
+        _file(one, tool_id="f3"),
         say("Attached both."),
+    )
+
+    _ask(plugin)
+
+    assert _filenames(plugin) == ["one.pdf", "two.pdf"]
+    assert _texts(plugin) == []
+    ids = [entry["message_id"] for entry in plugin.sent_messages(session)]
+    assert len(ids) == len(set(ids)) == 2
+
+
+@pytest.mark.django_db
+def test_quiet_room_uncertain_upload_is_not_resent(tmp_path, settings):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    User.objects.create(username="lee", is_superuser=True)
+    _session, [cut] = _seeded_files(tmp_path, "cut.pdf")
+    _bot, _engine, plugin = _build_room_bot(
+        tmp_path / "run",
+        _file(cut, tool_id="f1"),
+        _file(cut, tool_id="f2"),
+        _message("The upload may not have arrived."),
+        say("Done."),
+    )
+    attempts = []
+
+    async def lost(*args, **params):
+        attempts.append(args)
+        msg = "reset after the request was sent"
+        raise ConnectionResetError(msg)
+
+    plugin.api.upload = lost
+
+    _ask(plugin)
+
+    assert len(attempts) == 1
+    assert _texts(plugin).count("The upload may not have arrived.") == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("chat", ["dm", "auto_room", "auto_dm"])
+def test_file_then_substantive_final_text_is_posted_once(tmp_path, settings, chat):
+    """DMs and ``replies: auto`` keep their final text after a file."""
+    settings.MEDIA_ROOT = tmp_path / "media"
+    lee = User.objects.create(username="lee", is_superuser=True)
+    # A ``replies: tool`` policy bot's DM posts its un-sent final reply too.
+    replies = "tool" if chat == "dm" else "auto"
+    _session, [doc] = _seeded_files(
+        tmp_path,
+        "notes.pdf",
         replies=replies,
+        chat=None if chat == "auto_room" else lee,
+    )
+    answer = "Here it is. Page 3 is wrong; should I fix it?"
+    _bot, _engine, plugin = _build_room_bot(
+        tmp_path / "run", _file(doc), say(answer), replies=replies
     )
 
-    _intake(
-        plugin,
-        _group_update(21, text="@StorytimeBot send both frames", sender_id=LEE_ID),
-    )
+    if chat == "auto_room":
+        _ask(plugin)
+    else:
+        _intake(plugin, _dm_update(41, text="send notes.pdf", sender_id=LEE_ID))
 
-    assert [u["filename"] for u in plugin.api.uploads] == ["frame1.png", "frame2.png"]
-    assert len(plugin.api.sent()) == 0
+    assert _filenames(plugin) == ["notes.pdf"]
+    # In a DM, the file tool already counts as this turn's send under
+    # ``replies: tool`` (unchanged from 3f8db7fc).
+    assert _texts(plugin) == ([] if chat == "dm" else [answer])
 
 
 # -- 6: Background job completion in a quiet room -> 0 sends -----------------
@@ -549,29 +620,23 @@ def test_dm_behavior_unchanged_from_3f8db7fc(tmp_path, replies, with_policy, exp
     assert [m["text"] for m in plugin.api.sent()] == expected
 
 
-@pytest.mark.django_db
-def test_dm_file_delivery_suppresses_trailing_commentary_in_auto_mode(
-    tmp_path, settings
-):
-    settings.MEDIA_ROOT = tmp_path / "media"
-    lee = User.objects.create(username="lee", is_superuser=True)
-    bot0, _engine0, _plugin0 = _build_room_bot(
-        tmp_path / "seed", say("x"), replies="auto", with_policy=False
-    )
-    dm_session = async_to_sync(bot0.main_session)(lee)
-    doc = save_session_file(
-        dm_session, "notes.pdf", b"%PDF-1.4", media_type="application/pdf"
-    )
+@pytest.mark.parametrize(
+    ("posts", "delivery", "expected"),
+    [
+        ([("-1", "", "sent")], None, "Approved — update sent to QA."),
+        ([("-2", "", "sent")], None, "Approved; no message was posted to QA."),
+        (
+            [("-1", "", "uncertain")],
+            None,
+            "Approved; a message to QA may or may not have been posted.",
+        ),
+        ([], "queued", "Approved; the message for QA is queued, not posted yet."),
+    ],
+    ids=["sent", "other-chat", "uncertain", "queued"],
+)
+def test_resume_confirmation_says_what_was_posted(posts, delivery, expected):
+    metadata = {DELIVERIES_KEY: {"reply": {"state": delivery}}} if delivery else {}
+    call = SimpleNamespace(metadata=metadata)
+    target = {"chat_id": -1}
 
-    _bot, _engine, plugin = _build_room_bot(
-        tmp_path / "run",
-        claude_tool("ergo_telegram_file", {"attachment_id": str(doc.id)}, tool_id="d1"),
-        say("Attached."),
-        replies="auto",
-        with_policy=False,
-    )
-
-    _intake(plugin, _dm_update(41, text="send notes.pdf", sender_id=LEE_ID))
-
-    assert [u["filename"] for u in plugin.api.uploads] == ["notes.pdf"]
-    assert len(plugin.api.sent()) == 0
+    assert _resume_confirmation("Approved", "QA", call, target, posts) == expected

@@ -530,12 +530,13 @@ def test_rereview_p1_1_forward_answers_never_post_so_a_rejection_costs_nothing(
 
 @pytest.mark.django_db
 @pytest.mark.parametrize("replies", ["auto", "tool"])
-def test_rereview_p1_2_return_turn_upload_closes_the_reply_slot(
+def test_rereview_p1_2_return_turn_upload_does_not_short_circuit_the_slot(
     qa,  # noqa: F811
     replies,
 ):
-    """A delivered file closes the turn's reply in both ``auto`` and ``tool``
-    modes so no extra commentary text follows the attachment."""
+    """A return turn completing a decision uploads the requested file, then
+    gives its text. ``auto`` delivers both, once; a ``replies: tool`` room gets
+    the file and no final text."""
     bot, tg, room, env = qa
     tg.replies = replies
     origin = _call(room, env)
@@ -555,7 +556,8 @@ def test_rereview_p1_2_return_turn_upload_closes_the_reply_slot(
         _after_turn(tg, room, turn, "Approved: here is B1 v6.")
 
     assert [u["filename"] for u in tg.api.uploads] == ["b1-v6.mp4"]
-    assert _texts(tg) == ["Asked B1 for the cut."]
+    completion = ["Approved: here is B1 v6."] if replies == "auto" else []
+    assert _texts(tg) == ["Asked B1 for the cut.", *completion]
 
 
 @pytest.mark.django_db
