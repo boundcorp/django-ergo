@@ -207,8 +207,9 @@ def test_room_request_with_two_forwards_and_thread_replies_posts_once(qa):
 def test_handoff_answers_stay_in_their_threads_after_a_quiet_origin(qa):
     """Since #472 (superseding #466's P2-2 for group rooms): even when the
     origin turn posted no text, a handoff's answer is not the room's reply.
-    The origin's final reply is ("handed to the B1 thread")."""
+    Under ``replies: auto``, the origin's final reply is ("handed to the B1 thread")."""
     bot, tg, room, env = qa
+    tg.replies = "auto"
     origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
     first = _forward(room, _thread(bot, room, "B1"), env)
     second = _forward(room, _thread(bot, room, "B2"), env)
@@ -336,14 +337,17 @@ def test_text_and_requested_file_are_both_delivered_once(qa):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("replies", ["auto", "tool"])
-def test_a_final_reply_only_turn_still_delivers_once(qa, replies):
+@pytest.mark.parametrize(
+    ("replies", "expected"),
+    [("auto", ["Done: B1 crest fixed."]), ("tool", [])],
+)
+def test_a_final_reply_only_turn_still_delivers_once(qa, replies, expected):
     bot, tg, room, env = qa
     tg.replies = replies
     origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
     _deliver(tg, origin, "Done: B1 crest fixed.", env["telegram_reply_target"])
     _deliver(tg, origin, "Done: B1 crest fixed.", env["telegram_reply_target"])
-    assert _texts(tg) == ["Done: B1 crest fixed."]
+    assert _texts(tg) == expected
 
 
 # -- unchanged: DMs and cross-bot handoffs ------------------------------------

@@ -551,6 +551,7 @@ def test_p0_rt3_shared_room_is_never_an_approval_destination(tmp_path, lee):
 def test_p0_rt4_resumed_thread_message_escalation_replies_once(tmp_path, lee):
     bot = _bot(tmp_path, approval_chat_id=int(LEE_ID))
     tg: TelegramPlugin = bot.plugin("telegram")
+    tg.replies = "auto"
     qa = ConversationSession.objects.create(
         user=lee,
         bot_name=bot.name,

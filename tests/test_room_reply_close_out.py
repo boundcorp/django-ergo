@@ -120,14 +120,12 @@ def test_close_1_parser_carries_error_code_and_retry_after():
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("mode", ["auto", "tool"])
 def test_close_1_body_429_final_reply_is_posted_once_by_the_sweep(
     qa,  # noqa: F811
     monkeypatch,
-    mode,
 ):
     bot, tg, room, env = qa
-    tg.replies = mode
+    tg.replies = "auto"
     posted, calls = _http_stub(monkeypatch, tg, [(BODY_429, False)])
     origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
     result = TurnResult(

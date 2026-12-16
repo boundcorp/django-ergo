@@ -645,14 +645,15 @@ def test_p1_de5_rejected_message_during_blocking_approval_does_not_mutate_link_c
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("replies", ["tool", "auto"])
 def test_p0_ux1_after_turn_surfaces_worker_completions_updates_and_errors(
-    tmp_path,
+    tmp_path, replies
 ):
     lee = User.objects.create(username="lee", is_superuser=True)
     bot, _, plugin = _build_bot(
         tmp_path,
         say("ok"),
-        replies="tool",
+        replies=replies,
         notify_delegations=False,
     )
     qa = ConversationSession.objects.create(
@@ -775,6 +776,10 @@ def test_p0_ux1_after_turn_surfaces_worker_completions_updates_and_errors(
     )
 
     sent = plugin.api.sent()
+    if replies == "tool":
+        # A quiet room gets no completion, update or error text by itself.
+        assert sent == []
+        return
     # The worker failure stays internal (group room); the finished asset and
     # the question that needs the requester's decision are sent once each.
     assert len(sent) == 2
@@ -934,8 +939,13 @@ def test_p0_ux2_deliver_media_rejects_private_links_and_handles_oversize_video( 
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("replies", "resume_sends"),
+    [("tool", True), ("tool", False), ("auto", False)],
+    ids=["tool-message", "tool-silent", "auto"],
+)
 def test_p0_ux3_and_p1_de3_lee_only_escalation_non_blocking_and_authenticated_resume(  # noqa: PLR0915
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, replies, resume_sends
 ):
     lee, _ = User.objects.get_or_create(username="lee", defaults={"is_superuser": True})
     observed_decisions = []
@@ -958,8 +968,19 @@ def test_p0_ux3_and_p1_de3_lee_only_escalation_non_blocking_and_authenticated_re
         # Turn 2 (Ryan in QA while Gabe's escalation is still pending!): runs unblocked!
         say("Hey Ryan, QA status is green!"),
         # Turn 1 resumed (after Lee approves in DM!): finishes cleanly
+        *(
+            [
+                claude_tool(
+                    "ergo_telegram_message",
+                    {"text": "Lee approved it — ep01-final is locked!"},
+                    tool_id="told",
+                )
+            ]
+            if resume_sends
+            else []
+        ),
         say("Lee approved it — ep01-final is locked!"),
-        replies="tool",
+        replies=replies,
         notify_delegations=False,
     )
     # Wrap super_admin_action to record ctx.approval_decision on execution
@@ -1025,7 +1046,8 @@ def test_p0_ux3_and_p1_de3_lee_only_escalation_non_blocking_and_authenticated_re
         )
     )
     qa_msgs_after_ryan = [m for m in plugin.api.sent() if m["chat_id"] == QA_CHAT]
-    assert any("QA status is green" in m["text"] for m in qa_msgs_after_ryan)
+    assert len(qa_msgs_after_ryan) == (1 if replies == "auto" else 0)
+    assert all("QA status is green" in m["text"] for m in qa_msgs_after_ryan)
     # Escalated call is still awaiting Lee's decision!
     esc_call.refresh_from_db()
     assert esc_call.status == StructuredCallStatus.AWAITING_APPROVAL
@@ -1084,9 +1106,16 @@ def test_p0_ux3_and_p1_de3_lee_only_escalation_non_blocking_and_authenticated_re
     assert observed_decisions[0]["auto_approved"] is False
     assert observed_decisions[0]["actor"]["telegram_user_id"] == str(GABE_ID)
 
-    # Final update delivered back to Gabe's original QA topic 55, and confirmation sent to Lee's DM!
-    final_qa = [m for m in plugin.api.sent() if m["chat_id"] == QA_CHAT][-1]
-    assert final_qa["message_thread_id"] == 55
-    assert "ep01-final is locked" in final_qa["text"]
+    # What reaches Gabe's QA topic 55, and what Lee's DM says about it.
+    locked = [
+        m
+        for m in plugin.api.sent()
+        if m["chat_id"] == QA_CHAT and "ep01-final is locked" in m["text"]
+    ]
     final_dm = [m for m in plugin.api.sent() if m["chat_id"] == LEE_ID][-1]
-    assert "Approved" in final_dm["text"]
+    if replies == "tool" and not resume_sends:
+        assert locked == []
+        assert final_dm["text"].startswith("Approved; no message was posted to ")
+    else:
+        assert [m["message_thread_id"] for m in locked] == [55]
+        assert final_dm["text"].startswith("Approved — update sent to ")

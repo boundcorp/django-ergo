@@ -26,7 +26,9 @@ The rule, for group rooms and topics only (a negative chat id):
   sweep posts it later under the same slot, without re-running the model.
   A second text of the turn is refused (and the text tool is no longer
   offered to it); its final reply after a text post is superseded (kept in
-  the session). An empty final reply posts nothing.
+  the session). An empty final reply posts nothing. Under Telegram's
+  ``replies: tool`` a final reply is never posted in a group room; only tool
+  sends are.
 - Work the request handed off never posts text to the room: a same-bot
   forward or new_work thread, what it delegates on, a thread reply returning
   into the room session, forwarded threads' worker updates and results, a

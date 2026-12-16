@@ -128,17 +128,16 @@ def _intake(monkeypatch, bot, tg, result, update_id=4720):
 
 
 @pytest.mark.django_db
-@pytest.mark.parametrize("replies", ["auto", "tool"])
 @pytest.mark.parametrize(
     "refusal",
     [lambda: _rejected(429, retry_after=3), _not_connected],
     ids=["429", "not_connected"],
 )
 def test_final_p1_1_refused_final_reply_is_posted_by_the_sweep_once(
-    gw, monkeypatch, replies, refusal
+    gw, monkeypatch, refusal
 ):
     bot, tg, room, env = gw
-    tg.replies = replies
+    tg.replies = "auto"
     origin = _call(room, env, status=StructuredCallStatus.COMPLETED)
     result = TurnResult(
         session=room, call=origin, reply=ChatReply(text="Done: B1 crest fixed.")
@@ -253,7 +252,7 @@ def test_final_p1_1_a_dm_final_reply_failure_is_unchanged(gw):
 )
 def test_final_p1_2_unknown_outcome_after_the_post_keeps_the_slot(gw, error):
     bot, tg, room, env = gw
-    tg.replies = "tool"
+    tg.replies = "auto"
     origin = _call(room, env)
     tg.api.failures.append((error(), True))  # it arrived; the answer was lost
     with _turn(origin), pytest.raises(Exception):  # noqa: B017, PT011
@@ -272,7 +271,7 @@ def test_final_p1_2_unknown_outcome_after_the_post_keeps_the_slot(gw, error):
 @pytest.mark.parametrize("code", [400, 403])
 def test_final_p1_2_telegram_refusal_releases_and_the_final_posts_once(gw, code):
     bot, tg, room, env = gw
-    tg.replies = "tool"
+    tg.replies = "auto"
     origin = _call(room, env)
     tg.api.failures.append((_rejected(code), False))
     with _turn(origin), pytest.raises(urllib.error.HTTPError):
