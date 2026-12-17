@@ -21,6 +21,42 @@ def project_launch(row):
     evidence = row.evidence or {}
     handle = row.handle or {}
     receipt = state.get("dispatch_receipt") or {}
+    terminated = [
+        {
+            "attempt_id": attempt.get("attempt_id"),
+            "phase": attempt.get("phase"),
+            "error_type": attempt.get("error_type"),
+            "terminated_at": attempt.get("terminated_at"),
+        }
+        for attempt in (evidence.get("terminated_attempts") or [])
+        if isinstance(attempt, dict)
+    ]
+    fallbacks = [
+        {
+            key: item.get(key)
+            for key in (
+                "kind",
+                "from",
+                "to",
+                "excluded_route",
+                "reason",
+                "original_failure",
+                "fallback_selection",
+                "billing_mode",
+                "attempt_id",
+                "attempt_seq",
+                "at",
+            )
+            if key in item
+        }
+        for item in (evidence.get("provider_fallbacks") or [])
+        if isinstance(item, dict)
+    ]
+    refused_by_guard = bool(evidence.get("admission_refusal")) or (
+        bool(evidence.get("auto_fallback_refusal"))
+        and not handle.get("dispatch")
+        and row.worker_id is None
+    )
     return {
         "launch_id": str(row.pk),
         "created_at": row.created_at.isoformat(),
@@ -55,14 +91,21 @@ def project_launch(row):
         "billing_mode": receipt.get("billing_mode", "unknown"),
         "billing_mode_provenance": receipt.get("billing_mode_provenance", "unknown"),
         "billing_verified": False,
-        "guard_outcome": receipt.get("guard_outcome")
-        or ("refused" if evidence.get("admission_refusal") else "unknown"),
-        "guard_reason": evidence.get("admission_refusal"),
+        "guard_outcome": "refused"
+        if refused_by_guard
+        else receipt.get("guard_outcome") or "unknown",
+        "guard_reason": evidence.get("admission_refusal")
+        or evidence.get("auto_fallback_refusal"),
         "status": row.status,
-        "failure_types": [
-            attempt.get("error_type")
-            for attempt in evidence.get("terminated_attempts", [])
-        ],
+        "attempt_seq": evidence.get("attempt_seq", 1),
+        "failure_types": [attempt.get("error_type") for attempt in terminated],
+        "terminated_attempts": terminated,
+        "provider_fallback": receipt.get("provider_fallback"),
+        "provider_fallbacks": fallbacks,
+        "abandoned_agy_terminals": evidence.get("abandoned_agy_terminals") or [],
+        "auto_fallback_refusal": evidence.get("auto_fallback_refusal"),
+        "dispatch_health": (receipt.get("selection") or {}).get("dispatch_health")
+        or evidence.get("dispatch_health"),
     }
 
 
@@ -152,6 +195,7 @@ def audit(records, limit=20):  # noqa: C901, PLR0912
         launches.append(entry)
         if len(launches) >= limit:
             break
+    processed = launches + refused + unclassified
     return {
         "target": limit,
         "observed": len(launches),
@@ -160,6 +204,20 @@ def audit(records, limit=20):  # noqa: C901, PLR0912
         "unclassified": len(unclassified),
         "violations": sum(bool(r["violations"]) for r in launches),
         "refused_violations": sum(bool(r["violations"]) for r in refused),
+        "terminated_attempts": sum(
+            len(r.get("terminated_attempts") or r.get("failure_types") or [])
+            for r in processed
+        ),
+        "fallbacks": sum(
+            len(r.get("provider_fallbacks") or [])
+            or (1 if r.get("provider_fallback") else 0)
+            for r in processed
+        ),
+        "fallback_launches": sum(
+            1
+            for r in launches
+            if r.get("provider_fallback") or r.get("provider_fallbacks")
+        ),
         "launches": launches,
         "refusals": refused,
         "unclassified_records": unclassified,

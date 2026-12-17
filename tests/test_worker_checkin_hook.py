@@ -1244,3 +1244,148 @@ def test_repo_hooks_json_preserved_on_attach_and_detach(tmp_path):
     (worktree / AGY_HOOKS).write_text("{not valid json")
     assert plugin.attach_worker_checkin_hook("antigravity", str(worktree)) == []
     assert (worktree / AGY_HOOKS).read_text() == "{not valid json"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_agy_start_error_auto_fallback_cleans_checkin_files_first(
+    tmp_path, monkeypatch
+):
+    from django.contrib.auth import get_user_model
+
+    from django_ergo.bots import agent_launches
+    from django_ergo.bots.agent_launches import AgyStartError
+    from django_ergo.bots.agents import AgentSpec
+    from django_ergo.conversation.models import AgentLaunch
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.plugins.orca import CHAT_TOOLS_OWNER_FILE
+    from tests.test_bot_plugins import orca_bot
+
+    worktree = tmp_path / "wt-agy-fallback"
+    worktree.mkdir()
+    _, _, plugin = orca_bot(
+        tmp_path,
+        config="environment: devbox, executable: orca-test, agents: [antigravity, claude]",
+    )
+    plugin.files_host = ""
+    monkeypatch.setattr(
+        plugin,
+        "resolved_worktree",
+        lambda _ws: (f"id:repo::{worktree}", str(worktree)),
+    )
+    user = get_user_model().objects.create_user(username="fb", email="fb@example.com")
+    session = ConversationSession.objects.create(user=user, bot_name="b")
+    ctx = SimpleNamespace(
+        session=session,
+        user=user,
+        bot=SimpleNamespace(name="b"),
+        auto_approved=True,
+        approval_decision={},
+    )
+    spec = AgentSpec(
+        brief="b",
+        workspace=f"path:{worktree}",
+        tier="medium",
+        title="t",
+        launch_key="agy-fallback-cleanup",
+    )
+
+    def _worktree_state():
+        return {
+            "script": (worktree / CHECKIN_SCRIPT_NAME).exists(),
+            "hooks": (worktree / AGY_HOOKS).exists(),
+            "owner": (worktree / CHAT_TOOLS_OWNER_FILE).exists(),
+        }
+
+    def _attach_and_raise(terminal: str, checkpoint_phase: str, extra_handle: dict):
+        owner = plugin._claim_workspace_owner("antigravity", str(worktree))
+        checkin_files = plugin.attach_worker_checkin_hook(
+            "antigravity", str(worktree), owner=owner
+        )
+        agent_launches.checkpoint(
+            checkpoint_phase,
+            handle={
+                **extra_handle,
+                "path": str(worktree),
+                "checkin_files": list(checkin_files),
+                "workspace_owner": owner,
+                "agy_terminal": terminal,
+            },
+            external_spec_hash="hash1",
+        )
+        err_msg = "timeout"
+        raise AgyStartError(err_msg, terminal=terminal, outcome="exited")
+
+    seen = {}
+
+    def _fallback_spy(label: str):
+        def _inner(_ctx, _intent, _orig_spec, _manager, failed_exc):
+            seen[label] = {
+                "files": _worktree_state(),
+                "terminal": failed_exc.terminal,
+            }
+            return f"{label}_ok"
+
+        return _inner
+
+    monkeypatch.setattr(
+        agent_launches, "_auto_fallback_agy_recovery", _fallback_spy("launch")
+    )
+    manager = SimpleNamespace(
+        name="orca",
+        agents=("antigravity", "claude"),
+        plugin=plugin,
+        recover_predispatch=lambda *a, **kw: {},
+    )
+    with override_settings(DJANGO_ERGO={"WORKER_CHAT_TOOLS_ENABLED": False}):
+        assert (
+            agent_launches.launch(
+                ctx,
+                spec,
+                manager,
+                lambda: _attach_and_raise(
+                    "term_agy_1",
+                    "agy_starting",
+                    {
+                        "worktree": f"id:repo::{worktree}",
+                        "task": "task_1",
+                        "run": "run_1",
+                        "mailbox": "term_coord",
+                    },
+                ),
+            )
+            == "launch_ok"
+        )
+
+    row = AgentLaunch.objects.get(
+        session=session, bot_name="b", key="agy-fallback-cleanup"
+    )
+    row.status = "recovery_needed"
+    row.evidence = {
+        **(row.evidence or {}),
+        "phase": "task_verification",
+        "external_spec_hash": "hash1",
+    }
+    row.save(update_fields=["status", "evidence", "updated_at"])
+
+    manager.recover_predispatch = lambda *_a, **_kw: _attach_and_raise(
+        "term_agy_2", "agy_starting", {}
+    )
+    monkeypatch.setattr(
+        agent_launches, "_auto_fallback_agy_recovery", _fallback_spy("recovery")
+    )
+    monkeypatch.setattr(
+        agent_launches,
+        "_build_request",
+        lambda c, s, m, k: (row.request, row.spec_hash),
+    )
+    with override_settings(DJANGO_ERGO={"WORKER_CHAT_TOOLS_ENABLED": False}):
+        assert (
+            agent_launches.recover(ctx, "agy-fallback-cleanup", manager)
+            == "recovery_ok"
+        )
+
+    expected_empty = {"script": False, "hooks": False, "owner": False}
+    assert seen == {
+        "launch": {"files": expected_empty, "terminal": "term_agy_1"},
+        "recovery": {"files": expected_empty, "terminal": "term_agy_2"},
+    }
