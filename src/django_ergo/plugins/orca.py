@@ -872,7 +872,12 @@ class OrcaPlugin(BotPlugin):
         else:
             returncode, stdout, stderr = self.stream_to(argv, data)
         if returncode:
-            msg = f"Couldn't write {name}: {stderr.decode(errors='replace').strip()[:300]}"
+            err_text = (
+                stderr.decode(errors="replace")
+                if isinstance(stderr, bytes)
+                else str(stderr or "")
+            )
+            msg = f"Couldn't write {name}: {err_text.strip()[:300]}"
             raise ValueError(msg)
         return stdout.decode(errors="replace").strip()
 
@@ -1733,6 +1738,9 @@ class OrcaPlugin(BotPlugin):
             else:
                 self.seed_agy_trust(worktree, path)
         chat_tools = self.attach_worker_chat_tools(ctx, effective_spec.agent, path)
+        checkin_files = self.attach_worker_checkin_hook(
+            effective_spec.agent, path, chat_tools=chat_tools
+        )
         launch = self.launch_model_args(
             worktree, effective_spec.agent, effective_spec.model, effective_spec.effort
         )
@@ -1745,7 +1753,7 @@ class OrcaPlugin(BotPlugin):
                 effective_spec.model,
                 effective_spec.effort,
             )
-        return chat_tools, launch, agy_terminal
+        return chat_tools, checkin_files, launch, agy_terminal
 
     def recover_predispatch_agent(
         self,
@@ -1792,8 +1800,10 @@ class OrcaPlugin(BotPlugin):
         from django_ergo.bots.agent_launches import require_admitted_route
 
         require_admitted_route(effective_spec)
-        chat_tools, launch, agy_terminal = self._prepare_recovery_environment(
-            ctx, effective_spec, worktree, worktree_path
+        chat_tools, checkin_files, launch, agy_terminal = (
+            self._prepare_recovery_environment(
+                ctx, effective_spec, worktree, worktree_path
+            )
         )
         request_id = current_worker_start_request_id()
         args = [
@@ -1821,6 +1831,7 @@ class OrcaPlugin(BotPlugin):
             if effective_spec.agent == "omp"
             else "",
             **({"chat_tools": list(chat_tools)} if chat_tools else {}),
+            **({"checkin_files": list(checkin_files)} if checkin_files else {}),
             **({"agy_terminal": agy_terminal} if agy_terminal else {}),
         }
         launch_argv = None
@@ -1841,6 +1852,16 @@ class OrcaPlugin(BotPlugin):
         if not dispatch_id:
             msg = f"worker-start gave no dispatch id: {json.dumps(receipt)[:400]}"
             raise ValueError(msg)
+        checkin_files = self.bind_worker_checkin_hook(
+            effective_spec.agent,
+            worktree_path,
+            receipt=receipt,
+            mailbox=mailbox,
+            task_id=task_id,
+            dispatch_id=dispatch_id,
+            run_id=run_id,
+            checkin_files=checkin_files,
+        )
         return {
             "dispatch": dispatch_id,
             "run": run_id,
@@ -1852,6 +1873,7 @@ class OrcaPlugin(BotPlugin):
             "agent": effective_spec.agent,
             "launched_at": time.time(),
             **({"chat_tools": chat_tools} if chat_tools else {}),
+            **({"checkin_files": checkin_files} if checkin_files else {}),
             **(
                 {"agy_terminal": receipt["ergoAgyTerminal"]}
                 if receipt.get("ergoAgyTerminal")
@@ -2033,8 +2055,67 @@ class OrcaPlugin(BotPlugin):
             log.warning("worker chat tools were not attached: %s", exc)
             return []
 
+    def attach_worker_checkin_hook(
+        self, agent: str, path: str, *, chat_tools: list[str] | None = None
+    ) -> list[str]:
+        """Write agy's self-check-in PreToolUse hook before agy starts."""
+        from django_ergo.bots.worker_chat_access import AGY_HOOKS
+        from django_ergo.bots.worker_chat_access import install_worker_checkin_hook
+
+        if agent not in {"antigravity", "agy"} or not path:
+            return []
+        try:
+            return install_worker_checkin_hook(
+                path,
+                agent,
+                self.push,
+                include_chat_tools=AGY_HOOKS in (chat_tools or []),
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            log.warning("worker check-in hook was not attached: %s", exc)
+            return []
+
+    def bind_worker_checkin_hook(  # noqa: PLR0913
+        self,
+        agent: str,
+        path: str,
+        *,
+        receipt: dict,
+        mailbox: str,
+        task_id: str,
+        dispatch_id: str,
+        run_id: str,
+        checkin_files: list[str],
+    ) -> list[str]:
+        """Write the launch-bound identities into ``ergo-worker-checkin.json``."""
+        from django_ergo.bots.worker_chat_access import write_worker_checkin_binding
+
+        if agent not in {"antigravity", "agy"} or not path or not checkin_files:
+            return checkin_files
+        worker_terminal = str(
+            receipt.get("ergoAgyTerminal")
+            or _first_key(receipt, ("terminalHandle", "assigneeHandle"))
+            or ""
+        )
+        binding = {
+            "worker_terminal": worker_terminal,
+            "coordinator_terminal": str(mailbox or ""),
+            "task_id": str(task_id or ""),
+            "dispatch_id": str(dispatch_id or ""),
+            "run_id": str(run_id or ""),
+        }
+        try:
+            rel = write_worker_checkin_binding(path, binding, self.push)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            log.warning("worker check-in binding was not written: %s", exc)
+            return checkin_files
+        updated = list(checkin_files)
+        if rel not in updated:
+            updated.append(rel)
+        return updated
+
     def detach_worker_chat_tools(self, handle: dict | None) -> None:
-        """Remove the per-worker MCP files ``attach_worker_chat_tools`` wrote.
+        """Remove the per-worker MCP/hook files attached for this worker.
 
         Only the known file names (``WORKSPACE_FILES``) under the handle's own
         worktree, never through a symlink; an emptied ``.codex``/``.agents``
@@ -2047,7 +2128,11 @@ class OrcaPlugin(BotPlugin):
 
         handle = handle or {}
         root = str(handle.get("path") or "")
-        files = [f for f in handle.get("chat_tools") or [] if f in WORKSPACE_FILES]
+        raw_files = [
+            *(handle.get("chat_tools") or []),
+            *(handle.get("checkin_files") or []),
+        ]
+        files = [f for f in dict.fromkeys(raw_files) if f in WORKSPACE_FILES]
         if not root or not files:
             return
         steps = []
@@ -2104,7 +2189,7 @@ class OrcaPlugin(BotPlugin):
                 self.seed_claude_trust(worktree, worktree_path)
             else:
                 self.seed_agy_trust(worktree, worktree_path)
-        # The MCP files are in the worktree before agy starts (dispatch starts it).
+        # The MCP and check-in hook files are in the worktree before agy starts.
         chat_tools = self.attach_worker_chat_tools(ctx, spec.agent, worktree_path or "")
         if chat_tools:
             checkpoint("launch_prepared", handle={"chat_tools": list(chat_tools)})
@@ -2112,12 +2197,27 @@ class OrcaPlugin(BotPlugin):
 
             if note := brief_note(spec.agent):
                 brief += "\n\n" + note
+        checkin_files = self.attach_worker_checkin_hook(
+            spec.agent, worktree_path or "", chat_tools=chat_tools
+        )
+        if checkin_files:
+            checkpoint("launch_prepared", handle={"checkin_files": list(checkin_files)})
         args = (brief, worktree, spec.agent, spec.title, spec.model, spec.effort)
         task_id, run_id, mailbox, receipt = self.dispatch(ctx, *args)
         dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
         if not dispatch_id:
             msg = f"worker-start gave no dispatch id: {json.dumps(receipt)[:400]}"
             raise ValueError(msg)
+        checkin_files = self.bind_worker_checkin_hook(
+            spec.agent,
+            worktree_path or "",
+            receipt=receipt,
+            mailbox=mailbox,
+            task_id=task_id,
+            dispatch_id=dispatch_id,
+            run_id=run_id,
+            checkin_files=checkin_files,
+        )
         return {
             "dispatch": dispatch_id,
             "run": run_id,
@@ -2129,6 +2229,7 @@ class OrcaPlugin(BotPlugin):
             "agent": spec.agent,
             "launched_at": time.time(),
             **({"chat_tools": chat_tools} if chat_tools else {}),
+            **({"checkin_files": checkin_files} if checkin_files else {}),
             **(
                 {"agy_terminal": receipt["ergoAgyTerminal"]}
                 if receipt.get("ergoAgyTerminal")
