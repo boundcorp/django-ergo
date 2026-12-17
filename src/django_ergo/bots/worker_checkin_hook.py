@@ -10,7 +10,6 @@ normal permission prompt.
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 from dataclasses import dataclass
@@ -54,6 +53,17 @@ _SAFE_TYPES_RE = re.compile(r"^[A-Za-z0-9_,]{1,128}$")
 _SEND_TYPES = frozenset({"heartbeat", "status", "worker_done", "escalation"})
 _OUTCOMES = frozenset({"succeeded", "failed"})
 _DISPOSITIONS = frozenset({"completed", "partial", "blocked", "failed"})
+_ALLOWED_PAYLOAD_KEYS = frozenset(
+    {
+        "taskId",
+        "dispatchId",
+        "outcome",
+        "work_disposition",
+        "filesModified",
+        "reportPath",
+    }
+)
+_MAX_FILES_MODIFIED_ITEMS = 256
 _PAYLOAD_STRUCTURED_FLAGS = (
     "--task-id",
     "--dispatch-id",
@@ -102,9 +112,11 @@ def binding_from_mapping(data: Mapping[str, object]) -> CheckinBinding | None:
         return CheckinBinding(
             worker_terminal=_clean_id(data.get("worker_terminal"), required=True),
             task_id=_clean_id(data.get("task_id"), required=True),
-            coordinator_terminal=_clean_id(data.get("coordinator_terminal")),
-            dispatch_id=_clean_id(data.get("dispatch_id")),
-            run_id=_clean_id(data.get("run_id")),
+            coordinator_terminal=_clean_id(
+                data.get("coordinator_terminal"), required=True
+            ),
+            dispatch_id=_clean_id(data.get("dispatch_id"), required=True),
+            run_id=_clean_id(data.get("run_id"), required=True),
         )
     except (TypeError, ValueError):
         return None
@@ -130,26 +142,38 @@ def load_binding(
     config_path: Path | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> CheckinBinding | None:
-    """Load bound identities from the installed per-worker config or launch env."""
-    env = os.environ if environ is None else environ
-    path = config_path
-    if path is None:
-        override = str(env.get(CONFIG_ENV) or "").strip()
-        path = (
-            Path(override)
-            if override
-            else Path(__file__).resolve().with_name(CONFIG_NAME)
-        )
+    """Load bound identities from the installed per-worker config.
+
+    Adjacent ``ergo-worker-checkin.json`` always takes precedence; ambient
+    process env vars are never consulted unless ``environ`` is explicitly
+    supplied by a caller.
+    """
+    path = (
+        config_path
+        if config_path is not None
+        else Path(__file__).resolve().with_name(CONFIG_NAME)
+    )
     if path.exists() or path.is_symlink():
         data = _read_config_mapping(path)
         return binding_from_mapping(data) if data is not None else None
+    if environ is None:
+        return None
+    if config_path is None:
+        override = str(environ.get(CONFIG_ENV) or "").strip()
+        if override:
+            override_path = Path(override)
+            if override_path.exists() or override_path.is_symlink():
+                data = _read_config_mapping(override_path)
+                return binding_from_mapping(data) if data is not None else None
     return binding_from_mapping(
         {
-            "worker_terminal": env.get("ERGO_CHECKIN_WORKER_TERMINAL", ""),
-            "coordinator_terminal": env.get("ERGO_CHECKIN_COORDINATOR_TERMINAL", ""),
-            "task_id": env.get("ERGO_CHECKIN_TASK_ID", ""),
-            "dispatch_id": env.get("ERGO_CHECKIN_DISPATCH_ID", ""),
-            "run_id": env.get("ERGO_CHECKIN_RUN_ID", ""),
+            "worker_terminal": environ.get("ERGO_CHECKIN_WORKER_TERMINAL", ""),
+            "coordinator_terminal": environ.get(
+                "ERGO_CHECKIN_COORDINATOR_TERMINAL", ""
+            ),
+            "task_id": environ.get("ERGO_CHECKIN_TASK_ID", ""),
+            "dispatch_id": environ.get("ERGO_CHECKIN_DISPATCH_ID", ""),
+            "run_id": environ.get("ERGO_CHECKIN_RUN_ID", ""),
         }
     )
 
@@ -277,33 +301,81 @@ def _check_timeout_ms(raw: str) -> None:
         raise ValueError(msg)
 
 
+def _reject_duplicate_json_keys(
+    pairs: list[tuple[str, object]],
+) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            msg = f"duplicate JSON key: {key}"
+            raise ValueError(msg)
+        obj[key] = value
+    return obj
+
+
+def _valid_payload_optional_fields(payload: dict[str, object]) -> bool:
+    if (
+        "work_disposition" in payload
+        and payload.get("work_disposition") not in _DISPOSITIONS
+    ):
+        return False
+    if "filesModified" in payload:
+        files_modified = payload["filesModified"]
+        if (
+            not isinstance(files_modified, list)
+            or len(files_modified) > _MAX_FILES_MODIFIED_ITEMS
+            or not all(
+                isinstance(item, str) and 0 < len(item) <= MAX_REPORT_PATH_LEN
+                for item in files_modified
+            )
+            or sum(len(item) for item in files_modified) > MAX_FILES_MODIFIED_LEN
+        ):
+            return False
+    if "reportPath" in payload:
+        report_path = payload["reportPath"]
+        if not isinstance(report_path, str) or len(report_path) > MAX_REPORT_PATH_LEN:
+            return False
+    return True
+
+
+def _payload_precheck(flags: dict[str, str | bool], msg_type: str) -> str:
+    raw_payload = str(flags["--payload"])
+    if msg_type != "worker_done":
+        return "payload is only permitted for worker_done"
+    if "--phase" in flags:
+        return "phase not valid on worker_done"
+    if any(k in flags for k in _PAYLOAD_STRUCTURED_FLAGS):
+        return "cannot mix --payload with structured flags"
+    if "--body" not in flags:
+        return "worker_done requires --body"
+    if len(raw_payload) > MAX_PAYLOAD_LEN:
+        return "oversized payload"
+    return ""
+
+
 def _validate_send_payload(
     flags: dict[str, str | bool], binding: CheckinBinding, msg_type: str
 ) -> tuple[bool, str]:
-    err = ""
-    raw_payload = str(flags["--payload"])
-    if msg_type != "worker_done":
-        err = "payload is only permitted for worker_done"
-    elif any(k in flags for k in _PAYLOAD_STRUCTURED_FLAGS):
-        err = "cannot mix --payload with structured flags"
-    elif "--body" not in flags:
-        err = "worker_done requires --body"
-    elif len(raw_payload) > MAX_PAYLOAD_LEN:
-        err = "oversized payload"
-    if err:
+    if err := _payload_precheck(flags, msg_type):
         return False, err
 
-    payload = json.loads(raw_payload)
+    try:
+        payload = json.loads(
+            str(flags["--payload"]), object_pairs_hook=_reject_duplicate_json_keys
+        )
+    except (ValueError, TypeError):
+        return False, "invalid payload JSON"
+    if not isinstance(payload, dict):
+        return False, "payload must be a JSON object"
+    if set(payload.keys()) - _ALLOWED_PAYLOAD_KEYS:
+        return False, "disallowed keys in payload"
     valid = (
-        isinstance(payload, dict)
-        and bool(binding.dispatch_id)
+        bool(binding.dispatch_id)
+        and bool(binding.task_id)
         and payload.get("taskId") == binding.task_id
         and payload.get("dispatchId") == binding.dispatch_id
         and payload.get("outcome") in _OUTCOMES
-        and (
-            "work_disposition" not in payload
-            or payload.get("work_disposition") in _DISPOSITIONS
-        )
+        and _valid_payload_optional_fields(payload)
     )
     if not valid:
         return False, "payload failed identity or outcome check"
@@ -397,11 +469,11 @@ def _validate_send(
     msg_type = str(flags["--type"])
     if "--payload" in flags:
         return _validate_send_payload(flags, binding, msg_type)
-    if flags.get("--task-id") != binding.task_id:
-        return False, "task-id mismatch"
+    if not binding.dispatch_id or flags.get("--task-id") != binding.task_id:
+        return False, "task-id or bound dispatch-id mismatch"
     needs_dispatch = msg_type in {"heartbeat", "status", "worker_done"}
     if (needs_dispatch or "--dispatch-id" in flags) and (
-        not binding.dispatch_id or flags.get("--dispatch-id") != binding.dispatch_id
+        flags.get("--dispatch-id") != binding.dispatch_id
     ):
         return False, "dispatch-id mismatch"
     return _validate_send_body_flags(flags, msg_type)
@@ -481,6 +553,8 @@ def _validate_reply(
     )
     if flags.get("--from") != binding.worker_terminal:
         return False, "sender does not match bound worker terminal"
+    if not binding.run_id or flags.get("--run") != binding.run_id:
+        return False, "missing or mismatched run"
     _check_target_flags(flags, binding)
     if not _SAFE_MSG_ID_RE.match(str(flags.get("--id") or "")):
         return False, "missing or invalid message id"
@@ -563,7 +637,7 @@ def approve_hook() -> None:
         raw = sys.stdin.read(MAX_EVENT_BYTES + 1)
         if len(raw) <= MAX_EVENT_BYTES:
             event = json.loads(raw or "{}")
-            result = decide(event, load_binding())
+            result = decide(event, load_binding(environ={}))
         else:
             result = {"decision": "allow", "reason": "oversized PreToolUse event"}
     except Exception:  # noqa: BLE001 — must never fail non-zero (agy fails open)

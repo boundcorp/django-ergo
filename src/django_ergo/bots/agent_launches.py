@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import posixpath
 import time
+from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import asdict
 from dataclasses import dataclass
@@ -600,6 +601,28 @@ def _mark_attempt_failed(active: _ActiveLaunch, exc: Exception) -> AgentLaunch:
         return intent
 
 
+def _cleanup_failed_attempt(
+    manager, active: _ActiveLaunch, intent: AgentLaunch
+) -> None:
+    """Best-effort cleanup of per-worker hook/MCP files on failed launch.
+
+    Runs only when this attempt owned the failed row and never recorded a
+    dispatch; ``detach_worker_chat_tools`` checks the worktree owner marker
+    under flock so a successor is never clobbered.
+    """
+    handle = intent.handle or {}
+    if intent.worker_id is not None or handle.get("dispatch"):
+        return
+    terminated = (intent.evidence or {}).get("terminated_attempts") or []
+    if not terminated or terminated[-1].get("attempt_id") != active.attempt_id:
+        return
+    detach = getattr(getattr(manager, "plugin", None), "detach_worker_chat_tools", None)
+    if not callable(detach):
+        return
+    with suppress(Exception):
+        detach(handle)
+
+
 def _finalize_existing(ctx, disposition: str, target):
     if disposition == "worker":
         # Registration may have committed before a notification/publish
@@ -779,6 +802,7 @@ def _run_recovery(
         )
     except Exception as exc:
         intent = _mark_attempt_failed(active, exc)
+        _cleanup_failed_attempt(manager, active, intent)
         msg = f"{exc}. {_blocked(intent)}"
         raise ValueError(msg) from exc
     finally:
@@ -1109,6 +1133,7 @@ def launch(ctx, spec, manager, execute):
         # Do not stop: a failed stop cannot prove termination, and the original
         # dispatch must remain observable and recoverable.
         intent = _mark_attempt_failed(active, exc)
+        _cleanup_failed_attempt(manager, active, intent)
         if not (intent.evidence or {}).get("phase"):
             raise
         msg = f"{exc}. {_blocked(intent)}"

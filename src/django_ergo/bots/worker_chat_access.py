@@ -50,6 +50,7 @@ AGY_CONFIG = agy_workspace.MCP_CONFIG
 # "auto_approve". Ours does so only for this server's read-only tools.
 AGY_HOOKS = agy_workspace.HOOKS
 AGY_HOOK_NAME = "ergo-chat-tools-approve"
+ERGO_AGY_HOOK_NAMES = frozenset({AGY_HOOK_NAME, worker_checkin_hook.HOOK_NAME})
 APPROVE_FLAG = "--agy-approve"
 # The tools the agy hook pre-approves: every one is a read (TOOL_NAMES in
 # conversation/history_search_toolkit.py; a test keeps the two equal).
@@ -484,8 +485,43 @@ def agy_worker_hooks(
     return agy_workspace.pre_tool_use_hooks_bundle(entries)
 
 
+def merge_agy_hooks(
+    existing_text: str | None,
+    *,
+    root: str,
+    include_chat_tools: bool,
+    include_checkin: bool,
+) -> str:
+    """Merge Ergo's PreToolUse hooks into existing ``.agents/hooks.json`` text."""
+    base: dict[str, object] = {}
+    if existing_text and existing_text.strip():
+        try:
+            parsed = json.loads(existing_text)
+        except ValueError as exc:
+            msg = f"Existing {AGY_HOOKS} is not valid JSON"
+            raise ValueError(msg) from exc
+        if not isinstance(parsed, dict):
+            msg = f"Existing {AGY_HOOKS} must be a JSON object"
+            raise ValueError(msg)
+        base = {k: v for k, v in parsed.items() if k not in ERGO_AGY_HOOK_NAMES}
+    ergo = json.loads(
+        agy_worker_hooks(
+            root,
+            include_chat_tools=include_chat_tools,
+            include_checkin=include_checkin,
+        )
+    )
+    base.update(ergo)
+    return json.dumps(base, indent=2) + "\n"
+
+
 def workspace_files(
-    agent: str, token: str, url: str, script_path: str
+    agent: str,
+    token: str,
+    url: str,
+    script_path: str,
+    *,
+    existing_hooks: str | None = None,
 ) -> dict[str, str]:
     """Files this agent auto-loads, plus the proxy and an agent-agnostic spec.
 
@@ -506,7 +542,16 @@ def workspace_files(
         files[CODEX_CONFIG] = codex_config(spec)
     elif agent in {"antigravity", "agy"}:
         files[AGY_CONFIG] = claude
-        files[AGY_HOOKS] = agy_hooks(script_path)
+        files[AGY_HOOKS] = (
+            merge_agy_hooks(
+                existing_hooks,
+                root=str(Path(script_path).parent),
+                include_chat_tools=True,
+                include_checkin=False,
+            )
+            if existing_hooks is not None
+            else agy_hooks(script_path)
+        )
     else:
         files["mcp.json"] = (
             json.dumps(
@@ -552,12 +597,14 @@ def _local_write(base: str, folder: str, name: str, data: bytes) -> None:
     dest.write_bytes(data)
 
 
-def install_workspace_mcp(
+def install_workspace_mcp(  # noqa: PLR0913
     root: str,
     agent: str,
     token: str,
     url: str,
     write: Callable[[str, str, str, bytes], object],
+    *,
+    existing_hooks: str | None = None,
 ) -> list[str]:
     """Write MCP files under ``root`` via ``write(root, folder, name, data)``.
 
@@ -570,17 +617,20 @@ def install_workspace_mcp(
         raise ChatToolsError(_NO_URL)
     script_path = str(Path(root) / SCRIPT_NAME)
     return _write_relative_files(
-        root, workspace_files(agent, token, url, script_path), write
+        root,
+        workspace_files(agent, token, url, script_path, existing_hooks=existing_hooks),
+        write,
     )
 
 
-def install_worker_checkin_hook(
+def install_worker_checkin_hook(  # noqa: PLR0913
     root: str,
     agent: str,
     write: Callable[[str, str, str, bytes], object],
     *,
     include_chat_tools: bool = False,
     binding: dict[str, str] | None = None,
+    existing_hooks: str | None = None,
 ) -> list[str]:
     """Install agy's sibling Orca check-in PreToolUse hook under ``root``."""
     if agent not in {"antigravity", "agy"}:
@@ -588,8 +638,11 @@ def install_worker_checkin_hook(
     hook_source = Path(worker_checkin_hook.__file__).read_text(encoding="utf-8")
     files = {
         CHECKIN_SCRIPT_NAME: hook_source,
-        AGY_HOOKS: agy_worker_hooks(
-            root, include_chat_tools=include_chat_tools, include_checkin=True
+        AGY_HOOKS: merge_agy_hooks(
+            existing_hooks,
+            root=root,
+            include_chat_tools=include_chat_tools,
+            include_checkin=True,
         ),
     }
     if binding is not None:
@@ -608,12 +661,27 @@ def write_worker_checkin_binding(
     return CHECKIN_CONFIG_NAME
 
 
+def _read_local_hooks(root: Path) -> str | None:
+    hooks_path = root / AGY_HOOKS
+    if hooks_path.is_symlink():
+        msg = f"refusing to read symlinked {AGY_HOOKS}"
+        raise ValueError(msg)
+    if hooks_path.is_file():
+        return hooks_path.read_text(encoding="utf-8")
+    return None
+
+
 def write_workspace_mcp(worktree: Path, agent: str, token: str, url: str) -> list[Path]:
     """Local install used by tests and a same-host launcher."""
     root = Path(worktree)
+    existing_hooks = (
+        _read_local_hooks(root) if agent in {"antigravity", "agy"} else None
+    )
     return [
         root / rel
-        for rel in install_workspace_mcp(str(root), agent, token, url, _local_write)
+        for rel in install_workspace_mcp(
+            str(root), agent, token, url, _local_write, existing_hooks=existing_hooks
+        )
     ]
 
 
@@ -626,6 +694,16 @@ def write_worker_checkin_hook(
 ) -> list[Path]:
     """Local check-in hook install used by tests and same-host callers."""
     root = Path(worktree)
+    existing_hooks = (
+        _read_local_hooks(root) if agent in {"antigravity", "agy"} else None
+    )
+    if binding is None and agent in {"antigravity", "agy"}:
+        cfg = root / CHECKIN_CONFIG_NAME
+        if cfg.is_symlink():
+            msg = f"refusing to remove symlinked {CHECKIN_CONFIG_NAME}"
+            raise ValueError(msg)
+        if cfg.is_file():
+            cfg.unlink()
     return [
         root / rel
         for rel in install_worker_checkin_hook(
@@ -634,5 +712,6 @@ def write_worker_checkin_hook(
             _local_write,
             include_chat_tools=include_chat_tools,
             binding=binding,
+            existing_hooks=existing_hooks,
         )
     ]

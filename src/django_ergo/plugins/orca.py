@@ -79,6 +79,7 @@ import shutil
 import subprocess
 import time
 import uuid
+from contextlib import suppress
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -876,14 +877,10 @@ class OrcaPlugin(BotPlugin):
         else:
             returncode, stdout, stderr = self.stream_to(argv, data)
         if returncode:
-            err_text = (
-                stderr.decode(errors="replace")
-                if isinstance(stderr, bytes)
-                else str(stderr or "")
-            )
+            err_text = self._decode_output(stderr)
             msg = f"Couldn't write {name}: {err_text.strip()[:300]}"
             raise ValueError(msg)
-        return stdout.decode(errors="replace").strip()
+        return self._decode_output(stdout).strip()
 
     def stream_to(self, argv: list[str], handle: BinaryIO) -> tuple[int, bytes, bytes]:
         """Run ``argv`` with ``handle`` copied to its stdin in chunks, so a large
@@ -1730,7 +1727,7 @@ class OrcaPlugin(BotPlugin):
 
     def _prepare_recovery_environment(
         self, ctx: ToolContext, effective_spec: AgentSpec, worktree: str, path: str
-    ) -> tuple[list[str], list[str], str]:
+    ) -> tuple[list[str], list[str], str, list[str], str]:
         from django_ergo.bots.agent_launches import checkpoint
 
         if effective_spec.agent in {"claude", "antigravity"}:
@@ -1742,22 +1739,41 @@ class OrcaPlugin(BotPlugin):
             else:
                 self.seed_agy_trust(worktree, path)
         chat_tools = self.attach_worker_chat_tools(ctx, effective_spec.agent, path)
-        checkin_files = self.attach_worker_checkin_hook(
+        owner = self._claim_workspace_owner(
             effective_spec.agent, path, chat_tools=chat_tools
         )
-        launch = self.launch_model_args(
-            worktree, effective_spec.agent, effective_spec.model, effective_spec.effort
+        checkin_files = self.attach_worker_checkin_hook(
+            effective_spec.agent, path, chat_tools=chat_tools, owner=owner
         )
-        agy_terminal = ""
-        if effective_spec.agent == "antigravity":
-            checkpoint("agy_starting")
-            agy_terminal = self.start_agy_terminal(
+        prep_handle: dict = {"path": path}
+        if chat_tools:
+            prep_handle["chat_tools"] = list(chat_tools)
+        if checkin_files:
+            prep_handle["checkin_files"] = list(checkin_files)
+        if owner:
+            prep_handle["workspace_owner"] = owner
+        if chat_tools or checkin_files:
+            checkpoint("task_verification", handle=prep_handle)
+        try:
+            launch = self.launch_model_args(
                 worktree,
-                effective_spec.title,
+                effective_spec.agent,
                 effective_spec.model,
                 effective_spec.effort,
             )
-        return chat_tools, checkin_files, launch, agy_terminal
+            agy_terminal = ""
+            if effective_spec.agent == "antigravity":
+                checkpoint("agy_starting")
+                agy_terminal = self.start_agy_terminal(
+                    worktree,
+                    effective_spec.title,
+                    effective_spec.model,
+                    effective_spec.effort,
+                )
+        except Exception:
+            self.detach_worker_chat_tools(prep_handle)
+            raise
+        return chat_tools, checkin_files, owner, launch, agy_terminal
 
     def recover_predispatch_agent(
         self,
@@ -1804,7 +1820,7 @@ class OrcaPlugin(BotPlugin):
         from django_ergo.bots.agent_launches import require_admitted_route
 
         require_admitted_route(effective_spec)
-        chat_tools, checkin_files, launch, agy_terminal = (
+        chat_tools, checkin_files, owner, launch, agy_terminal = (
             self._prepare_recovery_environment(
                 ctx, effective_spec, worktree, worktree_path
             )
@@ -1836,6 +1852,7 @@ class OrcaPlugin(BotPlugin):
             else "",
             **({"chat_tools": list(chat_tools)} if chat_tools else {}),
             **({"checkin_files": list(checkin_files)} if checkin_files else {}),
+            **({"workspace_owner": owner} if owner else {}),
             **({"agy_terminal": agy_terminal} if agy_terminal else {}),
         }
         launch_argv = None
@@ -1845,27 +1862,36 @@ class OrcaPlugin(BotPlugin):
             launch_argv = agy_child_argv(
                 agy_launch_flags(effective_spec.model, effective_spec.effort)
             )
-        receipt = self._invoke_worker_start(
-            args,
-            agy_terminal=agy_terminal,
-            ws_handle=ws_handle,
-            request_id=request_id,
-            launch_argv=launch_argv,
-        )
-        dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
-        if not dispatch_id:
-            msg = f"worker-start gave no dispatch id: {json.dumps(receipt)[:400]}"
-            raise ValueError(msg)
-        checkin_files = self.bind_worker_checkin_hook(
-            effective_spec.agent,
-            worktree_path,
-            receipt=receipt,
-            mailbox=mailbox,
-            task_id=task_id,
-            dispatch_id=dispatch_id,
-            run_id=run_id,
-            checkin_files=checkin_files,
-        )
+        try:
+            receipt = self._invoke_worker_start(
+                args,
+                agy_terminal=agy_terminal,
+                ws_handle=ws_handle,
+                request_id=request_id,
+                launch_argv=launch_argv,
+            )
+            dispatch_id = self._require_dispatch_id(receipt)
+            checkin_files = self.bind_worker_checkin_hook(
+                effective_spec.agent,
+                worktree_path,
+                receipt=receipt,
+                mailbox=mailbox,
+                task_id=task_id,
+                dispatch_id=dispatch_id,
+                run_id=run_id,
+                checkin_files=checkin_files,
+                owner=owner,
+            )
+        except Exception:
+            self.detach_worker_chat_tools(
+                {
+                    "path": worktree_path,
+                    "chat_tools": chat_tools,
+                    "checkin_files": checkin_files,
+                    **({"workspace_owner": owner} if owner else {}),
+                }
+            )
+            raise
         return {
             "dispatch": dispatch_id,
             "run": run_id,
@@ -1878,6 +1904,7 @@ class OrcaPlugin(BotPlugin):
             "launched_at": time.time(),
             **({"chat_tools": chat_tools} if chat_tools else {}),
             **({"checkin_files": checkin_files} if checkin_files else {}),
+            **({"workspace_owner": owner} if owner else {}),
             **(
                 {"agy_terminal": receipt["ergoAgyTerminal"]}
                 if receipt.get("ergoAgyTerminal")
@@ -2053,15 +2080,51 @@ class OrcaPlugin(BotPlugin):
         if agent not in AGENTS:
             return []
         owner = uuid.uuid4().hex
+        claimed = False
+        written_so_far: list[str] = []
+
+        def tracked_push(root: str, folder: str, name: str, data: bytes) -> str:
+            res = self.push(root, folder, name, data)
+            rel = name if folder in ("", ".") else f"{folder}/{name}"
+            written_so_far.append(rel)
+            return res
+
         try:
             token = mint_token(user, owner, bot_name)
             # Claim first: from here on an earlier watcher leaves these names alone.
             self.claim_chat_tools(path, owner)
-            written = install_workspace_mcp(path, agent, token, url, self.push)
-        except ChatToolsError as exc:
+            claimed = True
+            existing_hooks = (
+                self._read_existing_agy_hooks(path)
+                if agent in {"antigravity", "agy"}
+                else None
+            )
+            written = install_workspace_mcp(
+                path,
+                agent,
+                token,
+                url,
+                tracked_push,
+                existing_hooks=existing_hooks,
+            )
+        except (ChatToolsError, OSError, ValueError, subprocess.SubprocessError) as exc:
             log.warning("worker chat tools were not attached: %s", exc)
+            if claimed:
+                self.detach_worker_chat_tools(
+                    {
+                        "path": path,
+                        "chat_tools": written_so_far,
+                        "workspace_owner": owner,
+                    }
+                )
             return []
         return [*written, CHAT_TOOLS_OWNER_PREFIX + owner] if written else []
+
+    @staticmethod
+    def _decode_output(data: bytes | str | None) -> str:
+        if isinstance(data, bytes):
+            return data.decode("utf-8", errors="replace")
+        return str(data or "")
 
     def _on_files_host(self, script: str, **kwargs) -> subprocess.CompletedProcess:
         argv = (
@@ -2092,28 +2155,178 @@ class OrcaPlugin(BotPlugin):
         )
         proc = self._on_files_host(script, input=owner.encode())
         if proc.returncode:
-            error = proc.stderr.decode(errors="replace").strip()[:300]
+            error = self._decode_output(proc.stderr).strip()[:300]
             msg = f"Couldn't claim the chat-tools files: {error}"
             raise ValueError(msg)
 
-    def attach_worker_checkin_hook(
+    @staticmethod
+    def _require_dispatch_id(receipt: dict) -> str:
+        dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
+        if not dispatch_id:
+            msg = f"worker-start gave no dispatch id: {json.dumps(receipt)[:400]}"
+            raise ValueError(msg)
+        return dispatch_id
+
+    @staticmethod
+    def _extract_owner(*groups: list[str] | None) -> str:
+        for group in groups:
+            for item in group or []:
+                text = str(item)
+                if text.startswith(CHAT_TOOLS_OWNER_PREFIX):
+                    return text.removeprefix(CHAT_TOOLS_OWNER_PREFIX)
+        return ""
+
+    def _claim_workspace_owner(
         self, agent: str, path: str, *, chat_tools: list[str] | None = None
+    ) -> str:
+        owner = self._extract_owner(chat_tools)
+        if owner:
+            return owner
+        if agent not in {"antigravity", "agy"} or not path:
+            return ""
+        owner = uuid.uuid4().hex
+        try:
+            self.claim_chat_tools(path, owner)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            log.warning("worker check-in workspace claim failed: %s", exc)
+            return ""
+        return owner
+
+    def _read_existing_agy_hooks(self, root: str) -> str | None:
+        from django_ergo.bots.worker_chat_access import AGY_HOOKS
+
+        script = (
+            f"r=$(realpath -e -- {shlex.quote(root)}) 2>/dev/null || exit 0; "
+            f'f="$r"/{shlex.quote(AGY_HOOKS)}; '
+            'if [ -L "$f" ]; then echo "symlink" >&2; exit 5; fi; '
+            'if [ -f "$f" ]; then cat -- "$f"; fi'
+        )
+        proc = self._on_files_host(script)
+        if proc.returncode:
+            error = self._decode_output(proc.stderr).strip()[:300]
+            msg = f"Couldn't read {AGY_HOOKS}: {error}"
+            raise ValueError(msg)
+        text = self._decode_output(proc.stdout)
+        return text or None
+
+    def clear_worker_checkin_binding(self, root: str, *, owner: str = "") -> None:
+        """Remove stale ``ergo-worker-checkin.json`` under flock if owned."""
+        from django_ergo.bots.worker_chat_access import CHECKIN_CONFIG_NAME
+
+        check = (
+            f'm="$r"/{CHAT_TOOLS_OWNER_FILE}; '
+            f'test ! -L "$m" && test "$(cat -- "$m" 2>/dev/null)" = {shlex.quote(owner)} || exit 0; '
+            if owner
+            else ""
+        )
+        script = (
+            f"set -e; r=$(realpath -e -- {shlex.quote(root)}) 2>/dev/null || exit 0; "
+            'if command -v flock >/dev/null 2>&1; then exec 9<"$r"; flock -w 30 9; fi; '
+            f"{check}"
+            f'f="$r"/{shlex.quote(CHECKIN_CONFIG_NAME)}; '
+            'if [ -L "$f" ]; then echo "symlink" >&2; exit 5; '
+            'elif [ -f "$f" ]; then rm -f -- "$f"; fi'
+        )
+        proc = self._on_files_host(script)
+        if proc.returncode:
+            error = self._decode_output(proc.stderr).strip()[:300]
+            msg = f"Couldn't clear {CHECKIN_CONFIG_NAME}: {error}"
+            raise ValueError(msg)
+
+    def _cleanup_partial_checkin_files(
+        self, path: str, written: list[str], owner: str, *, own_claim: bool
+    ) -> None:
+        if not owner:
+            return
+        if own_claim:
+            self.detach_worker_chat_tools(
+                {
+                    "path": path,
+                    "checkin_files": written,
+                    "workspace_owner": owner,
+                }
+            )
+            return
+        if not written:
+            return
+        # Only remove partial check-in files; leave chat_tools & owner intact.
+        from django_ergo.bots.worker_chat_access import AGY_HOOKS
+        from django_ergo.bots.worker_chat_access import CHECKIN_SCRIPT_NAME
+        from django_ergo.bots.worker_chat_access import WORKSPACE_FILES
+        from django_ergo.bots.worker_checkin_hook import HOOK_NAME
+
+        lock_and_check = (
+            f"r=$(realpath -e -- {shlex.quote(path)}) 2>/dev/null || exit 0; "
+            "command -v flock >/dev/null 2>&1 || exit 0; "
+            'exec 9<"$r"; flock -w 30 9 || exit 0; '
+            f'm="$r"/{CHAT_TOOLS_OWNER_FILE}; '
+            f'test ! -L "$m" && test "$(cat -- "$m" 2>/dev/null)" = {shlex.quote(owner)} || exit 0; '
+        )
+        for rel in written:
+            if rel == CHECKIN_SCRIPT_NAME and rel in WORKSPACE_FILES:
+                script = (
+                    lock_and_check + f'f="$r"/{shlex.quote(rel)}; '
+                    'if [ ! -L "$f" ] && [ -f "$f" ]; then rm -f -- "$f"; fi'
+                )
+                self._on_files_host(script)
+            elif rel == AGY_HOOKS:
+                prune_py = (
+                    "import json, sys; from pathlib import Path; "
+                    "p = Path(sys.argv[1]); "
+                    "data = json.loads(p.read_text(encoding='utf-8')); "
+                    "assert isinstance(data, dict); "
+                    f"data.pop({HOOK_NAME!r}, None); "
+                    "p.unlink() if not data else p.write_text(json.dumps(data, indent=2) + '\\n', encoding='utf-8')"
+                )
+                script = (
+                    lock_and_check + f'f="$r"/{shlex.quote(AGY_HOOKS)}; '
+                    f'if [ ! -L "$f" ] && [ -f "$f" ]; then python3 -c {shlex.quote(prune_py)} "$f" 2>/dev/null || true; fi'
+                )
+                self._on_files_host(script)
+
+    def attach_worker_checkin_hook(
+        self,
+        agent: str,
+        path: str,
+        *,
+        chat_tools: list[str] | None = None,
+        owner: str | None = None,
     ) -> list[str]:
         """Write agy's self-check-in PreToolUse hook before agy starts."""
         from django_ergo.bots.worker_chat_access import AGY_HOOKS
         from django_ergo.bots.worker_chat_access import install_worker_checkin_hook
 
-        if agent not in {"antigravity", "agy"} or not path:
+        if agent not in {"antigravity", "agy"} or not path or owner == "":
             return []
+        own_claim = False
+        effective_owner = owner or self._extract_owner(chat_tools)
+        written_so_far: list[str] = []
+
+        def tracked_push(root: str, folder: str, name: str, data: bytes) -> str:
+            res = self.push(root, folder, name, data)
+            rel = name if folder in ("", ".") else f"{folder}/{name}"
+            written_so_far.append(rel)
+            return res
+
         try:
+            if not effective_owner:
+                effective_owner = uuid.uuid4().hex
+                self.claim_chat_tools(path, effective_owner)
+                own_claim = True
+            self.clear_worker_checkin_binding(path, owner=effective_owner)
+            existing_hooks = self._read_existing_agy_hooks(path)
             return install_worker_checkin_hook(
                 path,
                 agent,
-                self.push,
+                tracked_push,
                 include_chat_tools=AGY_HOOKS in (chat_tools or []),
+                existing_hooks=existing_hooks,
             )
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             log.warning("worker check-in hook was not attached: %s", exc)
+            self._cleanup_partial_checkin_files(
+                path, written_so_far, effective_owner, own_claim=own_claim
+            )
             return []
 
     def bind_worker_checkin_hook(  # noqa: PLR0913
@@ -2127,9 +2340,11 @@ class OrcaPlugin(BotPlugin):
         dispatch_id: str,
         run_id: str,
         checkin_files: list[str],
+        owner: str = "",
     ) -> list[str]:
         """Write the launch-bound identities into ``ergo-worker-checkin.json``."""
         from django_ergo.bots.worker_chat_access import write_worker_checkin_binding
+        from django_ergo.bots.worker_checkin_hook import binding_from_mapping
 
         if agent not in {"antigravity", "agy"} or not path or not checkin_files:
             return checkin_files
@@ -2145,10 +2360,19 @@ class OrcaPlugin(BotPlugin):
             "dispatch_id": str(dispatch_id or ""),
             "run_id": str(run_id or ""),
         }
+        if binding_from_mapping(binding) is None:
+            log.warning(
+                "worker check-in binding was not written: incomplete or invalid binding"
+            )
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                self.clear_worker_checkin_binding(path, owner=owner)
+            return checkin_files
         try:
             rel = write_worker_checkin_binding(path, binding, self.push)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             log.warning("worker check-in binding was not written: %s", exc)
+            with suppress(OSError, ValueError, subprocess.SubprocessError):
+                self.clear_worker_checkin_binding(path, owner=owner)
             return checkin_files
         updated = list(checkin_files)
         if rel not in updated:
@@ -2170,6 +2394,8 @@ class OrcaPlugin(BotPlugin):
         """
         import posixpath
 
+        from django_ergo.bots.worker_chat_access import AGY_HOOKS
+        from django_ergo.bots.worker_chat_access import ERGO_AGY_HOOK_NAMES
         from django_ergo.bots.worker_chat_access import WORKSPACE_FILES
 
         handle = handle or {}
@@ -2180,28 +2406,37 @@ class OrcaPlugin(BotPlugin):
         ]
         tools = [str(f) for f in dict.fromkeys(raw_files)]
         files = [f for f in tools if f in WORKSPACE_FILES]
-        if not root or not files:
+        owner = str(handle.get("workspace_owner") or "") or self._extract_owner(tools)
+        if not root or (not files and not owner):
             return
-        owner = next(
-            (
-                f.removeprefix(CHAT_TOOLS_OWNER_PREFIX)
-                for f in tools
-                if f.startswith(CHAT_TOOLS_OWNER_PREFIX)
-            ),
-            "",
-        )
         check = (
             f'test ! -L "$m" && test "$(cat -- "$m" 2>/dev/null)" = {shlex.quote(owner)}'
             if owner
             else 'test ! -e "$m" && test ! -L "$m"'
         )
+        prune_py = (
+            "import json, sys; from pathlib import Path; "
+            "p = Path(sys.argv[1]); names = set(sys.argv[2:]); "
+            "data = json.loads(p.read_text(encoding='utf-8')); "
+            "assert isinstance(data, dict); "
+            "[data.pop(k, None) for k in names]; "
+            "p.unlink() if not data else p.write_text(json.dumps(data, indent=2) + '\\n', encoding='utf-8')"
+        )
+        hook_args = " ".join(shlex.quote(n) for n in sorted(ERGO_AGY_HOOK_NAMES))
         steps = []
         for rel in files:
             folder = posixpath.dirname(rel)
-            steps.append(
-                f'f="$r"/{shlex.quote(rel)}; '
-                'if [ -L "$f" ]; then :; elif [ -f "$f" ]; then rm -f -- "$f"; fi'
-            )
+            if rel == AGY_HOOKS:
+                steps.append(
+                    f'f="$r"/{shlex.quote(rel)}; '
+                    'if [ -L "$f" ]; then :; elif [ -f "$f" ]; then '
+                    f'python3 -c {shlex.quote(prune_py)} "$f" {hook_args} 2>/dev/null || true; fi'
+                )
+            else:
+                steps.append(
+                    f'f="$r"/{shlex.quote(rel)}; '
+                    'if [ -L "$f" ]; then :; elif [ -f "$f" ]; then rm -f -- "$f"; fi'
+                )
             if folder:
                 steps.append(f'rmdir -- "$r"/{shlex.quote(folder)} 2>/dev/null || true')
         if owner:
@@ -2245,33 +2480,57 @@ class OrcaPlugin(BotPlugin):
                 self.seed_agy_trust(worktree, worktree_path)
         # The MCP and check-in hook files are in the worktree before agy starts.
         chat_tools = self.attach_worker_chat_tools(ctx, spec.agent, worktree_path or "")
+        owner = self._claim_workspace_owner(
+            spec.agent, worktree_path or "", chat_tools=chat_tools
+        )
         if chat_tools:
-            checkpoint("launch_prepared", handle={"chat_tools": list(chat_tools)})
+            checkpoint(
+                "launch_prepared",
+                handle={
+                    "chat_tools": list(chat_tools),
+                    **({"workspace_owner": owner} if owner else {}),
+                },
+            )
             from django_ergo.bots.worker_chat_access import brief_note
 
             if note := brief_note(spec.agent):
                 brief += "\n\n" + note
         checkin_files = self.attach_worker_checkin_hook(
-            spec.agent, worktree_path or "", chat_tools=chat_tools
+            spec.agent, worktree_path or "", chat_tools=chat_tools, owner=owner
         )
         if checkin_files:
-            checkpoint("launch_prepared", handle={"checkin_files": list(checkin_files)})
-        args = (brief, worktree, spec.agent, spec.title, spec.model, spec.effort)
-        task_id, run_id, mailbox, receipt = self.dispatch(ctx, *args)
-        dispatch_id = _first_key(receipt, ("dispatchId", "dispatch_id"))
-        if not dispatch_id:
-            msg = f"worker-start gave no dispatch id: {json.dumps(receipt)[:400]}"
-            raise ValueError(msg)
-        checkin_files = self.bind_worker_checkin_hook(
-            spec.agent,
-            worktree_path or "",
-            receipt=receipt,
-            mailbox=mailbox,
-            task_id=task_id,
-            dispatch_id=dispatch_id,
-            run_id=run_id,
-            checkin_files=checkin_files,
-        )
+            checkpoint(
+                "launch_prepared",
+                handle={
+                    "checkin_files": list(checkin_files),
+                    **({"workspace_owner": owner} if owner else {}),
+                },
+            )
+        try:
+            args = (brief, worktree, spec.agent, spec.title, spec.model, spec.effort)
+            task_id, run_id, mailbox, receipt = self.dispatch(ctx, *args)
+            dispatch_id = self._require_dispatch_id(receipt)
+            checkin_files = self.bind_worker_checkin_hook(
+                spec.agent,
+                worktree_path or "",
+                receipt=receipt,
+                mailbox=mailbox,
+                task_id=task_id,
+                dispatch_id=dispatch_id,
+                run_id=run_id,
+                checkin_files=checkin_files,
+                owner=owner,
+            )
+        except Exception:
+            self.detach_worker_chat_tools(
+                {
+                    "path": worktree_path or "",
+                    "chat_tools": chat_tools,
+                    "checkin_files": checkin_files,
+                    **({"workspace_owner": owner} if owner else {}),
+                }
+            )
+            raise
         return {
             "dispatch": dispatch_id,
             "run": run_id,
@@ -2284,6 +2543,7 @@ class OrcaPlugin(BotPlugin):
             "launched_at": time.time(),
             **({"chat_tools": chat_tools} if chat_tools else {}),
             **({"checkin_files": checkin_files} if checkin_files else {}),
+            **({"workspace_owner": owner} if owner else {}),
             **(
                 {"agy_terminal": receipt["ergoAgyTerminal"]}
                 if receipt.get("ergoAgyTerminal")
