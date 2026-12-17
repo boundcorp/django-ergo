@@ -100,17 +100,23 @@ def _mark_superseded_unread(rows):
             older["superseded"] = True
 
 
-def _is_duplicate_urgent(rows, text, priority, authority):
-    """True when an identical urgent instruction is already pending without an ack."""
-    if not rows or priority != "urgent":
+def _is_duplicate(rows, text, priority, authority):
+    """True when the latest instruction is this same one and still unacknowledged.
+
+    After an ``unknown`` send (timed out or interrupted: it may be in the inbox)
+    that holds at any priority; while pending or delivered, only for urgent.
+    """
+    if not rows:
         return False
     latest = rows[-1]
+    blocking = ("unknown",)
+    if priority == "urgent":
+        blocking += ("queued", "processing", "transport_queued", "delivered")
     return (
-        latest.get("priority") == "urgent"
+        latest.get("priority") == priority
         and (latest.get("text") or "").strip() == text.strip()
         and latest.get("authority") == authority
-        and latest.get("status")
-        in ("queued", "processing", "transport_queued", "delivered")
+        and latest.get("status") in blocking
         and not latest.get("acknowledgement_claim")
     )
 
@@ -149,12 +155,12 @@ def enqueue(  # noqa: PLR0913
         if supersedes != latest:
             msg = f"supersedes must name the latest instruction: {latest!r}"
             raise ValueError(msg)
-        if _is_duplicate_urgent(rows, text, priority, authority):
+        if _is_duplicate(rows, text, priority, authority):
             prior = rows[-1]
             msg = (
-                f"Duplicate urgent instruction: {prior['id']} v{prior['version']} "
-                "with identical text is already pending and unread; inspect "
-                "ergo_orca_instruction_status instead of sending another urgent copy."
+                f"Duplicate {priority} instruction: {prior['id']} v{prior['version']} "
+                "with identical text is unacknowledged and pending or possibly sent; "
+                "inspect ergo_orca_instruction_status instead of sending another copy."
             )
             raise ValueError(msg)
         row = {

@@ -1033,9 +1033,8 @@ def _fence_workspace(ctx, request, key, workspace_id):
         msg = (
             "Workspace already has an active or uncertain launch; reuse the "
             "same-task worker in its original chat or recover its original key "
-            "before another start (a failed or cancelled worker releases the "
-            "workspace once Orca shows its dispatch settled and its agent "
-            "terminal stopped)"
+            "before another start (a worker releases the workspace once Orca "
+            "shows its dispatch settled and its agent terminal stopped)"
         )
         raise LaunchFencedError(msg)
     return workspace_id

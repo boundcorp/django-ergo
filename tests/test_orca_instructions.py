@@ -1087,6 +1087,40 @@ def test_duplicate_urgent_copy_while_pending_unacked_is_refused(instruction_work
     assert len(env.state["sends"]) == 2
 
 
+@pytest.mark.parametrize("priority", ["urgent", "normal"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_duplicate_copy_after_an_uncertain_send_is_refused(
+    instruction_worker, interrupted, priority
+):
+    env = instruction_worker
+    first = {"instruction_id": "u1", "text": "Stop now", "priority": priority}
+    queue(env, **first)
+    if interrupted:
+        with protocol.ledger(env.worker.pk) as (_, rows):
+            rows[-1]["status"] = "processing"  # the process died mid-send
+    else:
+        env.state["timeout"] = True
+    run(env)
+    env.state["timeout"] = False
+    assert status(env)["latest"]["status"] == "unknown"
+    sent = len(env.state["sends"])
+
+    # Retrying the same id returns that row; a new id with the same content is refused.
+    assert queue(env, **first)["status"] == "unknown"
+    with pytest.raises(ValueError, match=f"Duplicate {priority} instruction"):
+        queue(env, **{**first, "instruction_id": "u2"}, supersedes="u1")
+    run(env)
+    assert len(env.state["sends"]) == sent
+    assert len(status(env)["instructions"]) == 1
+
+    # Changed text is a distinct instruction, and may be changed back.
+    queue(env, "u2", "Stop and report", supersedes="u1", priority=priority)
+    run(env)
+    queue(env, "u3", "Stop now", supersedes="u2", priority=priority)
+    run(env)
+    assert len(env.state["sends"]) == sent + 2
+
+
 def test_no_automatic_superseding_without_valid_supersedes_chain(instruction_worker):
     env = instruction_worker
     queue(env, instruction_id="i1", text="First", priority="normal")

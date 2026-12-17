@@ -112,6 +112,13 @@ with `supersedes: "pause-1"` after approval to proceed.
 | `acceptance` | Remains `unknown`; neither transport evidence nor a claim establishes model acceptance |
 | `superseded_by` | Old instruction, even if an acknowledgement claim arrives late |
 
+A new id that repeats the latest instruction (same text, priority and
+authority, no acknowledgement claim) is refused if that send is `unknown`, and
+for `urgent` also while it is pending or delivered. Changed text is a new
+instruction. An unread instruction older than 300 seconds, or one whose worker
+looks idle or finished, is listed in `unread_alerts` in the worker's progress,
+instruction status and finished event; nothing is resent.
+
 The watcher sends at most one latest instruction per step, before question
 replies. It records superseded unsent instructions as `unsent` and reports
 interrupted claims as `unknown`, even when superseded. Uncertain question replies

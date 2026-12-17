@@ -92,6 +92,15 @@ calls `detach_worker_chat_tools`, which removes only those known file names
 under the handle's worktree, never through a symlink, plus an emptied
 `.codex` or `.agents` folder. The token also expires after its TTL.
 
+A later worker in the same worktree writes the same names, and its fence can
+be released before the earlier watcher ends. Each attach therefore writes a
+per-launch id to `.ergo-worker-chat-owner` before the other files (also kept
+in the handle as an `owner:<id>` entry of `chat_tools`), and cleanup removes
+files only while that marker names its own launch, checking and removing under
+a `flock` on the worktree folder. A handle from before the marker removes them
+only when there is no marker. When unsure (another owner, a missing marker, no
+`flock` on the files host) the files stay; their token still expires.
+
 The files are written before agy starts: `dispatch` starts agy in its own
 terminal (#447) only after `attach_worker_chat_tools` returns. agy lists a
 workspace server's tools under `# ergo-chats` / `Lazy:` in its prompt and
