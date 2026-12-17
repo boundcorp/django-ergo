@@ -826,14 +826,22 @@ def _no_effect_admission_failure(other: AgentLaunch) -> bool:
     )
 
 
+def _release_verified(other: AgentLaunch) -> bool:
+    release = (other.evidence or {}).get("external_release") or {}
+    dispatch = (other.handle or {}).get("dispatch")
+    return release.get("verified") is True and (
+        not dispatch or release.get("dispatch") == dispatch
+    )
+
+
 def _holds_fence(other: AgentLaunch) -> bool:
     """Whether an existing journal still claims its workspace for a writer.
 
     A ``completed`` watcher observed Orca settle the dispatch (and released its
-    terminal), so it frees the workspace. A ``failed`` or ``cancelled`` watcher
-    is not proof that the external agent stopped: it keeps the fence until
-    ``verify_external_release`` records Orca's settled dispatch and a stopped
-    agent terminal. Anything else (queued, running, launching, uncertain) fences.
+    terminal), so it frees the workspace. Any other watcher (``queued``,
+    ``running``, ``failed``, or ``cancelled``) keeps the fence until
+    ``verify_external_release`` records Orca's settled dispatch and stopped
+    agent terminal(s). Launches without a watcher (launching, uncertain) fence.
     """
     from django_ergo.conversation.models import WorkerStatus
 
@@ -844,9 +852,13 @@ def _holds_fence(other: AgentLaunch) -> bool:
         return True
     if worker.status == WorkerStatus.COMPLETED:
         return False
-    if worker.status in (WorkerStatus.FAILED, WorkerStatus.CANCELLED):
-        release = (other.evidence or {}).get("external_release") or {}
-        return release.get("verified") is not True
+    if worker.status in (
+        WorkerStatus.QUEUED,
+        WorkerStatus.RUNNING,
+        WorkerStatus.FAILED,
+        WorkerStatus.CANCELLED,
+    ):
+        return not _release_verified(other)
     return True
 
 
@@ -896,7 +908,7 @@ def _fence_candidates(scope: dict, workspace: str, workspace_id: str):
 
 
 def verify_external_release(intent: AgentLaunch, plugin) -> bool:
-    """Record verified release of a failed/cancelled worker's external process.
+    """Record verified release of a worker's external process from Orca state.
 
     Read-only Orca evidence only: the dispatch must be settled and every agent
     terminal it used must have exited or be gone. Nothing is stopped here; on
@@ -909,7 +921,13 @@ def verify_external_release(intent: AgentLaunch, plugin) -> bool:
     dispatch = handle.get("dispatch")
     if (
         worker is None
-        or worker.status not in (WorkerStatus.FAILED, WorkerStatus.CANCELLED)
+        or worker.status
+        not in (
+            WorkerStatus.QUEUED,
+            WorkerStatus.RUNNING,
+            WorkerStatus.FAILED,
+            WorkerStatus.CANCELLED,
+        )
         or not dispatch
     ):
         return False
@@ -956,7 +974,7 @@ def verify_external_release(intent: AgentLaunch, plugin) -> bool:
 
 
 def _release_settled_fences(request, workspace_id, plugin) -> None:
-    """Before admission, verify failed/cancelled holders that may have released."""
+    """Before admission, verify worker holders whose Orca dispatch already settled."""
     from django_ergo.conversation.models import WorkerStatus
 
     if request["scope"].get("repositories") is not None or not workspace_id:
@@ -966,7 +984,13 @@ def _release_settled_fences(request, workspace_id, plugin) -> None:
     ):
         if (
             other.worker is not None
-            and other.worker.status in (WorkerStatus.FAILED, WorkerStatus.CANCELLED)
+            and other.worker.status
+            in (
+                WorkerStatus.QUEUED,
+                WorkerStatus.RUNNING,
+                WorkerStatus.FAILED,
+                WorkerStatus.CANCELLED,
+            )
             and _holds_fence(other)
         ):
             verify_external_release(other, plugin)

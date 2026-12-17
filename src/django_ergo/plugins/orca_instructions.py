@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import json
 import shlex
+import time
 from contextlib import contextmanager
+from datetime import UTC
+from datetime import datetime
 
 from django.db import transaction
 from django.utils import timezone
@@ -18,6 +21,16 @@ from django_ergo.bots.workers import schedule
 from django_ergo.conversation.models import Worker
 
 KEY = "_agent_instructions"
+SECONDS_PER_MINUTE = 60
+UNREAD_THRESHOLD_SECONDS = 300
+IDLE_SCREEN_STATES = frozenset({"done", "stalled"})
+FINISHED_SCREEN_STATES = frozenset({"exited"})
+IDLE_LIVENESS = frozenset({"idle", "stale"})
+FINISHED_LIVENESS = frozenset({"dead", "exited", "stopped", "finished"})
+SETTLED_DISPATCH_STATUSES = frozenset({"completed", "failed", "cancelled", "abandoned"})
+SETTLED_WORKER_STATES = frozenset(
+    {"succeeded", "failed", "stopped", "abandoned", "released"}
+)
 CHECKPOINT_GUIDANCE = """\
 Coordinator instruction checkpoints (Ergo protocol v1):
 Follow-up orchestration mail is NOT prompt injection. Check your inbox with the
@@ -61,6 +74,47 @@ def ledger(worker_id):
         worker.save(update_fields=["args", "updated_at"])
 
 
+def _has_valid_supersedes_link(older, newer):
+    """True only when the newer row explicitly chains directly to older."""
+    return (
+        isinstance(older.get("id"), str)
+        and bool(older["id"])
+        and newer.get("supersedes") == older["id"]
+        and older.get("superseded_by") == newer["id"]
+    )
+
+
+def _mark_superseded_unread(rows):
+    """Mark older unread rows superseded only along an explicit supersedes chain."""
+    for idx in range(len(rows) - 1):
+        older, newer = rows[idx], rows[idx + 1]
+        if not _has_valid_supersedes_link(older, newer):
+            continue
+        if older.get("status") == "queued":
+            older.update(status="unsent", error="Superseded before send")
+        elif older.get("status") in (
+            "transport_queued",
+            "delivered",
+        ) and not older.get("acknowledgement_claim"):
+            older["status"] = "superseded"
+            older["superseded"] = True
+
+
+def _is_duplicate_urgent(rows, text, priority, authority):
+    """True when an identical urgent instruction is already pending without an ack."""
+    if not rows or priority != "urgent":
+        return False
+    latest = rows[-1]
+    return (
+        latest.get("priority") == "urgent"
+        and (latest.get("text") or "").strip() == text.strip()
+        and latest.get("authority") == authority
+        and latest.get("status")
+        in ("queued", "processing", "transport_queued", "delivered")
+        and not latest.get("acknowledgement_claim")
+    )
+
+
 def enqueue(  # noqa: PLR0913
     worker_id, instruction_id, text, supersedes="", priority="normal", authority=None
 ):
@@ -95,6 +149,14 @@ def enqueue(  # noqa: PLR0913
         if supersedes != latest:
             msg = f"supersedes must name the latest instruction: {latest!r}"
             raise ValueError(msg)
+        if _is_duplicate_urgent(rows, text, priority, authority):
+            prior = rows[-1]
+            msg = (
+                f"Duplicate urgent instruction: {prior['id']} v{prior['version']} "
+                "with identical text is already pending and unread; inspect "
+                "ergo_orca_instruction_status instead of sending another urgent copy."
+            )
+            raise ValueError(msg)
         row = {
             "schema_version": 1,
             "id": instruction_id,
@@ -112,23 +174,265 @@ def enqueue(  # noqa: PLR0913
         if rows:
             rows[-1]["superseded_by"] = instruction_id
         rows.append(row)
+        _mark_superseded_unread(rows)
         transaction.on_commit(lambda: schedule(worker, 0))
         return dict(row)
 
 
-def snapshot(worker_id):
-    rows = (Worker.objects.get(pk=worker_id).args or {}).get(KEY, [])
-    normalize_claims(rows)
+def _iso_epoch(value):
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.timestamp()
+
+
+def transport_observation_of(row):
+    """Best-known transport observation without network calls."""
+    if row.get("delivered_at"):
+        return "delivered_at"
+    if row.get("transport_read"):
+        return "read"
+    sent_prior = bool(
+        row.get("message_id") or (row.get("receipt") or {}).get("message")
+    )
+    if row.get("status") in ("transport_queued", "delivered") or (
+        row.get("status") == "superseded" and sent_prior
+    ):
+        return "queued"
+    return "not_observed"
+
+
+def _is_unread(row):
+    return (
+        row.get("status") not in ("unsent", "superseded")
+        and not row.get("superseded_by")
+        and not row.get("acknowledgement_claim")
+        and transport_observation_of(row) in ("queued", "not_observed")
+    )
+
+
+def _classify_liveness(value, idle_reasons, finished_reasons, prefix):
+    lowered = str(value or "").lower()
+    if lowered in IDLE_LIVENESS:
+        idle_reasons.append(f"{prefix}:{lowered}")
+    elif lowered in FINISHED_LIVENESS:
+        finished_reasons.append(f"{prefix}:{lowered}")
+
+
+def _collect_state_reasons(state, idle_reasons, finished_reasons):
+    screen_state = str(((state.get("screen") or {}).get("state")) or "")
+    if screen_state in IDLE_SCREEN_STATES:
+        idle_reasons.append(f"screen:{screen_state}")
+    elif screen_state in FINISHED_SCREEN_STATES:
+        finished_reasons.append(f"screen:{screen_state}")
+    terminal = str(state.get("terminal") or "")
+    if terminal in ("exited", "gone"):
+        finished_reasons.append(f"terminal:{terminal}")
+    _classify_liveness(
+        (state.get("activity") or {}).get("liveness"),
+        idle_reasons,
+        finished_reasons,
+        "liveness",
+    )
+    obs = state.get("worker_observation") or {}
+    _classify_liveness(
+        obs.get("observation"), idle_reasons, finished_reasons, "observation"
+    )
+    worker_state = str(obs.get("worker_state") or "").lower()
+    if worker_state == "idle":
+        idle_reasons.append("orca_worker:idle")
+    elif worker_state in SETTLED_WORKER_STATES:
+        finished_reasons.append(f"orca_worker:{worker_state}")
+
+
+def _collect_shown_reasons(shown, idle_reasons, finished_reasons):
+    dispatch_status = str((shown.get("dispatch") or {}).get("status") or "").lower()
+    if dispatch_status in SETTLED_DISPATCH_STATUSES:
+        finished_reasons.append(f"dispatch:{dispatch_status}")
+    worker_state = str((shown.get("worker") or {}).get("state") or "").lower()
+    if worker_state == "idle":
+        idle_reasons.append("orca_worker:idle")
+    elif worker_state in SETTLED_WORKER_STATES:
+        finished_reasons.append(f"orca_worker:{worker_state}")
+    _classify_liveness(
+        (shown.get("observation") or {}).get("status"),
+        idle_reasons,
+        finished_reasons,
+        "observation",
+    )
+    _classify_liveness(
+        ((shown.get("projection") or {}).get("liveness") or {}).get("verdict"),
+        idle_reasons,
+        finished_reasons,
+        "liveness",
+    )
+    release_state = str(
+        (shown.get("terminalResource") or {}).get("releaseState") or ""
+    ).lower()
+    if release_state in ("requested", "releasing", "released"):
+        finished_reasons.append(f"terminal_release:{release_state}")
+
+
+def _worker_idle_or_finished(worker, *, state=None, shown=None, finished=False):
+    idle_reasons: list[str] = []
+    finished_reasons: list[str] = []
+    if worker is not None and not worker.active:
+        finished_reasons.append(f"worker:{worker.status}")
+    if finished:
+        finished_reasons.append("worker:settled")
+    effective_state = (
+        state
+        if state is not None
+        else ((worker.state or {}) if worker is not None else {})
+    )
+    if isinstance(effective_state, dict):
+        _collect_state_reasons(effective_state, idle_reasons, finished_reasons)
+    if isinstance(shown, dict):
+        _collect_shown_reasons(shown, idle_reasons, finished_reasons)
+    seen: list[str] = []
+    for item in (*finished_reasons, *idle_reasons):
+        if item not in seen:
+            seen.append(item)
+    return bool(finished_reasons), bool(idle_reasons), seen
+
+
+def annotate_rows(  # noqa: PLR0913
+    worker,
+    rows,
+    *,
+    state=None,
+    shown=None,
+    finished=False,
+    now=None,
+    unread_after=UNREAD_THRESHOLD_SECONDS,
+):
+    """Populate transport_observation, unread, age_seconds, and unread_alert."""
+    now_ts = time.time() if now is None else float(now)
+    is_finished, is_idle, worker_states = _worker_idle_or_finished(
+        worker, state=state, shown=shown, finished=finished
+    )
+    alerts = []
     for row in rows:
-        if row.get("delivered_at"):
-            row["transport_observation"] = "delivered_at"
-        elif row.get("transport_read"):
-            row["transport_observation"] = "read"
-        elif row.get("status") in ("transport_queued", "delivered"):
-            row["transport_observation"] = "queued"
+        obs = transport_observation_of(row)
+        row["transport_observation"] = obs
+        created_epoch = _iso_epoch(row.get("created_at"))
+        age_seconds = (
+            max(0, int(now_ts - created_epoch)) if created_epoch is not None else None
+        )
+        unread = _is_unread(row)
+        row["unread"] = unread
+        row["age_seconds"] = age_seconds
+        reasons = []
+        if unread:
+            if age_seconds is not None and age_seconds >= unread_after:
+                reasons.append("past_threshold")
+            if is_finished:
+                reasons.append("worker_finished")
+            if is_idle:
+                reasons.append("worker_idle")
+        if reasons:
+            alert = {
+                "instruction_id": row["id"],
+                "version": row["version"],
+                "status": row["status"],
+                "transport_observation": obs,
+                "age_seconds": age_seconds,
+                "reasons": reasons,
+                "worker_states": worker_states,
+            }
+            row["unread_alert"] = alert
+            alerts.append(alert)
         else:
-            row["transport_observation"] = "not_observed"
-    return {"latest": rows[-1] if rows else None, "instructions": rows}
+            row["unread_alert"] = None
+    return alerts
+
+
+def unread_alerts(  # noqa: PLR0913
+    worker_or_id,
+    *,
+    state=None,
+    shown=None,
+    finished=False,
+    now=None,
+    unread_after=UNREAD_THRESHOLD_SECONDS,
+):
+    """Return unread-instruction alerts from existing worker/Orca state only."""
+    worker = (
+        worker_or_id
+        if isinstance(worker_or_id, Worker)
+        else Worker.objects.filter(pk=worker_or_id).first()
+    )
+    if worker is None:
+        return []
+    rows = [dict(row) for row in ((worker.args or {}).get(KEY) or [])]
+    if not rows:
+        return []
+    normalize_claims(rows)
+    return annotate_rows(
+        worker,
+        rows,
+        state=state,
+        shown=shown,
+        finished=finished,
+        now=now,
+        unread_after=unread_after,
+    )
+
+
+def _format_age(age_seconds):
+    if age_seconds is None:
+        return ""
+    if age_seconds >= SECONDS_PER_MINUTE:
+        return f" {age_seconds // SECONDS_PER_MINUTE}m"
+    return f" {age_seconds}s"
+
+
+def progress_note(alerts, *, prefix=" · "):
+    """Concise progress/liveness suffix for unread-instruction alerts."""
+    if not alerts:
+        return ""
+    latest = alerts[-1]
+    details = [f"{latest['transport_observation']}{_format_age(latest['age_seconds'])}"]
+    details.extend(latest["worker_states"][:2])
+    detail_text = ", ".join(d for d in details if d)
+    if len(alerts) == 1:
+        return f"{prefix}unread instruction v{latest['version']} ({detail_text})"
+    return (
+        f"{prefix}{len(alerts)} unread instructions "
+        f"(latest v{latest['version']}: {detail_text})"
+    )
+
+
+def snapshot(worker_id, *, now=None, unread_after=UNREAD_THRESHOLD_SECONDS):
+    worker = Worker.objects.get(pk=worker_id)
+    rows = [dict(row) for row in ((worker.args or {}).get(KEY) or [])]
+    normalize_claims(rows)
+    alerts = annotate_rows(worker, rows, now=now, unread_after=unread_after)
+    claims = [
+        {
+            "instruction_id": row["id"],
+            "version": row["version"],
+            "verification": "unverified",
+            **{
+                key: value
+                for key, value in row["acknowledgement_claim"].items()
+                if key not in ("instruction_id", "version", "verification")
+            },
+        }
+        for row in rows
+        if isinstance(row.get("acknowledgement_claim"), dict)
+    ]
+    return {
+        "latest": rows[-1] if rows else None,
+        "instructions": rows,
+        "unread_alerts": alerts,
+        "acknowledgement_claims": claims,
+    }
 
 
 def normalize_claims(rows):
@@ -189,9 +493,7 @@ def body(row, handle):
 
 
 def _recover_superseded_and_interrupted(ctx, rows):
-    for stale in rows[:-1]:
-        if stale["status"] == "queued":
-            stale.update(status="unsent", error="Superseded before send")
+    _mark_superseded_unread(rows)
     for interrupted in rows:
         if interrupted["status"] == "processing":
             interrupted["status"] = "unknown"
@@ -331,9 +633,12 @@ def record_transport(rows, message, payload, handle):
         or message.get("from_handle") != handle.get("mailbox")
     ):
         return
+    status = row.get("status")
+    if status not in ("unsent", "superseded"):
+        status = "delivered" if message.get("delivered_at") else "transport_queued"
     row.update(
         message_id=message.get("id"),
-        status="delivered" if message.get("delivered_at") else "transport_queued",
+        status=status,
         transport_read=message.get("read"),
         delivered_at=message.get("delivered_at"),
     )
@@ -345,9 +650,11 @@ def record_ack(rows, message, shown):
     ack = object_value(object_value(message.get("body")).get("instructionAck"))
     row = rows.get(ack.get("id")) if isinstance(ack.get("id"), str) else None
     action = ack.get("nextAction")
+    version = ack.get("version")
     if (
         not row
-        or ack.get("version") != row["version"]
+        or isinstance(version, bool)
+        or version != row["version"]
         or not isinstance(action, str)
         or not action.strip()
         or action.startswith("REPLACE")
@@ -394,6 +701,7 @@ def reconcile(ctx, handle, shown, messages):
                 continue
             record_transport(by_id, message, payload, handle)
             record_ack(by_id, message, shown)
+        _mark_superseded_unread(rows)
 
 
 def tools(plugin):
@@ -463,9 +771,10 @@ def tools(plugin):
         takes_context=True,
         description=(
             "Read the durable instruction ledger, including transport_observation "
-            "(queued, read, delivered_at, or not_observed), delivery timestamp, and "
-            "unverified acknowledgement claims and claimed next actions. Sender/pane "
-            "metadata is not authentication; model acceptance remains unknown. "
+            "(queued, read, delivered_at, or not_observed), delivery timestamp, "
+            "unread_alerts (past-threshold or worker idle/finished), and "
+            "unverified acknowledgement claims mapped to instruction id and version. "
+            "Sender/pane metadata is not authentication; model acceptance remains unknown. "
             "No active delivery or polling."
         ),
         parameters={"worker_id": {"type": "string"}},

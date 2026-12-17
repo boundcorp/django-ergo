@@ -2416,6 +2416,59 @@ class OrcaPlugin(BotPlugin):
         value = payload.get("work_disposition")
         return value if value in ("completed", "partial", "blocked", "failed") else None
 
+    @staticmethod
+    def _instruction_alerts(ctx, shown: dict, *, finished: bool = False) -> list[dict]:
+        worker = getattr(ctx, "worker", None)
+        unread = (
+            instruction_protocol.unread_alerts(
+                worker.pk, state=ctx.state, shown=shown, finished=finished
+            )
+            if worker is not None
+            else []
+        )
+        activity = ctx.state.get("activity")
+        if isinstance(activity, dict):
+            if unread:
+                activity["unread_instructions"] = unread
+            else:
+                activity.pop("unread_instructions", None)
+        return unread
+
+    def _settled_check(self, ctx, handle: dict, shown: dict, report, questions: list):
+        from django_ergo.bots.workers import close_agent_mail
+
+        dispatch = handle["dispatch"]
+        status = str((shown.get("dispatch") or {}).get("status") or "")
+        # Close the durable queue before releasing the remote terminal. An
+        # instruction arriving during this final check is unsent, not a
+        # reason to reopen the watcher and mail an already-settled worker.
+        close_agent_mail(ctx.worker.pk, "Orca worker settled before delivery")
+        self.end_worker(dispatch, status, handle)
+        unread = self._instruction_alerts(ctx, shown, finished=True)
+        progress = instruction_protocol.progress_note(unread, prefix="")
+        body = (report or {}).get("body") or ""
+        if status == "failed" and not body:
+            failure = (shown.get("dispatch") or {}).get("last_failure") or "no report"
+            suffix = instruction_protocol.progress_note(unread)
+            return AgentCheck(
+                "failed",
+                progress=progress,
+                questions=questions,
+                error=f"The Orca worker failed: {failure}{suffix}",
+            )
+        result = {
+            "status": status or "completed",
+            # Keep the structured assertion ahead of potentially long prose:
+            # the coordinator's worker event has a bounded text preview.
+            "work_disposition": self._work_disposition(report, dispatch),
+            **({"unread_instructions": unread} if unread else {}),
+            "subject": (report or {}).get("subject") or "",
+            "report": body,
+            "dispatch": dispatch,
+        }
+        result.update(self._scope_blocked_report(report, dispatch, status))
+        return AgentCheck("done", progress=progress, questions=questions, report=result)
+
     def check(self, ctx, handle: dict) -> AgentCheck:
         """One look at an Orca worker: its status, new messages, latest output and
         usage. Fails it when its agent terminal is gone (``fail_if_terminal_gone``)."""
@@ -2446,43 +2499,22 @@ class OrcaPlugin(BotPlugin):
         self.record_activity(ctx, dispatch, shown)
         self.scan_usage(ctx, settled=report is not None or status in SETTLED)
         if report is not None or status in SETTLED:
-            from django_ergo.bots.workers import close_agent_mail
-
-            # Close the durable queue before releasing the remote terminal. An
-            # instruction arriving during this final check is unsent, not a
-            # reason to reopen the watcher and mail an already-settled worker.
-            close_agent_mail(ctx.worker.pk, "Orca worker settled before delivery")
-            self.end_worker(dispatch, status, handle)
-            body = (report or {}).get("body") or ""
-            if status == "failed" and not body:
-                failure = (shown.get("dispatch") or {}).get(
-                    "last_failure"
-                ) or "no report"
-                return AgentCheck(
-                    "failed",
-                    questions=questions,
-                    error=f"The Orca worker failed: {failure}",
-                )
-            result = {
-                "status": status or "completed",
-                # Keep the structured assertion ahead of potentially long prose:
-                # the coordinator's worker event has a bounded text preview.
-                "work_disposition": self._work_disposition(report, dispatch),
-                "subject": (report or {}).get("subject") or "",
-                "report": body,
-                "dispatch": dispatch,
-            }
-            result.update(self._scope_blocked_report(report, dispatch, status))
-            return AgentCheck("done", questions=questions, report=result)
+            return self._settled_check(ctx, handle, shown, report, questions)
         if not ctx.stopping:
             self.fail_if_agent_blocked(handle, shown, status)
             questions.extend(self.watch_screen(ctx, handle, shown))
             self.fail_if_terminal_gone(ctx, shown)
             self.submit_brief_once(ctx, shown, status)
+        ctx.state["worker_observation"] = {
+            "observation": liveness,
+            "worker_state": state,
+        }
+        unread = self._instruction_alerts(ctx, shown)
         progress = state or status or "starting"
         progress += screen_note(ctx.state.get("screen"))
         if liveness:
             progress += f" · {liveness}"
+        progress += instruction_protocol.progress_note(unread)
         if ctx.state.get("terminal_gone_since"):
             progress += f" · agent terminal {ctx.state.get('terminal')}; failing it if it stays that way"
         return AgentCheck("running", progress=progress, questions=questions)

@@ -834,3 +834,285 @@ def test_authority_reference_rejects_missing_and_other_author(instruction_worker
     )
     with pytest.raises(ValueError, match="authenticated user"):
         agents.authority_reference(env.ctx, str(message.pk))
+
+
+def test_queued_unread_past_threshold_surfaces_in_status_and_progress_without_chat_noise(
+    instruction_worker,
+):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    env = instruction_worker
+    env.worker.state = {**(env.worker.state or {}), "activity": {}}
+    env.worker.save(update_fields=["state"])
+    queue(env, instruction_id="i1", text="Stop and report")
+    run(env)
+    with protocol.ledger(env.worker.pk) as (_, rows):
+        rows[-1]["created_at"] = (timezone.now() - timedelta(minutes=31)).isoformat()
+
+    snap = status(env)
+    assert snap["latest"]["unread"] is True
+    assert snap["latest"]["transport_observation"] == "queued"
+    assert snap["latest"]["unread_alert"]["reasons"] == ["past_threshold"]
+    assert len(snap["unread_alerts"]) == 1
+
+    assert run(env) == "running"
+    env.worker.refresh_from_db()
+    assert "unread instruction v1 (queued" in env.worker.progress
+    assert len(env.worker.state["activity"]["unread_instructions"]) == 1
+    assert not ThreadMessage.objects.filter(
+        metadata__worker=str(env.worker.pk)
+    ).exists()
+
+    # Once the worker acknowledges, the alert clears from both status and liveness.
+    env.state["messages"] = [ack(env, instruction_id="i1", version=1)]
+    assert run(env) == "running"
+    env.worker.refresh_from_db()
+    snap = status(env)
+    assert snap["unread_alerts"] == []
+    assert snap["latest"]["unread"] is False
+    assert snap["latest"]["unread_alert"] is None
+    assert "unread instruction" not in env.worker.progress
+    assert "unread_instructions" not in env.worker.state["activity"]
+
+
+def test_idle_or_finished_worker_surfaces_unread_instruction_without_chat_noise(
+    instruction_worker, monkeypatch
+):
+    env = instruction_worker
+    queue(env, instruction_id="i1", text="Report findings before stopping")
+    run(env)
+    # Idle worker (even below threshold): observation=idle and screen=done.
+    env.worker.state = {
+        **(env.worker.state or {}),
+        "activity": {},
+        "screen": {"state": "done"},
+    }
+    env.worker.save(update_fields=["state"])
+    env.shown["observation"] = {"status": "idle"}
+
+    snap = status(env)
+    assert snap["latest"]["unread"] is True
+    assert snap["latest"]["unread_alert"]["reasons"] == ["worker_idle"]
+    assert "screen:done" in snap["latest"]["unread_alert"]["worker_states"]
+
+    assert run(env) == "running"
+    env.worker.refresh_from_db()
+    assert "unread instruction v1" in env.worker.progress
+    assert "unread_instructions" in env.worker.state["activity"]
+    assert not ThreadMessage.objects.filter(
+        metadata__worker=str(env.worker.pk)
+    ).exists()
+
+    # Finished worker (worker_done received while instruction still queued/unread).
+    monkeypatch.setattr(env.plugin, "end_worker", lambda *a, **kw: "closed")
+    env.shown["dispatch"]["status"] = "completed"
+    env.state["messages"] = [
+        {
+            "id": "done_1",
+            "run_id": "run_1",
+            "type": "worker_done",
+            "sequence": 10,
+            "subject": "Done",
+            "body": "Completed main task.",
+            "payload": json.dumps(
+                {
+                    "taskId": "task_1",
+                    "dispatchId": "ctx_1",
+                    "outcome": "succeeded",
+                    "work_disposition": "completed",
+                }
+            ),
+        }
+    ]
+    assert run(env) == "completed"
+    env.worker.refresh_from_db()
+    assert env.worker.result["unread_instructions"][0]["instruction_id"] == "i1"
+    rendered = runner.result_for_chat(env.worker.result)
+    assert rendered.index('"unread_instructions"') < rendered.index('"report"')
+    assert "unread instruction v1" in env.worker.progress
+    assert "worker_finished" in status(env)["unread_alerts"][0]["reasons"]
+
+
+def test_not_observed_instruction_past_threshold_surfaces_alert(
+    instruction_worker, monkeypatch
+):
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    env = instruction_worker
+    queue(env, instruction_id="i1", text="Check status")
+    env.state["timeout"] = True
+    notices = []
+    monkeypatch.setattr(
+        runner.WorkerContext, "tell", lambda self, text: notices.append(text)
+    )
+    run(env)
+    with protocol.ledger(env.worker.pk) as (_, rows):
+        rows[-1]["created_at"] = (timezone.now() - timedelta(minutes=10)).isoformat()
+
+    snap = status(env)
+    assert snap["latest"]["status"] == "unknown"
+    assert snap["latest"]["transport_observation"] == "not_observed"
+    assert snap["latest"]["unread"] is True
+    assert snap["unread_alerts"][0]["transport_observation"] == "not_observed"
+    assert snap["unread_alerts"][0]["reasons"] == ["past_threshold"]
+
+
+def test_several_unread_instructions_mark_older_superseded_and_map_acks(
+    instruction_worker,
+):
+    env = instruction_worker
+    queue(env, instruction_id="i1", text="First instruction", priority="urgent")
+    run(env)
+    i1_args = env.state["sends"][0]
+    assert status(env)["latest"]["status"] == "transport_queued"
+
+    # Supersede unread i1 with i2, then supersede queued i2 with i3.
+    queue(
+        env,
+        instruction_id="i2",
+        text="Second instruction",
+        supersedes="i1",
+        priority="urgent",
+    )
+    queue(
+        env,
+        instruction_id="i3",
+        text="Third instruction",
+        supersedes="i2",
+        priority="urgent",
+    )
+    assert run(env) == "running"
+
+    # Only i1 (before supersession) and i3 (newest) were sent; i2 was never sent.
+    assert len(env.state["sends"]) == 2
+    sent_ids = [json.loads(s[-1])["ergoInstruction"]["id"] for s in env.state["sends"]]
+    assert sent_ids == ["i1", "i3"]
+
+    snap = status(env)
+    r1, r2, r3 = snap["instructions"]
+    assert r1["status"] == "superseded"
+    assert r1["superseded_by"] == "i2"
+    assert r1["unread"] is False
+    assert r1["text"] == "First instruction"
+    assert r2["status"] == "unsent"
+    assert r2["superseded_by"] == "i3"
+    assert r2["text"] == "Second instruction"
+    assert r3["status"] == "transport_queued"
+    assert r3["text"] == "Third instruction"
+
+    # Reconciling i1's transport row and acks maps each ack to its exact (id, version)
+    # without clobbering i1's superseded status or accepting bool version=True.
+    env.state["messages"] = [
+        {
+            "id": "msg_i1",
+            "run_id": "run_1",
+            "from_handle": "term_owner",
+            "payload": i1_args[-1],
+            "read": 0,
+            "delivered_at": None,
+        },
+        ack(env, instruction_id="i1", version=1, action="Acked old v1"),
+        ack(env, instruction_id="i3", version=True, action="Forged bool version"),
+        ack(env, instruction_id="i3", version=3, action="Apply only latest v3"),
+    ]
+    run(env)
+    snap = status(env)
+    r1, r2, r3 = snap["instructions"]
+    assert r1["status"] == "superseded"
+    assert r1["acknowledgement_claim"]["instruction_id"] == "i1"
+    assert r1["acknowledgement_claim"]["version"] == 1
+    assert r1["acknowledgement_claim"]["verification"] == "unverified"
+    assert r3["acknowledgement_claim"]["instruction_id"] == "i3"
+    assert r3["acknowledgement_claim"]["version"] == 3
+    assert r3["acknowledgement_claim"]["verification"] == "unverified"
+    assert r3["acknowledgement"] is None
+    assert r3["acceptance"] == "unknown"
+    assert [
+        (c["instruction_id"], c["version"], c["verification"])
+        for c in snap["acknowledgement_claims"]
+    ] == [
+        ("i1", 1, "unverified"),
+        ("i3", 3, "unverified"),
+    ]
+
+
+def test_duplicate_urgent_copy_while_pending_unacked_is_refused(instruction_worker):
+    env = instruction_worker
+    first = queue(
+        env,
+        instruction_id="u1",
+        text="Stop before touching prod",
+        supersedes="",
+        priority="urgent",
+    )
+    assert (
+        queue(
+            env,
+            instruction_id="u1",
+            text="Stop before touching prod",
+            supersedes="",
+            priority="urgent",
+        )
+        == first
+    )
+    run(env)
+    assert len(env.state["sends"]) == 1
+
+    # New instruction_id with identical urgent text while u1 is unacked is refused.
+    with pytest.raises(ValueError, match="Duplicate urgent instruction"):
+        queue(
+            env,
+            instruction_id="u2",
+            text="  Stop before touching prod  ",
+            supersedes="u1",
+            priority="urgent",
+        )
+    assert len(env.state["sends"]) == 1
+    assert len(status(env)["instructions"]) == 1
+
+    # Distinct instruction text is still allowed via explicit supersedes chain.
+    u2 = queue(
+        env,
+        instruction_id="u2",
+        text="Stop before touching prod and summarize diff",
+        supersedes="u1",
+        priority="urgent",
+    )
+    assert u2["version"] == 2
+    run(env)
+    assert len(env.state["sends"]) == 2
+
+
+def test_no_automatic_superseding_without_valid_supersedes_chain(instruction_worker):
+    env = instruction_worker
+    queue(env, instruction_id="i1", text="First", priority="normal")
+    run(env)
+    # Simulate an unchained second row (no valid supersedes / superseded_by link).
+    with protocol.ledger(env.worker.pk) as (_, rows):
+        rows.append(
+            {
+                "schema_version": 1,
+                "id": "i2",
+                "version": 2,
+                "supersedes": "",
+                "priority": "normal",
+                "authority": None,
+                "text": "Second unchained",
+                "status": "transport_queued",
+                "created_at": rows[0]["created_at"],
+                "acknowledgement": None,
+                "acknowledgement_claim": None,
+                "acceptance": "unknown",
+            }
+        )
+    run(env)
+    snap = status(env)
+    assert [r["id"] for r in snap["instructions"]] == ["i1", "i2"]
+    assert [r["status"] for r in snap["instructions"]] == [
+        "transport_queued",
+        "transport_queued",
+    ]
