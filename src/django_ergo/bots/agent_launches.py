@@ -22,15 +22,12 @@ from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from uuid import UUID
 from uuid import uuid4
 
 from django.db import transaction
 
 from django_ergo.conversation.models import AgentLaunch
-
-if TYPE_CHECKING:
-    from uuid import UUID
 
 MAX_KEY_LENGTH = 200
 REUSE_LIVENESS_SECONDS = 300
@@ -1284,6 +1281,81 @@ def _validate_terminated_attempts(launch_pk: UUID, evidence: dict) -> tuple[int,
     return attempt_seq, len(terminated)
 
 
+def _validate_caller_identity(
+    intent: AgentLaunch, *, launch_key: str, expected_session: UUID
+) -> None:
+    if intent.key != launch_key:
+        msg = (
+            f"AgentLaunch {intent.pk} launch_key mismatch: "
+            f"expected {launch_key!r}, found {intent.key!r}"
+        )
+        raise ValueError(msg)
+    if intent.session_id != expected_session:
+        msg = (
+            f"AgentLaunch {intent.pk} session mismatch: "
+            f"expected {expected_session}, found {intent.session_id}"
+        )
+        raise ValueError(msg)
+
+
+def _validate_journal_identity(intent: AgentLaunch) -> tuple[dict, dict]:
+    handle = intent.handle
+    request = intent.request
+    if not isinstance(handle, dict):
+        msg = f"AgentLaunch {intent.pk} handle is malformed"
+        raise TypeError(msg)
+    if not isinstance(request, dict):
+        msg = f"AgentLaunch {intent.pk} request is malformed"
+        raise TypeError(msg)
+    req_spec = request.get("spec")
+    if not isinstance(req_spec, dict):
+        msg = f"AgentLaunch {intent.pk} request spec is malformed"
+        raise TypeError(msg)
+    checks = (
+        (handle.get("launch_key"), intent.key, "handle launch_key"),
+        (request.get("session"), str(intent.session_id), "request session"),
+        (req_spec.get("launch_key"), intent.key, "request spec launch_key"),
+        (request.get("owner"), str(intent.session.user_id), "request owner"),
+    )
+    for actual, expected, label in checks:
+        if actual != expected:
+            msg = (
+                f"AgentLaunch {intent.pk} {label} {actual!r} "
+                f"does not match {expected!r}"
+            )
+            raise ValueError(msg)
+    return handle, request
+
+
+def _validate_settlement_identity(
+    intent: AgentLaunch,
+    *,
+    launch_key: str,
+    expected_session: UUID,
+) -> None:
+    """Crosscheck caller-supplied (id, key, session) and internal journal fields."""
+    _validate_caller_identity(
+        intent, launch_key=launch_key, expected_session=expected_session
+    )
+    handle, request = _validate_journal_identity(intent)
+    expected_digest = sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+    if intent.spec_hash != expected_digest:
+        msg = f"AgentLaunch {intent.pk} spec_hash does not match stored request"
+        raise ValueError(msg)
+    evidence = intent.evidence
+    if evidence is not None and not isinstance(evidence, dict):
+        msg = f"AgentLaunch {intent.pk} evidence is malformed"
+        raise TypeError(msg)
+    ev_worktree = (evidence or {}).get("worktree")
+    handle_worktree = handle.get("worktree")
+    if ev_worktree and handle_worktree and ev_worktree != handle_worktree:
+        msg = (
+            f"AgentLaunch {intent.pk} evidence worktree {ev_worktree!r} "
+            f"does not match handle worktree {handle_worktree!r}"
+        )
+        raise ValueError(msg)
+
+
 def _validate_no_effect_preconditions(intent: AgentLaunch) -> dict:
     """Validate all preconditions for settling a pre-task AgentLaunch row."""
     if intent.status != "recovery_needed":
@@ -1326,6 +1398,8 @@ def _validate_no_effect_preconditions(intent: AgentLaunch) -> dict:
         raise ValueError(msg)
     attempt_seq, terminated_count = _validate_terminated_attempts(intent.pk, evidence)
     return {
+        "key": intent.key,
+        "session_id": str(intent.session_id),
         "handle": dict(handle),
         "phase": phase,
         "attempt_seq": attempt_seq,
@@ -1338,6 +1412,7 @@ def _settled_summary(intent: AgentLaunch, *, already_settled: bool) -> dict:
     return {
         "launch_id": str(intent.pk),
         "key": intent.key,
+        "session": str(intent.session_id),
         "status": intent.status,
         "already_settled": already_settled,
         "settled_at": evidence.get("settled_at"),
@@ -1348,10 +1423,52 @@ def _settled_summary(intent: AgentLaunch, *, already_settled: bool) -> dict:
     }
 
 
-def settle_no_effect(
+def _validate_already_settled(intent: AgentLaunch) -> None:
+    if not _settled_no_effect(intent) or any(
+        (intent.handle or {}).get(field) for field in ("run", "mailbox")
+    ):
+        msg = f"AgentLaunch {intent.pk} has corrupted settled_no_effect state"
+        raise ValueError(msg)
+
+
+def _parse_settlement_args(
+    *,
+    launch_key: str,
+    session_id: UUID | str,
+    reason: str,
+    settled_by: str,
+    plugin,
+) -> tuple[str, UUID, str, str]:
+    if not isinstance(launch_key, str) or not launch_key.strip():
+        msg = "Settlement requires an explicit non-empty launch_key"
+        raise ValueError(msg)
+    raw_session = "" if session_id is None else str(session_id).strip()
+    try:
+        expected_session = UUID(raw_session)
+    except (ValueError, AttributeError) as exc:
+        msg = f"Invalid session ID {session_id!r}"
+        raise ValueError(msg) from exc
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        msg = "Settlement requires an explicit non-empty reason"
+        raise ValueError(msg)
+    if plugin is None:
+        msg = "Orca plugin is required to verify Orca and worktree state"
+        raise ValueError(msg)
+    return (
+        launch_key.strip(),
+        expected_session,
+        clean_reason,
+        (settled_by or "").strip() or "operator",
+    )
+
+
+def settle_no_effect(  # noqa: PLR0913
     launch_id: UUID | str,
     plugin,
     *,
+    launch_key: str,
+    session_id: UUID | str,
     reason: str,
     settled_by: str = "operator",
 ) -> dict:
@@ -1359,11 +1476,13 @@ def settle_no_effect(
     from django.core.exceptions import ValidationError
     from django.utils import timezone
 
-    clean_reason = (reason or "").strip()
-    if not clean_reason:
-        msg = "Settlement requires an explicit non-empty reason"
-        raise ValueError(msg)
-    clean_actor = (settled_by or "").strip() or "operator"
+    clean_key, expected_session, clean_reason, clean_actor = _parse_settlement_args(
+        launch_key=launch_key,
+        session_id=session_id,
+        reason=reason,
+        settled_by=settled_by,
+        plugin=plugin,
+    )
 
     with transaction.atomic():
         try:
@@ -1379,19 +1498,30 @@ def settle_no_effect(
         if intent is None:
             msg = f"No AgentLaunch {launch_id!r}"
             raise ValueError(msg)
+        _validate_settlement_identity(
+            intent, launch_key=clean_key, expected_session=expected_session
+        )
+        plugin.verify_settlement_scope(intent)
         if intent.status == SETTLED_NO_EFFECT_STATUS:
+            _validate_already_settled(intent)
             return _settled_summary(intent, already_settled=True)
         snapshot = _validate_no_effect_preconditions(intent)
 
-    if plugin is None:
-        msg = "Orca plugin is required to verify Orca and worktree state"
-        raise ValueError(msg)
     orca_check = plugin.verify_no_task_for_launch(intent)
     local_residue = plugin.cleanup_no_effect_residue(snapshot["handle"])
 
     with transaction.atomic():
-        row = AgentLaunch.objects.select_for_update().get(pk=intent.pk)
+        row = (
+            AgentLaunch.objects.select_for_update(of=("self",))
+            .select_related("session")
+            .get(pk=intent.pk)
+        )
+        _validate_settlement_identity(
+            row, launch_key=clean_key, expected_session=expected_session
+        )
+        plugin.verify_settlement_scope(row)
         if row.status == SETTLED_NO_EFFECT_STATUS:
+            _validate_already_settled(row)
             return _settled_summary(row, already_settled=True)
         current = _validate_no_effect_preconditions(row)
         if current != snapshot:

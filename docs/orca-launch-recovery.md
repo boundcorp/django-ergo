@@ -76,16 +76,23 @@ request-recovery API cannot prove that repeating a launch is safe.
    launch-owned chat-tool files:
 
    ```sh
-   python manage.py settle_agent_launch <LAUNCH_UUID> --reason "..."
+   python manage.py settle_agent_launch <LAUNCH_UUID> \
+     --key "<LAUNCH_KEY>" \
+     --session "<SESSION_UUID>" \
+     --reason "..."
    ```
 
-   This refuses if any precondition, read-only Orca `task-list` check, or
-   chat-tool ownership-marker check fails or is uncertain, retains the row, and
-   releases the worktree fence without allowing recovery or same-key retry. This
-   implementation intentionally has no tool to attach a guessed dispatch or
-   reset an uncertain launch for retry. Escalate an unresolved identity to the
-   Orca operator; a supported, authenticated upstream receipt is needed before
-   extending automated recovery.
+   This refuses if explicit identity (`id`, `launch_key`, `session`, and internal
+   request/handle fields), plugin scope, preconditions, read-only Orca
+   `task-list` and `worker-list` (including `retry-request` evidence) checks, or
+   worktree ownership-marker checks fail or are uncertain (including missing
+   session Orca Run metadata, which stays fail-closed rather than inferring or
+   creating a Run, and unowned worktree residue without a marker). It retains
+   the row and releases the worktree fence without allowing recovery or
+   same-key retry. This implementation intentionally has no tool to attach a
+   guessed dispatch or reset an uncertain launch for retry. Escalate an
+   unresolved identity to the Orca operator; a supported, authenticated upstream
+   receipt is needed before extending automated recovery.
 
 This provides **no automatic duplicate retry for one key** and recoverable known
 dispatches. It does **not** guarantee exactly-once external execution: Orca may

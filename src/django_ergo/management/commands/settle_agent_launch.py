@@ -1,9 +1,9 @@
 """Explicitly settle a single pre-task AgentLaunch journal row with no Orca effect.
 
-    manage.py settle_agent_launch <uuid> --reason "..." [--by "..."] [--bots-dir "..."]
+    manage.py settle_agent_launch <uuid> --key "..." --session <uuid> --reason "..." [--by "..."] [--bots-dir "..."]
 
-Refuses unless preconditions, read-only Orca verification, and #481 local
-residue ownership checks all pass. Never sweeps or deletes rows.
+Refuses unless explicit identity, preconditions, read-only Orca verification,
+and ownership marker checks all pass. Never sweeps or deletes rows.
 """
 
 from __future__ import annotations
@@ -50,6 +50,16 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument("launch_id", help="Exact AgentLaunch UUID")
         parser.add_argument(
+            "--key",
+            required=True,
+            help="Explicit launch_key matching the AgentLaunch row",
+        )
+        parser.add_argument(
+            "--session",
+            required=True,
+            help="Explicit ConversationSession UUID matching the AgentLaunch row",
+        )
+        parser.add_argument(
             "--reason",
             required=True,
             help="Explicit operator reason for settling this row",
@@ -72,15 +82,39 @@ class Command(BaseCommand):
         except ValueError as exc:
             msg = f"Invalid AgentLaunch UUID {raw_id!r}"
             raise CommandError(msg) from exc
+        raw_key = str(options["key"]).strip()
+        if not raw_key:
+            msg = "Settlement requires an explicit non-empty --key"
+            raise CommandError(msg)
+        raw_session = str(options["session"]).strip()
+        try:
+            session_uuid = uuid.UUID(raw_session)
+        except ValueError as exc:
+            msg = f"Invalid session UUID {raw_session!r}"
+            raise CommandError(msg) from exc
         intent = AgentLaunch.objects.filter(pk=launch_uuid).first()
         if intent is None:
             msg = f"No AgentLaunch {str(launch_uuid)!r}"
+            raise CommandError(msg)
+        if intent.key != raw_key:
+            msg = (
+                f"AgentLaunch {str(launch_uuid)!r} key mismatch: "
+                f"expected {raw_key!r}, found {intent.key!r}"
+            )
+            raise CommandError(msg)
+        if intent.session_id != session_uuid:
+            msg = (
+                f"AgentLaunch {str(launch_uuid)!r} session mismatch: "
+                f"expected {session_uuid}, found {intent.session_id}"
+            )
             raise CommandError(msg)
         plugin = _orca_plugin_for(intent, bots_dir=options["bots_dir"])
         try:
             result = settle_no_effect(
                 launch_uuid,
                 plugin,
+                launch_key=raw_key,
+                session_id=session_uuid,
                 reason=options["reason"],
                 settled_by=options["by"],
             )

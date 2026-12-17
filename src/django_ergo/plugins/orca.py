@@ -1543,8 +1543,91 @@ class OrcaPlugin(BotPlugin):
                 raise
             return self.cli_json(listing)
 
+    def verify_settlement_scope(self, intent) -> dict:
+        """Verify ``intent.request['scope']`` is present and matches this plugin."""
+        request = intent.request
+        if not isinstance(request, dict):
+            msg = "AgentLaunch request is malformed; settlement refused"
+            raise TypeError(msg)
+        scope = request.get("scope")
+        if (
+            not isinstance(scope, dict)
+            or not scope
+            or "environment" not in scope
+            or "files_host" not in scope
+        ):
+            msg = "AgentLaunch scope is missing or empty; settlement refused"
+            raise ValueError(msg)
+        if (
+            str(scope.get("environment") or "") != self.environment
+            or str(scope.get("files_host") or "") != self.files_host
+        ):
+            msg = "Orca plugin scope does not match AgentLaunch scope"
+            raise ValueError(msg)
+        return scope
+
     @staticmethod
+    def _validate_run_listing(
+        response: object, *, command_name: str, list_key: str, run_id: str
+    ) -> list[dict]:
+        if not isinstance(response, dict) or not isinstance(
+            response.get(list_key), list
+        ):
+            msg = (
+                f"Orca {command_name} returned an incomplete response; "
+                "settlement refused"
+            )
+            raise TypeError(msg)
+        if response.get("truncated") or response.get("nextCursor"):
+            msg = (
+                f"Orca {command_name} response was truncated or paginated; "
+                "settlement refused"
+            )
+            raise ValueError(msg)
+        top_run = response.get("run_id") or response.get("runId")
+        if top_run and top_run != run_id:
+            msg = f"Orca {command_name} returned run {top_run!r}, expected {run_id!r}"
+            raise ValueError(msg)
+        return response[list_key]
+
+    @staticmethod
+    def _extract_retry_request_ids(*mappings: object) -> set[str]:
+        keys = (
+            "retryRequest",
+            "retry_request",
+            "retryRequestId",
+            "retry_request_id",
+            "requestId",
+            "request_id",
+            "workerStartRequestId",
+            "worker_start_request_id",
+        )
+        found: set[str] = set()
+        for mapping in mappings:
+            if not isinstance(mapping, dict):
+                continue
+            for key in keys:
+                val = mapping.get(key)
+                if isinstance(val, str) and val:
+                    found.add(val)
+        return found
+
+    @staticmethod
+    def _spec_matches_criteria(spec_text: str, criteria: dict) -> bool:
+        spec_hash = hashlib.sha256(spec_text.encode("utf-8")).hexdigest()
+        req_brief = criteria["brief"]
+        external_spec_hash = criteria["external_spec_hash"]
+        return bool(
+            (external_spec_hash and spec_hash == external_spec_hash)
+            or (
+                req_brief
+                and (spec_text == req_brief or spec_text.startswith(req_brief))
+            )
+        )
+
+    @classmethod
     def _ensure_no_matching_task(
+        cls,
         row: dict,
         *,
         run_id: str,
@@ -1554,7 +1637,10 @@ class OrcaPlugin(BotPlugin):
     ) -> None:
         from django_ergo.bots.agent_launches import same_worktree
 
-        row_id = str(row.get("id") or "")
+        row_id = _first_key(row, ("id", "taskId", "task_id"))
+        if not row_id:
+            msg = "Orca task-list contained a task without an id"
+            raise ValueError(msg)
         row_run = row.get("run_id") or row.get("runId") or default_run
         if row_run and row_run != run_id:
             msg = (
@@ -1566,16 +1652,19 @@ class OrcaPlugin(BotPlugin):
         if row.get("spec_truncated") or not isinstance(row_spec, str) or not row_spec:
             msg = (
                 "Orca task-list returned incomplete or truncated spec for "
-                f"task {row_id or 'unknown'}"
+                f"task {row_id}"
             )
             raise ValueError(msg)
-        spec_hash = hashlib.sha256(row_spec.encode("utf-8")).hexdigest()
-        req_brief = criteria["brief"]
-        external_spec_hash = criteria["external_spec_hash"]
-        spec_matches = bool(
-            (external_spec_hash and spec_hash == external_spec_hash)
-            or (req_brief and (row_spec == req_brief or row_spec.startswith(req_brief)))
-        )
+        row_request_ids = cls._extract_retry_request_ids(row)
+        matched_req = row_request_ids & criteria["request_ids"]
+        if matched_req:
+            req_id = next(iter(sorted(matched_req)))
+            msg = (
+                f"Orca task {row_id!r} in run {run_id!r} matches launch "
+                f"retry-request {req_id!r}"
+            )
+            raise ValueError(msg)
+        spec_matches = cls._spec_matches_criteria(row_spec, criteria)
         title_matches = bool(
             criteria["title"]
             and row.get("title") == criteria["title"]
@@ -1596,22 +1685,153 @@ class OrcaPlugin(BotPlugin):
             msg = f"Orca task {row_id!r} in run {run_id!r} matches this launch{suffix}"
             raise ValueError(msg)
 
-    def verify_no_task_for_launch(self, intent) -> dict:
-        """Read-only Orca verification that no task or dispatch exists for ``intent``."""
-        from django_ergo.conversation.models import AgentLaunch
+    @classmethod
+    def _ensure_no_matching_worker(
+        cls,
+        row: dict,
+        *,
+        run_id: str,
+        default_run: str | None,
+        criteria: dict,
+        claimed: tuple[set[str], set[str]],
+    ) -> None:
+        from django_ergo.bots.agent_launches import same_worktree
 
-        request = intent.request or {}
-        scope = request.get("scope") or {}
-        if scope and (
-            str(scope.get("environment") or "") != self.environment
-            or str(scope.get("files_host") or "") != self.files_host
-        ):
-            msg = "Orca plugin scope does not match AgentLaunch scope"
+        claimed_tasks, claimed_dispatches = claimed
+
+        for nested_key in ("dispatch", "worker", "task"):
+            nested_val = row.get(nested_key)
+            if nested_val is not None and not isinstance(nested_val, dict):
+                msg = (
+                    f"Orca worker-list contained a malformed {nested_key} entry; "
+                    "settlement refused"
+                )
+                raise TypeError(msg)
+        dispatch_obj = row.get("dispatch") or {}
+        worker_obj = row.get("worker") or {}
+        task_obj = row.get("task") or {}
+
+        row_run = (
+            row.get("run_id")
+            or row.get("runId")
+            or dispatch_obj.get("run_id")
+            or dispatch_obj.get("runId")
+            or worker_obj.get("run_id")
+            or worker_obj.get("runId")
+            or task_obj.get("run_id")
+            or task_obj.get("runId")
+            or default_run
+        )
+        if row_run and row_run != run_id:
+            msg = (
+                f"Orca worker-list returned worker for run {row_run!r}, "
+                f"expected {run_id!r}"
+            )
             raise ValueError(msg)
 
+        row_request_ids = cls._extract_retry_request_ids(
+            row, dispatch_obj, worker_obj, task_obj
+        )
+        matched_req = row_request_ids & criteria["request_ids"]
+        if matched_req:
+            req_id = next(iter(sorted(matched_req)))
+            msg = (
+                f"Orca worker-list in run {run_id!r} matches launch "
+                f"retry-request {req_id!r}"
+            )
+            raise ValueError(msg)
+
+        row_dispatch = _first_key(row, ("dispatchId", "dispatch_id")) or _first_key(
+            dispatch_obj, ("id", "dispatchId", "dispatch_id")
+        )
+        row_task = (
+            _first_key(row, ("taskId", "task_id"))
+            or _first_key(dispatch_obj, ("taskId", "task_id"))
+            or _first_key(task_obj, ("id", "taskId", "task_id"))
+        )
+        is_claimed = bool(
+            (row_dispatch and row_dispatch in claimed_dispatches)
+            or (row_task and row_task in claimed_tasks)
+        )
+        if is_claimed:
+            return
+
+        row_spec = row.get("spec") or task_obj.get("spec")
+        if row_spec is not None and not isinstance(row_spec, str):
+            msg = "Orca worker-list contained a malformed spec; settlement refused"
+            raise TypeError(msg)
+        spec_matches = bool(row_spec and cls._spec_matches_criteria(row_spec, criteria))
+        row_title = (
+            row.get("title") or task_obj.get("title") or dispatch_obj.get("title")
+        )
+        title_matches = bool(criteria["title"] and row_title == criteria["title"])
+        row_wt = (
+            row.get("worktree")
+            or row.get("worktreeId")
+            or row.get("worktree_id")
+            or worker_obj.get("worktree")
+            or worker_obj.get("worktreeId")
+            or worker_obj.get("worktree_id")
+            or dispatch_obj.get("worktree")
+            or dispatch_obj.get("worktreeId")
+            or dispatch_obj.get("worktree_id")
+        )
+        wt_matches = bool(
+            row_wt
+            and criteria["worktree"]
+            and same_worktree(row_wt, criteria["worktree"])
+        )
+        if spec_matches or title_matches or wt_matches:
+            ident = row_dispatch or row_task or "unknown"
+            msg = (
+                f"Orca worker {ident!r} in run {run_id!r} matches this launch; "
+                "settlement refused"
+            )
+            raise ValueError(msg)
+
+    @staticmethod
+    def _settlement_criteria(intent) -> dict:
+        request = intent.request or {}
+        req_spec = request.get("spec") or {}
+        evidence = intent.evidence or {}
+        handle = intent.handle or {}
+        req_brief = str(req_spec.get("brief") or "")
+        req_title = str(
+            req_spec.get("title")
+            or (req_brief.strip().splitlines()[0] if req_brief.strip() else "")
+        )[:120]
+        request_ids = {
+            str(v)
+            for v in (
+                evidence.get("worker_start_request_id"),
+                *(
+                    entry.get("worker_start_request_id") or entry.get("request_id")
+                    for entry in (evidence.get("terminated_attempts") or [])
+                    if isinstance(entry, dict)
+                ),
+            )
+            if v
+        }
+        return {
+            "brief": req_brief,
+            "title": req_title,
+            "external_spec_hash": str(evidence.get("external_spec_hash") or ""),
+            "worktree": str(
+                handle.get("worktree") or evidence.get("workspace_identity") or ""
+            ),
+            "request_ids": request_ids,
+        }
+
+    def _settlement_run_context(self, intent) -> tuple[str, str]:
         session_meta = (intent.session.metadata or {}) if intent.session_id else {}
+        if not isinstance(session_meta, dict):
+            msg = "Session metadata is malformed; settlement refused"
+            raise TypeError(msg)
         place = self.environment or "local"
         saved_orca = (session_meta.get("orca") or {}).get(place) or {}
+        if not isinstance(saved_orca, dict):
+            msg = "Session Orca metadata is malformed; settlement refused"
+            raise TypeError(msg)
         run_id = str(saved_orca.get("run") or "")
         mailbox = str(saved_orca.get("mailbox") or "")
         if not run_id:
@@ -1620,192 +1840,217 @@ class OrcaPlugin(BotPlugin):
                 f"environment {place!r}; cannot verify task-list"
             )
             raise ValueError(msg)
+        return run_id, mailbox
 
+    def verify_no_task_for_launch(self, intent) -> dict:
+        """Read-only Orca verification that no task or worker exists for ``intent``."""
+        from django_ergo.conversation.models import AgentLaunch
+
+        self.verify_settlement_scope(intent)
+        run_id, mailbox = self._settlement_run_context(intent)
         try:
             tasks = self._task_list_full(run_id, mailbox)
         except Exception as exc:
             msg = f"Orca task-list query failed: {exc}"
             raise ValueError(msg) from exc
+        task_rows = self._validate_run_listing(
+            tasks, command_name="task-list", list_key="tasks", run_id=run_id
+        )
+        try:
+            workers = self.cli_json(["orchestration", "worker-list", "--run", run_id])
+        except Exception as exc:
+            msg = f"Orca worker-list query failed: {exc}"
+            raise ValueError(msg) from exc
+        worker_rows = self._validate_run_listing(
+            workers, command_name="worker-list", list_key="workers", run_id=run_id
+        )
 
-        if not isinstance(tasks, dict) or not isinstance(tasks.get("tasks"), list):
-            msg = "Orca task-list returned an incomplete response; settlement refused"
-            raise TypeError(msg)
-        if tasks.get("truncated") or tasks.get("nextCursor"):
-            msg = (
-                "Orca task-list response was truncated or paginated; settlement refused"
-            )
-            raise ValueError(msg)
-
-        req_spec = request.get("spec") or {}
-        req_brief = str(req_spec.get("brief") or "")
-        req_title = str(
-            req_spec.get("title")
-            or (req_brief.strip().splitlines()[0] if req_brief.strip() else "")
-        )[:120]
-        criteria = {
-            "brief": req_brief,
-            "title": req_title,
-            "external_spec_hash": str(
-                (intent.evidence or {}).get("external_spec_hash") or ""
-            ),
-            "worktree": str(
-                (intent.handle or {}).get("worktree")
-                or (intent.evidence or {}).get("workspace_identity")
-                or ""
-            ),
-        }
-        if (
-            tasks["tasks"]
-            and not criteria["brief"]
-            and not criteria["title"]
-            and not criteria["external_spec_hash"]
+        criteria = self._settlement_criteria(intent)
+        if task_rows and not any(
+            criteria[k] for k in ("brief", "title", "external_spec_hash")
         ):
             msg = "AgentLaunch has no spec or title to distinguish existing Orca tasks"
             raise ValueError(msg)
+        if worker_rows and not any(
+            criteria[k]
+            for k in ("request_ids", "worktree", "title", "brief", "external_spec_hash")
+        ):
+            msg = (
+                "AgentLaunch has no retry-request or workspace criteria to "
+                "distinguish existing Orca workers"
+            )
+            raise ValueError(msg)
 
-        claimed_tasks = {
-            str(row_handle["task"])
-            for row_handle in AgentLaunch.objects.filter(
+        sibling_handles = list(
+            AgentLaunch.objects.filter(
                 session_id=intent.session_id, bot_name=intent.bot_name
             )
             .exclude(pk=intent.pk)
             .values_list("handle", flat=True)
+        )
+        claimed_tasks = {
+            str(row_handle["task"])
+            for row_handle in sibling_handles
             if isinstance(row_handle, dict) and row_handle.get("task")
         }
-
-        for row in tasks["tasks"]:
+        claimed_dispatches = {
+            str(row_handle["dispatch"])
+            for row_handle in sibling_handles
+            if isinstance(row_handle, dict) and row_handle.get("dispatch")
+        }
+        for row in task_rows:
             if not isinstance(row, dict):
                 msg = "Orca task-list contained a malformed task entry"
                 raise TypeError(msg)
             self._ensure_no_matching_task(
                 row,
                 run_id=run_id,
-                default_run=tasks.get("runId"),
+                default_run=tasks.get("run_id") or tasks.get("runId"),
                 criteria=criteria,
                 claimed_tasks=claimed_tasks,
             )
-
+        for row in worker_rows:
+            if not isinstance(row, dict):
+                msg = "Orca worker-list contained a malformed worker entry"
+                raise TypeError(msg)
+            self._ensure_no_matching_worker(
+                row,
+                run_id=run_id,
+                default_run=workers.get("run_id") or workers.get("runId"),
+                criteria=criteria,
+                claimed=(claimed_tasks, claimed_dispatches),
+            )
         return {
             "verified": True,
             "run": run_id,
             "mailbox": mailbox,
-            "tasks_checked": len(tasks["tasks"]),
+            "tasks_checked": len(task_rows),
             "matched_tasks": 0,
+            "workers_checked": len(worker_rows),
+            "matched_workers": 0,
+            "checked_request_ids": sorted(criteria["request_ids"]),
         }
 
-    def cleanup_no_effect_residue(self, handle: dict | None) -> dict:
-        """Check WORKSPACE_FILES on the worktree and remove only provably owned files."""
-        from django_ergo.bots.worker_chat_access import WORKSPACE_FILES
+    @staticmethod
+    def _workspace_residue_spec(handle: dict | None) -> tuple[str, list[str], str]:
+        from django_ergo.bots import worker_chat_access
 
         handle = handle or {}
-        root = str(handle.get("path") or "")
-        tools = [
-            str(f)
-            for f in (
-                *(handle.get("chat_tools") or []),
-                *(handle.get("checkin_files") or []),
+        if not isinstance(handle, dict):
+            msg = "AgentLaunch handle is malformed"
+            raise TypeError(msg)
+        raw_chat = handle.get("chat_tools")
+        raw_checkin = handle.get("checkin_files")
+        for field_name, raw_val in (
+            ("chat_tools", raw_chat),
+            ("checkin_files", raw_checkin),
+        ):
+            if raw_val is not None and not isinstance(raw_val, list | tuple):
+                msg = f"AgentLaunch handle {field_name} is malformed"
+                raise TypeError(msg)
+        known_files = tuple(
+            dict.fromkeys(
+                (
+                    *worker_chat_access.WORKSPACE_FILES,
+                    getattr(
+                        worker_chat_access,
+                        "CHECKIN_SCRIPT_NAME",
+                        "ergo-worker-checkin-hook.py",
+                    ),
+                    getattr(
+                        worker_chat_access,
+                        "CHECKIN_CONFIG_NAME",
+                        "ergo-worker-checkin.json",
+                    ),
+                )
             )
-        ]
-        handle_files = [f for f in dict.fromkeys(tools) if f in WORKSPACE_FILES]
-        owner = next(
-            (
-                f.removeprefix(CHAT_TOOLS_OWNER_PREFIX)
-                for f in tools
-                if f.startswith(CHAT_TOOLS_OWNER_PREFIX)
-            ),
-            "",
         )
+        tools = [
+            str(f) for f in dict.fromkeys((*(raw_chat or ()), *(raw_checkin or ())))
+        ]
+        handle_files = [f for f in tools if f in known_files]
+        marker_owners = {
+            f.removeprefix(CHAT_TOOLS_OWNER_PREFIX)
+            for f in tools
+            if f.startswith(CHAT_TOOLS_OWNER_PREFIX)
+        }
+        if len(marker_owners) > 1:
+            msg = "AgentLaunch handle has conflicting chat_tools owner entries"
+            raise ValueError(msg)
+        marker_owner = next(iter(marker_owners), "")
+        explicit_owner = handle.get("workspace_owner")
+        if explicit_owner is not None and not isinstance(explicit_owner, str):
+            msg = "AgentLaunch handle workspace_owner is malformed"
+            raise TypeError(msg)
+        explicit_owner = explicit_owner or ""
+        if explicit_owner and marker_owner and explicit_owner != marker_owner:
+            msg = "AgentLaunch handle workspace_owner conflicts with chat_tools owner"
+            raise ValueError(msg)
+        return (
+            str(handle.get("path") or ""),
+            handle_files,
+            explicit_owner or marker_owner,
+        )
+
+    def cleanup_no_effect_residue(self, handle: dict | None) -> dict:
+        """Check workspace files on the worktree and remove only provably owned files."""
+        from django_ergo.bots import worker_chat_access
+
+        root, handle_files, owner = self._workspace_residue_spec(handle)
         if not root:
+            if handle_files or owner:
+                msg = "AgentLaunch handle records workspace residue without a path"
+                raise ValueError(msg)
             return {
                 "path": "",
                 "path_exists": False,
                 "owner_marker": None,
-                "expected_owner": owner or None,
+                "expected_owner": None,
                 "found": [],
                 "removed": [],
+                "pruned": [],
                 "marker_removed": False,
             }
 
+        known_files = list(
+            dict.fromkeys(
+                (
+                    *worker_chat_access.WORKSPACE_FILES,
+                    getattr(
+                        worker_chat_access,
+                        "CHECKIN_SCRIPT_NAME",
+                        "ergo-worker-checkin-hook.py",
+                    ),
+                    getattr(
+                        worker_chat_access,
+                        "CHECKIN_CONFIG_NAME",
+                        "ergo-worker-checkin.json",
+                    ),
+                )
+            )
+        )
+        owned_hook_names = sorted(
+            getattr(
+                worker_chat_access,
+                "ERGO_AGY_HOOK_NAMES",
+                frozenset(
+                    {
+                        worker_chat_access.AGY_HOOK_NAME,
+                        "ergo-worker-checkin-approve",
+                    }
+                ),
+            )
+        )
         payload = {
             "root": root,
-            "workspace_files": list(WORKSPACE_FILES),
+            "workspace_files": known_files,
             "handle_files": handle_files,
             "owner_file": CHAT_TOOLS_OWNER_FILE,
             "expected_owner": owner,
+            "agy_hooks_file": worker_chat_access.AGY_HOOKS,
+            "owned_hook_names": owned_hook_names,
         }
-        helper = (
-            "import errno, fcntl, json, os, sys, time\n"
-            "cfg = json.loads(sys.argv[1])\n"
-            "root = cfg['root']\n"
-            "if not os.path.lexists(root):\n"
-            "    print(json.dumps({'path': root, 'path_exists': False, 'owner_marker': None, 'found': [], 'removed': [], 'marker_removed': False}))\n"
-            "    sys.exit(0)\n"
-            "real_root = os.path.realpath(root)\n"
-            "if not os.path.isdir(real_root):\n"
-            "    print(json.dumps({'refused': 'worktree path is not a directory'}))\n"
-            "    sys.exit(0)\n"
-            "dir_fd = os.open(real_root, os.O_RDONLY)\n"
-            "try:\n"
-            "    deadline = time.monotonic() + 30.0\n"
-            "    while True:\n"
-            "        try:\n"
-            "            fcntl.flock(dir_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-            "            break\n"
-            "        except OSError as exc:\n"
-            "            if exc.errno not in (errno.EAGAIN, errno.EACCES) or time.monotonic() >= deadline:\n"
-            "                print(json.dumps({'refused': 'timed out locking worktree directory'}))\n"
-            "                sys.exit(0)\n"
-            "            time.sleep(0.05)\n"
-            "    owner_path = os.path.join(real_root, cfg['owner_file'])\n"
-            "    if os.path.islink(owner_path):\n"
-            "        print(json.dumps({'refused': 'ownership marker is a symlink'}))\n"
-            "        sys.exit(0)\n"
-            "    marker_exists = os.path.exists(owner_path)\n"
-            "    marker_value = None\n"
-            "    if marker_exists:\n"
-            "        with open(owner_path, encoding='utf-8', errors='replace') as fh:\n"
-            "            marker_value = fh.read()\n"
-            "    found = []\n"
-            "    for rel in cfg['workspace_files']:\n"
-            "        parent = os.path.dirname(rel)\n"
-            "        if parent and os.path.islink(os.path.join(real_root, parent)):\n"
-            "            continue\n"
-            "        if os.path.lexists(os.path.join(real_root, rel)):\n"
-            "            found.append(rel)\n"
-            "    expected_owner = cfg['expected_owner']\n"
-            "    handle_files = cfg['handle_files']\n"
-            "    if marker_exists:\n"
-            "        if not expected_owner or marker_value != expected_owner:\n"
-            "            print(json.dumps({'refused': 'worktree ownership marker belongs to another launch', 'found': found}))\n"
-            "            sys.exit(0)\n"
-            "        owner_status = 'matched'\n"
-            "        can_remove = True\n"
-            "    else:\n"
-            "        owner_status = None\n"
-            "        can_remove = bool(not expected_owner and handle_files)\n"
-            "    removed = []\n"
-            "    marker_removed = False\n"
-            "    if can_remove:\n"
-            "        for rel in handle_files:\n"
-            "            parent = os.path.dirname(rel)\n"
-            "            if parent and os.path.islink(os.path.join(real_root, parent)):\n"
-            "                continue\n"
-            "            p = os.path.join(real_root, rel)\n"
-            "            if os.path.lexists(p) and not os.path.islink(p) and os.path.isfile(p):\n"
-            "                os.unlink(p)\n"
-            "                removed.append(rel)\n"
-            "                if parent:\n"
-            "                    try:\n"
-            "                        os.rmdir(os.path.join(real_root, parent))\n"
-            "                    except OSError:\n"
-            "                        pass\n"
-            "        if marker_exists:\n"
-            "            os.unlink(owner_path)\n"
-            "            marker_removed = True\n"
-            "    print(json.dumps({'path': real_root, 'path_exists': True, 'owner_marker': owner_status, 'found': found, 'removed': removed, 'marker_removed': marker_removed}))\n"
-            "finally:\n"
-            "    os.close(dir_fd)\n"
-        )
+        helper = Path(__file__).with_name("orca_residue.py").read_text(encoding="utf-8")
         proc = self._on_files_host(
             f"python3 - {shlex.quote(json.dumps(payload))}",
             input=helper.encode("utf-8"),
