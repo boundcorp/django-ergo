@@ -1924,3 +1924,628 @@ def test_legitimate_guard_refusal_journal_preserved_without_blocking_later_start
     assert AgentLaunch.objects.filter(
         key="refused-codex", status="recovery_needed"
     ).exists()
+
+
+# -- Pre-task (no-effect) settlement tests (fakes only) -----------------------
+
+
+def _make_launch_prepared_row(
+    env,
+    monkeypatch,
+    *,
+    key="prep-stuck-1",
+    worktree_path="/work",
+    attach_chat_tools=False,
+):
+    ctx, plugin, calls, _ = env
+    monkeypatch.setattr(plugin, "files_host", "")
+    place = plugin.environment or "local"
+    meta = dict(ctx.session.metadata or {})
+    meta["orca"] = {place: {"mailbox": "mailbox", "run": "run"}}
+    ctx.session.metadata = meta
+    ctx.session.save(update_fields=["metadata"])
+    monkeypatch.setattr(
+        plugin,
+        "resolved_worktree",
+        lambda _: (f"id:worktree::{worktree_path}", worktree_path),
+    )
+    phase_error = "dispatch refused" if attach_chat_tools else "trust seed failed"
+    if attach_chat_tools:
+        monkeypatch.setattr(plugin, "seed_claude_trust", lambda *_: None)
+        monkeypatch.setattr(
+            plugin,
+            "attach_worker_chat_tools",
+            lambda _ctx, _agent, _path: [
+                "ergo-worker-chat-mcp.py",
+                "ergo-worker-mcp.json",
+                ".mcp.json",
+                "owner:owner-1",
+            ],
+        )
+        monkeypatch.setattr(
+            plugin,
+            "dispatch",
+            lambda *a, **kw: (_ for _ in ()).throw(ValueError(phase_error)),
+        )
+    else:
+        monkeypatch.setattr(
+            plugin,
+            "seed_claude_trust",
+            lambda *_: (_ for _ in ()).throw(ValueError(phase_error)),
+        )
+        monkeypatch.setattr(
+            plugin,
+            "seed_agy_trust",
+            lambda *_: (_ for _ in ()).throw(ValueError(phase_error)),
+        )
+
+    with pytest.raises(ValueError, match=phase_error):
+        plugin.start_worker(
+            ctx,
+            "Fix RLS pilot",
+            f"path:{worktree_path}",
+            agent="claude",
+            title="RLS pilot",
+            launch_key=key,
+        )
+    intent = AgentLaunch.objects.get(key=key)
+    assert intent.status == "recovery_needed"
+    assert intent.evidence["phase"] == "launch_prepared"
+    return intent
+
+
+def test_settle_no_effect_happy_path_releases_fence_and_keeps_row(
+    launch_env, monkeypatch, tmp_path
+):
+    """Happy path for a launch_prepared failure: settles, releases fence, retains row."""
+    from django_ergo.bots import agent_launches
+
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    ctx, plugin, calls, _ = launch_env
+    intent = _make_launch_prepared_row(
+        launch_env, monkeypatch, key="prep-happy", worktree_path=str(wt)
+    )
+    # The stuck launch_prepared row blocks a new start until settled.
+    with pytest.raises(ValueError, match="Workspace already has an active"):
+        plugin.start_worker(
+            ctx, "Next task", f"path:{wt}", launch_key="blocked-while-prep"
+        )
+
+    # An unrelated task in the same Orca Run does not block settlement.
+    def cli_unrelated(args):
+        if args[:2] == ["orchestration", "task-list"]:
+            calls.append(args)
+            return {
+                "tasks": [
+                    {
+                        "id": "task_other",
+                        "run_id": "run",
+                        "title": "Earlier unrelated task",
+                        "spec": "Do something unrelated earlier",
+                    }
+                ]
+            }
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_unrelated)
+    result = agent_launches.settle_no_effect(
+        intent.pk,
+        plugin,
+        reason="Verified no Orca task and clean worktree",
+        settled_by="coordinator",
+    )
+    assert result["status"] == "settled_no_effect"
+    assert result["already_settled"] is False
+    assert result["orca_check"]["verified"] is True
+    assert result["orca_check"]["tasks_checked"] == 1
+    assert result["local_residue"]["found"] == []
+    assert result["local_residue"]["removed"] == []
+
+    intent.refresh_from_db()
+    assert intent.status == "settled_no_effect"
+    assert intent.evidence["settled_by"] == "coordinator"
+    assert intent.evidence["reason"] == "Verified no Orca task and clean worktree"
+    assert intent.evidence["settled_at"]
+    assert intent.evidence["orca_check"]["verified"] is True
+    assert intent.evidence["local_residue"]["removed"] == []
+
+    # Fence is now released for a fresh launch_key in the same worktree.
+    assert agent_launches._holds_fence(intent) is False
+    stored_spec = {}
+
+    def cli_launch(args):
+        calls.append(args)
+        if args[:2] == ["orchestration", "task-create"]:
+            stored_spec["spec"] = args[args.index("--spec") + 1]
+            return {"taskId": "task-new"}
+        if args[:2] == ["orchestration", "task-list"]:
+            return {"tasks": [{"id": "task-new", "spec": stored_spec["spec"]}]}
+        if args[:2] == ["orchestration", "worker-start"]:
+            return {"dispatchId": "dispatch-new"}
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_launch)
+    started = plugin.start_worker(
+        ctx, "Next task", f"path:{wt}", launch_key="after-settlement"
+    )
+    assert started["id"]
+    assert AgentLaunch.objects.filter(pk=intent.pk, status="settled_no_effect").exists()
+
+
+@pytest.mark.parametrize(
+    "phase", ["", "worktree_create", "worktree_created", "launch_prepared"]
+)
+def test_settle_no_effect_accepts_all_pre_task_phases_and_full_fallback(
+    launch_env, monkeypatch, tmp_path, phase
+):
+    """Every phase at or before launch_prepared is eligible; --full falls back cleanly."""
+    from django_ergo.bots import agent_launches
+
+    wt = tmp_path / f"wt-{phase or 'empty'}"
+    wt.mkdir()
+    ctx, plugin, calls, _ = launch_env
+    intent = _make_launch_prepared_row(
+        launch_env,
+        monkeypatch,
+        key=f"prep-phase-{phase or 'empty'}",
+        worktree_path=str(wt),
+    )
+    intent.evidence = {**intent.evidence, "phase": phase}
+    intent.save(update_fields=["evidence", "updated_at"])
+
+    def cli_legacy(args):
+        calls.append(args)
+        if args[:2] == ["orchestration", "task-list"] and "--full" in args:
+            msg = "Unknown flag --full"
+            raise OrcaError(msg)
+        if args[:2] == ["orchestration", "task-list"]:
+            return {"tasks": []}
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_legacy)
+    result = agent_launches.settle_no_effect(
+        intent.pk, plugin, reason=f"Settle {phase!r}", settled_by="operator"
+    )
+    assert result["status"] == "settled_no_effect"
+    assert any(
+        c[:2] == ["orchestration", "task-list"] and "--full" not in c for c in calls
+    )
+
+
+def test_settle_no_effect_leaves_files_when_marker_missing_on_owned_handle(
+    launch_env, monkeypatch, tmp_path
+):
+    """Under #481, an owned handle whose on-disk marker is gone leaves files untouched."""
+    from django_ergo.bots import agent_launches
+
+    wt = tmp_path / "wt-missing-marker"
+    wt.mkdir()
+    (wt / ".mcp.json").write_text("{}")
+    _, plugin, _, _ = launch_env
+    intent = _make_launch_prepared_row(
+        launch_env,
+        monkeypatch,
+        key="prep-missing-marker",
+        worktree_path=str(wt),
+        attach_chat_tools=True,
+    )
+    monkeypatch.setattr(plugin, "cli_json", lambda _args: {"tasks": []})
+    result = agent_launches.settle_no_effect(
+        intent.pk, plugin, reason="Marker missing", settled_by="operator"
+    )
+    assert result["status"] == "settled_no_effect"
+    assert result["local_residue"]["found"] == [".mcp.json"]
+    assert result["local_residue"]["removed"] == []
+    assert (wt / ".mcp.json").exists()
+
+
+def test_settle_agent_launch_command_rejects_unknown_or_invalid_id(launch_env):
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+
+    with pytest.raises(CommandError, match="Invalid"):
+        call_command("settle_agent_launch", "not-a-uuid", reason="bad")
+    with pytest.raises(CommandError, match="No AgentLaunch"):
+        call_command(
+            "settle_agent_launch",
+            "00000000-0000-0000-0000-000000000000",
+            reason="missing",
+        )
+
+
+def test_settle_no_effect_refuses_concurrent_mutation_between_locks(
+    launch_env, monkeypatch, tmp_path
+):
+    """If the row mutates while Orca is queried, the second select_for_update lock fences."""
+    from django_ergo.bots import agent_launches
+
+    wt = tmp_path / "wt-race"
+    wt.mkdir()
+    _, plugin, _, _ = launch_env
+    intent = _make_launch_prepared_row(
+        launch_env, monkeypatch, key="prep-race", worktree_path=str(wt)
+    )
+
+    def cli_mutate_during_check(args):
+        AgentLaunch.objects.filter(pk=intent.pk).update(
+            handle={**intent.handle, "task": "task_raced"}
+        )
+        return {"tasks": []}
+
+    monkeypatch.setattr(plugin, "cli_json", cli_mutate_during_check)
+    with pytest.raises(ValueError, match="already records task"):
+        agent_launches.settle_no_effect(
+            intent.pk, plugin, reason="Race check", settled_by="operator"
+        )
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+    assert intent.handle["task"] == "task_raced"
+
+
+def test_settle_no_effect_management_command_and_owned_residue_cleanup(
+    launch_env, monkeypatch, tmp_path
+):
+    """Management command settles via registry and cleans only owned WORKSPACE_FILES."""
+    from django.core.management import call_command
+    from django.core.management.base import CommandError
+
+    from django_ergo.bots import webhooks
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.bots.worker_chat_access import WORKSPACE_FILES
+    from django_ergo.plugins.orca import CHAT_TOOLS_OWNER_FILE
+
+    wt = tmp_path / "wt-owned"
+    wt.mkdir()
+    ctx, plugin, calls, _ = launch_env
+    # Write owned chat-tool files + an unrelated repo file + an unowned WORKSPACE_FILE.
+    (wt / CHAT_TOOLS_OWNER_FILE).write_text("owner-1")
+    (wt / "ergo-worker-chat-mcp.py").write_text("# proxy")
+    (wt / "ergo-worker-mcp.json").write_text("{}")
+    (wt / ".mcp.json").write_text("{}")
+    (wt / "mcp.json").write_text('{"other": true}')
+    (wt / "README.md").write_text("keep me")
+
+    intent = _make_launch_prepared_row(
+        launch_env,
+        monkeypatch,
+        key="prep-owned",
+        worktree_path=str(wt),
+        attach_chat_tools=True,
+    )
+
+    def cli_empty(args):
+        if args[:2] == ["orchestration", "task-list"]:
+            calls.append(args)
+            return {"tasks": []}
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_empty)
+    registry = BotRegistry()
+    registry.add(ctx.bot)
+    prev = webhooks.get_registry()
+    webhooks.set_registry(registry)
+    try:
+        with pytest.raises(CommandError):
+            call_command("settle_agent_launch", str(intent.pk), reason="   ")
+        call_command(
+            "settle_agent_launch",
+            str(intent.pk),
+            reason="Verified no task via CLI",
+            by="lee",
+        )
+    finally:
+        webhooks.set_registry(prev)
+
+    intent.refresh_from_db()
+    assert intent.status == "settled_no_effect"
+    assert intent.evidence["settled_by"] == "lee"
+    residue = intent.evidence["local_residue"]
+    assert set(residue["found"]) == {
+        "ergo-worker-chat-mcp.py",
+        "ergo-worker-mcp.json",
+        ".mcp.json",
+        "mcp.json",
+    }
+    assert set(residue["removed"]) == {
+        "ergo-worker-chat-mcp.py",
+        "ergo-worker-mcp.json",
+        ".mcp.json",
+    }
+    assert residue["marker_removed"] is True
+    assert not (wt / CHAT_TOOLS_OWNER_FILE).exists()
+    assert not (wt / "ergo-worker-chat-mcp.py").exists()
+    assert (wt / "mcp.json").exists()
+    assert (wt / "README.md").exists()
+    assert set(residue["found"]) <= set(WORKSPACE_FILES)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "expected_match"),
+    [
+        (
+            lambda intent, _w: setattr(intent, "status", "launching"),
+            "status is 'launching'",
+        ),
+        (
+            lambda intent, _w: setattr(intent, "status", "recovering"),
+            "status is 'recovering'",
+        ),
+        (
+            lambda intent, _w: setattr(intent, "status", "watch_needed"),
+            "status is 'watch_needed'",
+        ),
+        (lambda intent, w: setattr(intent, "worker", w), "watcher worker"),
+        (
+            lambda intent, _w: intent.handle.update(task="task_1"),
+            "handle already records task",
+        ),
+        (
+            lambda intent, _w: intent.handle.update(run="run_1"),
+            "handle already records run",
+        ),
+        (
+            lambda intent, _w: intent.handle.update(mailbox="term_1"),
+            "handle already records mailbox",
+        ),
+        (
+            lambda intent, _w: intent.handle.update(dispatch="ctx_1"),
+            "handle already records dispatch",
+        ),
+        (lambda intent, _w: intent.evidence.update(phase="mailbox"), "phase 'mailbox'"),
+        (
+            lambda intent, _w: intent.evidence.update(phase="task_create"),
+            "phase 'task_create'",
+        ),
+        (
+            lambda intent, _w: intent.evidence.update(phase="task_verification"),
+            "phase 'task_verification'",
+        ),
+        (
+            lambda intent, _w: intent.evidence.update(phase="agy_starting"),
+            "phase 'agy_starting'",
+        ),
+        (
+            lambda intent, _w: intent.evidence.update(phase="worker_start"),
+            "phase 'worker_start'",
+        ),
+        (
+            lambda intent, _w: intent.evidence.update(phase="recovery_blocked"),
+            "phase 'recovery_blocked'",
+        ),
+        (
+            lambda intent, _w: intent.evidence.update(active_attempt_id="att-live"),
+            "active_attempt_id",
+        ),
+        (
+            lambda intent, _w: intent.evidence.update(terminated_attempts=[]),
+            "terminated_attempts count",
+        ),
+        (
+            lambda intent, _w: intent.evidence.update(attempt_seq=2),
+            "terminated_attempts count",
+        ),
+        (lambda intent, _w: intent.evidence.pop("attempt_seq", None), "attempt_seq"),
+        (
+            lambda intent, _w: intent.evidence["terminated_attempts"][0].pop(
+                "attempt_id", None
+            ),
+            "missing attempt_id",
+        ),
+        (
+            lambda intent, _w: intent.evidence["terminated_attempts"][0].pop(
+                "terminated_at", None
+            ),
+            "missing terminated_at",
+        ),
+    ],
+)
+def test_settle_no_effect_each_precondition_failure_refuses_without_mutation(
+    launch_env, monkeypatch, mutate, expected_match
+):
+    """Every precondition failure on its own refuses and leaves the row untouched."""
+    from django_ergo.bots import agent_launches
+
+    ctx, plugin, calls, _ = launch_env
+    intent = _make_launch_prepared_row(launch_env, monkeypatch, key="prep-precond")
+    dummy_worker = Worker.objects.create(
+        session=ctx.session, bot_name=ctx.bot.name, function="agent:orca", title="w"
+    )
+    mutate(intent, dummy_worker)
+    intent.save()
+    saved_status = intent.status
+    saved_evidence = dict(intent.evidence)
+    saved_handle = dict(intent.handle)
+
+    before = list(calls)
+    with pytest.raises(ValueError, match=expected_match):
+        agent_launches.settle_no_effect(
+            intent.pk, plugin, reason="Should refuse", settled_by="operator"
+        )
+    assert calls == before
+    intent.refresh_from_db()
+    assert intent.status == saved_status
+    assert intent.evidence == saved_evidence
+    assert intent.handle == saved_handle
+
+
+def test_settle_no_effect_refuses_when_orca_reports_matching_task(
+    launch_env, monkeypatch, tmp_path
+):
+    from django_ergo.bots import agent_launches
+
+    wt = tmp_path / "wt-task"
+    wt.mkdir()
+    _, plugin, _, _ = launch_env
+    intent = _make_launch_prepared_row(
+        launch_env,
+        monkeypatch,
+        key="prep-orca-task",
+        worktree_path=str(wt),
+    )
+    monkeypatch.setattr(
+        plugin,
+        "cli_json",
+        lambda args: {
+            "tasks": [
+                {
+                    "id": "task_99",
+                    "run_id": "run",
+                    "title": "RLS pilot",
+                    "spec": "Fix RLS pilot\n\ncheckpoint",
+                }
+            ]
+        },
+    )
+    with pytest.raises(ValueError, match="matches this launch"):
+        agent_launches.settle_no_effect(
+            intent.pk, plugin, reason="Check task", settled_by="operator"
+        )
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+
+
+def test_settle_no_effect_refuses_when_orca_unqueryable_or_uncertain(
+    launch_env, monkeypatch, tmp_path
+):
+    from django_ergo.bots import agent_launches
+
+    wt = tmp_path / "wt-unqueryable"
+    wt.mkdir()
+    ctx, plugin, _, _ = launch_env
+    intent = _make_launch_prepared_row(
+        launch_env, monkeypatch, key="prep-orca-err", worktree_path=str(wt)
+    )
+
+    monkeypatch.setattr(
+        plugin,
+        "cli_json",
+        lambda _args: (_ for _ in ()).throw(OrcaError("orca unreachable")),
+    )
+    with pytest.raises(ValueError, match="task-list query failed"):
+        agent_launches.settle_no_effect(
+            intent.pk, plugin, reason="Orca down", settled_by="operator"
+        )
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+
+    # Paginated/truncated response is uncertain and must also refuse.
+    monkeypatch.setattr(
+        plugin, "cli_json", lambda _args: {"tasks": [], "nextCursor": "more"}
+    )
+    with pytest.raises(ValueError, match="truncated or paginated"):
+        agent_launches.settle_no_effect(
+            intent.pk, plugin, reason="Truncated", settled_by="operator"
+        )
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+
+    # Missing Run in session metadata also cannot be queried and must refuse.
+    ctx.session.metadata = {}
+    ctx.session.save(update_fields=["metadata"])
+    with pytest.raises(ValueError, match="Orca run is not recorded"):
+        agent_launches.settle_no_effect(
+            intent.pk, plugin, reason="No run", settled_by="operator"
+        )
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+
+
+def test_settle_no_effect_refuses_foreign_owner_marker_without_deleting_files(
+    launch_env, monkeypatch, tmp_path
+):
+    from django_ergo.bots import agent_launches
+    from django_ergo.plugins.orca import CHAT_TOOLS_OWNER_FILE
+
+    wt = tmp_path / "wt-foreign"
+    wt.mkdir()
+    (wt / CHAT_TOOLS_OWNER_FILE).write_text("someone-elses-owner-id")
+    (wt / ".mcp.json").write_text("{}")
+
+    _, plugin, _, _ = launch_env
+    intent = _make_launch_prepared_row(
+        launch_env,
+        monkeypatch,
+        key="prep-foreign",
+        worktree_path=str(wt),
+        attach_chat_tools=True,
+    )
+    monkeypatch.setattr(plugin, "cli_json", lambda _args: {"tasks": []})
+
+    with pytest.raises(ValueError, match="another launch"):
+        agent_launches.settle_no_effect(
+            intent.pk, plugin, reason="Foreign owner", settled_by="operator"
+        )
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+    assert (wt / CHAT_TOOLS_OWNER_FILE).read_text() == "someone-elses-owner-id"
+    assert (wt / ".mcp.json").exists()
+
+
+def test_settle_no_effect_idempotent_and_blocks_same_key_retry_and_recovery(
+    launch_env, monkeypatch, tmp_path
+):
+    from django_ergo.bots import agent_launches
+
+    wt = tmp_path / "wt-idem"
+    wt.mkdir()
+    ctx, plugin, calls, _ = launch_env
+    intent = _make_launch_prepared_row(
+        launch_env, monkeypatch, key="prep-idem", worktree_path=str(wt)
+    )
+    monkeypatch.setattr(plugin, "cli_json", lambda _args: {"tasks": []})
+
+    first = agent_launches.settle_no_effect(
+        intent.pk, plugin, reason="First settle", settled_by="lee"
+    )
+    assert first["already_settled"] is False
+
+    # Re-settling is idempotent, does not touch Orca again, and preserves original evidence.
+    before = list(calls)
+    second = agent_launches.settle_no_effect(
+        intent.pk, plugin, reason="Second settle", settled_by="other"
+    )
+    assert calls == before
+    assert second["already_settled"] is True
+    assert second["status"] == "settled_no_effect"
+    assert second["reason"] == "First settle"
+    assert second["settled_by"] == "lee"
+
+    # Same-key retry refuses and never creates a new start or worker.
+    with pytest.raises(ValueError, match="settled_no_effect"):
+        plugin.start_worker(
+            ctx,
+            "Fix RLS pilot",
+            f"path:{wt}",
+            agent="claude",
+            title="RLS pilot",
+            launch_key="prep-idem",
+        )
+    with pytest.raises(ValueError, match="settled_no_effect"):
+        plugin.recover_launch(ctx, "prep-idem")
+    assert calls == before
+    assert Worker.objects.count() == 0
+    assert AgentLaunch.objects.filter(pk=intent.pk, status="settled_no_effect").exists()
+
+
+@pytest.mark.parametrize("phase", ["task_verification", "agy_starting"])
+def test_settle_no_effect_refuses_predispatch_rows_with_task(
+    predispatch_env, monkeypatch, phase
+):
+    """Rows at task_verification or agy_starting with a recorded task are never eligible."""
+    from django_ergo.bots import agent_launches
+
+    ctx, plugin, calls, _ = predispatch_env
+    intent = _fail_agy_predispatch(predispatch_env, key=f"predisp-{phase}")
+    if phase == "task_verification":
+        intent.evidence = {**intent.evidence, "phase": "task_verification"}
+        intent.save(update_fields=["evidence", "updated_at"])
+
+    before = list(calls)
+    with pytest.raises(ValueError, match="task|phase"):
+        agent_launches.settle_no_effect(
+            intent.pk, plugin, reason="Must refuse", settled_by="operator"
+        )
+    assert calls == before
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"

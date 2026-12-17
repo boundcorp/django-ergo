@@ -69,10 +69,23 @@ request-recovery API cannot prove that repeating a launch is safe.
 3. If `row.handle` already contains a dispatch, replay the original tool request
    with its original key to recover the watcher. If the dispatch is unknown,
    preserve `recovery_needed` (or interrupted `launching`) while reconciling the
-   exact Run/task with Orca operator evidence. This implementation intentionally
-   has no tool to attach a guessed dispatch or reset an uncertain launch for
-   retry. Escalate an unresolved identity to the Orca operator; a supported,
-   authenticated upstream receipt is needed before extending automated recovery.
+   exact Run/task with Orca operator evidence. For a `recovery_needed` row stuck
+   at `launch_prepared` (or an earlier pre-task phase with no `task`, `run`,
+   `mailbox`, or `dispatch`), an operator may explicitly settle that single row as
+   `settled_no_effect` after verifying no task exists in Orca and cleaning any
+   launch-owned chat-tool files:
+
+   ```sh
+   python manage.py settle_agent_launch <LAUNCH_UUID> --reason "..."
+   ```
+
+   This refuses if any precondition, read-only Orca `task-list` check, or
+   chat-tool ownership-marker check fails or is uncertain, retains the row, and
+   releases the worktree fence without allowing recovery or same-key retry. This
+   implementation intentionally has no tool to attach a guessed dispatch or
+   reset an uncertain launch for retry. Escalate an unresolved identity to the
+   Orca operator; a supported, authenticated upstream receipt is needed before
+   extending automated recovery.
 
 This provides **no automatic duplicate retry for one key** and recoverable known
 dispatches. It does **not** guarantee exactly-once external execution: Orca may
