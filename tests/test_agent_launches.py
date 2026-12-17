@@ -2246,13 +2246,16 @@ def test_settle_no_effect_management_command_and_owned_residue_cleanup(
     (wt / "mcp.json").write_text('{"other": true}')
     (wt / "README.md").write_text("keep me")
 
-    intent = _make_launch_prepared_row(
-        launch_env,
-        monkeypatch,
-        key="prep-owned",
-        worktree_path=str(wt),
-        attach_chat_tools=True,
-    )
+    with monkeypatch.context() as m:
+        # Simulate detach failing/not completing at crash time so owned residue remains for settlement.
+        m.setattr(plugin, "detach_worker_chat_tools", lambda *a, **kw: None)
+        intent = _make_launch_prepared_row(
+            launch_env,
+            monkeypatch,
+            key="prep-owned",
+            worktree_path=str(wt),
+            attach_chat_tools=True,
+        )
 
     def cli_empty(args):
         if args[:2] == ["orchestration", "task-list"]:
@@ -3297,3 +3300,152 @@ def test_settle_no_effect_checks_worker_list_retry_request_and_uncertain_respons
     assert res["status"] == "settled_no_effect"
     assert res["orca_check"]["workers_checked"] == 1
     assert req_id in res["orca_check"]["checked_request_ids"]
+
+
+def test_settle_no_effect_after_483_detach_preserves_user_hooks(
+    predispatch_env, monkeypatch, tmp_path
+):
+    """#483 detach on dispatch failure + #484 settlement both preserve user hooks."""
+    from django_ergo.bots import agent_launches
+    from django_ergo.plugins.orca import CHAT_TOOLS_OWNER_FILE
+
+    wt = tmp_path / "wt-483-real-detach"
+    wt.mkdir()
+    (wt / ".agents").mkdir()
+    user_hook = {"user-custom": {"PreToolUse": [{"matcher": "custom"}]}}
+    (wt / ".agents" / "hooks.json").write_text(json.dumps(user_hook))
+
+    ctx, plugin, calls, _ = predispatch_env
+    monkeypatch.setattr(plugin, "files_host", "")
+    place = plugin.environment or "local"
+    meta = dict(ctx.session.metadata or {})
+    meta["orca"] = {place: {"mailbox": "mailbox", "run": "run"}}
+    ctx.session.metadata = meta
+    ctx.session.save(update_fields=["metadata"])
+    monkeypatch.setattr(
+        plugin,
+        "resolved_worktree",
+        lambda _: (f"id:worktree::{wt}", str(wt)),
+    )
+    monkeypatch.setattr(plugin, "seed_agy_trust", lambda *_: None)
+    monkeypatch.setattr(plugin, "attach_worker_chat_tools", lambda *_: [])
+    monkeypatch.setattr(
+        plugin,
+        "dispatch",
+        lambda *a, **kw: (_ for _ in ()).throw(ValueError("dispatch failed early")),
+    )
+
+    with pytest.raises(ValueError, match="dispatch failed early"):
+        plugin.start_worker(
+            ctx,
+            "Checkin hook failure",
+            f"path:{wt}",
+            agent="antigravity",
+            title="Hook test",
+            launch_key="prep-483-real-detach",
+        )
+
+    intent = AgentLaunch.objects.get(key="prep-483-real-detach")
+    assert intent.status == "recovery_needed"
+    assert intent.evidence["phase"] == "launch_prepared"
+    assert intent.handle.get("workspace_owner")
+    assert "ergo-worker-checkin-hook.py" in (intent.handle.get("checkin_files") or [])
+    # #483 detach already removed the marker and check-in script, preserving the user hook.
+    assert not (wt / CHAT_TOOLS_OWNER_FILE).exists()
+    assert not (wt / "ergo-worker-checkin-hook.py").exists()
+    assert json.loads((wt / ".agents" / "hooks.json").read_text()) == user_hook
+
+    monkeypatch.setattr(
+        plugin,
+        "cli_json",
+        lambda args: {"workers": []}
+        if args[:2] == ["orchestration", "worker-list"]
+        else {"tasks": []},
+    )
+    result = agent_launches.settle_no_effect(
+        intent.pk,
+        plugin,
+        launch_key=intent.key,
+        session_id=intent.session_id,
+        reason="483 detach already cleaned Ergo hooks",
+        settled_by="operator",
+    )
+    assert result["status"] == "settled_no_effect"
+    assert result["local_residue"]["owner_marker"] is None
+    assert result["local_residue"]["removed"] == []
+    assert result["local_residue"]["pruned"] == []
+    assert json.loads((wt / ".agents" / "hooks.json").read_text()) == user_hook
+
+
+def test_settle_no_effect_482_fallback_and_fence_integration(
+    predispatch_env, monkeypatch, tmp_path
+):
+    """#482 fallback refuses settled_no_effect before routing; agy_starting fallback row stays unsettled."""
+    from django_ergo.bots import agent_launches
+    from django_ergo.bots import pools
+    from django_ergo.conversation.models import RouteDecision
+
+    ctx, plugin, calls, _ = predispatch_env
+    place = plugin.environment or "local"
+    meta = dict(ctx.session.metadata or {})
+    meta["orca"] = {place: {"mailbox": "mailbox", "run": "run"}}
+    ctx.session.metadata = meta
+    ctx.session.save(update_fields=["metadata"])
+
+    # 1. An agy_starting row with #482 provider_fallbacks evidence is refused without mutation.
+    agy_intent = _fail_agy_predispatch(predispatch_env, key="agy-482-fallback")
+    agy_intent.evidence = {
+        **agy_intent.evidence,
+        "provider_fallbacks": [
+            {"kind": "agy_starting_auto_fallback", "attempt_seq": 2}
+        ],
+    }
+    agy_intent.save(update_fields=["evidence", "updated_at"])
+    before_calls = list(calls)
+    with pytest.raises(ValueError, match="task|phase"):
+        agent_launches.settle_no_effect(
+            agy_intent.pk,
+            plugin,
+            launch_key=agy_intent.key,
+            session_id=agy_intent.session_id,
+            reason="Must refuse agy_starting fallback row",
+        )
+    assert calls == before_calls
+    agy_intent.refresh_from_db()
+    assert agy_intent.status == "recovery_needed"
+    assert len(agy_intent.evidence["provider_fallbacks"]) == 1
+
+    # 2. A settled_no_effect row refuses #482 ProviderFallback before dry-run routing.
+    wt = tmp_path / "wt-482-settled"
+    wt.mkdir()
+    prep = _make_launch_prepared_row(
+        predispatch_env, monkeypatch, key="prep-482-settled", worktree_path=str(wt)
+    )
+    monkeypatch.setattr(
+        plugin,
+        "cli_json",
+        lambda args: {"workers": []}
+        if args[:2] == ["orchestration", "worker-list"]
+        else {"tasks": []},
+    )
+    agent_launches.settle_no_effect(
+        prep.pk,
+        plugin,
+        launch_key=prep.key,
+        session_id=prep.session_id,
+        reason="Settle before fallback attempt",
+    )
+    decisions_before = RouteDecision.objects.count()
+    select_calls = []
+    monkeypatch.setattr(pools, "select_agent", lambda *a, **kw: select_calls.append(kw))
+    with pytest.raises(ValueError, match="settled_no_effect"):
+        plugin.recover_launch(
+            ctx,
+            "prep-482-settled",
+            agent="codex",
+            reason="Attempt fallback on settled row",
+        )
+    assert select_calls == []
+    assert RouteDecision.objects.count() == decisions_before
+    prep.refresh_from_db()
+    assert agent_launches._holds_fence(prep) is False
