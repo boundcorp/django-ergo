@@ -23,15 +23,12 @@ from dataclasses import asdict
 from dataclasses import dataclass
 from dataclasses import replace
 from hashlib import sha256
-from typing import TYPE_CHECKING
+from uuid import UUID
 from uuid import uuid4
 
 from django.db import transaction
 
 from django_ergo.conversation.models import AgentLaunch
-
-if TYPE_CHECKING:
-    from uuid import UUID
 
 MAX_KEY_LENGTH = 200
 REUSE_LIVENESS_SECONDS = 300
@@ -43,6 +40,16 @@ SETTLED_DISPATCH = ("completed", "failed", "cancelled", "abandoned")
 # later phase may have invoked worker-start and must fail closed.
 RECOVERABLE_PREDISPATCH_PHASES = frozenset({"task_verification", "agy_starting"})
 _FENCED_EFFECT_PHASES = frozenset({"task_create", "agy_starting", "worker_start"})
+SETTLED_NO_EFFECT_STATUS = "settled_no_effect"
+# Phases strictly at or before launch_prepared, all provably before
+# OrcaPlugin.dispatch() creates an Orca task:
+# - "": pre-checkpoint row created in launch() before execute() (agent_launches.py:1069-1085, 580)
+# - "worktree_create": scoped path before `worktree create` (plugins/orca.py:1916-1920)
+# - "worktree_created": scoped path before scope_metadata / _launch_agent (plugins/orca.py:1942)
+# - "launch_prepared": _launch_agent before trust seeding, chat tools, and dispatch() (plugins/orca.py:2141-2152, 2164)
+PRE_TASK_PHASES = frozenset(
+    {"", "worktree_create", "worktree_created", "launch_prepared"}
+)
 
 
 class LaunchFencedError(ValueError):
@@ -1141,6 +1148,15 @@ def _release_verified(other: AgentLaunch) -> bool:
     )
 
 
+def _settled_no_effect(other: AgentLaunch) -> bool:
+    return (
+        other.status == SETTLED_NO_EFFECT_STATUS
+        and other.worker_id is None
+        and not (other.handle or {}).get("task")
+        and not (other.handle or {}).get("dispatch")
+    )
+
+
 def _holds_fence(other: AgentLaunch) -> bool:
     """Whether an existing journal still claims its workspace for a writer.
 
@@ -1148,11 +1164,12 @@ def _holds_fence(other: AgentLaunch) -> bool:
     terminal), so it frees the workspace. Any other watcher (``queued``,
     ``running``, ``failed``, or ``cancelled``) keeps the fence until
     ``verify_external_release`` records Orca's settled dispatch and stopped
-    agent terminal(s). Launches without a watcher (launching, uncertain) fence.
+    agent terminal(s). Launches without a watcher (launching, uncertain) fence,
+    unless explicitly settled as having had no effect.
     """
     from django_ergo.conversation.models import WorkerStatus
 
-    if _no_effect_admission_failure(other):
+    if _no_effect_admission_failure(other) or _settled_no_effect(other):
         return False
     worker = other.worker
     if worker is None:
@@ -1469,6 +1486,8 @@ def recover(ctx, key: str, manager, *, fallback: ProviderFallback | None = None)
     if intent.spec_hash != expected_digest:
         msg = "launch_key already binds a different spec or authorization scope"
         raise ValueError(msg)
+    if intent.status == SETTLED_NO_EFFECT_STATUS:
+        raise ValueError(_blocked(intent))
 
     plan = _RecoveryContext(orig_spec=orig_spec, effective_spec=orig_spec)
     if fallback is not None and fallback.active:
@@ -1501,6 +1520,11 @@ def recover(ctx, key: str, manager, *, fallback: ProviderFallback | None = None)
 
 
 def _blocked(intent: AgentLaunch) -> str:
+    if intent.status == SETTLED_NO_EFFECT_STATUS:
+        return (
+            f"Orca launch {intent.pk} (launch_key={intent.key}) is settled_no_effect "
+            "and cannot be recovered or retried; issue a new launch with a fresh launch_key."
+        )
     evidence = intent.evidence or {}
     handle = intent.handle or {}
     phase = evidence.get("phase", "validation")
@@ -1520,7 +1544,314 @@ def _blocked(intent: AgentLaunch) -> str:
                 and handle.get("task")
                 else "Operator: inspect this AgentLaunch journal and reconcile its exact worktree, "
                 "task and Run with Orca worker-show/task-list; retain blocked state if the "
-                "original dispatch cannot be established. No request recovery API is assumed."
+                "original dispatch cannot be established, or settle a pre-task failure with "
+                "manage.py settle_agent_launch. No request recovery API is assumed."
             )
         )
     )
+
+
+def _validate_terminated_attempts(launch_pk: UUID, evidence: dict) -> tuple[int, int]:
+    attempt_seq = evidence.get("attempt_seq")
+    if (
+        not isinstance(attempt_seq, int)
+        or isinstance(attempt_seq, bool)
+        or attempt_seq < 1
+    ):
+        msg = (
+            f"AgentLaunch {launch_pk} has invalid or missing attempt_seq="
+            f"{attempt_seq!r}"
+        )
+        raise ValueError(msg)
+    terminated = evidence.get("terminated_attempts")
+    if not isinstance(terminated, list) or len(terminated) != attempt_seq:
+        count = len(terminated) if isinstance(terminated, list) else None
+        msg = (
+            f"AgentLaunch {launch_pk} terminated_attempts count ({count!r}) "
+            f"does not match attempt_seq ({attempt_seq})"
+        )
+        raise ValueError(msg)
+    seen_ids: set[str] = set()
+    for index, entry in enumerate(terminated):
+        if not isinstance(entry, dict):
+            msg = f"AgentLaunch {launch_pk} terminated_attempts[{index}] is malformed"
+            raise TypeError(msg)
+        attempt_id = entry.get("attempt_id")
+        if not attempt_id or not isinstance(attempt_id, str):
+            msg = (
+                f"AgentLaunch {launch_pk} terminated_attempts[{index}] "
+                "is missing attempt_id"
+            )
+            raise ValueError(msg)
+        if attempt_id in seen_ids:
+            msg = (
+                f"AgentLaunch {launch_pk} has duplicate terminated attempt_id "
+                f"{attempt_id!r}"
+            )
+            raise ValueError(msg)
+        seen_ids.add(attempt_id)
+        if entry.get("terminated_at") is None:
+            msg = (
+                f"AgentLaunch {launch_pk} terminated_attempts[{index}] "
+                "is missing terminated_at"
+            )
+            raise ValueError(msg)
+    return attempt_seq, len(terminated)
+
+
+def _validate_caller_identity(
+    intent: AgentLaunch, *, launch_key: str, expected_session: UUID
+) -> None:
+    if intent.key != launch_key:
+        msg = (
+            f"AgentLaunch {intent.pk} launch_key mismatch: "
+            f"expected {launch_key!r}, found {intent.key!r}"
+        )
+        raise ValueError(msg)
+    if intent.session_id != expected_session:
+        msg = (
+            f"AgentLaunch {intent.pk} session mismatch: "
+            f"expected {expected_session}, found {intent.session_id}"
+        )
+        raise ValueError(msg)
+
+
+def _validate_journal_identity(intent: AgentLaunch) -> tuple[dict, dict]:
+    handle = intent.handle
+    request = intent.request
+    if not isinstance(handle, dict):
+        msg = f"AgentLaunch {intent.pk} handle is malformed"
+        raise TypeError(msg)
+    if not isinstance(request, dict):
+        msg = f"AgentLaunch {intent.pk} request is malformed"
+        raise TypeError(msg)
+    req_spec = request.get("spec")
+    if not isinstance(req_spec, dict):
+        msg = f"AgentLaunch {intent.pk} request spec is malformed"
+        raise TypeError(msg)
+    checks = (
+        (handle.get("launch_key"), intent.key, "handle launch_key"),
+        (request.get("session"), str(intent.session_id), "request session"),
+        (req_spec.get("launch_key"), intent.key, "request spec launch_key"),
+        (request.get("owner"), str(intent.session.user_id), "request owner"),
+    )
+    for actual, expected, label in checks:
+        if actual != expected:
+            msg = (
+                f"AgentLaunch {intent.pk} {label} {actual!r} "
+                f"does not match {expected!r}"
+            )
+            raise ValueError(msg)
+    return handle, request
+
+
+def _validate_settlement_identity(
+    intent: AgentLaunch,
+    *,
+    launch_key: str,
+    expected_session: UUID,
+) -> None:
+    """Crosscheck caller-supplied (id, key, session) and internal journal fields."""
+    _validate_caller_identity(
+        intent, launch_key=launch_key, expected_session=expected_session
+    )
+    handle, request = _validate_journal_identity(intent)
+    expected_digest = sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
+    if intent.spec_hash != expected_digest:
+        msg = f"AgentLaunch {intent.pk} spec_hash does not match stored request"
+        raise ValueError(msg)
+    evidence = intent.evidence
+    if evidence is not None and not isinstance(evidence, dict):
+        msg = f"AgentLaunch {intent.pk} evidence is malformed"
+        raise TypeError(msg)
+    ev_worktree = (evidence or {}).get("worktree")
+    handle_worktree = handle.get("worktree")
+    if ev_worktree and handle_worktree and ev_worktree != handle_worktree:
+        msg = (
+            f"AgentLaunch {intent.pk} evidence worktree {ev_worktree!r} "
+            f"does not match handle worktree {handle_worktree!r}"
+        )
+        raise ValueError(msg)
+
+
+def _validate_no_effect_preconditions(intent: AgentLaunch) -> dict:
+    """Validate all preconditions for settling a pre-task AgentLaunch row."""
+    if intent.status != "recovery_needed":
+        msg = (
+            f"AgentLaunch {intent.pk} status is {intent.status!r}, "
+            "expected 'recovery_needed'"
+        )
+        raise ValueError(msg)
+    if intent.worker_id is not None:
+        msg = f"AgentLaunch {intent.pk} already has watcher worker {intent.worker_id}"
+        raise ValueError(msg)
+    handle = intent.handle
+    if not isinstance(handle, dict):
+        msg = f"AgentLaunch {intent.pk} handle is malformed"
+        raise TypeError(msg)
+    for field in ("task", "run", "mailbox", "dispatch"):
+        if handle.get(field):
+            msg = (
+                f"AgentLaunch {intent.pk} handle already records "
+                f"{field}={handle[field]!r}"
+            )
+            raise ValueError(msg)
+    evidence = intent.evidence
+    if not isinstance(evidence, dict):
+        msg = f"AgentLaunch {intent.pk} evidence is malformed"
+        raise TypeError(msg)
+    raw_phase = evidence.get("phase")
+    phase = "" if raw_phase is None else raw_phase
+    if not isinstance(phase, str) or phase not in PRE_TASK_PHASES:
+        msg = (
+            f"AgentLaunch {intent.pk} phase {raw_phase!r} is not eligible for "
+            "no-effect settlement"
+        )
+        raise ValueError(msg)
+    if evidence.get("active_attempt_id"):
+        msg = (
+            f"AgentLaunch {intent.pk} still has active_attempt_id="
+            f"{evidence['active_attempt_id']!r}"
+        )
+        raise ValueError(msg)
+    attempt_seq, terminated_count = _validate_terminated_attempts(intent.pk, evidence)
+    return {
+        "key": intent.key,
+        "session_id": str(intent.session_id),
+        "handle": dict(handle),
+        "phase": phase,
+        "attempt_seq": attempt_seq,
+        "terminated_count": terminated_count,
+    }
+
+
+def _settled_summary(intent: AgentLaunch, *, already_settled: bool) -> dict:
+    evidence = intent.evidence or {}
+    return {
+        "launch_id": str(intent.pk),
+        "key": intent.key,
+        "session": str(intent.session_id),
+        "status": intent.status,
+        "already_settled": already_settled,
+        "settled_at": evidence.get("settled_at"),
+        "settled_by": evidence.get("settled_by"),
+        "reason": evidence.get("reason"),
+        "orca_check": evidence.get("orca_check"),
+        "local_residue": evidence.get("local_residue"),
+    }
+
+
+def _validate_already_settled(intent: AgentLaunch) -> None:
+    if not _settled_no_effect(intent) or any(
+        (intent.handle or {}).get(field) for field in ("run", "mailbox")
+    ):
+        msg = f"AgentLaunch {intent.pk} has corrupted settled_no_effect state"
+        raise ValueError(msg)
+
+
+def _parse_settlement_args(
+    *,
+    launch_key: str,
+    session_id: UUID | str,
+    reason: str,
+    settled_by: str,
+    plugin,
+) -> tuple[str, UUID, str, str]:
+    if not isinstance(launch_key, str) or not launch_key.strip():
+        msg = "Settlement requires an explicit non-empty launch_key"
+        raise ValueError(msg)
+    raw_session = "" if session_id is None else str(session_id).strip()
+    try:
+        expected_session = UUID(raw_session)
+    except (ValueError, AttributeError) as exc:
+        msg = f"Invalid session ID {session_id!r}"
+        raise ValueError(msg) from exc
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        msg = "Settlement requires an explicit non-empty reason"
+        raise ValueError(msg)
+    if plugin is None:
+        msg = "Orca plugin is required to verify Orca and worktree state"
+        raise ValueError(msg)
+    return (
+        launch_key.strip(),
+        expected_session,
+        clean_reason,
+        (settled_by or "").strip() or "operator",
+    )
+
+
+def settle_no_effect(  # noqa: PLR0913
+    launch_id: UUID | str,
+    plugin,
+    *,
+    launch_key: str,
+    session_id: UUID | str,
+    reason: str,
+    settled_by: str = "operator",
+) -> dict:
+    """Explicitly settle one pre-task AgentLaunch row after verifying no Orca effect."""
+    from django.core.exceptions import ValidationError
+    from django.utils import timezone
+
+    clean_key, expected_session, clean_reason, clean_actor = _parse_settlement_args(
+        launch_key=launch_key,
+        session_id=session_id,
+        reason=reason,
+        settled_by=settled_by,
+        plugin=plugin,
+    )
+
+    with transaction.atomic():
+        try:
+            intent = (
+                AgentLaunch.objects.select_for_update(of=("self",))
+                .select_related("session")
+                .filter(pk=launch_id)
+                .first()
+            )
+        except (ValidationError, ValueError) as exc:
+            msg = f"Invalid AgentLaunch ID {launch_id!r}"
+            raise ValueError(msg) from exc
+        if intent is None:
+            msg = f"No AgentLaunch {launch_id!r}"
+            raise ValueError(msg)
+        _validate_settlement_identity(
+            intent, launch_key=clean_key, expected_session=expected_session
+        )
+        plugin.verify_settlement_scope(intent)
+        if intent.status == SETTLED_NO_EFFECT_STATUS:
+            _validate_already_settled(intent)
+            return _settled_summary(intent, already_settled=True)
+        snapshot = _validate_no_effect_preconditions(intent)
+
+    orca_check = plugin.verify_no_task_for_launch(intent)
+    local_residue = plugin.cleanup_no_effect_residue(snapshot["handle"])
+
+    with transaction.atomic():
+        row = (
+            AgentLaunch.objects.select_for_update(of=("self",))
+            .select_related("session")
+            .get(pk=intent.pk)
+        )
+        _validate_settlement_identity(
+            row, launch_key=clean_key, expected_session=expected_session
+        )
+        plugin.verify_settlement_scope(row)
+        if row.status == SETTLED_NO_EFFECT_STATUS:
+            _validate_already_settled(row)
+            return _settled_summary(row, already_settled=True)
+        current = _validate_no_effect_preconditions(row)
+        if current != snapshot:
+            msg = f"AgentLaunch {row.pk} changed concurrently during settlement"
+            raise LaunchFencedError(msg)
+        evidence = dict(row.evidence or {})
+        evidence["settled_at"] = timezone.now().isoformat()
+        evidence["settled_by"] = clean_actor[:100]
+        evidence["reason"] = clean_reason[:500]
+        evidence["orca_check"] = orca_check
+        evidence["local_residue"] = local_residue
+        row.status = SETTLED_NO_EFFECT_STATUS
+        row.evidence = evidence
+        row.save(update_fields=["status", "evidence", "updated_at"])
+        return _settled_summary(row, already_settled=False)
