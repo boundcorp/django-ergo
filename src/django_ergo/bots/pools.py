@@ -2630,6 +2630,8 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
     receipt: dict | None = None,
     record: bool = True,
     implicit_tier: bool = False,
+    exclude_agents: frozenset[str] = frozenset(),
+    exclude_reason: str = "",
 ) -> Decision | None:
     """The coding agent route for a launch in the active pool, or PoolRefusal.
     ``providers`` is a manager's restricted view (scoped Orca), intersected
@@ -2703,6 +2705,9 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
             runnable,
             receipt=receipt,
             implicit=implicit_tier and tier == "medium" and not model,
+            exclude_agents=exclude_agents,
+            exclude_reason=exclude_reason,
+            automatic=not model and not agent,
         )
         legacy = legacy_pool(bot_providers.providers)
         decision = Decision(
@@ -2780,6 +2785,19 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     {"route": ref, "code": NO_ROUTE, "reason": f"not {agent}"}
                 )
                 continue
+            if choice.agent in exclude_agents:
+                rejected.append(
+                    {
+                        "route": ref,
+                        "code": NO_ROUTE,
+                        "reason": (
+                            f"excluded: {exclude_reason}"
+                            if exclude_reason
+                            else f"{choice.agent} excluded"
+                        ),
+                    }
+                )
+                continue
             if problem := route_problem(
                 snap, privacy, CODING, provider_name, route_model, view
             ):
@@ -2790,6 +2808,11 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
             provider = bot_providers.providers[provider_name]
             if refusal := routing.google_agent_refusal(
                 choice.agent, choice.model, provider
+            ):
+                rejected.append({"route": ref, "code": NO_ROUTE, "reason": refusal})
+                continue
+            if provider.type == "omp" and (
+                refusal := routing.grok_launch_refusal(choice.model)
             ):
                 rejected.append({"route": ref, "code": NO_ROUTE, "reason": refusal})
                 continue
@@ -2947,6 +2970,16 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
         eligible = [
             c for c, reason in zip(eligible, blocked, strict=True) if not reason
         ]
+        health = (
+            routing.agy_dispatch_health()
+            if any(c.agent == "antigravity" for c in compared)
+            else None
+        )
+        pool_candidates, demotion_applied = routing.apply_dispatch_health(
+            eligible,
+            health,
+            automatic=not model and not agent,
+        )
         if receipt is not None:
             receipt["candidates"] = [
                 {
@@ -2958,11 +2991,26 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 if bot_providers.providers[r["provider"]].metered
                 else {**r, "billing": SUBSCRIPTION}
                 for r in routing.candidate_receipts(
-                    compared, bot_providers, usage, rules
+                    compared,
+                    bot_providers,
+                    usage,
+                    rules,
+                    exclude_agents=exclude_agents,
+                    exclude_reason=exclude_reason,
+                    dispatch_health=health,
                 )
             ]
+            if exclude_agents:
+                receipt["excluded_routes"] = [
+                    {"agent": a, "reason": exclude_reason or "route excluded"}
+                    for a in sorted(exclude_agents)
+                ]
+            if health is not None and (health["demoted"] or health["failure_count"]):
+                receipt["dispatch_health"] = {
+                    "antigravity": {**health, "applied": demotion_applied}
+                }
         picked = routing.choose(
-            eligible,
+            pool_candidates,
             lambda c: c.provider,
             usage,
             routing.active_rules(bot_providers.routing),
@@ -2981,18 +3029,24 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
             raise PoolRefusal(EXHAUSTED, msg, pool=view.name, rejected=rejected)
         provider = bot_providers.providers[picked.provider]
         if receipt is not None:
+            base_reason = (
+                routing.pick_reason(
+                    picked.provider,
+                    usage,
+                    routing.active_rules(bot_providers.routing),
+                    picked.model,
+                )
+                if not provider.metered
+                else "metered route inside the active pool"
+            )
+            if demotion_applied and health is not None and health.get("reason"):
+                base_reason = f"{base_reason}; {health['reason']}"
             receipt.update(
                 {
                     "source": "pool_policy",
                     "selected_at": time.time(),
-                    "reason": routing.pick_reason(
-                        picked.provider,
-                        usage,
-                        routing.active_rules(bot_providers.routing),
-                        picked.model,
-                    )
-                    if not provider.metered
-                    else "metered route inside the active pool",
+                    "reason": base_reason,
+                    "explanation": base_reason,
                 }
             )
         return Decision(
