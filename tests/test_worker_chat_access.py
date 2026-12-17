@@ -417,6 +417,7 @@ def test_orca_attach_writes_for_every_agent_and_detach_removes(tmp_path):
         return f"{root}/{name}"
 
     plugin.push = push
+    plugin.claim_chat_tools = lambda root, owner: None  # "/wt" is not on disk
     ctx = SimpleNamespace(
         session=SimpleNamespace(user=lee), bot=SimpleNamespace(name="storytime")
     )
@@ -460,6 +461,84 @@ def test_orca_attach_writes_for_every_agent_and_detach_removes(tmp_path):
     assert (root / "keep.txt").exists()
     assert elsewhere.exists()
     assert (root / ".mcp.json").is_symlink()
+
+
+def _local_plugin():
+    """An OrcaPlugin that writes to and cleans local folders, with a fake Orca."""
+    plugin = OrcaPlugin.__new__(OrcaPlugin)
+    plugin.files_host = ""
+    plugin.timeout = 30
+    plugin.cli_json = lambda args: {}
+    return plugin
+
+
+def _chat_files(root):
+    return {
+        str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()
+    }
+
+
+@pytest.mark.django_db
+@override_settings(DJANGO_ERGO=ON)
+@pytest.mark.parametrize("first", ["claude", "codex", "antigravity", "omp"])
+@pytest.mark.parametrize("second", ["claude", "codex", "antigravity", "omp"])
+def test_old_watcher_cleanup_keeps_the_new_workers_chat_tools(tmp_path, first, second):
+    """#481: A's fence is released early, B starts in the same worktree, then A
+    settles or is cancelled. A must not delete what B wrote."""
+    lee = User.objects.create_user(username="lee", email="lee@example.com")
+    ctx = SimpleNamespace(
+        session=SimpleNamespace(user=lee), bot=SimpleNamespace(name="storytime")
+    )
+    plugin = _local_plugin()
+    root = tmp_path / "wt"
+    root.mkdir()
+    a = {
+        "path": str(root),
+        "chat_tools": plugin.attach_worker_chat_tools(ctx, first, str(root)),
+    }
+    b = {
+        "path": str(root),
+        "chat_tools": plugin.attach_worker_chat_tools(ctx, second, str(root)),
+    }
+    installed = _chat_files(root)
+
+    plugin.end_worker("d-a", "completed", a)  # settled
+    plugin.end_worker("d-a", "", a)  # cancelled
+    assert _chat_files(root) == installed
+
+    plugin.end_worker("d-b", "completed", b)  # the owner still cleans up
+    left = set(_chat_files(root))
+    assert not left & {f for f in b["chat_tools"] if f in WORKSPACE_FILES}
+
+
+@pytest.mark.django_db
+@override_settings(DJANGO_ERGO=ON)
+def test_cleanup_leaves_files_when_ownership_is_unsure(tmp_path):
+    lee = User.objects.create_user(username="lee", email="lee@example.com")
+    ctx = SimpleNamespace(
+        session=SimpleNamespace(user=lee), bot=SimpleNamespace(name="storytime")
+    )
+    plugin = _local_plugin()
+    root = tmp_path / "wt"
+    root.mkdir()
+    tools = plugin.attach_worker_chat_tools(ctx, "claude", str(root))
+    installed = _chat_files(root)
+    files = [f for f in tools if f in WORKSPACE_FILES]
+
+    # A handle from before ownership was recorded, in an owned worktree.
+    plugin.detach_worker_chat_tools({"path": str(root), "chat_tools": files})
+    assert _chat_files(root) == installed
+
+    from django_ergo.plugins.orca import CHAT_TOOLS_OWNER_FILE
+
+    # An owned handle whose marker is gone.
+    (root / CHAT_TOOLS_OWNER_FILE).unlink()
+    plugin.detach_worker_chat_tools({"path": str(root), "chat_tools": tools})
+    assert set(files) <= set(_chat_files(root))
+
+    # A handle from before this change, in a worktree nobody has claimed since.
+    plugin.detach_worker_chat_tools({"path": str(root), "chat_tools": files})
+    assert not _chat_files(root)
 
 
 def test_end_worker_detaches_chat_tools():

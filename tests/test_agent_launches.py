@@ -155,10 +155,13 @@ def test_uncertain_response_blocks_same_key_without_relaunch(launch_env, monkeyp
 
 def test_distinct_keys_cannot_duplicate_an_active_workspace_writer(launch_env):
     start(launch_env, "one")
-    before = list(launch_env[2])
+    before = len(launch_env[2])
     with pytest.raises(ValueError, match="Workspace already has an active"):
         start(launch_env, "two")
-    assert launch_env[2] == before
+    assert not any(
+        c[:2] in (["orchestration", "task-create"], ["orchestration", "worker-start"])
+        for c in launch_env[2][before:]
+    )
     assert AgentLaunch.objects.count() == 1
     assert Worker.objects.count() == 1
 
@@ -1722,3 +1725,202 @@ def test_agy_confirmed_command_survives_watcher_retry(predispatch_env, monkeypat
     assert calls == before
     assert state["start_count"] == 1
     assert Worker.objects.get().state["dispatch_receipt"] == receipt
+
+
+# -- Stale dispatch fence tests (fakes only) ----------------------------------
+
+
+def test_fence_released_after_dispatch_settles_or_worker_finishes(
+    launch_env, monkeypatch
+):
+    """Both completed watchers and settled Orca dispatches (before watcher catch-up)
+    release the worktree fence only after dispatch settlement + exited/gone terminal."""
+    ctx, plugin, calls, _ = launch_env
+    first = start(launch_env, "settled-1")
+    Worker.objects.filter(pk=first["id"]).update(status=WorkerStatus.RUNNING)
+    intent = AgentLaunch.objects.get(key="settled-1")
+    original = plugin.cli_json
+
+    def cli_settled(args):
+        if args[:2] == ["orchestration", "worker-show"]:
+            calls.append(args)
+            return {
+                "dispatch": {
+                    "id": intent.handle["dispatch"],
+                    "status": "completed",
+                    "assignee_handle": "term_done",
+                }
+            }
+        if args[:2] == ["terminal", "show"]:
+            calls.append(args)
+            msg = "terminal_handle_stale"
+            raise ValueError(msg)
+        return original(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_settled)
+    second = start(launch_env, "settled-2")
+    assert second["id"] != first["id"]
+    intent.refresh_from_db()
+    assert intent.evidence["external_release"]["verified"] is True
+    assert intent.evidence["external_release"]["dispatch_status"] == "completed"
+    assert AgentLaunch.objects.count() == 2
+
+    # Completed Ergo watcher also releases directly without needing worker-show.
+    Worker.objects.filter(pk=second["id"]).update(status=WorkerStatus.COMPLETED)
+    before = len(calls)
+    monkeypatch.setattr(plugin, "cli_json", original)
+    third = start(launch_env, "settled-3")
+    assert third["id"] != second["id"]
+    assert not any(c[:2] == ["orchestration", "worker-show"] for c in calls[before:])
+
+
+def test_fence_never_blocks_different_worktrees_in_same_repo_multi_worktree(
+    launch_env, monkeypatch
+):
+    """#477 regression: multiple worktrees in the same repo never block each other."""
+    ctx, plugin, _, _ = launch_env
+    repo = "11111111-2222-3333-4444-555555555555"
+    wt_a = f"id:{repo}::/repos/django-ergo/wt-a"
+    wt_b = f"id:{repo}::/repos/django-ergo/wt-b"
+    wt_c = f"id:{repo}::/repos/django-ergo/wt-c"
+
+    monkeypatch.setattr(
+        plugin, "resolved_worktree", lambda _: (wt_a, "/repos/django-ergo/wt-a")
+    )
+    w_a = plugin.start_worker(
+        ctx, "Task A", "path:/repos/django-ergo/wt-a", launch_key="wt-a"
+    )
+    Worker.objects.filter(pk=w_a["id"]).update(status=WorkerStatus.RUNNING)
+
+    monkeypatch.setattr(
+        plugin, "resolved_worktree", lambda _: (wt_b, "/repos/django-ergo/wt-b")
+    )
+    w_b = plugin.start_worker(
+        ctx, "Task B", "path:/repos/django-ergo/wt-b", launch_key="wt-b"
+    )
+    Worker.objects.filter(pk=w_b["id"]).update(status=WorkerStatus.FAILED)
+
+    monkeypatch.setattr(
+        plugin, "resolved_worktree", lambda _: (wt_c, "/repos/django-ergo/wt-c")
+    )
+    w_c = plugin.start_worker(
+        ctx, "Task C", "path:/repos/django-ergo/wt-c", launch_key="wt-c"
+    )
+    assert len({w_a["id"], w_b["id"], w_c["id"]}) == 3
+
+    # A second writer in wt-a (even via normalized .. path) is still blocked.
+    monkeypatch.setattr(
+        plugin,
+        "resolved_worktree",
+        lambda _: (
+            f"id:{repo}::/repos/django-ergo/wt-b/../wt-a/",
+            "/repos/django-ergo/wt-a",
+        ),
+    )
+    with pytest.raises(ValueError, match="Workspace already has an active"):
+        plugin.start_worker(
+            ctx, "Concurrent A", "path:/repos/django-ergo/wt-a", launch_key="wt-a-2"
+        )
+
+
+def test_same_key_recovery_remains_idempotent(predispatch_env):
+    """Same-key recovery is idempotent across watch_needed, watching, and predispatch."""
+    ctx, plugin, calls, state = predispatch_env
+    _fail_agy_predispatch(predispatch_env, key="idem-1")
+    state["agy_fail"] = False
+
+    first = plugin.recover_launch(ctx, "idem-1")
+    before = list(calls)
+    second = plugin.recover_launch(ctx, "idem-1")
+    third = plugin.start_worker(
+        ctx,
+        "Fix studio integration",
+        "path:/work",
+        agent="antigravity",
+        title="Studio integration",
+        launch_key="idem-1",
+    )
+    assert first["id"] == second["id"] == third["id"]
+    assert (
+        first["orca"]["dispatch"]
+        == second["orca"]["dispatch"]
+        == third["orca"]["dispatch"]
+    )
+    assert calls == before
+    assert Worker.objects.count() == 1
+    assert state["start_count"] == 1
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (WorkerStatus.RUNNING, "running", True, False),
+        (WorkerStatus.RUNNING, "completed", True, False),
+        (WorkerStatus.RUNNING, "completed", False, True),
+        (WorkerStatus.QUEUED, "dispatched", True, False),
+        (WorkerStatus.FAILED, "failed", True, False),
+        (WorkerStatus.CANCELLED, "completed", True, False),
+    ],
+)
+def test_stale_fence_never_permits_second_concurrent_editor_in_same_worktree(
+    launch_env, monkeypatch, case
+):
+    """Unless Orca proves exact dispatch settlement AND stopped terminal(s),
+    a second concurrent editor in the same worktree is always refused."""
+    worker_status, dispatch_status, terminal_live, mismatch_dispatch = case
+    _, plugin, calls, _ = launch_env
+    first = start(launch_env, "active-1")
+    Worker.objects.filter(pk=first["id"]).update(status=worker_status)
+    intent = AgentLaunch.objects.get(key="active-1")
+    original = plugin.cli_json
+
+    def cli_live(args):
+        if args[:2] == ["orchestration", "worker-show"]:
+            calls.append(args)
+            return {
+                "dispatch": {
+                    "id": "ctx_wrong"
+                    if mismatch_dispatch
+                    else intent.handle["dispatch"],
+                    "status": dispatch_status,
+                    "assignee_handle": "term_1",
+                }
+            }
+        if args[:2] == ["terminal", "show"]:
+            calls.append(args)
+            if terminal_live:
+                return {"terminal": {"connected": True, "paneRuntimeId": 42}}
+            msg = "terminal_handle_stale"
+            raise ValueError(msg)
+        return original(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_live)
+    before = len(calls)
+    with pytest.raises(ValueError, match="Workspace already has an active"):
+        start(launch_env, "concurrent-2")
+    assert not any(
+        c[:2] in (["orchestration", "task-create"], ["orchestration", "worker-start"])
+        for c in calls[before:]
+    )
+    intent.refresh_from_db()
+    assert "external_release" not in intent.evidence
+    assert Worker.objects.count() == 1
+
+
+def test_legitimate_guard_refusal_journal_preserved_without_blocking_later_start(
+    launch_env,
+):
+    """A pre-effect admission refusal (e.g. missing selection_kind) stays preserved
+    in AgentLaunch without acting as a stale fence on the worktree."""
+    with pytest.raises(ValueError, match="selection_kind"):
+        start(launch_env, "refused-codex", agent="codex", model="gpt-5.3-codex")
+    refused = AgentLaunch.objects.get(key="refused-codex")
+    assert refused.status == "recovery_needed"
+    assert not (refused.evidence or {}).get("phase")
+    assert not (refused.handle or {}).get("task")
+    # Later valid launch succeeds while keeping the refusal journal intact.
+    started = start(launch_env, "valid-next")
+    assert started["id"]
+    assert AgentLaunch.objects.filter(
+        key="refused-codex", status="recovery_needed"
+    ).exists()

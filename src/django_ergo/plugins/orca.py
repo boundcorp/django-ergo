@@ -288,6 +288,10 @@ def is_read_only(args: list[str]) -> bool:
 
 POLL_SECONDS = 120  # how often a watched Orca worker is checked (worker_poll_seconds)
 SETTLED = ("completed", "failed", "cancelled", "abandoned")
+# Which launch owns a worktree's chat-tools files (several launches write the
+# same names): the marker file, and the launch's entry in ``chat_tools``.
+CHAT_TOOLS_OWNER_FILE = ".ergo-worker-chat-owner"
+CHAT_TOOLS_OWNER_PREFIX = "owner:"
 # An agent terminal that has exited or vanished for this long, with no worker_done,
 # fails the worker (Orca keeps such a dispatch "dispatched" indefinitely).
 TERMINAL_GONE_GRACE_SECONDS = 300
@@ -2026,12 +2030,49 @@ class OrcaPlugin(BotPlugin):
             return []
         if agent not in AGENTS:
             return []
+        owner = uuid.uuid4().hex
         try:
-            token = mint_token(user, uuid.uuid4().hex, bot_name)
-            return install_workspace_mcp(path, agent, token, url, self.push)
+            token = mint_token(user, owner, bot_name)
+            # Claim first: from here on an earlier watcher leaves these names alone.
+            self.claim_chat_tools(path, owner)
+            written = install_workspace_mcp(path, agent, token, url, self.push)
         except ChatToolsError as exc:
             log.warning("worker chat tools were not attached: %s", exc)
             return []
+        return [*written, CHAT_TOOLS_OWNER_PREFIX + owner] if written else []
+
+    def _on_files_host(self, script: str, **kwargs) -> subprocess.CompletedProcess:
+        argv = (
+            ["ssh", "-o", "BatchMode=yes", self.files_host, script]
+            if self.files_host
+            else ["sh", "-c", script]
+        )
+        return subprocess.run(  # noqa: S603 — fixed script; paths are shell-quoted
+            argv,
+            capture_output=True,
+            timeout=self.timeout,
+            check=False,
+            env=scrubbed_env(),
+            **kwargs,
+        )
+
+    def claim_chat_tools(self, root: str, owner: str) -> None:
+        """Record which launch owns the chat-tools files under ``root``.
+
+        Written under the same directory lock cleanup holds, so an earlier
+        watcher either removes its files before this claim or sees it.
+        """
+        script = (
+            f"set -e; r=$(realpath -e -- {shlex.quote(root)}); "
+            f'f="$r"/{CHAT_TOOLS_OWNER_FILE}; test ! -L "$f"; '
+            'if command -v flock >/dev/null 2>&1; then exec 9<"$r"; flock -w 30 9; fi; '
+            'cat > "$f"'
+        )
+        proc = self._on_files_host(script, input=owner.encode())
+        if proc.returncode:
+            error = proc.stderr.decode(errors="replace").strip()[:300]
+            msg = f"Couldn't claim the chat-tools files: {error}"
+            raise ValueError(msg)
 
     def detach_worker_chat_tools(self, handle: dict | None) -> None:
         """Remove the per-worker MCP files ``attach_worker_chat_tools`` wrote.
@@ -2039,17 +2080,36 @@ class OrcaPlugin(BotPlugin):
         Only the known file names (``WORKSPACE_FILES``) under the handle's own
         worktree, never through a symlink; an emptied ``.codex``/``.agents``
         folder goes too. Best effort: the token also expires on its own.
+
+        A later worker in the same worktree writes these same names (its fence
+        can be released before this watcher ends), so they are removed only
+        while the worktree's owner marker still names this launch. A handle
+        from before the marker removes them only from an unclaimed worktree.
+        Anything else, including no ``flock``, leaves them in place.
         """
         import posixpath
-        import shlex
 
         from django_ergo.bots.worker_chat_access import WORKSPACE_FILES
 
         handle = handle or {}
         root = str(handle.get("path") or "")
-        files = [f for f in handle.get("chat_tools") or [] if f in WORKSPACE_FILES]
+        tools = [str(f) for f in handle.get("chat_tools") or []]
+        files = [f for f in tools if f in WORKSPACE_FILES]
         if not root or not files:
             return
+        owner = next(
+            (
+                f.removeprefix(CHAT_TOOLS_OWNER_PREFIX)
+                for f in tools
+                if f.startswith(CHAT_TOOLS_OWNER_PREFIX)
+            ),
+            "",
+        )
+        check = (
+            f'test ! -L "$m" && test "$(cat -- "$m" 2>/dev/null)" = {shlex.quote(owner)}'
+            if owner
+            else 'test ! -e "$m" && test ! -L "$m"'
+        )
         steps = []
         for rel in files:
             folder = posixpath.dirname(rel)
@@ -2059,22 +2119,16 @@ class OrcaPlugin(BotPlugin):
             )
             if folder:
                 steps.append(f'rmdir -- "$r"/{shlex.quote(folder)} 2>/dev/null || true')
-        script = f"r=$(realpath -e -- {shlex.quote(root)}) || exit 0; " + "; ".join(
-            steps
-        )
-        argv = (
-            ["ssh", "-o", "BatchMode=yes", self.files_host, script]
-            if self.files_host
-            else ["sh", "-c", script]
+        if owner:
+            steps.append('rm -f -- "$m"')
+        script = (
+            f"r=$(realpath -e -- {shlex.quote(root)}) || exit 0; "
+            "command -v flock >/dev/null 2>&1 || exit 0; "
+            'exec 9<"$r"; flock -w 30 9 || exit 0; '
+            f'm="$r"/{CHAT_TOOLS_OWNER_FILE}; {check} || exit 0; ' + "; ".join(steps)
         )
         try:
-            subprocess.run(  # noqa: S603 — fixed script; paths are shell-quoted
-                argv,
-                capture_output=True,
-                timeout=self.timeout,
-                check=False,
-                env=scrubbed_env(),
-            )
+            self._on_files_host(script)
         except Exception as exc:  # noqa: BLE001 — the worker is finished either way
             log.warning("worker chat tools were not removed: %s", exc)
 
@@ -2416,6 +2470,59 @@ class OrcaPlugin(BotPlugin):
         value = payload.get("work_disposition")
         return value if value in ("completed", "partial", "blocked", "failed") else None
 
+    @staticmethod
+    def _instruction_alerts(ctx, shown: dict, *, finished: bool = False) -> list[dict]:
+        worker = getattr(ctx, "worker", None)
+        unread = (
+            instruction_protocol.unread_alerts(
+                worker.pk, state=ctx.state, shown=shown, finished=finished
+            )
+            if worker is not None
+            else []
+        )
+        activity = ctx.state.get("activity")
+        if isinstance(activity, dict):
+            if unread:
+                activity["unread_instructions"] = unread
+            else:
+                activity.pop("unread_instructions", None)
+        return unread
+
+    def _settled_check(self, ctx, handle: dict, shown: dict, report, questions: list):
+        from django_ergo.bots.workers import close_agent_mail
+
+        dispatch = handle["dispatch"]
+        status = str((shown.get("dispatch") or {}).get("status") or "")
+        # Close the durable queue before releasing the remote terminal. An
+        # instruction arriving during this final check is unsent, not a
+        # reason to reopen the watcher and mail an already-settled worker.
+        close_agent_mail(ctx.worker.pk, "Orca worker settled before delivery")
+        self.end_worker(dispatch, status, handle)
+        unread = self._instruction_alerts(ctx, shown, finished=True)
+        progress = instruction_protocol.progress_note(unread, prefix="")
+        body = (report or {}).get("body") or ""
+        if status == "failed" and not body:
+            failure = (shown.get("dispatch") or {}).get("last_failure") or "no report"
+            suffix = instruction_protocol.progress_note(unread)
+            return AgentCheck(
+                "failed",
+                progress=progress,
+                questions=questions,
+                error=f"The Orca worker failed: {failure}{suffix}",
+            )
+        result = {
+            "status": status or "completed",
+            # Keep the structured assertion ahead of potentially long prose:
+            # the coordinator's worker event has a bounded text preview.
+            "work_disposition": self._work_disposition(report, dispatch),
+            **({"unread_instructions": unread} if unread else {}),
+            "subject": (report or {}).get("subject") or "",
+            "report": body,
+            "dispatch": dispatch,
+        }
+        result.update(self._scope_blocked_report(report, dispatch, status))
+        return AgentCheck("done", progress=progress, questions=questions, report=result)
+
     def check(self, ctx, handle: dict) -> AgentCheck:
         """One look at an Orca worker: its status, new messages, latest output and
         usage. Fails it when its agent terminal is gone (``fail_if_terminal_gone``)."""
@@ -2446,43 +2553,22 @@ class OrcaPlugin(BotPlugin):
         self.record_activity(ctx, dispatch, shown)
         self.scan_usage(ctx, settled=report is not None or status in SETTLED)
         if report is not None or status in SETTLED:
-            from django_ergo.bots.workers import close_agent_mail
-
-            # Close the durable queue before releasing the remote terminal. An
-            # instruction arriving during this final check is unsent, not a
-            # reason to reopen the watcher and mail an already-settled worker.
-            close_agent_mail(ctx.worker.pk, "Orca worker settled before delivery")
-            self.end_worker(dispatch, status, handle)
-            body = (report or {}).get("body") or ""
-            if status == "failed" and not body:
-                failure = (shown.get("dispatch") or {}).get(
-                    "last_failure"
-                ) or "no report"
-                return AgentCheck(
-                    "failed",
-                    questions=questions,
-                    error=f"The Orca worker failed: {failure}",
-                )
-            result = {
-                "status": status or "completed",
-                # Keep the structured assertion ahead of potentially long prose:
-                # the coordinator's worker event has a bounded text preview.
-                "work_disposition": self._work_disposition(report, dispatch),
-                "subject": (report or {}).get("subject") or "",
-                "report": body,
-                "dispatch": dispatch,
-            }
-            result.update(self._scope_blocked_report(report, dispatch, status))
-            return AgentCheck("done", questions=questions, report=result)
+            return self._settled_check(ctx, handle, shown, report, questions)
         if not ctx.stopping:
             self.fail_if_agent_blocked(handle, shown, status)
             questions.extend(self.watch_screen(ctx, handle, shown))
             self.fail_if_terminal_gone(ctx, shown)
             self.submit_brief_once(ctx, shown, status)
+        ctx.state["worker_observation"] = {
+            "observation": liveness,
+            "worker_state": state,
+        }
+        unread = self._instruction_alerts(ctx, shown)
         progress = state or status or "starting"
         progress += screen_note(ctx.state.get("screen"))
         if liveness:
             progress += f" · {liveness}"
+        progress += instruction_protocol.progress_note(unread)
         if ctx.state.get("terminal_gone_since"):
             progress += f" · agent terminal {ctx.state.get('terminal')}; failing it if it stays that way"
         return AgentCheck("running", progress=progress, questions=questions)
