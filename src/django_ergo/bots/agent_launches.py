@@ -52,8 +52,18 @@ class PredispatchBlockedError(ValueError):
     """Raised when authoritative Orca state proves pre-dispatch recovery is unsafe."""
 
 
+# What Orca must show for a failed agy terminal before anything replaces it.
+AGY_STOPPED = frozenset({"exited", "gone"})
+
+
 class AgyStartError(ValueError):
-    """Raised when agy fails readiness at agy_starting before any task is sent."""
+    """agy never became ready, so no task was sent. ``terminal`` is the one Ergo
+    started and ``outcome`` what Orca showed of it after the stop."""
+
+    def __init__(self, message: str, *, terminal: str = "", outcome: str = "unknown"):
+        super().__init__(message)
+        self.terminal = terminal
+        self.outcome = outcome
 
 
 @dataclass(frozen=True)
@@ -530,6 +540,7 @@ def _claim_existing(
     fallback_entry: dict | None = None,
 ) -> tuple[str, AgentLaunch | object, _ActiveLaunch | None]:
     """Atomically resolve or claim an existing AgentLaunch under row lock."""
+    _settle_agy_terminal(intent_id, expected_digest, manager)
     with transaction.atomic(durable=True):
         intent = AgentLaunch.objects.select_for_update().get(pk=intent_id)
         if intent.spec_hash != expected_digest:
@@ -539,7 +550,11 @@ def _claim_existing(
             return "worker", intent.worker, None
         if (intent.handle or {}).get("dispatch"):
             return "watch", intent, None
-        if not _can_recover_predispatch(intent, manager):
+        if not _can_recover_predispatch(intent, manager) or (intent.handle or {}).get(
+            "agy_terminal"
+        ):
+            raise ValueError(_blocked(intent))
+        if _is_auto_fallback(fallback_entry) and _auto_fell_back(intent):
             raise ValueError(_blocked(intent))
         attempt_id = str(uuid4())
         evidence = dict(intent.evidence or {})
@@ -550,7 +565,7 @@ def _claim_existing(
         evidence["worker_start_request_id"] = request_id
         evidence["recovery_prior_phase"] = evidence.get("phase", "")
         evidence["recovery_started_at"] = time.time()
-        update_fields = ["status", "evidence", "updated_at"]
+        evidence.pop("auto_fallback_refusal", None)
         if fallback_entry is not None:
             fallbacks = list(evidence.get("provider_fallbacks") or [])
             fallbacks.append(
@@ -561,14 +576,9 @@ def _claim_existing(
                 }
             )
             evidence["provider_fallbacks"] = fallbacks
-            if fallback_entry.get("kind") == "agy_starting_auto_fallback":
-                handle = dict(intent.handle or {})
-                if handle.pop("agy_terminal", None) is not None:
-                    intent.handle = handle
-                    update_fields.append("handle")
         intent.status = "recovering"
         intent.evidence = evidence
-        intent.save(update_fields=update_fields)
+        intent.save(update_fields=["status", "evidence", "updated_at"])
         return (
             "recover",
             intent,
@@ -593,23 +603,72 @@ def _mark_attempt_failed(active: _ActiveLaunch, exc: Exception) -> AgentLaunch:
             if not phase and isinstance(exc, ValueError):
                 evidence["admission_refusal"] = str(exc)[:600]
             terminated = list(evidence.get("terminated_attempts") or [])
-            terminated.append(
-                {
-                    "attempt_id": active.attempt_id,
-                    "phase": phase,
-                    "error_type": type(exc).__name__,
-                    "terminated_at": time.time(),
-                }
-            )
+            attempt = {
+                "attempt_id": active.attempt_id,
+                "phase": phase,
+                "error_type": type(exc).__name__,
+                "terminated_at": time.time(),
+            }
+            terminated.append(attempt)
             evidence["terminated_attempts"] = terminated
+            if isinstance(exc, AgyStartError) and exc.terminal:
+                attempt["agy_terminal"] = exc.terminal
+                attempt["agy_terminal_outcome"] = exc.outcome
+                _record_agy_outcome(intent, evidence, exc.terminal, exc.outcome)
             evidence.pop("active_attempt_id", None)
             if isinstance(exc, PredispatchBlockedError):
                 evidence["phase"] = "recovery_blocked"
                 evidence["recovery_blocker"] = str(exc)[:400]
             intent.evidence = evidence
             intent.status = "recovery_needed"
-            intent.save(update_fields=["status", "evidence", "updated_at"])
+            intent.save(update_fields=["status", "evidence", "handle", "updated_at"])
         return intent
+
+
+def _record_agy_outcome(intent, evidence: dict, terminal: str, outcome: str) -> None:
+    """Journal a failed agy terminal; drop its handle only once it has stopped."""
+    abandoned = [
+        item
+        for item in (evidence.get("abandoned_agy_terminals") or [])
+        if item.get("terminal") != terminal
+    ]
+    abandoned.append({"terminal": terminal, "outcome": outcome, "at": time.time()})
+    evidence["abandoned_agy_terminals"] = abandoned
+    handle = dict(intent.handle or {})
+    if outcome in AGY_STOPPED:
+        handle.pop("agy_terminal", None)
+    else:
+        handle["agy_terminal"] = terminal
+    intent.handle = handle
+
+
+def _settle_agy_terminal(intent_id: UUID, expected_digest: str, manager) -> None:
+    """Before a recovery claim, stop the earlier attempt's agy terminal and
+    refuse the claim unless Orca shows it stopped."""
+    intent = AgentLaunch.objects.get(pk=intent_id)
+    terminal = (intent.handle or {}).get("agy_terminal")
+    if (
+        not terminal
+        or intent.spec_hash != expected_digest
+        or not _can_recover_predispatch(intent, manager)
+    ):
+        return
+    manager.plugin.stop_agy_terminal(terminal)
+    outcome = manager.plugin.confirm_agy_terminal_stopped(terminal)
+    with transaction.atomic():
+        intent = AgentLaunch.objects.select_for_update().get(pk=intent_id)
+        if (intent.handle or {}).get("agy_terminal") != terminal:
+            return
+        evidence = dict(intent.evidence or {})
+        _record_agy_outcome(intent, evidence, terminal, outcome)
+        intent.evidence = evidence
+        intent.save(update_fields=["evidence", "handle", "updated_at"])
+    if outcome not in AGY_STOPPED:
+        msg = (
+            f"agy terminal {terminal} is not confirmed stopped ({outcome}); "
+            f"no second worker was started. {_blocked(intent)}"
+        )
+        raise ValueError(msg)
 
 
 def _finalize_existing(ctx, disposition: str, target):
@@ -712,6 +771,16 @@ def _selected_provider(receipt: dict) -> str:
     return ""
 
 
+def _is_auto_fallback(entry) -> bool:
+    return isinstance(entry, dict) and entry.get("kind") == "agy_starting_auto_fallback"
+
+
+def _auto_fell_back(intent: AgentLaunch) -> bool:
+    """One journal falls back automatically once."""
+    fallbacks = (intent.evidence or {}).get("provider_fallbacks") or ()
+    return any(_is_auto_fallback(item) for item in fallbacks)
+
+
 def _should_auto_fallback_agy(
     intent: AgentLaunch, orig_spec, manager, exc: Exception
 ) -> bool:
@@ -722,13 +791,13 @@ def _should_auto_fallback_agy(
     evidence = intent.evidence or {}
     if evidence.get("phase") != "agy_starting":
         return False
-    if any(
-        f.get("kind") == "agy_starting_auto_fallback"
-        for f in (evidence.get("provider_fallbacks") or ())
-        if isinstance(f, dict)
-    ):
+    if _auto_fell_back(intent) or not _can_recover_predispatch(intent, manager):
         return False
-    return _can_recover_predispatch(intent, manager)
+    if exc.outcome not in AGY_STOPPED:
+        refusal = f"agy terminal {exc.terminal} is not confirmed stopped"
+        _record_auto_fallback_refusal(intent.pk, ValueError(refusal))
+        return False
+    return True
 
 
 def _record_auto_fallback_refusal(intent_id: UUID, refusal_exc: Exception) -> None:
@@ -825,27 +894,46 @@ def _auto_fallback_agy_recovery(
         },
         "at": time.time(),
     }
-    disposition, target, active = _claim_existing(
-        intent.pk,
-        intent.spec_hash,
-        manager,
-        fallback_entry=fallback_entry,
-    )
-    if disposition != "recover":
-        return _finalize_existing(ctx, disposition, target)
-    return _run_recovery(
-        ctx,
-        target,
-        active,
-        manager,
-        _RecoveryContext(
-            orig_spec=orig_spec,
-            effective_spec=replace(orig_spec, confinement=None),
+    try:
+        disposition, target, active = _claim_existing(
+            intent.pk,
+            intent.spec_hash,
+            manager,
             fallback_entry=fallback_entry,
-            exclude_agents=exclude_agents,
-            exclude_reason=exclude_reason,
-        ),
-    )
+        )
+        if disposition != "recover":
+            return _finalize_existing(ctx, disposition, target)
+        return _run_recovery(
+            ctx,
+            target,
+            active,
+            manager,
+            _RecoveryContext(
+                orig_spec=orig_spec,
+                effective_spec=replace(orig_spec, confinement=None),
+                fallback_entry=fallback_entry,
+                exclude_agents=exclude_agents,
+                exclude_reason=exclude_reason,
+            ),
+        )
+    except ValueError as exc:
+        msg = f"{failed_exc}; automatic subscription fallback also failed: {exc}"
+        raise ValueError(msg) from exc
+
+
+def _record_fallback_route(active: _ActiveLaunch, selection: dict) -> None:
+    """Replace the dry-run route in the journal with the one actually picked."""
+    with transaction.atomic():
+        intent = _lock_owned(active.intent_id, active.attempt_id)
+        evidence = dict(intent.evidence or {})
+        evidence["provider_fallbacks"] = [
+            {**item, "to": selection, "fallback_selection": selection}
+            if item.get("attempt_id") == active.attempt_id
+            else item
+            for item in (evidence.get("provider_fallbacks") or [])
+        ]
+        intent.evidence = evidence
+        intent.save(update_fields=["evidence", "updated_at"])
 
 
 def _run_recovery(
@@ -902,6 +990,7 @@ def _run_recovery(
                     }
                     fallback_payload["to"] = selection_info
                     fallback_payload["fallback_selection"] = selection_info
+                    _record_fallback_route(active, selection_info)
                 state = {
                     **state,
                     "dispatch_receipt": {

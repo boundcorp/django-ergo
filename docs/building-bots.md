@@ -254,6 +254,10 @@ This declaration allows only the `xai-oauth` account, requires explicit
 Aliases are allowed, except `anthropic` and `openai-codex`: those canonical
 usage identities belong to other subscriptions and must not be overwritten.
 Worker entries must use `agent: omp` and an `xai-oauth/<model>` selector.
+Only the ids in `bots.routing.GROK_WORKER_MODELS` (`grok-4.6`, `grok-4.7`) ever
+launch. providers.yaml loads with another id, but routing skips that candidate
+with the reason on its receipt, and a launch that pins it is refused before omp
+starts. The id is never replaced by another model.
 It never adds Grok to built-in tiers, chat `tiers`, `default`, the model picker,
 or ordinary chat engines; referencing it as a chat model is rejected.
 Only configure Grok for capability-appropriate work, not automatically for

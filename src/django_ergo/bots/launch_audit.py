@@ -102,6 +102,7 @@ def project_launch(row):
         "terminated_attempts": terminated,
         "provider_fallback": receipt.get("provider_fallback"),
         "provider_fallbacks": fallbacks,
+        "abandoned_agy_terminals": evidence.get("abandoned_agy_terminals") or [],
         "auto_fallback_refusal": evidence.get("auto_fallback_refusal"),
         "dispatch_health": (receipt.get("selection") or {}).get("dispatch_health")
         or evidence.get("dispatch_health"),

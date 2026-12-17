@@ -87,6 +87,30 @@ create (and `terminal close` can't close a background handle), so
 `end_worker` quits agy with two interrupts, which ends its terminal too. The
 handle keeps the terminal as `agy_terminal`.
 
+**When agy doesn't become ready.** Only this case (the screen was read and the
+input box never appeared, so no task was sent) is an `AgyStartError`. A failed
+`terminal create`, or a screen Orca never showed, is an ordinary launch error.
+
+- **The terminal must be stopped first.** After the interrupts Ergo asks Orca
+  what is left: `exited` or `gone` (the pane closed, or a bare shell prompt)
+  lets the launch continue. `live` or `unknown` starts nothing else, keeps
+  `agy_terminal` on the journal, and refuses the automatic fallback. A same-key
+  retry or `orca_recover_launch` interrupts it and checks again before claiming
+  the launch. `abandoned_agy_terminals` records each handle and outcome.
+- **One automatic fallback.** An unpinned launch (no `agent` or `model`) is
+  retried once, in the same journal and Orca task, on another subscription in
+  the same tier with antigravity excluded. Every quota, login and native-CLI
+  guard still applies, and a metered route is never used. With no candidate
+  left the launch stays `recovery_needed` with `auto_fallback_refusal`. A
+  pinned launch never reroutes: it waits for an explicit recovery.
+- **Demotion.** Two readiness failures within 30 minutes move antigravity
+  behind the other eligible candidates for 30 minutes after the newest one, in
+  automatic routing only. It is still used when nothing else is eligible.
+  Demotion is applied before pace ranking, so a healthy subscription over its
+  soft cap is preferred to an antigravity under its cap: a soft cap is a
+  preference, while a route that just failed to start loses the task's time.
+  Hard limits still apply. The dispatch receipt shows `dispatch_health`.
+
 **The model and effort are agy's own flags.** agy 1.5.27 takes `--model
 <id>` and `--effort none|low|medium|high|xhigh|max` (`agy --help`; Google's
 docs show `agy --model gemini-4-neon-xhigh`,

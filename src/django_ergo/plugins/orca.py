@@ -1184,19 +1184,11 @@ class OrcaPlugin(BotPlugin):
         launch = self.launch_model_args(worktree, agent, model, effort)
         agy_terminal = ""
         if agent == "antigravity":
-            from django_ergo.bots.agent_launches import AgyStartError
-            from django_ergo.bots.agent_launches import LaunchFencedError
-
             # Orca would paste the preamble as soon as its tui-idle check passes,
             # which agy's transient sign-in screen satisfies. Start agy here, wait
             # for its ready input box, then hand Orca that terminal.
             checkpoint("agy_starting")
-            try:
-                agy_terminal = self.start_agy_terminal(worktree, title, model, effort)
-            except LaunchFencedError:
-                raise
-            except Exception as exc:
-                raise AgyStartError(str(exc)) from exc
+            agy_terminal = self.start_agy_terminal(worktree, title, model, effort)
         from django_ergo.bots.agent_launches import current_worker_start_request_id
 
         request_id = current_worker_start_request_id()
@@ -1342,13 +1334,14 @@ class OrcaPlugin(BotPlugin):
             self.stop_agy_terminal(handle)
             raise
         deadline = time.monotonic() + AGY_READY_TIMEOUT_SECONDS
-        ready, last = 0, []
+        ready, last, seen = 0, [], False
         while True:
             try:
                 read = self.cli_json(
                     ["terminal", "read", "--terminal", handle, "--limit", "40"]
                 )
                 last = agy_screen((read.get("terminal") or {}).get("tail") or [])
+                seen = True
             except Exception as exc:  # noqa: BLE001 — retried until the deadline
                 log.info("agy terminal %s not readable yet: %s", handle, exc)
                 last = []
@@ -1367,7 +1360,39 @@ class OrcaPlugin(BotPlugin):
             else "agy never showed its input box"
         )
         msg = f"{reason} after {AGY_READY_TIMEOUT_SECONDS}s; no task was sent (screen: {shown})"
-        raise ValueError(msg)
+        outcome = self.confirm_agy_terminal_stopped(handle)
+        if outcome not in {"exited", "gone"}:
+            msg += f"; its terminal {handle} is not confirmed stopped ({outcome})"
+        if not seen:
+            # Orca never showed the screen: not evidence about agy's readiness.
+            raise ValueError(msg)
+        from django_ergo.bots.agent_launches import AgyStartError
+
+        raise AgyStartError(msg, terminal=handle, outcome=outcome)
+
+    def confirm_agy_terminal_stopped(self, handle: str) -> str:
+        """What Orca shows of an agy terminal after ``stop_agy_terminal``:
+        "exited" or "gone" mean agy stopped; "live" and "unknown" do not."""
+        state = "unknown"
+        for _ in range(3):
+            try:
+                state, _preview = self.agent_terminal(
+                    {"worker": {"agent_terminal_handle": handle}}
+                )
+                if state == "live":
+                    read = self.cli_json(
+                        ["terminal", "read", "--terminal", handle, "--limit", "40"]
+                    )
+                    screen = agy_screen((read.get("terminal") or {}).get("tail") or [])
+                    if screen and SHELL_PROMPT.match(screen[-1].strip()):
+                        state = "exited"  # the shell is left; agy is not
+            except Exception as exc:  # noqa: BLE001 — unproven stays unproven
+                log.info("agy terminal %s: state not read: %s", handle, exc)
+                state = "unknown"
+            if state in {"exited", "gone"}:
+                break
+            time.sleep(AGY_READY_POLL_SECONDS)
+        return state
 
     def stop_agy_terminal(self, handle: str) -> None:
         """Quit agy in a terminal Ergo started: two interrupts end agy and its
@@ -1746,21 +1771,13 @@ class OrcaPlugin(BotPlugin):
         )
         agy_terminal = ""
         if effective_spec.agent == "antigravity":
-            from django_ergo.bots.agent_launches import AgyStartError
-            from django_ergo.bots.agent_launches import LaunchFencedError
-
             checkpoint("agy_starting")
-            try:
-                agy_terminal = self.start_agy_terminal(
-                    worktree,
-                    effective_spec.title,
-                    effective_spec.model,
-                    effective_spec.effort,
-                )
-            except LaunchFencedError:
-                raise
-            except Exception as exc:
-                raise AgyStartError(str(exc)) from exc
+            agy_terminal = self.start_agy_terminal(
+                worktree,
+                effective_spec.title,
+                effective_spec.model,
+                effective_spec.effort,
+            )
         return chat_tools, launch, agy_terminal
 
     def recover_predispatch_agent(

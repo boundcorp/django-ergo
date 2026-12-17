@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from io import StringIO
+from types import SimpleNamespace
 
 import pytest
 from asgiref.sync import async_to_sync
@@ -12,8 +13,10 @@ from django.contrib.auth import get_user_model
 from django.core.management import call_command
 
 from django_ergo.bots import agent_launches
+from django_ergo.bots import agents
 from django_ergo.bots import pools
 from django_ergo.bots import routing
+from django_ergo.bots.agent_launches import AgyStartError
 from django_ergo.bots.launch_audit import audit
 from django_ergo.bots.launch_audit import project_launch
 from django_ergo.bots.providers import Providers
@@ -27,10 +30,13 @@ from django_ergo.conversation.models import AgentLaunch
 from django_ergo.conversation.models import ProviderUsage
 from django_ergo.conversation.models import UsageSync
 from django_ergo.conversation.models import Worker
+from django_ergo.plugins import orca as orca_module
 from tests.test_bot_plugins import orca_bot
 from tests.test_bot_workers import workers  # noqa: F401
 
 pytestmark = pytest.mark.django_db(transaction=True)
+
+AGY_FAILED = {"phase": "agy_starting", "error_type": "AgyStartError"}
 
 
 class _FakeOrcaRuntime:
@@ -45,20 +51,34 @@ class _FakeOrcaRuntime:
         self.dispatch_count = 0
         self.dispatch_show_override = None
         self.before_worker_start = None
+        # What Orca shows of the failed agy terminal after the stop.
+        self.agy_outcome = "exited"
 
     def start_agy(self, worktree, title, model="", effort=""):
         self.calls.append(["_agy_start", worktree, model, effort])
         if self.agy_fail:
-            raise ValueError(self.agy_error)
+            agent_launches.record_agy_terminal("term_agy_failed", model, effort)
+            raise AgyStartError(
+                self.agy_error, terminal="term_agy_failed", outcome=self.agy_outcome
+            )
         return "term_agy_ready"
 
     def stop_agy(self, handle):
         self.calls.append(["_agy_stop", handle])
 
+    def terminal(self, command):
+        if command == "read":
+            return {"terminal": {"tail": []}}
+        connected = self.agy_outcome == "live"
+        pane = 1 if connected else -1
+        return {"terminal": {"connected": connected, "paneRuntimeId": pane}}
+
     def cli(self, args):
         self.calls.append(args)
         cmd = tuple(args[:2])
         result = None
+        if args[0] == "terminal":
+            return self.terminal(args[1])
         if cmd == ("worktree", "show"):
             result = {"worktree": {"id": "repo::/work", "path": "/work"}}
         elif cmd == ("orchestration", "task-create"):
@@ -473,8 +493,8 @@ def test_health_never_admits_ineligible_candidates(
         evidence={
             "phase": "agy_starting",
             "terminated_attempts": [
-                {"phase": "agy_starting", "terminated_at": now - 120},
-                {"phase": "agy_starting", "terminated_at": now - 60},
+                {**AGY_FAILED, "terminated_at": now - 120},
+                {**AGY_FAILED, "terminated_at": now - 60},
             ],
         },
     )
@@ -697,12 +717,12 @@ def test_same_journal_double_failure_demotes_while_spaced_failures_do_not(
             "phase": "agy_starting",
             "terminated_attempts": [
                 {
-                    "phase": "agy_starting",
+                    **AGY_FAILED,
                     "terminated_at": base_now
                     - AGY_DISPATCH_FAILURE_WINDOW_SECONDS
                     - 120,
                 },
-                {"phase": "agy_starting", "terminated_at": base_now - 60},
+                {**AGY_FAILED, "terminated_at": base_now - 60},
             ],
         },
     )
@@ -710,8 +730,8 @@ def test_same_journal_double_failure_demotes_while_spaced_failures_do_not(
 
     # 2 failures inside 1 journal within 30m (e.g. 277eebd3 failing twice): demoted!
     j_spaced.evidence["terminated_attempts"] = [
-        {"phase": "agy_starting", "terminated_at": base_now - 600},
-        {"phase": "agy_starting", "terminated_at": base_now - 60},
+        {**AGY_FAILED, "terminated_at": base_now - 600},
+        {**AGY_FAILED, "terminated_at": base_now - 60},
     ]
     j_spaced.save(update_fields=["evidence", "updated_at"])
     health = agy_dispatch_health(now=base_now)
@@ -787,3 +807,280 @@ def test_pool_mode_refuses_metered_fallback_when_no_subscription_left(
         )
     assert fake.dispatch_count == 0
     assert Worker.objects.count() == 0
+
+
+def _recoverable_journal(ctx, **evidence):
+    """A journal as a failed agy start leaves it: recoverable, nothing dispatched."""
+    return AgentLaunch.objects.create(
+        session=ctx.session,
+        bot_name=ctx.bot.name,
+        key="direct-guard",
+        request={},
+        spec_hash="c" * 64,
+        status="recovery_needed",
+        handle={"task": "t", "run": "r", "mailbox": "m", "worktree": "w"},
+        evidence={"phase": "agy_starting", "external_spec_hash": "x", **evidence},
+    )
+
+
+@pytest.mark.parametrize(
+    ("spec_fields", "evidence", "outcome", "expected"),
+    [
+        ({}, {}, "exited", True),
+        ({}, {}, "gone", True),
+        ({"agent": "antigravity"}, {}, "exited", False),
+        ({"model": "antigravity/gemini-4-hydrogen-high"}, {}, "exited", False),
+        (
+            {},
+            {"provider_fallbacks": [{"kind": "agy_starting_auto_fallback"}]},
+            "exited",
+            False,
+        ),
+        ({}, {}, "live", False),
+        ({}, {}, "unknown", False),
+    ],
+)
+def test_auto_fallback_predicate_guards(  # noqa: PLR0913
+    tmp_path,
+    monkeypatch,
+    spec_fields,
+    evidence,
+    outcome,
+    expected,
+):
+    ctx, plugin, _, _ = _setup_env(tmp_path, monkeypatch)
+    intent = _recoverable_journal(ctx, **evidence)
+    spec = SimpleNamespace(**{"agent": "", "model": "", **spec_fields})
+    error = AgyStartError("not ready", terminal="term_x", outcome=outcome)
+    assert (
+        agent_launches._should_auto_fallback_agy(intent, spec, plugin.manager, error)
+        is expected
+    )
+    assert not agent_launches._should_auto_fallback_agy(
+        intent, spec, plugin.manager, ValueError("not an agy readiness failure")
+    )
+
+
+def test_second_auto_fallback_is_refused_under_the_row_lock(tmp_path, monkeypatch):
+    ctx, plugin, _, _ = _setup_env(tmp_path, monkeypatch)
+    intent = _recoverable_journal(
+        ctx, provider_fallbacks=[{"kind": "agy_starting_auto_fallback"}]
+    )
+    with pytest.raises(ValueError, match="requires recovery"):
+        agent_launches._claim_existing(
+            intent.pk,
+            intent.spec_hash,
+            plugin.manager,
+            fallback_entry={"kind": "agy_starting_auto_fallback"},
+        )
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"
+    assert len(intent.evidence["provider_fallbacks"]) == 1
+
+
+def test_fallback_that_fails_before_agy_does_not_demote(
+    tmp_path,
+    monkeypatch,
+    workers,  # noqa: F811
+):
+    ctx, plugin, fake, _ = _setup_env(tmp_path, monkeypatch)
+    real_start = fake.start_agy
+
+    def fail_then_block(*args):
+        # The fallback's pre-dispatch verification then finds a dispatch.
+        fake.dispatch_show_override = {"dispatch": {"id": "ctx_other"}}
+        return real_start(*args)
+
+    monkeypatch.setattr(plugin, "start_agy_terminal", fail_then_block)
+    with pytest.raises(ValueError, match="already has Orca dispatch") as raised:
+        plugin.start_worker(
+            ctx, "Blocked", "path:/work", tier="medium", launch_key="blocked-fb"
+        )
+    # The original agy failure is not lost behind the fallback's error.
+    assert "agy never showed its input box" in str(raised.value)
+    attempts = AgentLaunch.objects.get(key="blocked-fb").evidence["terminated_attempts"]
+    assert [(a["phase"], a["error_type"]) for a in attempts] == [
+        ("agy_starting", "AgyStartError"),
+        ("agy_starting", "PredispatchBlockedError"),
+    ]
+    health = agy_dispatch_health()
+    assert health["failure_count"] == 1
+    assert not health["demoted"]
+
+
+def _real_agy_start(plugin, fake, monkeypatch, terminal):
+    """Run the plugin's own start_agy_terminal over ``terminal(args)``."""
+    monkeypatch.setattr(
+        plugin, "start_agy_terminal", type(plugin).start_agy_terminal.__get__(plugin)
+    )
+    clock = iter(range(0, 100_000, 30))
+    monkeypatch.setattr(orca_module.time, "monotonic", lambda: next(clock))
+    monkeypatch.setattr(orca_module.time, "sleep", lambda _: None)
+
+    def cli(args):
+        if args[0] == "terminal":
+            fake.calls.append(args)
+            return terminal(args)
+        return fake.cli(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+
+
+@pytest.mark.parametrize("broken", ["create", "read"])
+def test_orca_errors_while_starting_agy_neither_demote_nor_fall_back(
+    tmp_path,
+    monkeypatch,
+    workers,  # noqa: F811
+    broken,
+):
+    ctx, plugin, fake, _ = _setup_env(tmp_path, monkeypatch)
+
+    def terminal(args):
+        if args[1] == broken:
+            msg = f"orca terminal {broken} failed"
+            raise ValueError(msg)
+        if args[1] == "create":
+            return {"handle": "term_agy"}
+        return {"terminal": {"connected": False, "paneRuntimeId": -1}}
+
+    _real_agy_start(plugin, fake, monkeypatch, terminal)
+    with pytest.raises(ValueError, match="requires recovery"):
+        plugin.start_worker(
+            ctx, "Orca down", "path:/work", tier="medium", launch_key="orca-err"
+        )
+    evidence = AgentLaunch.objects.get(key="orca-err").evidence
+    assert [a["error_type"] for a in evidence["terminated_attempts"]] == ["ValueError"]
+    assert not evidence.get("provider_fallbacks")
+    assert fake.dispatch_count == 0
+    assert agy_dispatch_health()["failure_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("shown", "screen", "outcome"),
+    [
+        ({"connected": False, "paneRuntimeId": -1}, [], "exited"),
+        ({"connected": True}, ["agy quit", "dev@devbox:~/work$ "], "exited"),
+        ({"connected": True}, ["Antigravity CLI", ">"], "live"),
+        (None, [], "gone"),
+    ],
+)
+def test_real_agy_readiness_failure_records_what_orca_shows(  # noqa: PLR0913
+    tmp_path,
+    monkeypatch,
+    workers,  # noqa: F811
+    shown,
+    screen,
+    outcome,
+):
+    ctx, plugin, fake, _ = _setup_env(tmp_path, monkeypatch)
+
+    def terminal(args):
+        if args[1] == "create":
+            return {"handle": "term_agy"}
+        if args[1] == "read":
+            return {"terminal": {"tail": screen}}
+        if shown is None:
+            msg = "terminal_handle_stale"
+            raise ValueError(msg)
+        return {"terminal": shown}
+
+    _real_agy_start(plugin, fake, monkeypatch, terminal)
+
+    def start():
+        return plugin.start_worker(
+            ctx, "Not ready", "path:/work", tier="medium", launch_key="real-agy"
+        )
+
+    if outcome == "live":
+        with pytest.raises(ValueError, match="not confirmed stopped"):
+            start()
+    else:
+        start()
+    intent = AgentLaunch.objects.get(key="real-agy")
+    first = intent.evidence["terminated_attempts"][0]
+    assert first["error_type"] == "AgyStartError"
+    assert (first["agy_terminal"], first["agy_terminal_outcome"]) == (
+        "term_agy",
+        outcome,
+    )
+    assert fake.dispatch_count == (0 if outcome == "live" else 1)
+    assert agy_dispatch_health()["failure_count"] == 1
+
+
+def test_live_agy_terminal_blocks_every_second_worker_until_it_stops(
+    tmp_path,
+    monkeypatch,
+    workers,  # noqa: F811
+):
+    ctx, plugin, fake, _ = _setup_env(tmp_path, monkeypatch)
+    fake.agy_outcome = "live"
+
+    def start():
+        return plugin.start_worker(
+            ctx, "Stuck agy", "path:/work", tier="medium", launch_key="live-agy"
+        )
+
+    with pytest.raises(ValueError, match="agy never showed its input box"):
+        start()
+    intent = AgentLaunch.objects.get(key="live-agy")
+    assert intent.handle["agy_terminal"] == "term_agy_failed"
+    assert "not confirmed stopped" in intent.evidence["auto_fallback_refusal"]
+    assert project_launch(intent)["guard_outcome"] == "refused"
+    # A same-key retry stops it again and still refuses while it is live.
+    fake.agy_fail = False
+    with pytest.raises(ValueError, match="no second worker was started"):
+        start()
+    assert ["_agy_stop", "term_agy_failed"] in fake.calls
+    assert fake.dispatch_count == 0
+
+    fake.agy_outcome = "exited"
+    start()
+    assert fake.dispatch_count == 1
+    intent.refresh_from_db()
+    assert intent.evidence["abandoned_agy_terminals"][0]["outcome"] == "exited"
+    # The earlier refusal no longer describes this launch.
+    projected = project_launch(intent)
+    assert "auto_fallback_refusal" not in intent.evidence
+    assert projected["guard_reason"] is None
+
+
+def test_fallback_journal_keeps_the_stopped_terminal_and_final_route(
+    tmp_path,
+    monkeypatch,
+    workers,  # noqa: F811
+):
+    ctx, plugin, _, _ = _setup_env(tmp_path, monkeypatch)
+    real_resolve = agents.resolve_launch_route
+
+    def dry_run_differs(*args, **kwargs):
+        result = real_resolve(*args, **kwargs)
+        if kwargs.get("exclude_agents") and not kwargs.get("record_pick"):
+            result[2]["dispatch_receipt"]["selected"]["agent"] = "codex"
+        return result
+
+    monkeypatch.setattr(agents, "resolve_launch_route", dry_run_differs)
+    plugin.start_worker(
+        ctx, "Journal", "path:/work", tier="medium", launch_key="journal-fb"
+    )
+    intent = AgentLaunch.objects.get(key="journal-fb")
+    assert "agy_terminal" not in intent.handle
+    [fallback] = intent.evidence["provider_fallbacks"]
+    assert fallback["to"]["agent"] == "claude"
+    assert fallback["fallback_selection"]["agent"] == "claude"
+    [abandoned] = project_launch(intent)["abandoned_agy_terminals"]
+    assert (abandoned["terminal"], abandoned["outcome"]) == (
+        "term_agy_failed",
+        "exited",
+    )
+
+
+def test_claim_refuses_a_terminal_recorded_after_the_settle(tmp_path, monkeypatch):
+    ctx, plugin, _, _ = _setup_env(tmp_path, monkeypatch)
+    intent = _recoverable_journal(ctx)
+    intent.handle = {**intent.handle, "agy_terminal": "term_raced"}
+    intent.save(update_fields=["handle", "updated_at"])
+    monkeypatch.setattr(agent_launches, "_settle_agy_terminal", lambda *_: None)
+    with pytest.raises(ValueError, match="requires recovery"):
+        agent_launches._claim_existing(intent.pk, intent.spec_hash, plugin.manager)
+    intent.refresh_from_db()
+    assert intent.status == "recovery_needed"

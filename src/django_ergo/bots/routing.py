@@ -985,7 +985,7 @@ def agy_dispatch_health(now: float | None = None) -> dict:
     """Bounded DB-derived dispatch-health signal for the antigravity route.
 
     Scans recent AgentLaunch journals (up to ``AGY_DISPATCH_HEALTH_SCAN_LIMIT``)
-    for ``agy_starting`` pre-dispatch terminations. When at least
+    for ``agy_starting`` readiness failures (``AgyStartError``). When at least
     ``AGY_DISPATCH_FAILURE_THRESHOLD`` (2) failures occur within
     ``AGY_DISPATCH_FAILURE_WINDOW_SECONDS`` (30m), automatic routing demotes
     ``antigravity`` for ``AGY_DISPATCH_DEMOTION_SECONDS`` (30m) past the
@@ -1023,6 +1023,8 @@ def agy_dispatch_health(now: float | None = None) -> dict:
         for attempt in (evidence.get("terminated_attempts") or ())
         if isinstance(attempt, dict)
         and attempt.get("phase") == "agy_starting"
+        # A later failure can keep the earlier phase without ever starting agy.
+        and attempt.get("error_type") == "AgyStartError"
         and isinstance(attempt.get("terminated_at"), int | float)
         and not isinstance(attempt.get("terminated_at"), bool)
         and float(attempt["terminated_at"]) <= clock + 1.0

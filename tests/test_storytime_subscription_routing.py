@@ -148,7 +148,8 @@ def test_omp_never_carries_gemini_and_agy_never_carries_grok():
     )
 
 
-def test_worker_yaml_rejects_unsupported_grok_and_omp_gemini():
+@pytest.mark.django_db
+def test_worker_yaml_never_launches_unsupported_grok_and_rejects_omp_gemini():
     base = {
         "providers": {
             "xai-oauth": {
@@ -159,21 +160,27 @@ def test_worker_yaml_rejects_unsupported_grok_and_omp_gemini():
         }
     }
     for bad_model in ("xai-oauth/grok-4", "xai-oauth/grok-5"):
-        with pytest.raises(ProvidersError, match="supported Grok worker model"):
-            Providers.from_dict(
-                {
-                    **base,
-                    "agents": {
-                        "small": [
-                            {
-                                "agent": "omp",
-                                "provider": "xai-oauth",
-                                "model": bad_model,
-                            }
-                        ]
-                    },
-                }
-            )
+        # The config loads (one bad id must not take the bot's routing down),
+        # but the id never launches.
+        providers = Providers.from_dict(
+            {
+                **base,
+                "agents": {
+                    "small": [
+                        {"agent": "omp", "provider": "xai-oauth", "model": bad_model}
+                    ]
+                },
+            }
+        )
+        [receipt] = routing.candidate_receipts(
+            providers.routing.agents["small"],
+            providers,
+            routing.current_usage(),
+            providers.routing.rules,
+        )
+        assert "not a supported Grok worker model" in receipt["guard"]
+        with pytest.raises(ValueError, match="small"):
+            routing.pick_agent(providers, "small", ("omp",))
     with pytest.raises(ProvidersError, match="needs agent: antigravity"):
         Providers.from_dict(
             {

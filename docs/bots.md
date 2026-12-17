@@ -979,7 +979,10 @@ manager)` asks the manager to start the agent and starts a polling Worker,
   (`launch_model: "agy default"`). The receipt records `planned` argv before launch and `launched` argv after
   confirmed terminal creation, apart from `actual_model`, which stays `"unobserved"`. See [Google Antigravity (agy)](antigravity.md) for the terms and
   guardrails: it must never become a chat engine, and omp (or any other
-  agent) is refused a Google, Gemini or Antigravity provider or model.
+  agent) is refused a Google, Gemini or Antigravity provider or model. If agy
+never becomes ready, an unpinned launch falls back once to another
+subscription, and repeated failures demote antigravity for a while: see
+[when agy doesn't become ready](antigravity.md#how-ergo-invokes-agy).
 - Each check (`AgentManager.check`) passes new questions to the chat once,
   as a message naming the worker and question. `ergo_agent_reply(worker_id,
 question_id, answer)` queues the answer for the worker and returns without
