@@ -109,8 +109,8 @@ and a `path:` alias resolved to `id:W` share one lock and one fence. The
 committed journal fences a second start, including a different key or chat,
 while its watcher is queued/running or its external disposition is uncertain.
 A `completed` watcher (Orca settled the dispatch and its terminal was released)
-frees the workspace. A `failed` or `cancelled` watcher does not prove the agent
-stopped: the next start into that workspace reads Orca (`worker-show`, then
+frees the workspace. A `queued`, `running`, `failed` or `cancelled` watcher does
+not prove the agent stopped: the next start into that workspace reads Orca (`worker-show`, then
 `terminal show` for the agent terminal and any agy terminal) and records
 `external_release` on the old journal only when the dispatch is settled and
 every terminal has exited or is gone. Until then the fence holds, and the
