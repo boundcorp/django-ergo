@@ -53,7 +53,7 @@ def worker_provider_data():
             {
                 "agent": "omp",
                 "provider": "xai-oauth",
-                "model": "xai-oauth/grok-4",
+                "model": "xai-oauth/grok-4.7",
             }
         ]
     }

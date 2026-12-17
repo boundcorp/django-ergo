@@ -347,13 +347,15 @@ def recover_launch(
     return recover(ctx, launch_key, found, fallback=fallback)
 
 
-def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
+def resolve_launch_route(  # noqa: C901, PLR0912, PLR0913, PLR0915
     ctx: ToolContext,
     spec: AgentSpec,
     found: AgentManager,
     *,
     allow_metered: bool = True,
     record_pick: bool = True,
+    exclude_agents: frozenset[str] = frozenset(),
+    exclude_reason: str = "",
 ) -> tuple[dict | None, str | None, dict, str]:
     """Validate routing, pool policy and subscription guardrails before side effects."""
     from django_ergo.bots import pools
@@ -413,6 +415,11 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
         # omp has no subscription of its own to default to.
         msg = "Omp coding workers require an explicit allowed provider/model"
         raise ValueError(msg)
+    if spec.model and spec.model.partition("/")[0] == "xai-oauth":
+        from django_ergo.bots.routing import grok_launch_refusal
+
+        if refusal := grok_launch_refusal(spec.model):
+            raise ValueError(refusal)
 
     # A pin is an exception to the ranking, never an exception to hard gates.
     if pinned:
@@ -449,6 +456,8 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
             receipt=routing_receipt,
             record=record_pick,
             implicit_tier=tier_defaulted,
+            exclude_agents=exclude_agents,
+            exclude_reason=exclude_reason,
         )
     except ValueError:
         from django_ergo.bots.agent_launches import record_routing_failure
@@ -552,6 +561,11 @@ def resolve_launch_route(  # noqa: C901, PLR0912, PLR0915
         ):
             msg = "Omp coding workers require an explicit allowed provider/model"
             raise ValueError(msg)
+        if provider == "xai-oauth":
+            from django_ergo.bots.routing import grok_launch_refusal
+
+            if refusal := grok_launch_refusal(spec.model):
+                raise ValueError(refusal)
     if not allow_metered and not spec.tier:
         provider = spec.model.partition("/")[0] if spec.agent == "omp" else ""
         store = coding_login_store(spec.agent, provider)

@@ -145,6 +145,42 @@ AGY_WORKER_MODELS = frozenset(
 # ``agy --help`` (1.5.27): --effort none|low|medium|high|xhigh|max.
 AGY_EFFORTS = ("none", "low", "medium", "high", "xhigh", "max")
 AGY_DEFAULT = "agy default"
+# Dispatch-health pacing for Google Antigravity (`agy` CLI) pre-dispatch
+# readiness failures (phase `agy_starting`). Derived solely from recorded
+# AgentLaunch `terminated_attempts` in the DB; never admits new candidates.
+AGY_DISPATCH_FAILURE_THRESHOLD = 2
+AGY_DISPATCH_FAILURE_WINDOW_SECONDS = 30 * 60
+AGY_DISPATCH_DEMOTION_SECONDS = 30 * 60
+AGY_DISPATCH_HEALTH_SCAN_LIMIT = 100
+GROK_WORKER_MODELS = frozenset({"grok-4.6", "grok-4.7"})
+
+
+def grok_model_slug(model: str) -> str:
+    """The slug of an omp Grok selector (``xai-oauth/<slug>``), else ""."""
+    head, sep, slug = str(model or "").partition("/")
+    if not sep or head != "xai-oauth" or not slug or "/" in slug:
+        return ""
+    return slug
+
+
+def grok_launch_refusal(model: str = "") -> str:
+    """'' when an omp Grok worker may launch with this model, else why not.
+
+    An unknown id is refused before omp starts, never swapped for another model.
+    Both grok-4.6 and grok-4.7 are supported xai-oauth catalog ids; the caller
+    keeps the one it named."""
+    if not model:
+        return ""
+    slug = grok_model_slug(model)
+    if not slug:
+        return f"omp Grok workers take xai-oauth/<model>, not {model!r}"
+    if slug not in GROK_WORKER_MODELS:
+        known = ", ".join(sorted(GROK_WORKER_MODELS))
+        return (
+            f"omp model {slug!r} is not a supported Grok worker model "
+            f"(supported: {known}); no worker was started"
+        )
+    return ""
 
 
 def agy_launch_refusal(model: str = "", effort: str = "") -> str:
@@ -945,7 +981,144 @@ def coding_usage_block(  # noqa: PLR0911
     return pace_block(candidate.provider, usage, candidate.model)
 
 
-def candidate_receipts(candidates, providers, usage, rules, agents=()):
+def agy_dispatch_health(now: float | None = None) -> dict:
+    """Bounded DB-derived dispatch-health signal for the antigravity route.
+
+    Scans recent AgentLaunch journals (up to ``AGY_DISPATCH_HEALTH_SCAN_LIMIT``)
+    for ``agy_starting`` pre-dispatch terminations. When at least
+    ``AGY_DISPATCH_FAILURE_THRESHOLD`` (2) failures occur within
+    ``AGY_DISPATCH_FAILURE_WINDOW_SECONDS`` (30m), automatic routing demotes
+    ``antigravity`` for ``AGY_DISPATCH_DEMOTION_SECONDS`` (30m) past the
+    triggering failure. Never admits new candidates.
+    """
+    from django.db import DatabaseError
+
+    from django_ergo.conversation.models import AgentLaunch
+
+    clock = time.time() if now is None else now
+    base = {
+        "route": "antigravity",
+        "demoted": False,
+        "failure_count": 0,
+        "recent_failure_count": 0,
+        "threshold": AGY_DISPATCH_FAILURE_THRESHOLD,
+        "window_seconds": AGY_DISPATCH_FAILURE_WINDOW_SECONDS,
+        "demotion_seconds": AGY_DISPATCH_DEMOTION_SECONDS,
+        "demoted_until": None,
+        "reason": "",
+    }
+    try:
+        rows = list(
+            AgentLaunch.objects.order_by("-updated_at").values_list(
+                "evidence", flat=True
+            )[:AGY_DISPATCH_HEALTH_SCAN_LIMIT]
+        )
+    except DatabaseError:
+        return base
+
+    timestamps = sorted(
+        float(attempt["terminated_at"])
+        for evidence in rows
+        if isinstance(evidence, dict)
+        for attempt in (evidence.get("terminated_attempts") or ())
+        if isinstance(attempt, dict)
+        and attempt.get("phase") == "agy_starting"
+        and isinstance(attempt.get("terminated_at"), int | float)
+        and not isinstance(attempt.get("terminated_at"), bool)
+        and float(attempt["terminated_at"]) <= clock + 1.0
+    )
+    recent = [t for t in timestamps if clock - t <= AGY_DISPATCH_FAILURE_WINDOW_SECONDS]
+    demoted_until: float | None = None
+    span = AGY_DISPATCH_FAILURE_THRESHOLD - 1
+    for idx in range(span, len(timestamps)):
+        newest = timestamps[idx]
+        oldest = timestamps[idx - span]
+        if newest - oldest <= AGY_DISPATCH_FAILURE_WINDOW_SECONDS:
+            until = newest + AGY_DISPATCH_DEMOTION_SECONDS
+            if demoted_until is None or until > demoted_until:
+                demoted_until = until
+    demoted = demoted_until is not None and clock < demoted_until
+    remaining = max(0, round(demoted_until - clock)) if demoted else 0
+    reason = (
+        f"antigravity demoted for {remaining}s after "
+        f"{AGY_DISPATCH_FAILURE_THRESHOLD}+ agy_starting failures within "
+        f"{AGY_DISPATCH_FAILURE_WINDOW_SECONDS // 60}m"
+        if demoted
+        else ""
+    )
+    return {
+        **base,
+        "demoted": demoted,
+        "failure_count": len(timestamps),
+        "recent_failure_count": len(recent),
+        "demoted_until": demoted_until if demoted else None,
+        "reason": reason,
+    }
+
+
+def apply_dispatch_health(
+    candidates: list[AgentChoice],
+    health: dict | None,
+    *,
+    automatic: bool,
+) -> tuple[list[AgentChoice], bool]:
+    """Demote unhealthy antigravity candidates in automatic routing when alternatives exist.
+
+    Eligibility stays fail-closed: this only demotes an already-eligible
+    antigravity candidate behind healthy ones, never admitting new candidates.
+    """
+    if not automatic or not health or not health.get("demoted"):
+        return candidates, False
+    if not any(c.agent == "antigravity" for c in candidates):
+        return candidates, False
+    healthy = [c for c in candidates if c.agent != "antigravity"]
+    return (healthy or candidates), True
+
+
+def _candidate_guard(  # noqa: PLR0911, PLR0913
+    c: AgentChoice,
+    providers: Providers,
+    usage: dict,
+    agents: tuple[str, ...],
+    off: set[str],
+    exclude_agents: frozenset[str],
+    exclude_reason: str,
+) -> str:
+    if c.agent in exclude_agents:
+        return f"excluded: {exclude_reason or 'route excluded'}"
+    provider = providers.providers.get(c.provider)
+    if provider is None or not provider.enabled or c.provider in off:
+        return "provider missing or disabled"
+    if agents and c.agent not in agents:
+        return "manager does not support this agent"
+    if providers.is_private(c.model) or google_agent_refusal(
+        c.agent, c.model, provider
+    ):
+        return "model outside admitted coding routes"
+    if provider.type == "omp" and (refusal := grok_launch_refusal(c.model)):
+        return refusal
+    if violation := native_cli_violation(c.agent, c.model, provider):
+        return violation
+    if provider.worker_only and not provider.available:
+        return "worker CLI unavailable"
+    try:
+        _eligible_coding_logins(providers, [c], "audit")
+    except ValueError as exc:
+        return str(exc)
+    return coding_usage_block(c, providers, usage)
+
+
+def candidate_receipts(  # noqa: PLR0913
+    candidates,
+    providers,
+    usage,
+    rules,
+    agents=(),
+    *,
+    exclude_agents: frozenset[str] = frozenset(),
+    exclude_reason: str = "",
+    dispatch_health: dict | None = None,
+):
     """Bounded quota and admission evidence for every listed capability candidate."""
     if not candidates:
         return []
@@ -954,53 +1127,36 @@ def candidate_receipts(candidates, providers, usage, rules, agents=()):
     off = switched_off()
     receipts = []
     for c in candidates:
-        provider = providers.providers.get(c.provider)
-        guard = ""
-        if provider is None or not provider.enabled or c.provider in off:
-            guard = "provider missing or disabled"
-        elif agents and c.agent not in agents:
-            guard = "manager does not support this agent"
-        elif providers.is_private(c.model) or google_agent_refusal(
-            c.agent, c.model, provider
-        ):
-            guard = "model outside admitted coding routes"
-        elif violation := native_cli_violation(c.agent, c.model, provider):
-            guard = violation
-        elif provider.worker_only and not provider.available:
-            guard = "worker CLI unavailable"
-        else:
-            try:
-                _eligible_coding_logins(providers, [c], "audit")
-            except ValueError as exc:
-                guard = str(exc)
-            if not guard:
-                guard = coding_usage_block(c, providers, usage)
-        receipts.append(
-            {
-                "provider": c.provider,
-                "agent": c.agent,
-                "model": c.model,
-                "guard": guard or "eligible",
-                "soft_cap": why_over(c.provider, usage, rules, c.model),
-                "score": pace_score(c.provider, usage, rules, c.model, now=now),
-                "fresh": usage_fresh(c.provider, usage, c.model, now),
-                "windows": [
-                    {
-                        "name": name if name in WINDOW_NAMES else "other",
-                        **{
-                            key: (details.get(c.provider, {}).get(name) or {}).get(key)
-                            for key in (
-                                "used",
-                                "observed_at",
-                                "resets_at",
-                                "period_seconds",
-                            )
-                        },
-                    }
-                    for name in applicable_usage(c.provider, usage, c.model)
-                ],
-            }
+        guard = _candidate_guard(
+            c, providers, usage, agents, off, exclude_agents, exclude_reason
         )
+        entry = {
+            "provider": c.provider,
+            "agent": c.agent,
+            "model": c.model,
+            "guard": guard or "eligible",
+            "soft_cap": why_over(c.provider, usage, rules, c.model),
+            "score": pace_score(c.provider, usage, rules, c.model, now=now),
+            "fresh": usage_fresh(c.provider, usage, c.model, now),
+            "windows": [
+                {
+                    "name": name if name in WINDOW_NAMES else "other",
+                    **{
+                        key: (details.get(c.provider, {}).get(name) or {}).get(key)
+                        for key in (
+                            "used",
+                            "observed_at",
+                            "resets_at",
+                            "period_seconds",
+                        )
+                    },
+                }
+                for name in applicable_usage(c.provider, usage, c.model)
+            ],
+        }
+        if dispatch_health is not None and c.agent == "antigravity":
+            entry["dispatch_health"] = dispatch_health
+        receipts.append(entry)
     return receipts
 
 
@@ -1024,13 +1180,16 @@ def implicit_agent_candidates(providers: Providers) -> list[AgentChoice]:
     ]
 
 
-def pick_agent(
+def pick_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
     providers: Providers,
     tier: str,
     agents: tuple[str, ...] = (),
     *,
     receipt: dict | None = None,
     implicit: bool = False,
+    exclude_agents: frozenset[str] = frozenset(),
+    exclude_reason: str = "",
+    automatic: bool = True,
 ) -> AgentChoice:
     """A coding agent, model and effort for ``tier``, on a subscription only.
     ``agents`` (a manager's) keeps the candidates it can run; empty means any.
@@ -1058,17 +1217,33 @@ def pick_agent(
         usage, {c.provider for c in listed if c.agent == "antigravity"}
     )
     rules = active_rules(routing)
+    has_agy = any(c.agent == "antigravity" for c in listed)
+    health = agy_dispatch_health() if has_agy else None
     if receipt is not None:
         receipt.update(
             source="provider_usage",
             selected_at=time.time(),
-            candidates=candidate_receipts(listed, providers, usage, rules, agents),
+            candidates=candidate_receipts(
+                listed,
+                providers,
+                usage,
+                rules,
+                agents,
+                exclude_agents=exclude_agents,
+                exclude_reason=exclude_reason,
+                dispatch_health=health,
+            ),
             tier_source=(
                 "derived from subscription CLI providers (no agents tier configured)"
                 if derived
                 else f"providers.yaml agents.{tier}"
             ),
         )
+        if exclude_agents:
+            receipt["excluded_routes"] = [
+                {"agent": agent, "reason": exclude_reason or "route excluded"}
+                for agent in sorted(exclude_agents)
+            ]
     off = switched_off()
     candidates = [
         c
@@ -1082,6 +1257,7 @@ def pick_agent(
         and p.enabled
         and p.name not in off
         and not google_agent_refusal(c.agent, c.model, p)
+        and not (p.type == "omp" and grok_launch_refusal(c.model))
         and not native_cli_violation(c.agent, c.model, p)
     ]
     if not candidates:
@@ -1098,26 +1274,54 @@ def pick_agent(
             )
             raise ValueError(msg)
         candidates = runnable
+    excluded_notes: list[str] = []
+    if exclude_agents:
+        excluded_notes = [
+            f"{a} excluded ({exclude_reason or 'route excluded'})"
+            for a in sorted(exclude_agents)
+            if any(c.agent == a for c in candidates)
+        ]
+        candidates = [c for c in candidates if c.agent not in exclude_agents]
+        if not candidates:
+            detail = "; ".join(excluded_notes) or ", ".join(sorted(exclude_agents))
+            msg = (
+                f"No eligible subscription candidate in the {tier!r} agents tier "
+                f"after exclusion ({detail})"
+            )
+            raise ValueError(msg)
     login_errors: list[str] = []
-    candidates = _eligible_coding_logins(providers, candidates, tier, login_errors)
+    try:
+        candidates = _eligible_coding_logins(providers, candidates, tier, login_errors)
+    except ValueError as exc:
+        if excluded_notes:
+            msg = f"{exc}; " + "; ".join(excluded_notes)
+            raise ValueError(msg) from exc
+        raise
     errors = [coding_usage_block(c, providers, usage) for c in candidates]
     candidates = [c for c, error in zip(candidates, errors, strict=True) if not error]
     if not candidates:
         raise ValueError(
             f"No safe subscription in the {tier!r} agents tier; "
-            + "; ".join(dict.fromkeys(login_errors + errors))
+            + "; ".join(dict.fromkeys(excluded_notes + login_errors + errors))
         )
-    picked = choose(
+    pool, demotion_applied = apply_dispatch_health(
         candidates,
+        health,
+        automatic=automatic and tier != "explicit",
+    )
+    picked = choose(
+        pool,
         lambda c: c.provider,
         usage,
         rules,
         model_of=lambda c: c.model,
     )
     if picked is None:
-        reasons = login_errors + [
-            pace_block(c.provider, usage, c.model) for c in candidates
-        ]
+        reasons = (
+            excluded_notes
+            + login_errors
+            + [pace_block(c.provider, usage, c.model) for c in candidates]
+        )
         msg = f"No safe subscription in the {tier!r} agents tier; " + "; ".join(
             dict.fromkeys(reason for reason in reasons if reason)
         )
@@ -1128,18 +1332,27 @@ def pick_agent(
         now = time.time()
         windows = getattr(usage, "windows", {}).get(picked.provider, {})
         applicable = applicable_usage(picked.provider, usage, picked.model)
+        explanation = pick_reason(picked.provider, usage, rules, picked.model)
+        base_reason = (
+            "custom router; reason unavailable"
+            if getattr(api_settings, "MODEL_ROUTER", None)
+            else "subscription pace routing"
+            if any(_paced_windows(picked.provider, usage, picked.model, now))
+            else "pace unavailable; capability/cost tie-break"
+        )
+        if health is not None and (health["demoted"] or health["failure_count"]):
+            receipt["dispatch_health"] = {
+                "antigravity": {**health, "applied": demotion_applied}
+            }
+        if demotion_applied and health is not None and health.get("reason"):
+            explanation = f"{explanation}; {health['reason']}"
+            base_reason = f"{base_reason}; {health['reason']}"
         receipt.update(
             {
                 "source": "provider_usage",
-                "explanation": pick_reason(picked.provider, usage, rules, picked.model),
+                "explanation": explanation,
                 "selected_at": now,
-                "reason": (
-                    "custom router; reason unavailable"
-                    if getattr(api_settings, "MODEL_ROUTER", None)
-                    else "subscription pace routing"
-                    if any(_paced_windows(picked.provider, usage, picked.model, now))
-                    else "pace unavailable; capability/cost tie-break"
-                ),
+                "reason": base_reason,
                 "windows": [
                     {
                         "name": name if name in WINDOW_NAMES else "other",

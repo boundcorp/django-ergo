@@ -1184,11 +1184,19 @@ class OrcaPlugin(BotPlugin):
         launch = self.launch_model_args(worktree, agent, model, effort)
         agy_terminal = ""
         if agent == "antigravity":
+            from django_ergo.bots.agent_launches import AgyStartError
+            from django_ergo.bots.agent_launches import LaunchFencedError
+
             # Orca would paste the preamble as soon as its tui-idle check passes,
             # which agy's transient sign-in screen satisfies. Start agy here, wait
             # for its ready input box, then hand Orca that terminal.
             checkpoint("agy_starting")
-            agy_terminal = self.start_agy_terminal(worktree, title, model, effort)
+            try:
+                agy_terminal = self.start_agy_terminal(worktree, title, model, effort)
+            except LaunchFencedError:
+                raise
+            except Exception as exc:
+                raise AgyStartError(str(exc)) from exc
         from django_ergo.bots.agent_launches import current_worker_start_request_id
 
         request_id = current_worker_start_request_id()
@@ -1738,13 +1746,21 @@ class OrcaPlugin(BotPlugin):
         )
         agy_terminal = ""
         if effective_spec.agent == "antigravity":
+            from django_ergo.bots.agent_launches import AgyStartError
+            from django_ergo.bots.agent_launches import LaunchFencedError
+
             checkpoint("agy_starting")
-            agy_terminal = self.start_agy_terminal(
-                worktree,
-                effective_spec.title,
-                effective_spec.model,
-                effective_spec.effort,
-            )
+            try:
+                agy_terminal = self.start_agy_terminal(
+                    worktree,
+                    effective_spec.title,
+                    effective_spec.model,
+                    effective_spec.effort,
+                )
+            except LaunchFencedError:
+                raise
+            except Exception as exc:
+                raise AgyStartError(str(exc)) from exc
         return chat_tools, launch, agy_terminal
 
     def recover_predispatch_agent(

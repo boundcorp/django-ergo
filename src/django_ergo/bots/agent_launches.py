@@ -52,6 +52,10 @@ class PredispatchBlockedError(ValueError):
     """Raised when authoritative Orca state proves pre-dispatch recovery is unsafe."""
 
 
+class AgyStartError(ValueError):
+    """Raised when agy fails readiness at agy_starting before any task is sent."""
+
+
 @dataclass(frozen=True)
 class ProviderFallback:
     """Explicit authorized subscription provider change for pre-dispatch recovery."""
@@ -84,6 +88,8 @@ class _RecoveryContext:
     effective_spec: object
     fallback: ProviderFallback | None = None
     fallback_entry: dict | None = None
+    exclude_agents: frozenset[str] = frozenset()
+    exclude_reason: str = ""
 
 
 _current: ContextVar[_ActiveLaunch | None] = ContextVar("agent_launch", default=None)
@@ -544,6 +550,7 @@ def _claim_existing(
         evidence["worker_start_request_id"] = request_id
         evidence["recovery_prior_phase"] = evidence.get("phase", "")
         evidence["recovery_started_at"] = time.time()
+        update_fields = ["status", "evidence", "updated_at"]
         if fallback_entry is not None:
             fallbacks = list(evidence.get("provider_fallbacks") or [])
             fallbacks.append(
@@ -554,9 +561,14 @@ def _claim_existing(
                 }
             )
             evidence["provider_fallbacks"] = fallbacks
+            if fallback_entry.get("kind") == "agy_starting_auto_fallback":
+                handle = dict(intent.handle or {})
+                if handle.pop("agy_terminal", None) is not None:
+                    intent.handle = handle
+                    update_fields.append("handle")
         intent.status = "recovering"
         intent.evidence = evidence
-        intent.save(update_fields=["status", "evidence", "updated_at"])
+        intent.save(update_fields=update_fields)
         return (
             "recover",
             intent,
@@ -690,6 +702,152 @@ def _prepare_fallback(ctx, orig_spec, manager, fallback: ProviderFallback):
     return candidate, entry
 
 
+def _selected_provider(receipt: dict) -> str:
+    selected = receipt.get("selected") or {}
+    for candidate in (receipt.get("selection") or {}).get("candidates") or []:
+        if candidate.get("agent") == selected.get("agent") and candidate.get(
+            "model"
+        ) == selected.get("model"):
+            return str(candidate.get("provider") or "")
+    return ""
+
+
+def _should_auto_fallback_agy(
+    intent: AgentLaunch, orig_spec, manager, exc: Exception
+) -> bool:
+    if not isinstance(exc, AgyStartError):
+        return False
+    if orig_spec.agent or orig_spec.model:
+        return False
+    evidence = intent.evidence or {}
+    if evidence.get("phase") != "agy_starting":
+        return False
+    if any(
+        f.get("kind") == "agy_starting_auto_fallback"
+        for f in (evidence.get("provider_fallbacks") or ())
+        if isinstance(f, dict)
+    ):
+        return False
+    return _can_recover_predispatch(intent, manager)
+
+
+def _record_auto_fallback_refusal(intent_id: UUID, refusal_exc: Exception) -> None:
+    with transaction.atomic():
+        intent = AgentLaunch.objects.select_for_update().get(pk=intent_id)
+        if intent.worker_id is None and intent.status == "recovery_needed":
+            intent.evidence = {
+                **(intent.evidence or {}),
+                "auto_fallback_refusal": str(refusal_exc)[:600],
+            }
+            intent.save(update_fields=["evidence", "updated_at"])
+
+
+def _auto_fallback_agy_recovery(
+    ctx,
+    intent: AgentLaunch,
+    orig_spec,
+    manager,
+    failed_exc: Exception,
+):
+    from django_ergo.bots.agents import resolve_launch_route
+
+    prior_state = intent.watch_state or {}
+    prior_receipt = prior_state.get("dispatch_receipt") or {}
+    prior_selected = dict(prior_receipt.get("selected") or {})
+    prior_provider = _selected_provider(prior_receipt)
+    prior_terminated = (intent.evidence or {}).get("terminated_attempts") or []
+    prior_attempt = prior_terminated[-1] if prior_terminated else {}
+    exclude_agents = frozenset({"antigravity"})
+    exclude_reason = "agy_starting readiness failure"
+
+    dry_spec = replace(orig_spec, confinement=None)
+    token = _continuing.set(intent.pk)
+    try:
+        _, _, dry_state, _ = resolve_launch_route(
+            ctx,
+            dry_spec,
+            manager,
+            allow_metered=False,
+            record_pick=False,
+            exclude_agents=exclude_agents,
+            exclude_reason=exclude_reason,
+        )
+    except Exception as refusal_exc:
+        _record_auto_fallback_refusal(intent.pk, refusal_exc)
+        msg = (
+            f"{failed_exc}; automatic subscription fallback refused "
+            f"(excluded antigravity): {refusal_exc}. {_blocked(intent)}"
+        )
+        raise ValueError(msg) from refusal_exc
+    finally:
+        _continuing.reset(token)
+
+    dry_receipt = dry_state.get("dispatch_receipt") or {}
+    dry_selected = dict(dry_receipt.get("selected") or {})
+    tier = orig_spec.tier or "medium"
+    fallback_entry = {
+        "kind": "agy_starting_auto_fallback",
+        "billing_mode": "subscription",
+        "reason": "agy_starting readiness failure; automatic subscription fallback within same capability tier",
+        "excluded_route": {
+            "agent": prior_selected.get("agent", "antigravity"),
+            "model": prior_selected.get("model", ""),
+            "provider": prior_provider,
+            "phase": "agy_starting",
+        },
+        "original_failure": {
+            "phase": "agy_starting",
+            "error_type": type(failed_exc).__name__,
+            "message": str(failed_exc)[:400],
+            "attempt_id": prior_attempt.get("attempt_id", ""),
+            "attempt_seq": int((intent.evidence or {}).get("attempt_seq") or 1),
+        },
+        "from": {
+            "agent": prior_selected.get("agent", "antigravity"),
+            "model": prior_selected.get("model", ""),
+            "effort": prior_selected.get("effort", ""),
+            "tier": tier,
+            "provider": prior_provider,
+        },
+        "to": {
+            "agent": dry_selected.get("agent", ""),
+            "model": dry_selected.get("model", ""),
+            "effort": dry_selected.get("effort", ""),
+            "tier": tier,
+            "provider": _selected_provider(dry_receipt),
+        },
+        "fallback_selection": {
+            "agent": dry_selected.get("agent", ""),
+            "model": dry_selected.get("model", ""),
+            "effort": dry_selected.get("effort", ""),
+            "tier": tier,
+            "provider": _selected_provider(dry_receipt),
+        },
+        "at": time.time(),
+    }
+    disposition, target, active = _claim_existing(
+        intent.pk,
+        intent.spec_hash,
+        manager,
+        fallback_entry=fallback_entry,
+    )
+    if disposition != "recover":
+        return _finalize_existing(ctx, disposition, target)
+    return _run_recovery(
+        ctx,
+        target,
+        active,
+        manager,
+        _RecoveryContext(
+            orig_spec=orig_spec,
+            effective_spec=replace(orig_spec, confinement=None),
+            fallback_entry=fallback_entry,
+            exclude_agents=exclude_agents,
+            exclude_reason=exclude_reason,
+        ),
+    )
+
+
 def _run_recovery(
     ctx,
     intent: AgentLaunch,
@@ -700,29 +858,55 @@ def _run_recovery(
     from django_ergo.bots.agents import resolve_launch_route
 
     token = _current.set(active)
+    failed_exc: Exception | None = None
     try:
-        effective_spec = (
-            _build_fallback_candidate(plan.orig_spec, plan.fallback)
-            if plan.fallback is not None and plan.fallback.active
-            else _legacy_pin_compat(replace(plan.orig_spec, confinement=None), intent)
-        )
+        if plan.fallback is not None and plan.fallback.active:
+            effective_spec = _build_fallback_candidate(plan.orig_spec, plan.fallback)
+        elif plan.exclude_agents:
+            effective_spec = replace(plan.orig_spec, confinement=None)
+        else:
+            effective_spec = _legacy_pin_compat(
+                replace(plan.orig_spec, confinement=None), intent
+            )
         resolved: dict = {}
 
         def on_verified() -> None:
             # Record route telemetry and persist watch_state ONLY after
             # verify_predispatch succeeds and ownership is re-checked.
             authority, supersedes, state, title = resolve_launch_route(
-                ctx, effective_spec, manager, allow_metered=False, record_pick=True
+                ctx,
+                effective_spec,
+                manager,
+                allow_metered=False,
+                record_pick=True,
+                exclude_agents=plan.exclude_agents,
+                exclude_reason=plan.exclude_reason,
             )
             if plan.fallback_entry is not None:
+                fallback_payload = {
+                    **plan.fallback_entry,
+                    "attempt_id": active.attempt_id,
+                    "attempt_seq": int((intent.evidence or {}).get("attempt_seq") or 1),
+                }
+                if plan.fallback_entry.get("kind") == "agy_starting_auto_fallback":
+                    receipt = state.get("dispatch_receipt") or {}
+                    selected = dict(receipt.get("selected") or {})
+                    sel_provider = _selected_provider(receipt)
+                    tier = plan.orig_spec.tier or "medium"
+                    selection_info = {
+                        "agent": selected.get("agent", ""),
+                        "model": selected.get("model", ""),
+                        "effort": selected.get("effort", ""),
+                        "tier": tier,
+                        "provider": sel_provider,
+                    }
+                    fallback_payload["to"] = selection_info
+                    fallback_payload["fallback_selection"] = selection_info
                 state = {
                     **state,
                     "dispatch_receipt": {
                         **(state.get("dispatch_receipt") or {}),
-                        "provider_fallback": {
-                            **plan.fallback_entry,
-                            "attempt_id": active.attempt_id,
-                        },
+                        "provider_fallback": fallback_payload,
                     },
                 }
             prepare(state, title)
@@ -777,12 +961,22 @@ def _run_recovery(
         return register(
             ctx, handle, state, f"{effective_spec.agent}: {effective_spec.title}"
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — record termination and allow one auto-fallback
         intent = _mark_attempt_failed(active, exc)
-        msg = f"{exc}. {_blocked(intent)}"
-        raise ValueError(msg) from exc
+        failed_exc = exc
     finally:
         _current.reset(token)
+
+    if (
+        plan.fallback is None
+        and not plan.exclude_agents
+        and _should_auto_fallback_agy(intent, plan.orig_spec, manager, failed_exc)
+    ):
+        return _auto_fallback_agy_recovery(
+            ctx, intent, plan.orig_spec, manager, failed_exc
+        )
+    msg = f"{failed_exc}. {_blocked(intent)}"
+    raise ValueError(msg) from failed_exc
 
 
 def canonical_workspace(selector: str | None) -> str | None:
@@ -1017,6 +1211,27 @@ def _fence_workspace(ctx, request, key, workspace_id):
     return workspace_id
 
 
+def _execute_launch(ctx, intent, orig_spec, active, manager, execute):  # noqa: PLR0913
+    token = _current.set(active)
+    failed_exc: Exception | None = None
+    try:
+        return execute()
+    except Exception as exc:  # noqa: BLE001 — record termination and allow one auto-fallback
+        # Do not stop: a failed stop cannot prove termination, and the original
+        # dispatch must remain observable and recoverable.
+        intent = _mark_attempt_failed(active, exc)
+        failed_exc = exc
+    finally:
+        _current.reset(token)
+
+    if _should_auto_fallback_agy(intent, orig_spec, manager, failed_exc):
+        return _auto_fallback_agy_recovery(ctx, intent, orig_spec, manager, failed_exc)
+    if not (intent.evidence or {}).get("phase"):
+        raise failed_exc
+    msg = f"{failed_exc}. {_blocked(intent)}"
+    raise ValueError(msg) from failed_exc
+
+
 def launch(ctx, spec, manager, execute):
     key = spec.launch_key or str(uuid4())
     request, digest = _build_request(ctx, spec, manager, key)
@@ -1078,20 +1293,9 @@ def launch(ctx, spec, manager, execute):
             manager,
             _RecoveryContext(orig_spec=spec, effective_spec=spec),
         )
+    orig_spec = replace(spec, launch_key=key)
     active = _ActiveLaunch(intent.pk, attempt_id, request_id)
-    token = _current.set(active)
-    try:
-        return execute()
-    except Exception as exc:
-        # Do not stop: a failed stop cannot prove termination, and the original
-        # dispatch must remain observable and recoverable.
-        intent = _mark_attempt_failed(active, exc)
-        if not (intent.evidence or {}).get("phase"):
-            raise
-        msg = f"{exc}. {_blocked(intent)}"
-        raise ValueError(msg) from exc
-    finally:
-        _current.reset(token)
+    return _execute_launch(ctx, intent, orig_spec, active, manager, execute)
 
 
 def recover(ctx, key: str, manager, *, fallback: ProviderFallback | None = None):
