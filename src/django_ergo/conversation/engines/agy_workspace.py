@@ -9,20 +9,28 @@ Nothing here touches agy's user-global settings or its login.
 from __future__ import annotations
 
 import json
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 MCP_CONFIG = ".agents/mcp_config.json"
 HOOKS = ".agents/hooks.json"
 
 
-def pre_tool_use_hooks(
-    name: str, command: str, *, matcher: str, timeout: int = 10
+def pre_tool_use_hooks_bundle(
+    entries: Sequence[tuple[str, str, str, int]],
 ) -> str:
-    """``hooks.json`` with one PreToolUse hook: agy runs ``command`` (one JSON
-    event on stdin) before each tool whose name matches ``matcher`` and obeys
-    its ``{"decision": ...}`` (``auto_approve``, ``allow``, ``ask`` or ``deny``).
+    """``hooks.json`` with one or more named PreToolUse hooks.
+
+    Each entry is ``(name, command, matcher, timeout)``. agy runs ``command``
+    (one JSON event on stdin) before each tool whose name matches ``matcher``
+    and obeys its ``{"decision": ...}`` (``auto_approve``, ``allow``, ``ask``
+    or ``deny``).
 
     agy 1.5.25 runs a tool when the hook itself fails (checked live on devbox
-    2026-12-05), so a hook must answer even on bad input."""
+    2026-12-05), so a hook must answer even on bad input.
+    """
     hooks = {
         name: {
             "PreToolUse": [
@@ -34,5 +42,13 @@ def pre_tool_use_hooks(
                 }
             ]
         }
+        for name, command, matcher, timeout in entries
     }
     return json.dumps(hooks, indent=2) + "\n"
+
+
+def pre_tool_use_hooks(
+    name: str, command: str, *, matcher: str, timeout: int = 10
+) -> str:
+    """``hooks.json`` with one PreToolUse hook."""
+    return pre_tool_use_hooks_bundle([(name, command, matcher, timeout)])

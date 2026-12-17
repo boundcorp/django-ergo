@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from django.core import signing
 from django.utils import timezone
 
+from django_ergo.bots import worker_checkin_hook
 from django_ergo.conversation.engines import agy_workspace
 from django_ergo.settings import api_settings
 
@@ -49,6 +50,7 @@ AGY_CONFIG = agy_workspace.MCP_CONFIG
 # "auto_approve". Ours does so only for this server's read-only tools.
 AGY_HOOKS = agy_workspace.HOOKS
 AGY_HOOK_NAME = "ergo-chat-tools-approve"
+ERGO_AGY_HOOK_NAMES = frozenset({AGY_HOOK_NAME, worker_checkin_hook.HOOK_NAME})
 APPROVE_FLAG = "--agy-approve"
 # The tools the agy hook pre-approves: every one is a read (TOOL_NAMES in
 # conversation/history_search_toolkit.py; a test keeps the two equal).
@@ -83,10 +85,15 @@ AGY_BRIEF_NOTE = (
     "'{\"limit\": 20}'` (any tool name, arguments as one JSON object; it "
     "prints the result). Don't report the tools missing before trying both."
 )
-# Every path install_workspace_mcp can write: the only ones cleanup removes.
+CHECKIN_SCRIPT_NAME = worker_checkin_hook.SCRIPT_NAME
+CHECKIN_CONFIG_NAME = worker_checkin_hook.CONFIG_NAME
+# Every path install_workspace_mcp or install_worker_checkin_hook can write:
+# the only ones cleanup removes.
 WORKSPACE_FILES = (
     SCRIPT_NAME,
     SPEC_NAME,
+    CHECKIN_SCRIPT_NAME,
+    CHECKIN_CONFIG_NAME,
     ".mcp.json",
     "mcp.json",
     CODEX_CONFIG,
@@ -450,8 +457,71 @@ def agy_hooks(script_path: str) -> str:
     )
 
 
+def agy_worker_hooks(
+    root: str, *, include_chat_tools: bool = False, include_checkin: bool = True
+) -> str:
+    """Build agy's workspace ``hooks.json`` combining chat-tools and check-in hooks."""
+    entries: list[tuple[str, str, str, int]] = []
+    if include_chat_tools:
+        chat_script = str(Path(root) / SCRIPT_NAME)
+        entries.append(
+            (
+                AGY_HOOK_NAME,
+                f"python3 {shlex.quote(chat_script)} {APPROVE_FLAG}",
+                "call_mcp_tool",
+                10,
+            )
+        )
+    if include_checkin:
+        checkin_script = str(Path(root) / CHECKIN_SCRIPT_NAME)
+        entries.append(
+            (
+                worker_checkin_hook.HOOK_NAME,
+                f"python3 {shlex.quote(checkin_script)} {worker_checkin_hook.APPROVE_FLAG}",
+                "run_command",
+                10,
+            )
+        )
+    return agy_workspace.pre_tool_use_hooks_bundle(entries)
+
+
+def merge_agy_hooks(
+    existing_text: str | None,
+    *,
+    root: str,
+    include_chat_tools: bool,
+    include_checkin: bool,
+) -> str:
+    """Merge Ergo's PreToolUse hooks into existing ``.agents/hooks.json`` text."""
+    base: dict[str, object] = {}
+    if existing_text and existing_text.strip():
+        try:
+            parsed = json.loads(existing_text)
+        except ValueError as exc:
+            msg = f"Existing {AGY_HOOKS} is not valid JSON"
+            raise ValueError(msg) from exc
+        if not isinstance(parsed, dict):
+            msg = f"Existing {AGY_HOOKS} must be a JSON object"
+            raise ValueError(msg)
+        base = {k: v for k, v in parsed.items() if k not in ERGO_AGY_HOOK_NAMES}
+    ergo = json.loads(
+        agy_worker_hooks(
+            root,
+            include_chat_tools=include_chat_tools,
+            include_checkin=include_checkin,
+        )
+    )
+    base.update(ergo)
+    return json.dumps(base, indent=2) + "\n"
+
+
 def workspace_files(
-    agent: str, token: str, url: str, script_path: str
+    agent: str,
+    token: str,
+    url: str,
+    script_path: str,
+    *,
+    existing_hooks: str | None = None,
 ) -> dict[str, str]:
     """Files this agent auto-loads, plus the proxy and an agent-agnostic spec.
 
@@ -472,7 +542,16 @@ def workspace_files(
         files[CODEX_CONFIG] = codex_config(spec)
     elif agent in {"antigravity", "agy"}:
         files[AGY_CONFIG] = claude
-        files[AGY_HOOKS] = agy_hooks(script_path)
+        files[AGY_HOOKS] = (
+            merge_agy_hooks(
+                existing_hooks,
+                root=str(Path(script_path).parent),
+                include_chat_tools=True,
+                include_checkin=False,
+            )
+            if existing_hooks is not None
+            else agy_hooks(script_path)
+        )
     else:
         files["mcp.json"] = (
             json.dumps(
@@ -499,12 +578,33 @@ def brief_note(agent: str) -> str:
     return AGY_BRIEF_NOTE if agent in {"antigravity", "agy"} else ""
 
 
-def install_workspace_mcp(
+def _write_relative_files(
+    root: str,
+    files: dict[str, str],
+    write: Callable[[str, str, str, bytes], object],
+) -> list[str]:
+    written: list[str] = []
+    for rel, text in files.items():
+        folder, _, name = rel.rpartition("/")
+        write(root, folder or ".", name, text.encode())
+        written.append(rel)
+    return written
+
+
+def _local_write(base: str, folder: str, name: str, data: bytes) -> None:
+    dest = Path(base) / folder / name if folder != "." else Path(base) / name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(data)
+
+
+def install_workspace_mcp(  # noqa: PLR0913
     root: str,
     agent: str,
     token: str,
     url: str,
     write: Callable[[str, str, str, bytes], object],
+    *,
+    existing_hooks: str | None = None,
 ) -> list[str]:
     """Write MCP files under ``root`` via ``write(root, folder, name, data)``.
 
@@ -516,23 +616,102 @@ def install_workspace_mcp(
     if not url:
         raise ChatToolsError(_NO_URL)
     script_path = str(Path(root) / SCRIPT_NAME)
-    written: list[str] = []
-    for rel, text in workspace_files(agent, token, url, script_path).items():
-        folder, _, name = rel.rpartition("/")
-        write(root, folder or ".", name, text.encode())
-        written.append(rel)
-    return written
+    return _write_relative_files(
+        root,
+        workspace_files(agent, token, url, script_path, existing_hooks=existing_hooks),
+        write,
+    )
+
+
+def install_worker_checkin_hook(  # noqa: PLR0913
+    root: str,
+    agent: str,
+    write: Callable[[str, str, str, bytes], object],
+    *,
+    include_chat_tools: bool = False,
+    binding: dict[str, str] | None = None,
+    existing_hooks: str | None = None,
+) -> list[str]:
+    """Install agy's sibling Orca check-in PreToolUse hook under ``root``."""
+    if agent not in {"antigravity", "agy"}:
+        return []
+    hook_source = Path(worker_checkin_hook.__file__).read_text(encoding="utf-8")
+    files = {
+        CHECKIN_SCRIPT_NAME: hook_source,
+        AGY_HOOKS: merge_agy_hooks(
+            existing_hooks,
+            root=root,
+            include_chat_tools=include_chat_tools,
+            include_checkin=True,
+        ),
+    }
+    if binding is not None:
+        files[CHECKIN_CONFIG_NAME] = json.dumps(binding, indent=2) + "\n"
+    return _write_relative_files(root, files, write)
+
+
+def write_worker_checkin_binding(
+    root: str,
+    binding: dict[str, str],
+    write: Callable[[str, str, str, bytes], object],
+) -> str:
+    """Write the per-worker check-in binding file under ``root``."""
+    text = json.dumps(binding, indent=2) + "\n"
+    _write_relative_files(root, {CHECKIN_CONFIG_NAME: text}, write)
+    return CHECKIN_CONFIG_NAME
+
+
+def _read_local_hooks(root: Path) -> str | None:
+    hooks_path = root / AGY_HOOKS
+    if hooks_path.is_symlink():
+        msg = f"refusing to read symlinked {AGY_HOOKS}"
+        raise ValueError(msg)
+    if hooks_path.is_file():
+        return hooks_path.read_text(encoding="utf-8")
+    return None
 
 
 def write_workspace_mcp(worktree: Path, agent: str, token: str, url: str) -> list[Path]:
     """Local install used by tests and a same-host launcher."""
     root = Path(worktree)
-
-    def write(base: str, folder: str, name: str, data: bytes) -> None:
-        dest = Path(base) / folder / name if folder != "." else Path(base) / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-
+    existing_hooks = (
+        _read_local_hooks(root) if agent in {"antigravity", "agy"} else None
+    )
     return [
-        root / rel for rel in install_workspace_mcp(str(root), agent, token, url, write)
+        root / rel
+        for rel in install_workspace_mcp(
+            str(root), agent, token, url, _local_write, existing_hooks=existing_hooks
+        )
+    ]
+
+
+def write_worker_checkin_hook(
+    worktree: Path,
+    agent: str,
+    *,
+    include_chat_tools: bool = False,
+    binding: dict[str, str] | None = None,
+) -> list[Path]:
+    """Local check-in hook install used by tests and same-host callers."""
+    root = Path(worktree)
+    existing_hooks = (
+        _read_local_hooks(root) if agent in {"antigravity", "agy"} else None
+    )
+    if binding is None and agent in {"antigravity", "agy"}:
+        cfg = root / CHECKIN_CONFIG_NAME
+        if cfg.is_symlink():
+            msg = f"refusing to remove symlinked {CHECKIN_CONFIG_NAME}"
+            raise ValueError(msg)
+        if cfg.is_file():
+            cfg.unlink()
+    return [
+        root / rel
+        for rel in install_worker_checkin_hook(
+            str(root),
+            agent,
+            _local_write,
+            include_chat_tools=include_chat_tools,
+            binding=binding,
+            existing_hooks=existing_hooks,
+        )
     ]
