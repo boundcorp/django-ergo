@@ -60,6 +60,10 @@ Masters close with ``ergo_browser_stop`` (this pod's), at the next browser
 call after the session ended, or after ``idle_minutes`` without use. Chrome
 stays bound to the browser machine's localhost.
 
+A click or a screenshot needs Chrome to draw. A locked or blanked screen, or a
+hidden window, can stop it drawing while pages still load and read normally,
+so both check for a frame first and refuse, saying so, rather than time out.
+
 Playwright is the ``browser`` extra (``pip install django-ergo[browser]``);
 it needs no browser download, since it only connects. The DevTools port is
 full control of the browser with no authentication: bind it to localhost and
@@ -95,6 +99,7 @@ from django_ergo.bots.tools import BotTool
 from django_ergo.bots.tools import FunctionToolkit
 from django_ergo.bots.tools import bot_tool
 from django_ergo.conversation.context import TextContextSource
+from django_ergo.conversation.tool_dispatch import ToolError
 from django_ergo.plugins._common import clip
 from django_ergo.plugins._common import trim
 from django_ergo.protected_env import scrubbed_env
@@ -134,6 +139,13 @@ INPUT_WATCH = """() => {
   window.__ergoInput.n = 0;
   return n;
 }"""
+FRAME_WAIT_MS = 2000
+# True once the page is drawn again; false if no animation frame arrives in time.
+# Timers and scripts keep running in a Chrome that has stopped drawing.
+FRAME_PROBE = """(ms) => new Promise((done) => {
+  requestAnimationFrame(() => done(true));
+  setTimeout(() => done(false), ms);
+})"""
 REF = re.compile(r"(?:f\d+)?e\d+")
 REF_IN_SNAPSHOT = re.compile(r"\[ref=(f\d+)?(e\d+)\]")
 SESSION_FUNCTION = "browser:session"
@@ -508,6 +520,38 @@ class BrowserPlugin(BotPlugin):
         return page.locator(target)
 
     @staticmethod
+    def _draws(page: Any) -> bool:
+        try:
+            return bool(page.evaluate(FRAME_PROBE, FRAME_WAIT_MS))
+        except Exception:  # noqa: BLE001 — mid-navigation: let the action report
+            return True
+
+    def _need_frames(self, page: Any, action: str) -> None:
+        """Refuse ``action`` when Chrome isn't drawing: it would only time out."""
+        if self._draws(page):
+            return
+        page.bring_to_front()  # a background tab doesn't draw either
+        if self._draws(page):
+            return
+        msg = (
+            f"No {action}: Chrome on {self._where()} isn't drawing the page, so it "
+            "would time out. Usually its screen is locked or off, or its window is "
+            "minimized or on another workspace. Opening and reading pages still work."
+        )
+        raise ToolError(
+            msg,
+            category="browser_not_drawing",
+            next_action=(
+                f"Ask the user to unlock that screen and show {self.takeover}, "
+                "then try again."
+            ),
+        )
+
+    def _click(self, page: Any, target: str) -> None:
+        self._need_frames(page, "click")
+        self._locator(page, target).click()
+
+    @staticmethod
     def _key(ctx: ToolContext) -> str:
         return str(ctx.session.pk) if ctx.session is not None else ""
 
@@ -880,7 +924,7 @@ class BrowserPlugin(BotPlugin):
             return self._run(work)
 
     def click(self, ctx: ToolContext, target: str, tab: str = "") -> dict:
-        return self.act(ctx, tab, lambda page: self._locator(page, target).click())
+        return self.act(ctx, tab, lambda page: self._click(page, target))
 
     def type(
         self,
@@ -929,7 +973,7 @@ class BrowserPlugin(BotPlugin):
     def _step(self, page: Any, step: dict) -> None:
         action = step.get("action")
         if action == "click":
-            self._locator(page, step["target"]).click()
+            self._click(page, step["target"])
         elif action == "type":
             field = self._locator(page, step["target"])
             field.fill(str(step.get("text", "")))
@@ -1091,6 +1135,7 @@ class BrowserPlugin(BotPlugin):
 
             def work(context: Any) -> tuple[str, str, bytes]:
                 tab_id, page = self._page(context, use, tab)
+                self._need_frames(page, "screenshot")
                 return tab_id, page.url, page.screenshot(full_page=full_page)
 
             tab_id, url, data = self._run(work)
