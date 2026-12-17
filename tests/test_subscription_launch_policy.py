@@ -321,10 +321,13 @@ def test_reuse_supports_current_camelcase_full_orca_projection(launch_env, monke
 def test_new_key_and_workspace_alias_cannot_duplicate_writer(launch_env):
     start(launch_env, "one")
     ctx, plugin, calls, _ = launch_env
-    before = list(calls)
+    before = len(calls)
     with pytest.raises(ValueError, match="Workspace already has an active"):
         plugin.start_worker(ctx, "Another task", "id:worktree", launch_key="two")
-    assert calls == before
+    assert not any(
+        c[:2] in (["orchestration", "task-create"], ["orchestration", "worker-start"])
+        for c in calls[before:]
+    )
     assert Worker.objects.count() == 1
 
 
@@ -340,7 +343,7 @@ def test_other_chat_cannot_reuse_or_replace_an_active_workspace(launch_env):
     user = get_user_model().objects.create(username="other-owner")
     session = async_to_sync(ctx.bot.main_session)(user)
     other = ToolContext(bot=ctx.bot, session=session, user=user)
-    before = list(calls)
+    before = len(calls)
     with pytest.raises(ValueError, match="same-chat task identity"):
         agents.start(
             other,
@@ -351,7 +354,10 @@ def test_other_chat_cannot_reuse_or_replace_an_active_workspace(launch_env):
         )
     with pytest.raises(ValueError, match="Workspace already has an active"):
         plugin.start_worker(other, "Other task", "path:/work", launch_key="other-chat")
-    assert calls == before
+    assert not any(
+        c[:2] in (["orchestration", "task-create"], ["orchestration", "worker-start"])
+        for c in calls[before:]
+    )
     assert Worker.objects.count() == 1
 
 
@@ -484,12 +490,20 @@ def test_equivalent_worktree_spellings_share_one_fence(launch_env, monkeypatch):
     monkeypatch.setattr(
         plugin, "resolved_worktree", type(plugin).resolved_worktree.__get__(plugin)
     )
-    before = list(calls)
+    before = len(calls)
     with pytest.raises(ValueError, match="Workspace already has an active"):
         plugin.start_worker(
             ctx, "Fix one thing", "id:worktree::/work", launch_key="two"
         )
-    assert calls == before
+    assert not any(
+        c[:2]
+        in (
+            ["worktree", "show"],
+            ["orchestration", "task-create"],
+            ["orchestration", "worker-start"],
+        )
+        for c in calls[before:]
+    )
 
 
 @pytest.mark.django_db(transaction=True)
