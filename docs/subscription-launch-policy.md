@@ -154,7 +154,11 @@ inflate the launch count. Failed admission attempts remain visible.
 For each row inspect task/dispatch/scope/worktree, reuse, required capability,
 pin/reason/authority, every candidate's applicable windows and freshness, guard
 outcome, selection explanation, requested/accepted arguments, actual-model
-provenance and billing verification. The offline auditor deduplicates journals,
+provenance and billing verification. A row also carries `attempt_seq`,
+`terminated_attempts`, `provider_fallbacks` (with the route actually picked),
+`auto_fallback_refusal`, `abandoned_agy_terminals` and `dispatch_health`; see
+[when agy doesn't become ready](antigravity.md#how-ergo-invokes-agy). A launch
+with a fallback still counts once. The offline auditor deduplicates journals,
 reports progress toward twenty, identifies missing explicit-GPT reason or user
 pin authority, omp running a Claude/OpenAI model (`native_cli_violation`), and keeps missing evidence unknown. Billing is unverified even
 when route metadata says subscription. Interactive agy actual model stays
