@@ -154,6 +154,7 @@ def test_check_reconciles_conclusively_exited_stop_unknown_dispatch(
                     "state": "stop_unknown",
                     "stage": "stop_outcome_unknown",
                     "last_error": "tab_not_found",
+                    "worktreeId": "id:worktree::/work",
                     "agent_terminal_handle": "term_exited",
                 },
                 "observation": {"status": "exited"},
@@ -553,3 +554,611 @@ def test_event_driven_live_watch_shortens_handoff_respecting_exact_revision_and_
     w3 = LiveWatch.objects.get(id=res3["watch"]["id"])
     live_watch._send(w3, live_watch.verdict(NEW, now=timezone.now()), None)
     assert len(lw_events(w3_session)) == 1
+
+
+def test_rearmed_expired_live_watch_delivers_live_and_second_expiry_notifications(
+    live,  # noqa: F811
+    tmp_path,
+):
+    """P1-1 regression: re-arming an EXPIRED LiveWatch must distinguish settlement
+    cycles/statuses so subsequent EXPIRED and LIVE notifications are never dropped."""
+    live.DJANGO_ERGO = {**live.DJANGO_ERGO, "LIVE_WATCH_EVENT_SETTLE": True}
+    _, session = lw_chat(tmp_path, username="rearm-cycle-owner")
+    lw_roll(OLD)
+
+    w, created = live_watch.watch(session, NEW, hours=1)
+    assert created
+    first_deadline = w.expires_at + live_watch.timedelta(minutes=5)
+    assert live_watch.check_due(now=first_deadline) == [str(w.id)]
+    assert len(lw_events(session)) == 1
+    assert lw_events(session)[0].metadata["live_watch_status"] == "expired"
+
+    # Re-arm and expire a second time: second EXPIRED event must still deliver.
+    w2, rearmed = live_watch.watch(session, NEW, hours=1, now=first_deadline)
+    assert rearmed and w2.id == w.id
+    second_deadline = w2.expires_at + live_watch.timedelta(minutes=5)
+    assert live_watch.check_due(now=second_deadline) == [str(w.id)]
+    msgs_after_second_expiry = lw_events(session)
+    assert len(msgs_after_second_expiry) == 2
+    assert msgs_after_second_expiry[1].metadata["live_watch_status"] == "expired"
+
+    # Re-arm a third time and transition to LIVE via report + withdraw.
+    w3, rearmed2 = live_watch.watch(session, NEW, hours=2, now=second_deadline)
+    assert rearmed2 and w3.id == w.id
+    lw_roll(NEW)
+    for role in ROLES:
+        live_watch.withdraw(f"{role}-new")
+
+    w3.refresh_from_db()
+    assert w3.status == "live"
+    msgs = lw_events(session)
+    assert len(msgs) == 3
+    assert msgs[-1].metadata["live_watch_status"] == "live"
+    assert "is live" in msgs[-1].text
+
+
+@pytest.mark.parametrize("dispatch_status", ["abandoned", "cancelled"])
+def test_abandoned_and_cancelled_dispatch_without_worker_done_fail_and_preserve_fence(
+    launch_env,  # noqa: F811
+    monkeypatch,
+    dispatch_status,
+):
+    """P1-2 regression: Orca dispatch status abandoned/cancelled without a worker_done
+    report must fail the Ergo Worker (never COMPLETED) and preserve the workspace fence
+    when terminalResource or descendants remain."""
+    _, plugin, _, _ = launch_env
+    started = start(launch_env, f"settled-no-report-{dispatch_status}")
+    worker = Worker.objects.get(pk=started["id"])
+    intent = AgentLaunch.objects.get(key=f"settled-no-report-{dispatch_status}")
+    dispatch_id = intent.handle["dispatch"]
+    wctx = _FakeWorkerCtx(worker)
+    release_calls = []
+
+    def cli(args):
+        if args[:2] == ["orchestration", "worker-release"]:
+            release_calls.append(args)
+            return {}
+        if args[:2] == ["orchestration", "worker-stop"]:
+            return {}
+        if args[:2] == ["orchestration", "worker-show"]:
+            return {
+                "dispatch": {
+                    "id": dispatch_id,
+                    "task_id": intent.handle["task"],
+                    "run_id": intent.handle["run"],
+                    "status": dispatch_status,
+                    "assignee_handle": "term_1",
+                },
+                "worker": {
+                    "state": dispatch_status,
+                    "worktreeId": intent.handle["worktree"],
+                    "agent_terminal_handle": "term_1",
+                },
+                "observation": {"status": "exited"},
+                "terminalResource": {
+                    "id": "wtr_retained_p1",
+                    "kind": "external_terminal",
+                    "releaseState": "not_requested",
+                },
+            }
+        if args[:2] == ["orchestration", "inbox"]:
+            return {"messages": []}
+        if args[:2] == ["terminal", "show"]:
+            return {"terminal": {"connected": False, "paneRuntimeId": -1}}
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    monkeypatch.setattr(plugin, "scan_usage", lambda *a, **kw: None)
+    checked = plugin.check(wctx, intent.handle)
+    assert checked.status == "failed"
+    assert dispatch_status in checked.error
+    if dispatch_status == "abandoned":
+        # P3-1: _settled_check skips worker-release when worker.state == abandoned.
+        assert release_calls == []
+
+    # Simulate _finish failing the worker -> replacement start must stay fenced!
+    Worker.objects.filter(pk=worker.pk).update(status=WorkerStatus.FAILED)
+    with pytest.raises(LaunchFencedError, match="wtr_retained_p1"):
+        start(launch_env, f"replace-{dispatch_status}")
+
+    # Defense-in-depth: even if a Worker row was COMPLETED with abandoned status,
+    # _holds_fence still enforces verify_external_release.
+    Worker.objects.filter(pk=worker.pk).update(
+        status=WorkerStatus.COMPLETED,
+        result={"status": "abandoned", "report": ""},
+    )
+    with pytest.raises(LaunchFencedError, match="wtr_retained_p1"):
+        start(launch_env, f"replace-completed-{dispatch_status}")
+
+
+def test_worker_show_full_always_used_even_when_basic_observation_present(
+    launch_env,  # noqa: F811
+    monkeypatch,
+):
+    """P2-1 regression: check() and inspect_dispatch_outcome() must always use
+    worker-show --full so projection.liveness and terminalResource are never missed."""
+    _, plugin, calls, _ = launch_env
+    started = start(launch_env, "always-full-show")
+    worker = Worker.objects.get(pk=started["id"])
+    intent = AgentLaunch.objects.get(key="always-full-show")
+    dispatch_id = intent.handle["dispatch"]
+    wctx = _FakeWorkerCtx(worker)
+
+    def cli(args):
+        calls.append(args)
+        if args[:2] == ["orchestration", "worker-show"]:
+            if "--full" not in args:
+                return {
+                    "dispatch": {
+                        "id": dispatch_id,
+                        "task_id": intent.handle["task"],
+                        "run_id": intent.handle["run"],
+                        "status": "dispatched",
+                    },
+                    "worker": {
+                        "state": "stop_unknown",
+                        "stage": "stop_outcome_unknown",
+                        "last_error": "tab_not_found",
+                        "worktreeId": intent.handle["worktree"],
+                        "agent_terminal_handle": "term_1",
+                    },
+                    "observation": {"status": "exited"},
+                }
+            return {
+                "dispatch": {
+                    "id": dispatch_id,
+                    "task_id": intent.handle["task"],
+                    "run_id": intent.handle["run"],
+                    "status": "dispatched",
+                },
+                "worker": {
+                    "state": "stop_unknown",
+                    "stage": "stop_outcome_unknown",
+                    "last_error": "tab_not_found",
+                    "worktreeId": intent.handle["worktree"],
+                    "agent_terminal_handle": "term_1",
+                },
+                "observation": {"status": "exited"},
+                "projection": {"liveness": {"verdict": "live"}},
+                "terminalResource": {
+                    "id": "wtr_live",
+                    "releaseState": "not_requested",
+                },
+            }
+        if args[:2] == ["orchestration", "inbox"]:
+            return {"messages": []}
+        if args[:2] == ["orchestration", "worker-read"]:
+            return {"terminal": {"tail": []}}
+        if args[:2] == ["terminal", "read"]:
+            return {"terminal": {"tail": ["working"]}}
+        if args[:2] == ["terminal", "show"]:
+            return {"terminal": {"connected": False, "paneRuntimeId": -1}}
+        if args[:2] == ["orchestration", "worker-abandon"]:
+            msg = "worker-abandon must not run when --full reports live projection"
+            raise AssertionError(msg)
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    monkeypatch.setattr(plugin, "scan_usage", lambda *a, **kw: None)
+    checked = plugin.check(wctx, intent.handle)
+    assert checked.status == "running"
+    assert _reconcile_calls(calls) == []
+    assert any(
+        c[:2] == ["orchestration", "worker-show"] and "--full" in c for c in calls
+    )
+
+    # Direct reconcile_exited_stop_unknown with a non-full shown dict also fetches --full.
+    non_full = {
+        "dispatch": {
+            "id": dispatch_id,
+            "task_id": intent.handle["task"],
+            "run_id": intent.handle["run"],
+            "status": "dispatched",
+        },
+        "worker": {
+            "state": "stop_unknown",
+            "worktreeId": intent.handle["worktree"],
+            "agent_terminal_handle": "term_1",
+        },
+        "observation": {"status": "exited"},
+    }
+    rec = plugin.reconcile_exited_stop_unknown(
+        dispatch_id, handle=intent.handle, shown=non_full
+    )
+    assert rec["reconciled"] is False
+    assert rec["outcome"]["is_live"] is True
+    assert _reconcile_calls(calls) == []
+
+
+def _partial_worker_show_payload(
+    dispatch_id: str, handle: dict, missing_field: str, *, settled: bool
+) -> dict:
+    dispatch_obj = {
+        "id": dispatch_id,
+        "task_id": handle["task"],
+        "run_id": handle["run"],
+        "status": "failed" if settled else "dispatched",
+        "assignee_handle": "term_1",
+    }
+    worker_obj = {
+        "state": "failed" if settled else "stop_unknown",
+        "worktreeId": handle["worktree"],
+        "agent_terminal_handle": "term_1",
+    }
+    payload: dict = {
+        "dispatch": dispatch_obj,
+        "worker": worker_obj,
+        "observation": {"status": "exited"},
+    }
+    if missing_field == "task_id":
+        dispatch_obj.pop("task_id")
+    elif missing_field == "run_id":
+        dispatch_obj.pop("run_id")
+    elif missing_field == "worktreeId":
+        worker_obj.pop("worktreeId")
+    elif missing_field == "terminal_handle":
+        worker_obj.pop("agent_terminal_handle")
+        dispatch_obj.pop("assignee_handle")
+    elif missing_field == "observation":
+        payload.pop("observation")
+    elif missing_field == "observation_unknown":
+        payload["observation"] = {"status": "unknown"}
+    return payload
+
+
+@pytest.mark.parametrize(
+    "missing_field",
+    [
+        "task_id",
+        "run_id",
+        "worktreeId",
+        "terminal_handle",
+        "observation",
+        "observation_unknown",
+    ],
+)
+def test_partial_worker_show_identity_and_observation_fail_closed(
+    launch_env,  # noqa: F811
+    monkeypatch,
+    missing_field,
+):
+    """P2-2 regression: missing/partial identity or observation fields must fail
+    closed for both reconcile_exited_stop_unknown and verify_external_release."""
+    _, plugin, calls, _ = launch_env
+    started = start(launch_env, f"partial-{missing_field}")
+    Worker.objects.filter(pk=started["id"]).update(status=WorkerStatus.FAILED)
+    intent = AgentLaunch.objects.get(key=f"partial-{missing_field}")
+    dispatch_id = intent.handle["dispatch"]
+    state = {"settled": False}
+
+    def cli(args):
+        calls.append(args)
+        if args[:2] == ["orchestration", "worker-show"]:
+            return _partial_worker_show_payload(
+                dispatch_id, intent.handle, missing_field, settled=state["settled"]
+            )
+        if args[:2] == ["terminal", "show"]:
+            if missing_field in ("observation", "observation_unknown"):
+                msg = "terminal_handle_stale"
+                raise ValueError(msg)
+            return {"terminal": {"connected": False, "paneRuntimeId": -1}}
+        if args[:2] == ["orchestration", "worker-abandon"]:
+            msg = "worker-abandon must not run on partial worker-show"
+            raise AssertionError(msg)
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli)
+    rec = plugin.reconcile_exited_stop_unknown(dispatch_id, handle=intent.handle)
+    assert rec["reconciled"] is False
+    assert _reconcile_calls(calls) == []
+
+    state["settled"] = True
+    assert verify_external_release(intent, plugin) is False
+    with pytest.raises(LaunchFencedError, match="Workspace already has an active"):
+        start(launch_env, f"replace-partial-{missing_field}")
+
+
+def test_truthful_launch_receipt_on_watch_needed_and_concurrent_launch(
+    launch_env,  # noqa: F811
+):
+    """P2-3 regression: start_worker and recover_launch derive fresh_launch and
+    idempotent_receipt from the locked transaction outcome, including watch_needed
+    recovery and concurrent same-key launch races."""
+    ctx, plugin, calls, _ = launch_env
+    first = start(launch_env, "watch-needed-receipt")
+    intent = AgentLaunch.objects.get(key="watch-needed-receipt")
+    intent.status = "watch_needed"
+    intent.worker = None
+    intent.save(update_fields=["status", "worker"])
+    Worker.objects.filter(pk=first["id"]).delete()
+
+    before = list(calls)
+    res = plugin.start_worker(
+        ctx,
+        "Fix one thing",
+        "path:/work",
+        launch_key="watch-needed-receipt",
+    )
+    assert calls == before
+    assert res["fresh_launch"] is False
+    assert res["idempotent_receipt"] is True
+    assert res["recovered"] is True
+
+    # recover_launch on watch_needed also reports fresh_launch=False, recovered=True.
+    intent2 = AgentLaunch.objects.get(key="watch-needed-receipt")
+    w_id = intent2.worker_id
+    intent2.status = "watch_needed"
+    intent2.worker = None
+    intent2.save(update_fields=["status", "worker"])
+    Worker.objects.filter(pk=w_id).delete()
+    rec = plugin.recover_launch(ctx, "watch-needed-receipt")
+    assert calls == before
+    assert rec["recovered"] is True
+    assert rec["fresh_launch"] is False
+    assert rec["idempotent_receipt"] is True
+
+
+def test_concurrent_same_key_start_worker_never_reports_two_fresh_launches(
+    launch_env,  # noqa: F811
+    monkeypatch,
+):
+    """P2-3 regression: under concurrent same-key start_worker calls, at most one
+    caller may report fresh_launch=True."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django.db import close_old_connections
+
+    ctx, plugin, _, _ = launch_env
+    entered = threading.Event()
+    release = threading.Event()
+    original_dispatch = plugin.dispatch
+
+    def slow_dispatch(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5)
+        return original_dispatch(*args, **kwargs)
+
+    monkeypatch.setattr(plugin, "dispatch", slow_dispatch)
+
+    def call_start():
+        try:
+            return plugin.start_worker(
+                ctx,
+                "Concurrent start",
+                "path:/work",
+                launch_key="concurrent-same-key",
+            )
+        finally:
+            close_old_connections()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(call_start)
+        assert entered.wait(timeout=5)
+        # Second caller arrives while first is mid-launch; release first after second
+        # begins so we test racing admission/receipt.
+        f2 = pool.submit(call_start)
+        release.set()
+        outcomes = []
+        for f in (f1, f2):
+            try:
+                outcomes.append(("ok", f.result()))
+            except Exception as exc:  # noqa: BLE001 — racing caller may fence
+                outcomes.append(("err", exc))
+
+    ok_results = [val for kind, val in outcomes if kind == "ok"]
+    assert len(ok_results) >= 1
+    assert sum(1 for r in ok_results if r["fresh_launch"]) == 1
+    # A sequential replay immediately after reports idempotent_receipt=True, fresh_launch=False.
+    replay = plugin.start_worker(
+        ctx,
+        "Concurrent start",
+        "path:/work",
+        launch_key="concurrent-same-key",
+    )
+    assert replay["fresh_launch"] is False
+    assert replay["idempotent_receipt"] is True
+
+
+def test_live_watch_heartbeat_change_filter_and_durable_delivery_registry_safety(
+    live,  # noqa: F811
+    tmp_path,
+    monkeypatch,
+):
+    """P2-4 regression: steady-state report() heartbeats skip settle_ready_watches;
+    without THREAD_MESSAGE_RUNNER or loaded bot registry, report()/withdraw()/notify()
+    never strand or fail a watch notification; notify() refreshes on concurrent settle."""
+    live.DJANGO_ERGO = {**live.DJANGO_ERGO, "LIVE_WATCH_EVENT_SETTLE": True}
+    bot, session = lw_chat(tmp_path, username="hb-owner")
+    live_watch.watch(session, NEW, note="change-filter")
+
+    settle_calls = []
+    real_settle_ready = live_watch.settle_ready_watches
+
+    def tracked_settle_ready(*args, **kwargs):
+        settle_calls.append((args, kwargs))
+        return real_settle_ready(*args, **kwargs)
+
+    monkeypatch.setattr(live_watch, "settle_ready_watches", tracked_settle_ready)
+
+    # First report (new row) triggers check; steady-state repeat heartbeat does not.
+    live_watch.report("web-1", ["web"], NEW, ready=True)
+    assert len(settle_calls) == 1
+    live_watch.report("web-1", ["web"], NEW, ready=True)
+    assert len(settle_calls) == 1  # unchanged keepalive skipped!
+
+    # Readiness transition (False -> True) triggers check.
+    live_watch.report("beat-1", ["beat"], NEW, ready=False)
+    assert len(settle_calls) == 1
+    live_watch.report("beat-1", ["beat"], NEW, ready=True)
+    assert len(settle_calls) == 2
+
+    # Without THREAD_MESSAGE_RUNNER and with bot absent from registry/KNOWN_BOTS,
+    # event-driven settlement must NOT strand or fail the watch.
+    monkeypatch.setattr(live_watch, "settle_ready_watches", real_settle_ready)
+    live.DJANGO_ERGO = {
+        **live.DJANGO_ERGO,
+        "THREAD_MESSAGE_RUNNER": None,
+        "LIVE_WATCH_EVENT_SETTLE": True,
+    }
+    messaging.KNOWN_BOTS.pop(bot.name, None)
+    lw_roll(NEW, roles=["celery", "bots", "bot-tasks"])
+    w = LiveWatch.objects.get(session=session, revision=NEW)
+    assert w.status == "pending"
+    assert lw_events(session) == []
+
+    # Once a bot registry is configured via webhooks, event settlement succeeds.
+    from django_ergo.bots import webhooks
+
+    class _FakeReg:
+        def __contains__(self, name):
+            return name == bot.name
+
+        def get(self, name):
+            return bot
+
+    webhooks.set_registry(_FakeReg())
+    try:
+        # Mark one role stale so the fresh report triggers change-filtered settlement.
+        from django_ergo.conversation.models import RuntimeReport
+
+        RuntimeReport.objects.filter(role="web").update(
+            seen_at=timezone.now() - live_watch.timedelta(minutes=10)
+        )
+        # Prevent daemon thread from calling real engine in test: use record_message.
+        live.DJANGO_ERGO = {
+            **live.DJANGO_ERGO,
+            "THREAD_MESSAGE_RUNNER": "tests.test_bots.record_message",
+        }
+        live_watch.report("web-1", ["web"], NEW, ready=True)
+        w.refresh_from_db()
+        assert w.status == "live"
+        assert len(lw_events(session)) == 1
+    finally:
+        webhooks.set_registry(None)
+
+    # live_toolkit.notify refreshes from DB if settle() returned None (concurrent win).
+    other_session = bot.sessions().create(
+        user=session.user, bot_name=bot.name, metadata={"bot_role": "main"}
+    )
+    monkeypatch.setattr(live_watch, "settle", lambda *a, **kw: None)
+    kit = live_watch.live_toolkit(
+        ToolContext(bot=bot, session=other_session, user=session.user)
+    )
+    out = json.loads(kit.execute_tool("ergo_notify_when_live", {"revision": NEW}))
+    assert out["watch"]["status"] == "pending"
+
+
+def test_p3_blocker_persistence_and_stale_block_clearing(
+    launch_env,  # noqa: F811
+    monkeypatch,
+):
+    """P3-2 regression: _release_settled_fences persists stop_unknown unreconciled
+    reason and verify_external_release clears stale block when worker is live."""
+    _ctx, plugin, _, _ = launch_env
+    first = start(launch_env, "p3-fence-1")
+    Worker.objects.filter(pk=first["id"]).update(status=WorkerStatus.CANCELLED)
+    intent = AgentLaunch.objects.get(key="p3-fence-1")
+    dispatch_id = intent.handle["dispatch"]
+
+    def cli_gone(args):
+        if args[:2] == ["orchestration", "worker-show"]:
+            return {
+                "dispatch": {
+                    "id": dispatch_id,
+                    "task_id": intent.handle["task"],
+                    "run_id": intent.handle["run"],
+                    "status": "dispatched",
+                    "assignee_handle": "term_gone",
+                },
+                "worker": {
+                    "state": "stop_unknown",
+                    "stage": "stop_outcome_unknown",
+                    "last_error": "tab_not_found",
+                    "worktreeId": intent.handle["worktree"],
+                    "agent_terminal_handle": "term_gone",
+                },
+                "observation": {"status": "exited"},
+            }
+        if args[:2] == ["terminal", "show"]:
+            msg = "terminal_handle_stale"
+            raise ValueError(msg)
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_gone)
+    with pytest.raises(LaunchFencedError) as exc_info:
+        start(launch_env, "p3-fence-2")
+    assert "missing terminal alone" in str(exc_info.value)
+    intent.refresh_from_db()
+    assert (
+        intent.evidence["external_release_blocked"]["kind"]
+        == "stop_unknown_unreconciled"
+    )
+
+    def cli_live(args):
+        if args[:2] == ["orchestration", "worker-show"]:
+            return {
+                "dispatch": {
+                    "id": dispatch_id,
+                    "task_id": intent.handle["task"],
+                    "run_id": intent.handle["run"],
+                    "status": "dispatched",
+                    "assignee_handle": "term_live",
+                },
+                "worker": {
+                    "state": "running",
+                    "worktreeId": intent.handle["worktree"],
+                    "agent_terminal_handle": "term_live",
+                },
+                "observation": {"status": "running"},
+                "projection": {"liveness": {"verdict": "live"}},
+            }
+        if args[:2] == ["terminal", "show"]:
+            return {"terminal": {"connected": True, "paneRuntimeId": 5}}
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_live)
+    assert verify_external_release(intent, plugin) is False
+    intent.refresh_from_db()
+    assert "external_release_blocked" not in intent.evidence
+
+
+def test_p3_end_worker_already_settled_abandoned_message(
+    launch_env,  # noqa: F811
+    monkeypatch,
+):
+    """P3-1 regression: end_worker with empty status on already-abandoned dispatch
+    reports already settled instead of stop_unknown not abandoned."""
+    _ctx, plugin, _, _ = launch_env
+    start(launch_env, "p3-end-1")
+    intent = AgentLaunch.objects.get(key="p3-end-1")
+    dispatch_id = intent.handle["dispatch"]
+
+    def cli_abandoned(args):
+        if args[:2] == ["orchestration", "worker-stop"]:
+            msg = f"Dispatch {dispatch_id} is abandoned."
+            raise OrcaError(msg, "dispatch_inactive")
+        if args[:2] == ["orchestration", "worker-show"]:
+            return {
+                "dispatch": {
+                    "id": dispatch_id,
+                    "task_id": intent.handle["task"],
+                    "run_id": intent.handle["run"],
+                    "status": "failed",
+                    "assignee_handle": "term_1",
+                },
+                "worker": {
+                    "state": "abandoned",
+                    "worktreeId": intent.handle["worktree"],
+                    "agent_terminal_handle": "term_1",
+                },
+                "observation": {"status": "exited"},
+            }
+        if args[:2] == ["terminal", "show"]:
+            return {"terminal": {"connected": False, "paneRuntimeId": -1}}
+        raise AssertionError(args)
+
+    monkeypatch.setattr(plugin, "cli_json", cli_abandoned)
+    note = plugin.end_worker(dispatch_id, "", intent.handle)
+    assert "already settled" in note
+    assert "not abandoned" not in note

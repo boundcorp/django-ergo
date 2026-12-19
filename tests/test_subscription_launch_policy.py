@@ -446,9 +446,19 @@ def test_failed_or_cancelled_writer_releases_only_after_verified_external_stop(
             return {
                 "dispatch": {
                     "id": first.handle["dispatch"],
+                    "task_id": first.handle["task"],
+                    "run_id": first.handle["run"],
                     "status": orca["dispatch"],
                     "assignee_handle": "term-1",
-                }
+                },
+                "worker": {
+                    "state": orca["dispatch"],
+                    "worktreeId": first.handle["worktree"],
+                    "agent_terminal_handle": "term-1",
+                },
+                "observation": {
+                    "status": "alive" if orca["terminal"] == "live" else "exited"
+                },
             }
         if args[:2] == ["terminal", "show"]:
             if orca["terminal"] == "gone":
@@ -732,7 +742,20 @@ def test_external_release_requires_orca_to_name_the_exact_dispatch(
     Worker.objects.update(status=WorkerStatus.FAILED)
     first = AgentLaunch.objects.get()
     original = plugin.cli_json
-    shown = {"dispatch": {"status": "failed", "assignee_handle": "term-1"}}
+    shown = {
+        "dispatch": {
+            "task_id": first.handle["task"],
+            "run_id": first.handle["run"],
+            "status": "failed",
+            "assignee_handle": "term-1",
+        },
+        "worker": {
+            "state": "failed",
+            "worktreeId": first.handle["worktree"],
+            "agent_terminal_handle": "term-1",
+        },
+        "observation": {"status": "exited"},
+    }
 
     def cli(args):
         if args[:2] == ["orchestration", "worker-show"]:

@@ -18,6 +18,7 @@ import json
 import posixpath
 import re
 import time
+from contextlib import contextmanager
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import asdict
@@ -124,6 +125,40 @@ _current: ContextVar[_ActiveLaunch | None] = ContextVar("agent_launch", default=
 # The pre-existing journal an explicit recovery is validating a fallback for,
 # before it claims the journal (dry-run admission runs outside ``_current``).
 _continuing: ContextVar[UUID | None] = ContextVar("agent_continuing", default=None)
+_launch_outcome: ContextVar[dict | None] = ContextVar(
+    "agent_launch_outcome", default=None
+)
+
+
+@contextmanager
+def capture_launch_outcome():
+    """Capture the authoritative locked transaction outcome of a launch/recovery."""
+    outcome: dict = {}
+    token = _launch_outcome.set(outcome)
+    try:
+        yield outcome
+    finally:
+        _launch_outcome.reset(token)
+
+
+def _set_launch_outcome(
+    *,
+    fresh_launch: bool,
+    idempotent_receipt: bool,
+    recovered: bool = False,
+    reused: bool = False,
+) -> None:
+    target = _launch_outcome.get()
+    if target is not None:
+        target.clear()
+        target.update(
+            {
+                "fresh_launch": fresh_launch,
+                "idempotent_receipt": idempotent_receipt,
+                "recovered": recovered,
+                "reused": reused,
+            }
+        )
 
 
 def require_admitted_selection(agent: str, model: str, effort: str) -> None:
@@ -293,6 +328,9 @@ def reuse_worker(ctx, spec, manager):
         }
         row.evidence = evidence
         row.save(update_fields=["evidence", "updated_at"])
+    _set_launch_outcome(
+        fresh_launch=False, idempotent_receipt=True, recovered=False, reused=True
+    )
     return worker
 
 
@@ -420,6 +458,9 @@ def register(ctx, handle: dict, state: dict, title: str):
         intent = AgentLaunch.objects.select_for_update().get(pk=active.intent_id)
         if intent.worker_id is not None:
             if (intent.handle or {}).get("dispatch") == handle.get("dispatch"):
+                _set_launch_outcome(
+                    fresh_launch=False, idempotent_receipt=True, recovered=False
+                )
                 return intent.worker
             msg = "Launch already has a registered watcher for a different dispatch"
             raise LaunchFencedError(msg)
@@ -429,6 +470,7 @@ def register(ctx, handle: dict, state: dict, title: str):
         if (intent.evidence or {}).get("active_attempt_id") != active.attempt_id:
             msg = "Launch attempt ownership changed; caller fenced"
             raise LaunchFencedError(msg)
+        was_recovery = intent.status == "recovering"
         intent.handle = {**(intent.handle or {}), **handle}
         intent.watch_state = dict(state)
         intent.watch_title = title
@@ -447,16 +489,25 @@ def register(ctx, handle: dict, state: dict, title: str):
                 "updated_at",
             ]
         )
-    return _watch(ctx, active.intent_id)
+    return _watch(ctx, active.intent_id, fresh_launch=True, recovered=was_recovery)
 
 
-def _watch(ctx, intent_id: UUID):
+def _watch(
+    ctx,
+    intent_id: UUID,
+    *,
+    fresh_launch: bool = False,
+    recovered: bool = False,
+):
     with transaction.atomic():
         intent = AgentLaunch.objects.select_for_update().get(pk=intent_id)
         if intent.worker_id:
             if intent.status != "watching":
                 intent.status = "watching"
                 intent.save(update_fields=["status", "updated_at"])
+            _set_launch_outcome(
+                fresh_launch=False, idempotent_receipt=True, recovered=False
+            )
             return intent.worker
         if not (intent.handle or {}).get("dispatch"):
             msg = "Launch has no known dispatch; operator reconciliation required"
@@ -473,6 +524,11 @@ def _watch(ctx, intent_id: UUID):
         evidence.pop("active_attempt_id", None)
         intent.evidence = evidence
         intent.save(update_fields=["worker", "status", "evidence", "updated_at"])
+        _set_launch_outcome(
+            fresh_launch=fresh_launch,
+            idempotent_receipt=not fresh_launch,
+            recovered=recovered,
+        )
     return worker
 
 
@@ -717,10 +773,13 @@ def _finalize_existing(ctx, disposition: str, target):
         # callback failed. Requeue the existing row, never create a new one.
         from django_ergo.bots.workers import schedule
 
+        _set_launch_outcome(
+            fresh_launch=False, idempotent_receipt=True, recovered=False
+        )
         schedule(target, 0)
         return target
     if disposition == "watch":
-        return _watch(ctx, target.pk)
+        return _watch(ctx, target.pk, fresh_launch=False, recovered=True)
     msg = f"Unexpected launch disposition: {disposition!r}"
     raise ValueError(msg)
 
@@ -1167,33 +1226,43 @@ def _settled_no_effect(other: AgentLaunch) -> bool:
     )
 
 
-def _holds_fence(other: AgentLaunch) -> bool:
-    """Whether an existing journal still claims its workspace for a writer.
-
-    A ``completed`` watcher observed Orca settle the dispatch (and released its
-    terminal), so it frees the workspace. Any other watcher (``queued``,
-    ``running``, ``failed``, or ``cancelled``) keeps the fence until
-    ``verify_external_release`` records Orca's settled dispatch and stopped
-    agent terminal(s). Launches without a watcher (launching, uncertain) fence,
-    unless explicitly settled as having had no effect.
-    """
+def _worker_needs_external_release(worker) -> bool:
+    """Whether a watcher's workspace fence still requires Orca external release proof."""
     from django_ergo.conversation.models import WorkerStatus
 
-    if _no_effect_admission_failure(other) or _settled_no_effect(other):
-        return False
-    worker = other.worker
-    if worker is None:
-        return True
-    if worker.status == WorkerStatus.COMPLETED:
-        return False
     if worker.status in (
         WorkerStatus.QUEUED,
         WorkerStatus.RUNNING,
         WorkerStatus.FAILED,
         WorkerStatus.CANCELLED,
     ):
+        return True
+    if worker.status == WorkerStatus.COMPLETED and isinstance(worker.result, dict):
+        result_status = str(worker.result.get("status") or "")
+        if result_status == "abandoned" or (
+            result_status in ("cancelled", "failed") and not worker.result.get("report")
+        ):
+            return True
+    return False
+
+
+def _holds_fence(other: AgentLaunch) -> bool:
+    """Whether an existing journal still claims its workspace for a writer.
+
+    A ``completed`` watcher that observed a normal worker completion frees the
+    workspace. Any active, failed, cancelled, or abandoned/unreported watcher
+    keeps the fence until ``verify_external_release`` records Orca's settled
+    dispatch and stopped agent terminal(s). Launches without a watcher
+    (launching, uncertain) fence, unless explicitly settled as having had no effect.
+    """
+    if _no_effect_admission_failure(other) or _settled_no_effect(other):
+        return False
+    worker = other.worker
+    if worker is None:
+        return True
+    if _worker_needs_external_release(worker):
         return not _release_verified(other)
-    return True
+    return False
 
 
 def _fence_candidates(scope: dict, workspace: str, workspace_id: str):
@@ -1259,34 +1328,58 @@ def _record_external_release_block(
         row.save(update_fields=["evidence", "updated_at"])
 
 
+def _clear_external_release_block(intent: AgentLaunch, dispatch: str) -> None:
+    """Remove stale release-fence ambiguity when the latest block reason supersedes it."""
+    if not (intent.evidence or {}).get("external_release_blocked"):
+        return
+    with transaction.atomic():
+        row = AgentLaunch.objects.select_for_update().get(pk=intent.pk)
+        if (row.handle or {}).get("dispatch") != dispatch:
+            return
+        evidence = dict(row.evidence or {})
+        if evidence.pop("external_release_blocked", None) is not None:
+            row.evidence = evidence
+            row.save(update_fields=["evidence", "updated_at"])
+
+
 def _release_identity_error(handle: dict, shown: dict, dispatch: str) -> str:
-    """Return an error string if Orca's worker-show does not match exact handle identity."""
+    """Return an error string if Orca's worker-show lacks or mismatches exact identity."""
     shown_dispatch = shown.get("dispatch") or {}
     shown_worker = shown.get("worker") or {}
     projection = shown.get("projection") or {}
-    if shown_dispatch.get("id") != dispatch:
+    if not dispatch or shown_dispatch.get("id") != dispatch:
         return f"dispatch id mismatch: expected {dispatch!r}, got {shown_dispatch.get('id')!r}"
     shown_task = shown_dispatch.get("task_id") or shown_dispatch.get("taskId")
-    if handle.get("task") and shown_task and shown_task != handle["task"]:
-        return f"task id mismatch: expected {handle['task']!r}, got {shown_task!r}"
     shown_run = (
         shown_dispatch.get("run_id")
         or shown_dispatch.get("runId")
         or projection.get("runId")
     )
-    if handle.get("run") and shown_run and shown_run != handle["run"]:
-        return f"run id mismatch: expected {handle['run']!r}, got {shown_run!r}"
     shown_wt = (
         shown_worker.get("worktreeId")
         or shown_worker.get("worktree_id")
         or (projection.get("workspace") or {}).get("id")
     )
-    if (
-        handle.get("worktree")
-        and shown_wt
-        and not same_worktree(shown_wt, handle["worktree"])
+    checks = (
+        ("task id", handle.get("task"), shown_task, False),
+        ("run id", handle.get("run"), shown_run, False),
+        ("worktree", handle.get("worktree"), shown_wt, True),
+    )
+    for label, expected, actual, is_worktree in checks:
+        if not actual:
+            return f"missing {label} in worker-show"
+        matches = (
+            same_worktree(actual, expected)
+            if (is_worktree and expected)
+            else (not expected or actual == expected)
+        )
+        if not matches:
+            return f"{label} mismatch: expected {expected!r}, got {actual!r}"
+    if not (
+        shown_worker.get("agent_terminal_handle")
+        or shown_dispatch.get("assignee_handle")
     ):
-        return f"worktree mismatch: expected {handle['worktree']!r}, got {shown_wt!r}"
+        return "missing terminal handle in worker-show"
     return ""
 
 
@@ -1350,11 +1443,7 @@ def _release_block_details(
             "observation": obs_status,
             "terminals": terminals,
         }
-    if (
-        "observation" in shown
-        and obs_status != "exited"
-        and any(state == "gone" for state in terminals)
-    ):
+    if obs_status != "exited" and any(state == "gone" for state in terminals):
         return {
             "reason": (
                 f"missing terminal without exited observation "
@@ -1375,41 +1464,62 @@ def _evaluate_external_release(
     """Check whether Orca state proves safe external release with no ambiguity."""
     shown_dispatch = shown.get("dispatch") or {}
     shown_worker = shown.get("worker") or {}
-    observation = shown.get("observation") or {}
-    projection = shown.get("projection") or {}
-    liveness = projection.get("liveness") or {}
+    raw_observation = shown.get("observation")
+    observation = raw_observation if isinstance(raw_observation, dict) else {}
+    liveness = (shown.get("projection") or {}).get("liveness") or {}
     dispatch = str(handle.get("dispatch") or "")
     status = str(shown_dispatch.get("status") or "")
     worker_state = str(shown_worker.get("state") or "")
     obs_status = str(observation.get("status") or "").lower()
     liveness_verdict = str(liveness.get("verdict") or "").lower()
 
+    block: dict | None = None
     if identity_err := _release_identity_error(handle, shown, dispatch):
-        return False, {"reason": identity_err, "kind": "identity_mismatch"}
-    if liveness_verdict == "live" or obs_status in {"alive", "running", "live"}:
-        return False, {
+        block = {"reason": identity_err, "kind": "identity_mismatch"}
+    elif liveness_verdict == "live" or obs_status in {"alive", "running", "live"}:
+        block = {
             "reason": "Orca observation/liveness still reports worker live",
             "kind": "live_worker",
             "observation": obs_status,
             "liveness": liveness_verdict,
         }
-    if status not in SETTLED_DISPATCH:
-        return False, {
+    elif not obs_status:
+        block = {
+            "reason": "missing observation.status in worker-show",
+            "kind": "missing_observation",
+            "dispatch_status": status,
+            "worker_state": worker_state,
+        }
+    elif status not in SETTLED_DISPATCH:
+        block = {
             "reason": f"Orca dispatch status is {status!r} (worker state={worker_state!r}), not settled",
             "kind": "unsettled_dispatch",
             "dispatch_status": status,
             "worker_state": worker_state,
         }
-    if any(state not in ("exited", "gone") for state in terminals):
-        return False, {
+    elif any(state not in ("exited", "gone") for state in terminals):
+        block = {
             "reason": f"agent terminal state is {terminals!r}, not confirmed exited/gone",
             "kind": "terminal_not_stopped",
             "terminals": terminals,
         }
-    if blocked := _release_block_details(
-        shown, terminals, previews, status, worker_state
-    ):
-        return False, blocked
+    else:
+        block = _release_block_details(shown, terminals, previews, status, worker_state)
+        if block is None and obs_status not in {
+            "exited",
+            "dead",
+            "stopped",
+            "finished",
+        }:
+            block = {
+                "reason": f"uncertain Orca observation status {obs_status!r}",
+                "kind": "uncertain_observation",
+                "dispatch_status": status,
+                "worker_state": worker_state,
+                "observation": obs_status,
+            }
+    if block is not None:
+        return False, block
     return True, {
         "dispatch_status": status,
         "worker_state": worker_state,
@@ -1421,28 +1531,17 @@ def _evaluate_external_release(
 def verify_external_release(intent: AgentLaunch, plugin) -> bool:
     """Record verified release of a worker's external process from Orca state.
 
-    Read-only Orca evidence only: exact dispatch/task/run/worktree identity must
-    match, the dispatch must be settled, every agent terminal must be exited or
-    gone, and no retained external resource, shell descendant warning, or
-    unverified abandoned/missing-terminal ambiguity may remain. On any doubt,
-    keeps the fence and records actionable ambiguity in ``evidence``.
+    Read-only Orca evidence only: exact dispatch/task/run/worktree/terminal
+    identity and observation must match, the dispatch must be settled, every
+    agent terminal must be exited or gone, and no retained external resource,
+    shell descendant warning, or unverified abandoned/missing-terminal ambiguity
+    may remain. On any doubt, keeps the fence and records actionable ambiguity
+    in ``evidence``.
     """
-    from django_ergo.conversation.models import WorkerStatus
-
     worker = intent.worker
     handle = intent.handle or {}
     dispatch = handle.get("dispatch")
-    if (
-        worker is None
-        or worker.status
-        not in (
-            WorkerStatus.QUEUED,
-            WorkerStatus.RUNNING,
-            WorkerStatus.FAILED,
-            WorkerStatus.CANCELLED,
-        )
-        or not dispatch
-    ):
+    if worker is None or not _worker_needs_external_release(worker) or not dispatch:
         return False
     try:
         show_fn = getattr(plugin, "worker_show_full", None)
@@ -1475,8 +1574,12 @@ def verify_external_release(intent: AgentLaunch, plugin) -> bool:
             "retained_or_ambiguous_effects",
             "abandoned_unverified",
             "missing_terminal_uncertain",
+            "missing_observation",
+            "uncertain_observation",
         }:
             _record_external_release_block(intent, dispatch, details)
+        else:
+            _clear_external_release_block(intent, dispatch)
         return False
     with transaction.atomic():
         row = AgentLaunch.objects.select_for_update().get(pk=intent.pk)
@@ -1515,13 +1618,7 @@ def _release_settled_fences(request, workspace_id, plugin) -> None:
     ):
         if (
             other.worker is not None
-            and other.worker.status
-            in (
-                WorkerStatus.QUEUED,
-                WorkerStatus.RUNNING,
-                WorkerStatus.FAILED,
-                WorkerStatus.CANCELLED,
-            )
+            and _worker_needs_external_release(other.worker)
             and _holds_fence(other)
         ):
             if verify_external_release(other, plugin):
@@ -1531,9 +1628,25 @@ def _release_settled_fences(request, workspace_id, plugin) -> None:
                 and (other.handle or {}).get("dispatch")
                 and callable(reconcile_fn)
             ):
-                reconciled = reconcile_fn(other.handle["dispatch"], handle=other.handle)
+                dispatch = other.handle["dispatch"]
+                reconciled = reconcile_fn(dispatch, handle=other.handle)
                 if reconciled.get("reconciled"):
                     verify_external_release(other, plugin)
+                elif reconciled.get("reason"):
+                    outcome = reconciled.get("outcome") or {}
+                    if not outcome.get("is_live"):
+                        _record_external_release_block(
+                            other,
+                            dispatch,
+                            {
+                                "reason": reconciled["reason"],
+                                "kind": "stop_unknown_unreconciled",
+                                "dispatch_status": outcome.get("dispatch_status", ""),
+                                "worker_state": outcome.get("worker_state", ""),
+                                "observation": outcome.get("observation_status", ""),
+                                "terminals": outcome.get("terminals", []),
+                            },
+                        )
 
 
 def _fence_workspace(ctx, request, key, workspace_id):

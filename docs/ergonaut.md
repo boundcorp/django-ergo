@@ -870,6 +870,7 @@ when GitHub's compare API says it contains the target.
 | Variable | Default | What it does |
 | --- | --- | --- |
 | `ERGONAUT_LIVE_ROLES` | `web,celery,bot-tasks,beat,bots` with a broker, else `web,bots` | roles that must all run a revision; empty turns watches off |
+| `ERGONAUT_LIVE_WATCH_EVENT_SETTLE` | `""` (`False`) | set `1`/`true` to settle pending deploy watches immediately when a pod's readiness or withdrawal makes the revision live; set `0`/unset to roll back to 30s beat polling only (no DB migration) |
 | `ERGONAUT_ROLE` | from the process | comma-separated roles this process reports instead |
 | `ERGONAUT_RUNTIME_REPORT_SECONDS` | `30` | report interval; `0` stops this process reporting |
 | `ERGONAUT_BUILD_REVISION_FILE` | `/app/BUILD_REVISION` | where the baked revision is read |

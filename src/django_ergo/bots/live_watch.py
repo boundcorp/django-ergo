@@ -112,34 +112,59 @@ def report(  # noqa: PLR0913
     ready: bool,
     now: datetime | None = None,
     notify_watches: bool | None = None,
+    registry: BotRegistry | None = None,
 ) -> None:
     """Record what one running process runs, for each role it serves.
 
-    Call it from the process itself, with the revision baked into its build,
+    Call it from the process itself, with the revision baked into its own build,
     at start (``ready=False`` until it serves) and on an interval after."""
     now = now or timezone.now()
     revision = (revision or "").strip().lower()
-    for role in roles:
+    role_list = list(roles)
+    existing = {
+        r.role: (r.revision, r.ready, r.seen_at)
+        for r in RuntimeReport.objects.filter(instance=instance, role__in=role_list)
+    }
+    stale_cutoff = now - stale_after()
+    changed = False
+    for role in role_list:
+        prev = existing.get(role)
+        if (
+            prev is None
+            or prev[0] != revision
+            or prev[1] != ready
+            or prev[2] < stale_cutoff
+        ):
+            changed = True
         fields = {"revision": revision, "ready": ready, "seen_at": now}
-        if RuntimeReport.objects.filter(instance=instance, role=role).update(**fields):
+        if prev is not None and RuntimeReport.objects.filter(
+            instance=instance, role=role
+        ).update(**fields):
             continue
         try:
             with transaction.atomic():
                 RuntimeReport.objects.create(
                     instance=instance, role=role, started_at=now, **fields
                 )
+            changed = True
         except IntegrityError:  # the same instance raced itself; keep the newest
             RuntimeReport.objects.filter(instance=instance, role=role).update(**fields)
+            changed = True
     should_notify = (
         api_settings.LIVE_WATCH_EVENT_SETTLE
         if notify_watches is None
         else notify_watches
     )
-    if should_notify and ready and enabled():
-        settle_ready_watches(now=now)
+    if changed and should_notify and ready and enabled():
+        settle_ready_watches(now=now, registry=registry)
 
 
-def withdraw(instance: str, *, notify_watches: bool | None = None) -> int:
+def withdraw(
+    instance: str,
+    *,
+    notify_watches: bool | None = None,
+    registry: BotRegistry | None = None,
+) -> int:
     """A process is stopping cleanly: its reports stop counting at once."""
     deleted, _ = RuntimeReport.objects.filter(instance=instance).delete()
     should_notify = (
@@ -148,7 +173,7 @@ def withdraw(instance: str, *, notify_watches: bool | None = None) -> int:
         else notify_watches
     )
     if deleted and should_notify and enabled():
-        settle_ready_watches()
+        settle_ready_watches(registry=registry)
     return deleted
 
 
@@ -372,7 +397,7 @@ def watch(
             "expires_at": expires,
             "depth": depth,
             "settled_at": None,
-            "evidence": {},
+            "evidence": {"cycle": uuid.uuid4().hex},
             "thread_message": None,
             "error": "",
         }
@@ -433,23 +458,55 @@ def watches(session: ConversationSession, *, limit: int = 20) -> list[dict]:
 # -- checking and delivery ----------------------------------------------------
 
 
+def _resolve_delivery_registry(registry: BotRegistry | None) -> BotRegistry | None:
+    if registry is not None:
+        return registry
+    if api_settings.THREAD_MESSAGE_RUNNER is not None:
+        return None
+    from django_ergo.bots import webhooks
+
+    try:
+        return webhooks.get_registry()
+    except Exception:  # noqa: BLE001 — unconfigured lazy loader falls back to KNOWN_BOTS
+        return None
+
+
+def _has_durable_delivery(bot_name: str, registry: BotRegistry | None) -> bool:
+    """True when settling here can durably deliver the watch event."""
+    if api_settings.THREAD_MESSAGE_RUNNER is not None:
+        return True
+    from django_ergo.bots import messaging
+
+    resolved = _resolve_delivery_registry(registry)
+    return bool(
+        (resolved is not None and bot_name in resolved)
+        or bot_name in messaging.KNOWN_BOTS
+    )
+
+
 def _check_pending(
     *,
     now: datetime | None = None,
     registry: BotRegistry | None = None,
     settle_expired: bool = True,
+    require_delivery_route: bool = False,
 ) -> list[str]:
     now = now or timezone.now()
     pending = list(
         LiveWatch.objects.filter(status=LiveWatchStatus.PENDING)
         .order_by("created_at")
-        .values_list("id", "revision", "expires_at")[:CHECK_BATCH]
+        .values_list("id", "bot_name", "revision", "expires_at")[:CHECK_BATCH]
     )
     if not pending:
         return []
+    resolved_registry = _resolve_delivery_registry(registry)
     verdicts: dict[str, Verdict] = {}
     settled = []
-    for watch_id, revision, expires_at in pending:
+    for watch_id, bot_name, revision, expires_at in pending:
+        if require_delivery_route and not _has_durable_delivery(
+            bot_name, resolved_registry
+        ):
+            continue
         if revision not in verdicts:
             verdicts[revision] = verdict(revision, now)
         v = verdicts[revision]
@@ -459,7 +516,10 @@ def _check_pending(
             outcome = LiveWatchStatus.EXPIRED
         else:
             continue
-        if settle(watch_id, outcome, v, now=now, registry=registry) is not None:
+        if (
+            settle(watch_id, outcome, v, now=now, registry=resolved_registry)
+            is not None
+        ):
             settled.append(str(watch_id))
     return settled
 
@@ -472,7 +532,12 @@ def settle_ready_watches(
     Never expires watches prematurely and respects all required roles and
     ``REVISION_ANCESTRY`` checks. Safe and idempotent across concurrent callers.
     """
-    return _check_pending(now=now, registry=registry, settle_expired=False)
+    return _check_pending(
+        now=now,
+        registry=registry,
+        settle_expired=False,
+        require_delivery_route=True,
+    )
 
 
 def check_due(
@@ -493,16 +558,32 @@ def settle(
 ) -> LiveWatch | None:
     """Send one watch's event, once. None when it isn't pending any more."""
     now = now or timezone.now()
+    cycle = (
+        LiveWatch.objects.filter(id=watch_id, status=LiveWatchStatus.PENDING)
+        .values_list("evidence__cycle", flat=True)
+        .first()
+    )
+    ev = v.evidence()
+    if cycle:
+        ev["cycle"] = cycle
+    claim_filter: dict[str, object] = {
+        "id": watch_id,
+        "status": LiveWatchStatus.PENDING,
+    }
+    if cycle:
+        claim_filter["evidence__cycle"] = cycle
     with transaction.atomic():
         # The claim: a concurrent checker waits on this row's lock, then matches nothing.
-        if not LiveWatch.objects.filter(
-            id=watch_id, status=LiveWatchStatus.PENDING
-        ).update(status=outcome, settled_at=now, evidence=v.evidence(), updated_at=now):
+        if not LiveWatch.objects.filter(**claim_filter).update(
+            status=outcome, settled_at=now, evidence=ev, updated_at=now
+        ):
             return None
         w = LiveWatch.objects.select_related("session__user").get(id=watch_id)
         try:
             with transaction.atomic():
-                w.thread_message = _send(w, v, registry)
+                w.thread_message = _send(
+                    w, v, _resolve_delivery_registry(registry), cycle=str(cycle or "")
+                )
         except Exception as exc:
             logger.exception("Sending deploy watch %s failed", watch_id)
             w.status = LiveWatchStatus.FAILED
@@ -512,24 +593,36 @@ def settle(
     return w
 
 
-def _send(w: LiveWatch, v: Verdict, registry):
+def _send(w: LiveWatch, v: Verdict, registry, *, cycle: str = ""):
     from django_ergo.bots import messaging
     from django_ergo.conversation.models import ThreadMessage
 
-    existing = ThreadMessage.objects.filter(
-        recipient_session=w.session,
-        sender_session__isnull=True,
-        metadata__live_watch=str(w.id),
-    ).first()
+    if w.thread_message_id is not None:
+        return w.thread_message
+    cycle = cycle or str((w.evidence or {}).get("cycle") or "")
+    filters: dict[str, object] = {
+        "recipient_session": w.session,
+        "sender_session__isnull": True,
+        "metadata__live_watch": str(w.id),
+        "metadata__live_watch_status": w.status,
+    }
+    if cycle:
+        filters["metadata__live_watch_cycle"] = cycle
+    else:
+        filters["metadata__live_watch_cycle__isnull"] = True
+    existing = ThreadMessage.objects.filter(**filters).first()
     if existing is not None:
         return existing
+    metadata = {"live_watch": str(w.id), "live_watch_status": w.status}
+    if cycle:
+        metadata["live_watch_cycle"] = cycle
     return messaging.send_event(
         w.session,
         event_text(w, v),
         source=SOURCE,
         source_label=SOURCE_LABEL,
         registry=registry,
-        metadata={"live_watch": str(w.id), "live_watch_status": w.status},
+        metadata=metadata,
         depth=w.depth,
     )
 
@@ -618,10 +711,19 @@ def live_toolkit(ctx: ToolContext) -> FunctionToolkit:
     def notify(revision: str, note: str = "", hours: float | None = None) -> dict:
         w, created = watch(ctx.session, revision, note=note, hours=hours)
         now = verdict(w.revision)
-        if now.live and api_settings.LIVE_WATCH_EVENT_SETTLE:
-            settled = settle(w.id, LiveWatchStatus.LIVE, now)
+        resolved_registry = _resolve_delivery_registry(None)
+        if (
+            now.live
+            and api_settings.LIVE_WATCH_EVENT_SETTLE
+            and _has_durable_delivery(w.bot_name, resolved_registry)
+        ):
+            settled = settle(
+                w.id, LiveWatchStatus.LIVE, now, registry=resolved_registry
+            )
             if settled is not None:
                 w = settled
+            else:
+                w.refresh_from_db()
         return {
             "watch": describe(w),
             "created": created,

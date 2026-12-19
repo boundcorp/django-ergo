@@ -899,10 +899,11 @@ def _finish(worker: Worker, status: str, result: Any, error: str) -> None:
     from django_ergo.conversation.models import Worker
 
     # Completion and its notification cannot leave a resolve-visible gap.
-    ConversationSession.objects.select_for_update(no_key=True).get(pk=worker.session_id)
+    # Lock Worker before ConversationSession to match _apply_step's lock order.
     locked = Worker.objects.select_for_update().filter(pk=worker.pk).first()
     if locked is not None and not locked.active:
         return
+    ConversationSession.objects.select_for_update(no_key=True).get(pk=worker.session_id)
     close_agent_mail(worker.pk, f"Watcher {status} before delivery")
     worker.status = status
     worker.result = result
