@@ -227,3 +227,64 @@ def test_image_reference_parsing(monkeypatch):
     assert revisions.image() == ("registry.example.com:5000", "team/ergonaut")
     monkeypatch.setenv("ERGONAUT_IMAGE", "ghcr.io/boundcorp/ergonaut")
     assert revisions.image() == ("ghcr.io", "boundcorp/ergonaut")
+
+
+def test_live_watch_event_settle_env_activation_and_rollback(monkeypatch):
+    from ergonaut.settings import project
+
+    assert settings.DJANGO_ERGO["LIVE_WATCH_EVENT_SETTLE"] is False
+
+    monkeypatch.setenv("ERGONAUT_LIVE_WATCH_EVENT_SETTLE", "1")
+    reloaded = importlib.reload(project)
+    assert reloaded.DJANGO_ERGO["LIVE_WATCH_EVENT_SETTLE"] is True
+
+    monkeypatch.setenv("ERGONAUT_LIVE_WATCH_EVENT_SETTLE", "0")
+    reloaded = importlib.reload(project)
+    assert reloaded.DJANGO_ERGO["LIVE_WATCH_EVENT_SETTLE"] is False
+
+    monkeypatch.delenv("ERGONAUT_LIVE_WATCH_EVENT_SETTLE", raising=False)
+    importlib.reload(project)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_reporter_heartbeat_skips_unchanged_watch_checks_and_guards_shutdown_withdraw(roles, monkeypatch, settings):
+    settings.DJANGO_ERGO = {
+        **settings.DJANGO_ERGO,
+        "LIVE_WATCH_EVENT_SETTLE": True,
+        "THREAD_MESSAGE_RUNNER": None,
+    }
+    calls = []
+
+    def fake_report(instance, role_list, revision, *, ready, notify_watches=None, registry=None):
+        calls.append(("report", ready, notify_watches))
+
+    def fake_withdraw(instance, *, notify_watches=None, registry=None):
+        calls.append(("withdraw", notify_watches))
+
+    monkeypatch.setattr(live_watch, "report", fake_report)
+    monkeypatch.setattr(live_watch, "withdraw", fake_withdraw)
+
+    rep = runtime_report.Reporter(["web"], ready=False, revision=NEW)
+    rep.beat()
+    rep.beat()  # steady-state keepalive suppresses notify_watches
+    rep.mark_ready()  # readiness transition triggers notify_watches=None
+    rep.beat()  # steady-state keepalive suppresses notify_watches
+    rep.stop()  # without THREAD_MESSAGE_RUNNER, shutdown withdraw suppresses notify_watches
+
+    assert calls == [
+        ("report", False, None),
+        ("report", False, False),
+        ("report", True, None),
+        ("report", True, False),
+        ("withdraw", False),
+    ]
+
+    # With THREAD_MESSAGE_RUNNER configured, shutdown withdraw allows event settlement.
+    calls.clear()
+    settings.DJANGO_ERGO = {
+        **settings.DJANGO_ERGO,
+        "THREAD_MESSAGE_RUNNER": "ergonaut.tests.test_runtime_report.record",
+    }
+    rep2 = runtime_report.Reporter(["web"], ready=True, revision=NEW)
+    rep2.stop()
+    assert calls == [("withdraw", None)]

@@ -26,6 +26,7 @@ import logging
 import os
 import socket
 import threading
+import time
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -92,14 +93,29 @@ class Reporter:
         self.pid = os.getpid()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._last_sent: tuple[str, bool] | None = None
+        self._last_sent_at: float = 0.0
 
     def beat(self) -> None:
         """One report, from whichever thread; never raises."""
         from django.db import close_old_connections, connection
         from django_ergo.bots import live_watch
 
+        state = (self.revision, self.ready)
+        now_mono = time.monotonic()
+        keepalive = (
+            self._last_sent == state and (now_mono - self._last_sent_at) < live_watch.stale_after().total_seconds() / 2
+        )
         try:
-            live_watch.report(self.instance, self.roles, self.revision, ready=self.ready)
+            live_watch.report(
+                self.instance,
+                self.roles,
+                self.revision,
+                ready=self.ready,
+                notify_watches=False if keepalive else None,
+            )
+            self._last_sent = state
+            self._last_sent_at = now_mono
         except Exception:  # noqa: BLE001 — reporting never takes the process down
             logger.warning("Runtime report for %s failed", ",".join(self.roles), exc_info=True)
         finally:
@@ -132,9 +148,13 @@ class Reporter:
         self._stop.set()
         from django.db import connection
         from django_ergo.bots import live_watch
+        from django_ergo.settings import api_settings
 
         try:
-            live_watch.withdraw(self.instance)
+            # At process shutdown, only settle watches if delivery goes to a durable
+            # runner (e.g. Celery); daemon threads spawned in atexit are killed on exit.
+            notify = None if api_settings.THREAD_MESSAGE_RUNNER is not None else False
+            live_watch.withdraw(self.instance, notify_watches=notify)
         except Exception:  # noqa: BLE001 — shutting down anyway; the report goes stale
             logger.debug("Withdrawing runtime report failed", exc_info=True)
         finally:

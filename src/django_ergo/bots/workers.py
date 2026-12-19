@@ -895,8 +895,14 @@ def _finish(worker: Worker, status: str, result: Any, error: str) -> None:
 
     from django_ergo.bots import messaging
     from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import Worker
 
     # Completion and its notification cannot leave a resolve-visible gap.
+    # Lock Worker before ConversationSession to match _apply_step's lock order.
+    locked = Worker.objects.select_for_update().filter(pk=worker.pk).first()
+    if locked is not None and not locked.active:
+        return
     ConversationSession.objects.select_for_update(no_key=True).get(pk=worker.session_id)
     close_agent_mail(worker.pk, f"Watcher {status} before delivery")
     worker.status = status
@@ -934,6 +940,13 @@ def _finish(worker: Worker, status: str, result: Any, error: str) -> None:
             result if isinstance(result, str) else json.dumps(result, default=str),
         )
     if not worker.notify or status == "cancelled":
+        return
+    if ThreadMessage.objects.filter(
+        recipient_session=worker.session,
+        sender_session__isnull=True,
+        metadata__worker=str(worker.pk),
+        metadata__worker_finished=True,
+    ).exists():
         return
     if status == "completed":
         shown = result_for_chat(result)
