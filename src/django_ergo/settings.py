@@ -134,6 +134,9 @@ DEFAULTS = {
     # report a revision before a chat is told it is live. Empty = the host doesn't
     # report its processes, and the ``deploys`` skill is off.
     "LIVE_ROLES": [],
+    # Settle pending LiveWatch rows immediately when RuntimeReport readiness or
+    # withdrawal makes a watched revision live, rather than waiting for beat poll.
+    "LIVE_WATCH_EVENT_SETTLE": False,
     # A process report older than this stops counting (the process is gone).
     "LIVE_REPORT_STALE_SECONDS": 120,
     # How long a watch waits by default, and at most, before its "not live" event.

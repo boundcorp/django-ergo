@@ -1494,7 +1494,17 @@ class OrcaPlugin(BotPlugin):
         """``orca_start_worker``: ``bots.agents.start`` on this plugin's manager."""
         from django_ergo.bots import agents
         from django_ergo.bots.workers import describe
+        from django_ergo.conversation.models import AgentLaunch
 
+        prior = (
+            AgentLaunch.objects.filter(
+                session=ctx.session, bot_name=ctx.bot.name, key=launch_key
+            )
+            .values("status", "worker_id")
+            .first()
+            if launch_key and ctx.session is not None
+            else None
+        )
         worker = agents.start(
             ctx,
             AgentSpec(
@@ -1515,13 +1525,24 @@ class OrcaPlugin(BotPlugin):
             self.manager.name,
         )
         handle = worker.args["handle"]
-        return {
+        had_worker = bool(prior and prior["worker_id"])
+        out = {
             **describe(worker),
             "launch_key": handle.get("launch_key", ""),
+            "idempotent_receipt": had_worker or bool(reuse_worker_id),
+            "fresh_launch": not had_worker and not reuse_worker_id,
             "orca": {
                 key: handle[key] for key in ("run", "task", "dispatch", "worktree")
             },
         }
+        if had_worker and not worker.active:
+            out["already_settled"] = True
+            out["existing_worker_status"] = worker.status
+            out["note"] = (
+                f"Idempotent receipt only: existing worker {worker.pk} is already "
+                f"{worker.status}; no fresh launch or execution occurred."
+            )
+        return out
 
     def recover_launch(  # noqa: PLR0913
         self,
@@ -1537,7 +1558,17 @@ class OrcaPlugin(BotPlugin):
         from django_ergo.bots import agents
         from django_ergo.bots.agent_launches import ProviderFallback
         from django_ergo.bots.workers import describe
+        from django_ergo.conversation.models import AgentLaunch
 
+        prior = (
+            AgentLaunch.objects.filter(
+                session=ctx.session, bot_name=ctx.bot.name, key=launch_key
+            )
+            .values("status", "worker_id")
+            .first()
+            if launch_key and ctx.session is not None
+            else None
+        )
         fallback = (
             ProviderFallback(
                 agent=agent,
@@ -1554,14 +1585,34 @@ class OrcaPlugin(BotPlugin):
             ctx, launch_key, self.manager.name, fallback=fallback
         )
         handle = worker.args["handle"]
+        had_worker = bool(prior and prior["worker_id"])
         out = {
             **describe(worker),
             "launch_key": handle.get("launch_key", ""),
-            "recovered": True,
+            "recovered": not had_worker,
+            "fresh_launch": bool(
+                not had_worker and prior and prior["status"] == "recovery_needed"
+            ),
+            "idempotent_receipt": had_worker,
             "orca": {
                 key: handle[key] for key in ("run", "task", "dispatch", "worktree")
             },
         }
+        if had_worker and not worker.active:
+            out["already_settled"] = True
+            out["existing_worker_status"] = worker.status
+            out["note"] = (
+                f"Idempotent receipt only: existing worker {worker.pk} is already "
+                f"{worker.status}; no fresh launch or execution occurred. Verify "
+                f"Orca dispatch {handle.get('dispatch', '')} and start a new "
+                "launch_key if replacement work is needed."
+            )
+        elif had_worker:
+            out["already_watching"] = True
+            out["note"] = (
+                f"Idempotent receipt: existing worker {worker.pk} is already "
+                f"{worker.status}; no new launch occurred."
+            )
         receipt = (worker.state or {}).get("dispatch_receipt") or {}
         if receipt.get("provider_fallback"):
             out["provider_fallback"] = receipt["provider_fallback"]
@@ -3448,6 +3499,22 @@ class OrcaPlugin(BotPlugin):
         result.update(self._scope_blocked_report(report, dispatch, status))
         return AgentCheck("done", progress=progress, questions=questions, report=result)
 
+    @staticmethod
+    def _running_progress(
+        ctx, state: str, status: str, liveness: str, unread: list[dict]
+    ) -> str:
+        progress = state or status or "starting"
+        progress += screen_note(ctx.state.get("screen"))
+        if liveness:
+            progress += f" · {liveness}"
+        progress += instruction_protocol.progress_note(unread)
+        if ctx.state.get("terminal_gone_since"):
+            progress += (
+                f" · agent terminal {ctx.state.get('terminal')}; "
+                "failing it if it stays that way"
+            )
+        return progress
+
     def check(self, ctx, handle: dict) -> AgentCheck:
         """One look at an Orca worker: its status, new messages, latest output and
         usage. Fails it when its agent terminal is gone (``fail_if_terminal_gone``)."""
@@ -3456,7 +3523,8 @@ class OrcaPlugin(BotPlugin):
         if handle.get("selected_model") and handle.get("agent", "omp") == "omp":
             self.verify_omp_model(ctx, handle, shown)
         status = str((shown.get("dispatch") or {}).get("status") or "")
-        state = str((shown.get("worker") or {}).get("state") or "")
+        worker_info = shown.get("worker") or {}
+        state = str(worker_info.get("state") or "")
         liveness = str((shown.get("observation") or {}).get("status") or "")
         report = None
         questions = []
@@ -3464,7 +3532,7 @@ class OrcaPlugin(BotPlugin):
         instruction_protocol.reconcile(ctx, handle, shown, messages)
         for message in messages:
             kind = message.get("type")
-            if kind == "worker_done":
+            if kind == "worker_done" and report is None:
                 report = message
             elif kind in ("question", "escalation"):
                 questions.append(
@@ -3479,39 +3547,367 @@ class OrcaPlugin(BotPlugin):
         self.scan_usage(ctx, settled=report is not None or status in SETTLED)
         if report is not None or status in SETTLED:
             return self._settled_check(ctx, handle, shown, report, questions)
+        in_stop_unknown = (
+            state in ("stop_unknown", "stop_outcome_unknown")
+            or worker_info.get("stage") == "stop_outcome_unknown"
+        )
+        if not ctx.stopping and in_stop_unknown:
+            if settled_unknown := self._check_stop_unknown(
+                ctx, handle, shown, questions
+            ):
+                return settled_unknown
         if not ctx.stopping:
             self.fail_if_agent_blocked(handle, shown, status)
             questions.extend(self.watch_screen(ctx, handle, shown))
             self.fail_if_terminal_gone(ctx, shown)
-            self.submit_brief_once(ctx, shown, status)
+            if not in_stop_unknown:
+                self.submit_brief_once(ctx, shown, status)
         ctx.state["worker_observation"] = {
             "observation": liveness,
             "worker_state": state,
         }
         unread = self._instruction_alerts(ctx, shown)
-        progress = state or status or "starting"
-        progress += screen_note(ctx.state.get("screen"))
-        if liveness:
-            progress += f" · {liveness}"
-        progress += instruction_protocol.progress_note(unread)
-        if ctx.state.get("terminal_gone_since"):
-            progress += f" · agent terminal {ctx.state.get('terminal')}; failing it if it stays that way"
+        progress = self._running_progress(ctx, state, status, liveness, unread)
         return AgentCheck("running", progress=progress, questions=questions)
+
+    def _check_stop_unknown(
+        self, ctx, handle: dict, shown: dict, questions: list[AgentQuestion]
+    ) -> AgentCheck | None:
+        dispatch = handle["dispatch"]
+        worker_info = shown.get("worker") or {}
+        state_label = str(
+            worker_info.get("state") or worker_info.get("stage") or "stop_unknown"
+        )
+        reconcile = self.reconcile_exited_stop_unknown(
+            dispatch, handle=handle, shown=shown
+        )
+        if reconcile.get("reconciled"):
+            outcome = reconcile["outcome"]
+            ctx.state["reconciled_stop_unknown"] = {
+                "dispatch": dispatch,
+                "abandon": reconcile.get("abandon") or {},
+                "retained_external_resource": outcome["retained_external_resource"],
+                "descendant_warning": outcome["descendant_warning"],
+            }
+            suffix = (
+                " Retained external resource / possible shell descendants must be verified before starting a replacement."
+                if (
+                    outcome["retained_external_resource"]
+                    or outcome["descendant_warning"]
+                )
+                else ""
+            )
+            return AgentCheck(
+                "failed",
+                progress="stop_unknown reconciled via worker-abandon",
+                questions=questions,
+                error=(
+                    f"Orca worker stuck in stop_unknown was conclusively exited and reconciled via worker-abandon "
+                    f"(dispatch={dispatch}).{suffix}"
+                ),
+            )
+        if reconcile.get("reason") and not reconcile["outcome"]["is_live"]:
+            questions.append(
+                AgentQuestion(
+                    id=f"stop-unknown:{dispatch}",
+                    subject=f"Orca dispatch {dispatch} is stop_unknown",
+                    body=(
+                        f"Orca dispatch {dispatch} is in {state_label} "
+                        f"and was NOT auto-abandoned: {reconcile['reason']}. "
+                        "Verify worker/terminal state before reconciling or replacing."
+                    ),
+                    kind="escalation",
+                    reply_supported=False,
+                    action=(
+                        "Inspect with worker-show / terminal show, and reconcile only once exit is confirmed."
+                    ),
+                )
+            )
+        return None
+
+    @staticmethod
+    def _exit_incompleteness_reason(  # noqa: PLR0913
+        *,
+        primary_state: str,
+        obs_status: str,
+        is_stop_unknown: bool,
+        last_error: str,
+        worker_state: str,
+        worker_stage: str,
+    ) -> str:
+        if primary_state == "gone":
+            return (
+                "missing terminal alone is not proof of exit "
+                f"(observation={obs_status or 'unknown'})"
+            )
+        if obs_status != "exited":
+            return f"observation status is {obs_status or 'unknown'!r}, not 'exited'"
+        if primary_state != "exited":
+            return f"primary terminal state is {primary_state!r}, not 'exited'"
+        if not is_stop_unknown and last_error != "tab_not_found":
+            return f"worker state={worker_state!r} stage={worker_stage!r} is not stop_unknown"
+        return ""
+
+    @classmethod
+    def _ambiguity_reasons(  # noqa: PLR0913
+        cls,
+        *,
+        identity_err: str,
+        is_live: bool,
+        conclusive: bool,
+        obs_status: str,
+        terminals: list[str],
+        primary_state: str,
+        is_stop_unknown: bool,
+        last_error: str,
+        worker_state: str,
+        worker_stage: str,
+        tr: dict | None,
+        retained_external: bool,
+        rr: list,
+        descendant_warning: bool,
+    ) -> list[str]:
+        reasons = []
+        if identity_err:
+            reasons.append(identity_err)
+        if is_live:
+            reasons.append(
+                f"worker still appears live (observation={obs_status or 'unknown'}, terminals={terminals})"
+            )
+        elif not conclusive:
+            if detail := cls._exit_incompleteness_reason(
+                primary_state=primary_state,
+                obs_status=obs_status,
+                is_stop_unknown=is_stop_unknown,
+                last_error=last_error,
+                worker_state=worker_state,
+                worker_stage=worker_stage,
+            ):
+                reasons.append(detail)
+        if retained_external and tr is not None:
+            reasons.append(
+                f"external resource {tr.get('id') or 'retained'} ({tr.get('releaseState') or 'retained'})"
+            )
+        if rr:
+            reasons.append(f"{len(rr)} residualResources")
+        if descendant_warning:
+            reasons.append("terminal preview warns of SIGHUPed/running shell jobs")
+        return reasons
+
+    def inspect_dispatch_outcome(
+        self, dispatch: str, handle: dict | None = None, *, shown: dict | None = None
+    ) -> dict:
+        """Inspect Orca dispatch, worker observation, terminals, and retained resources."""
+        from django_ergo.bots.agent_launches import _release_identity_error
+        from django_ergo.bots.agent_launches import has_descendant_warning
+
+        handle = handle or {}
+        if shown is None or "observation" not in shown:
+            shown = self.worker_show_full(dispatch)
+        shown_dispatch = shown.get("dispatch") or {}
+        shown_worker = shown.get("worker") or {}
+        liveness = (shown.get("projection") or {}).get("liveness") or {}
+        obs = shown.get("observation") or {}
+        dispatch_status = str(shown_dispatch.get("status") or "")
+        worker_state = str(shown_worker.get("state") or "")
+        worker_stage = str(shown_worker.get("stage") or "")
+        last_error = str(
+            shown_worker.get("last_error") or shown_worker.get("lastError") or ""
+        )
+        obs_status = str(obs.get("status") or "").lower()
+        liveness_verdict = str(liveness.get("verdict") or "").lower()
+        identity_err = _release_identity_error(handle, shown, dispatch)
+        primary_state, primary_preview = self.agent_terminal(shown)
+        terminals = [primary_state]
+        previews = [
+            primary_preview,
+            str((shown.get("terminal") or {}).get("preview") or ""),
+            str(obs.get("preview") or ""),
+        ]
+        if handle.get("agy_terminal"):
+            agy_state, agy_preview = self.agent_terminal(
+                {"worker": {"agent_terminal_handle": handle["agy_terminal"]}}
+            )
+            terminals.append(agy_state)
+            previews.append(agy_preview)
+        preview = next((p for p in previews if p and p.strip()), "")
+        descendant_warning = any(has_descendant_warning(p) for p in previews)
+        tr = (
+            shown.get("terminalResource")
+            if isinstance(shown.get("terminalResource"), dict)
+            else None
+        )
+        rr = (
+            shown.get("residualResources")
+            if isinstance(shown.get("residualResources"), list)
+            else []
+        )
+        retained_external = bool(tr and str(tr.get("releaseState") or "") != "released")
+        is_live = (
+            liveness_verdict == "live"
+            or obs_status in {"alive", "running", "live"}
+            or any(t == "live" for t in terminals)
+        )
+        is_stop_unknown = (
+            worker_state in {"stop_unknown", "stop_outcome_unknown"}
+            or worker_stage == "stop_outcome_unknown"
+        )
+        conclusive = bool(
+            not identity_err
+            and not is_live
+            and dispatch_status not in SETTLED
+            and (is_stop_unknown or last_error == "tab_not_found")
+            and obs_status == "exited"
+            and primary_state == "exited"
+            and all(t in {"exited", "gone"} for t in terminals)
+        )
+        reasons = self._ambiguity_reasons(
+            identity_err=identity_err,
+            is_live=is_live,
+            conclusive=conclusive,
+            obs_status=obs_status,
+            terminals=terminals,
+            primary_state=primary_state,
+            is_stop_unknown=is_stop_unknown,
+            last_error=last_error,
+            worker_state=worker_state,
+            worker_stage=worker_stage,
+            tr=tr,
+            retained_external=retained_external,
+            rr=rr,
+            descendant_warning=descendant_warning,
+        )
+        return {
+            "dispatch": dispatch,
+            "dispatch_status": dispatch_status,
+            "worker_state": worker_state,
+            "worker_stage": worker_stage,
+            "last_error": last_error,
+            "observation_status": obs_status,
+            "liveness_verdict": liveness_verdict,
+            "identity_mismatch": bool(identity_err),
+            "identity_reason": identity_err,
+            "terminals": terminals,
+            "primary_terminal": primary_state,
+            "preview": preview,
+            "descendant_warning": descendant_warning,
+            "terminal_resource": tr,
+            "retained_external_resource": retained_external,
+            "residual_resources": rr,
+            "is_live": is_live,
+            "is_stop_unknown": is_stop_unknown,
+            "conclusively_exited_for_abandon": conclusive,
+            "ambiguity_reason": "; ".join(reasons),
+        }
+
+    def reconcile_exited_stop_unknown(
+        self,
+        dispatch: str,
+        handle: dict | None = None,
+        *,
+        shown: dict | None = None,
+        retry_request: str = "",
+    ) -> dict:
+        """Reconcile a conclusively exited ``stop_unknown`` dispatch via ``worker-abandon``.
+
+        Never abandons on missing terminal alone, uncertain observation, live state,
+        or identity mismatch.
+        """
+        try:
+            outcome = self.inspect_dispatch_outcome(
+                dispatch, handle=handle, shown=shown
+            )
+        except Exception as exc:  # noqa: BLE001 — unreadable state stays fenced
+            return {
+                "reconciled": False,
+                "already_settled": False,
+                "reason": f"could not inspect dispatch {dispatch}: {exc}",
+            }
+        if outcome["dispatch_status"] in SETTLED and not outcome["identity_mismatch"]:
+            return {
+                "reconciled": False,
+                "already_settled": True,
+                "outcome": outcome,
+                "reason": outcome["ambiguity_reason"],
+            }
+        if not outcome["conclusively_exited_for_abandon"]:
+            return {
+                "reconciled": False,
+                "already_settled": False,
+                "outcome": outcome,
+                "reason": outcome["ambiguity_reason"]
+                or "dispatch is not conclusively exited",
+            }
+        req_id = (
+            retry_request
+            or f"ergo-abandon-{hashlib.sha256(dispatch.encode()).hexdigest()[:16]}"
+        )
+        try:
+            abandon = self.cli_json(
+                [
+                    "orchestration",
+                    "worker-abandon",
+                    "--dispatch",
+                    dispatch,
+                    "--retry-request",
+                    req_id,
+                ]
+            )
+        except Exception as exc:  # noqa: BLE001 — failed abandon keeps fence
+            return {
+                "reconciled": False,
+                "already_settled": False,
+                "outcome": outcome,
+                "reason": f"worker-abandon failed: {exc}",
+            }
+        return {
+            "reconciled": True,
+            "already_settled": False,
+            "abandon": abandon,
+            "outcome": outcome,
+        }
 
     def end_worker(self, dispatch: str, status: str, handle: dict | None = None) -> str:
         """Close a finished worker's agent terminal, or each one stays open (an
         idle agent CLI holding its memory) until someone closes it by hand.
         ``worker-release`` once Orca has settled the dispatch (it archives the
-        output first, so worker-read still works), else ``worker-stop``. Best
-        effort: says what happened. With ``handle``, its per-worker chat-tools
-        files are removed too."""
+        output first, so worker-read still works), else ``worker-stop``. When
+        ``worker-stop`` fails because Orca is in ``stop_unknown``, reconciles
+        conclusively exited dispatches via ``worker-abandon`` without touching
+        live or missing-terminal uncertain ones. With ``handle``, its per-worker
+        chat-tools files are removed too."""
         if handle:
             self.detach_worker_chat_tools(handle)
+        if status == "abandoned":
+            if handle and handle.get("agy_terminal"):
+                self.stop_agy_terminal(handle["agy_terminal"])
+            return (
+                "Orca dispatch is abandoned (worker-release refuses abandoned; "
+                "external terminal resources may be retained — verify no surviving "
+                "processes before starting a replacement)."
+            )
         command = "worker-release" if status in SETTLED else "worker-stop"
         try:
             self.cli_json(["orchestration", command, "--dispatch", dispatch])
         except Exception as exc:  # noqa: BLE001 — the worker is finished either way
             log.warning("Orca %s for %s failed: %s", command, dispatch, exc)
+            code = getattr(exc, "code", "")
+            if command == "worker-stop" and (
+                code in {"dispatch_inactive", "stop_unknown", "stop_outcome_unknown"}
+                or "stop_unknown" in str(exc)
+            ):
+                reconcile = self.reconcile_exited_stop_unknown(dispatch, handle=handle)
+                if reconcile.get("reconciled"):
+                    return (
+                        "Orca stop_unknown dispatch reconciled via worker-abandon "
+                        "(dispatch failed/abandoned; external terminal resources may "
+                        "be retained — verify no surviving processes before replacement)."
+                    )
+                if reconcile.get("reason"):
+                    return (
+                        f"Couldn't close its terminal (stop_unknown not abandoned): "
+                        f"{reconcile['reason']}"
+                    )
             return f"Couldn't close its terminal: {exc}"
         finally:
             # Orca keeps a terminal it didn't create (start_agy_terminal's).
@@ -3757,7 +4153,12 @@ class OrcaPlugin(BotPlugin):
             pass  # best effort; the next check reports what the agent is doing
 
     def run_messages(self, run: str, dispatch: str, task: str) -> list[dict]:
-        """Messages to this Run about this dispatch, read without consuming them."""
+        """Messages to this Run about this dispatch, read without consuming them.
+
+        A message whose payload carries an explicit ``dispatchId``/``dispatch_id``
+        belongs only to that dispatch; never route a stale completion from an
+        earlier dispatch onto a replacement on the same task.
+        """
         inbox = self.cli_json(["orchestration", "inbox", "--limit", "100"])
         rows = inbox.get("messages", []) if isinstance(inbox, dict) else inbox
         mine = []
@@ -3768,9 +4169,16 @@ class OrcaPlugin(BotPlugin):
                 payload = json.loads(row.get("payload") or "{}")
             except ValueError:
                 payload = {}
-            ids = {payload.get("dispatchId"), payload.get("dispatch_id")}
-            tasks = {payload.get("taskId"), payload.get("task_id")}
-            if dispatch in ids or (task and task in tasks):
+            if not isinstance(payload, dict):
+                payload = {}
+            ids = {
+                v for v in (payload.get("dispatchId"), payload.get("dispatch_id")) if v
+            }
+            tasks = {v for v in (payload.get("taskId"), payload.get("task_id")) if v}
+            if ids:
+                if dispatch in ids:
+                    mine.append(row)
+            elif task and task in tasks:
                 mine.append(row)
         return sorted(mine, key=lambda r: r.get("sequence") or 0)
 

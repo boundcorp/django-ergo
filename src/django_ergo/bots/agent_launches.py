@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import posixpath
+import re
 import time
 from contextlib import suppress
 from contextvars import ContextVar
@@ -62,6 +63,15 @@ class PredispatchBlockedError(ValueError):
 
 # What Orca must show for a failed agy terminal before anything replaces it.
 AGY_STOPPED = frozenset({"exited", "gone"})
+# Terminal preview evidence of surviving shell jobs / SIGHUPed descendants.
+DESCENDANT_WARNING_RE = re.compile(
+    r"(?i)(?:jobs?\s+sighuped|sighuped|\[\d+\]\s+[+-]?\s*running|still\s+running)"
+)
+
+
+def has_descendant_warning(preview: str) -> bool:
+    """True when terminal output suggests surviving or SIGHUPed child jobs."""
+    return bool(preview and DESCENDANT_WARNING_RE.search(str(preview)))
 
 
 class AgyStartError(ValueError):
@@ -1231,12 +1241,191 @@ def _fence_candidates(scope: dict, workspace: str, workspace_id: str):
             yield row
 
 
+def _record_external_release_block(
+    intent: AgentLaunch, dispatch: str, details: dict
+) -> None:
+    """Persist actionable release-fence ambiguity without releasing the fence."""
+    with transaction.atomic():
+        row = AgentLaunch.objects.select_for_update().get(pk=intent.pk)
+        if (row.handle or {}).get("dispatch") != dispatch:
+            return
+        evidence = dict(row.evidence or {})
+        evidence["external_release_blocked"] = {
+            "dispatch": dispatch,
+            "checked_at": time.time(),
+            **details,
+        }
+        row.evidence = evidence
+        row.save(update_fields=["evidence", "updated_at"])
+
+
+def _release_identity_error(handle: dict, shown: dict, dispatch: str) -> str:
+    """Return an error string if Orca's worker-show does not match exact handle identity."""
+    shown_dispatch = shown.get("dispatch") or {}
+    shown_worker = shown.get("worker") or {}
+    projection = shown.get("projection") or {}
+    if shown_dispatch.get("id") != dispatch:
+        return f"dispatch id mismatch: expected {dispatch!r}, got {shown_dispatch.get('id')!r}"
+    shown_task = shown_dispatch.get("task_id") or shown_dispatch.get("taskId")
+    if handle.get("task") and shown_task and shown_task != handle["task"]:
+        return f"task id mismatch: expected {handle['task']!r}, got {shown_task!r}"
+    shown_run = (
+        shown_dispatch.get("run_id")
+        or shown_dispatch.get("runId")
+        or projection.get("runId")
+    )
+    if handle.get("run") and shown_run and shown_run != handle["run"]:
+        return f"run id mismatch: expected {handle['run']!r}, got {shown_run!r}"
+    shown_wt = (
+        shown_worker.get("worktreeId")
+        or shown_worker.get("worktree_id")
+        or (projection.get("workspace") or {}).get("id")
+    )
+    if (
+        handle.get("worktree")
+        and shown_wt
+        and not same_worktree(shown_wt, handle["worktree"])
+    ):
+        return f"worktree mismatch: expected {handle['worktree']!r}, got {shown_wt!r}"
+    return ""
+
+
+def _release_block_details(
+    shown: dict,
+    terminals: list[str],
+    previews: list[str],
+    status: str,
+    worker_state: str,
+) -> dict | None:
+    """Return blocking details if Orca state is ambiguous, unverified, or retained."""
+    observation = shown.get("observation") or {}
+    obs_status = str(observation.get("status") or "").lower()
+    terminal_resource = (
+        shown.get("terminalResource")
+        if isinstance(shown.get("terminalResource"), dict)
+        else None
+    )
+    residual_resources = (
+        shown.get("residualResources")
+        if isinstance(shown.get("residualResources"), list)
+        else []
+    )
+    retained_resource = bool(
+        terminal_resource
+        and str(terminal_resource.get("releaseState") or "") != "released"
+    )
+    descendant_warning = any(has_descendant_warning(p) for p in previews)
+    if retained_resource or residual_resources or descendant_warning:
+        parts = []
+        if retained_resource:
+            res_id = terminal_resource.get("id") or "external_terminal"
+            rel_state = terminal_resource.get("releaseState") or "retained"
+            parts.append(f"retained terminalResource {res_id} ({rel_state})")
+        if residual_resources:
+            parts.append(f"{len(residual_resources)} residualResources")
+        if descendant_warning:
+            parts.append("terminal preview warns of SIGHUPed/running shell jobs")
+        return {
+            "reason": "; ".join(parts),
+            "kind": "retained_or_ambiguous_effects",
+            "dispatch_status": status,
+            "worker_state": worker_state,
+            "observation": obs_status,
+            "terminals": terminals,
+            "terminal_resource": terminal_resource,
+            "descendant_warning": descendant_warning,
+        }
+    is_abandoned = status == "abandoned" or worker_state == "abandoned"
+    if is_abandoned and (
+        obs_status != "exited" or any(state != "exited" for state in terminals)
+    ):
+        return {
+            "reason": (
+                f"abandoned dispatch without confirmed exited observation/terminal "
+                f"(observation={obs_status or 'missing'!r}, terminals={terminals!r})"
+            ),
+            "kind": "abandoned_unverified",
+            "dispatch_status": status,
+            "worker_state": worker_state,
+            "observation": obs_status,
+            "terminals": terminals,
+        }
+    if (
+        "observation" in shown
+        and obs_status != "exited"
+        and any(state == "gone" for state in terminals)
+    ):
+        return {
+            "reason": (
+                f"missing terminal without exited observation "
+                f"(observation={obs_status or 'unknown'!r})"
+            ),
+            "kind": "missing_terminal_uncertain",
+            "dispatch_status": status,
+            "worker_state": worker_state,
+            "observation": obs_status,
+            "terminals": terminals,
+        }
+    return None
+
+
+def _evaluate_external_release(
+    handle: dict, shown: dict, terminals: list[str], previews: list[str]
+) -> tuple[bool, dict]:
+    """Check whether Orca state proves safe external release with no ambiguity."""
+    shown_dispatch = shown.get("dispatch") or {}
+    shown_worker = shown.get("worker") or {}
+    observation = shown.get("observation") or {}
+    projection = shown.get("projection") or {}
+    liveness = projection.get("liveness") or {}
+    dispatch = str(handle.get("dispatch") or "")
+    status = str(shown_dispatch.get("status") or "")
+    worker_state = str(shown_worker.get("state") or "")
+    obs_status = str(observation.get("status") or "").lower()
+    liveness_verdict = str(liveness.get("verdict") or "").lower()
+
+    if identity_err := _release_identity_error(handle, shown, dispatch):
+        return False, {"reason": identity_err, "kind": "identity_mismatch"}
+    if liveness_verdict == "live" or obs_status in {"alive", "running", "live"}:
+        return False, {
+            "reason": "Orca observation/liveness still reports worker live",
+            "kind": "live_worker",
+            "observation": obs_status,
+            "liveness": liveness_verdict,
+        }
+    if status not in SETTLED_DISPATCH:
+        return False, {
+            "reason": f"Orca dispatch status is {status!r} (worker state={worker_state!r}), not settled",
+            "kind": "unsettled_dispatch",
+            "dispatch_status": status,
+            "worker_state": worker_state,
+        }
+    if any(state not in ("exited", "gone") for state in terminals):
+        return False, {
+            "reason": f"agent terminal state is {terminals!r}, not confirmed exited/gone",
+            "kind": "terminal_not_stopped",
+            "terminals": terminals,
+        }
+    if blocked := _release_block_details(
+        shown, terminals, previews, status, worker_state
+    ):
+        return False, blocked
+    return True, {
+        "dispatch_status": status,
+        "worker_state": worker_state,
+        "observation": obs_status,
+        "terminals": terminals,
+    }
+
+
 def verify_external_release(intent: AgentLaunch, plugin) -> bool:
     """Record verified release of a worker's external process from Orca state.
 
-    Read-only Orca evidence only: the dispatch must be settled and every agent
-    terminal it used must have exited or be gone. Nothing is stopped here; on
-    any doubt (no dispatch, unreadable or live state) the fence stays.
+    Read-only Orca evidence only: exact dispatch/task/run/worktree identity must
+    match, the dispatch must be settled, every agent terminal must be exited or
+    gone, and no retained external resource, shell descendant warning, or
+    unverified abandoned/missing-terminal ambiguity may remain. On any doubt,
+    keeps the fence and records actionable ambiguity in ``evidence``.
     """
     from django_ergo.conversation.models import WorkerStatus
 
@@ -1256,53 +1445,71 @@ def verify_external_release(intent: AgentLaunch, plugin) -> bool:
     ):
         return False
     try:
-        shown = plugin.cli_json(
-            ["orchestration", "worker-show", "--dispatch", dispatch]
-        )
-        shown_dispatch = shown.get("dispatch") or {}
-        status = str(shown_dispatch.get("status") or "")
-        terminals = [plugin.agent_terminal(shown)[0]]
-        if handle.get("agy_terminal"):
-            terminals.append(
-                plugin.agent_terminal(
-                    {"worker": {"agent_terminal_handle": handle["agy_terminal"]}}
-                )[0]
+        show_fn = getattr(plugin, "worker_show_full", None)
+        shown = (
+            show_fn(dispatch)
+            if callable(show_fn)
+            else plugin.cli_json(
+                ["orchestration", "worker-show", "--dispatch", dispatch]
             )
+        )
+        primary_state, primary_preview = plugin.agent_terminal(shown)
+        terminals = [primary_state]
+        previews = [
+            primary_preview,
+            str((shown.get("terminal") or {}).get("preview") or ""),
+            str((shown.get("observation") or {}).get("preview") or ""),
+        ]
+        if handle.get("agy_terminal"):
+            agy_state, agy_preview = plugin.agent_terminal(
+                {"worker": {"agent_terminal_handle": handle["agy_terminal"]}}
+            )
+            terminals.append(agy_state)
+            previews.append(agy_preview)
     except Exception:  # noqa: BLE001 — unreadable state keeps the fence
         return False
-    if (
-        # Release needs Orca to name this exact dispatch; a response without
-        # an id proves nothing about it.
-        shown_dispatch.get("id") != dispatch
-        or status not in SETTLED_DISPATCH
-        or any(state not in ("exited", "gone") for state in terminals)
-    ):
+    ok, details = _evaluate_external_release(handle, shown, terminals, previews)
+    if not ok:
+        if details.get("kind") in {
+            "identity_mismatch",
+            "retained_or_ambiguous_effects",
+            "abandoned_unverified",
+            "missing_terminal_uncertain",
+        }:
+            _record_external_release_block(intent, dispatch, details)
         return False
     with transaction.atomic():
         row = AgentLaunch.objects.select_for_update().get(pk=intent.pk)
         if (row.handle or {}).get("dispatch") != dispatch:
             return False
-        row.evidence = {
-            **(row.evidence or {}),
-            "external_release": {
-                "verified": True,
-                "dispatch": dispatch,
-                "dispatch_status": status,
-                "terminals": terminals,
-                "worker_status": worker.status,
-                "checked_at": time.time(),
-            },
+        evidence = dict(row.evidence or {})
+        evidence.pop("external_release_blocked", None)
+        evidence["external_release"] = {
+            "verified": True,
+            "dispatch": dispatch,
+            "dispatch_status": details["dispatch_status"],
+            "terminals": terminals,
+            "worker_status": worker.status,
+            "checked_at": time.time(),
         }
+        row.evidence = evidence
         row.save(update_fields=["evidence", "updated_at"])
     return True
 
 
 def _release_settled_fences(request, workspace_id, plugin) -> None:
-    """Before admission, verify worker holders whose Orca dispatch already settled."""
+    """Before admission, verify worker holders whose Orca dispatch already settled.
+
+    For already-cancelled/failed watchers stuck in ``stop_unknown`` with a
+    conclusively exited terminal and observation, reconcile Orca via
+    ``worker-abandon`` first, then verify external release (preserving the fence
+    if retained resources or descendant warnings remain).
+    """
     from django_ergo.conversation.models import WorkerStatus
 
     if request["scope"].get("repositories") is not None or not workspace_id:
         return
+    reconcile_fn = getattr(plugin, "reconcile_exited_stop_unknown", None)
     for other in _fence_candidates(
         request["scope"], request["spec"]["workspace"], workspace_id
     ):
@@ -1317,7 +1524,16 @@ def _release_settled_fences(request, workspace_id, plugin) -> None:
             )
             and _holds_fence(other)
         ):
-            verify_external_release(other, plugin)
+            if verify_external_release(other, plugin):
+                continue
+            if (
+                other.worker.status in (WorkerStatus.FAILED, WorkerStatus.CANCELLED)
+                and (other.handle or {}).get("dispatch")
+                and callable(reconcile_fn)
+            ):
+                reconciled = reconcile_fn(other.handle["dispatch"], handle=other.handle)
+                if reconciled.get("reconciled"):
+                    verify_external_release(other, plugin)
 
 
 def _fence_workspace(ctx, request, key, workspace_id):
@@ -1354,11 +1570,17 @@ def _fence_workspace(ctx, request, key, workspace_id):
             continue
         if not _holds_fence(other):
             continue
+        blocked = (other.evidence or {}).get("external_release_blocked")
+        detail = (
+            f" Held because: {blocked['reason']}."
+            if isinstance(blocked, dict) and blocked.get("reason")
+            else ""
+        )
         msg = (
             "Workspace already has an active or uncertain launch; reuse the "
             "same-task worker in its original chat or recover its original key "
             "before another start (a worker releases the workspace once Orca "
-            "shows its dispatch settled and its agent terminal stopped)"
+            f"shows its dispatch settled and its agent terminal stopped).{detail}"
         )
         raise LaunchFencedError(msg)
     return workspace_id
@@ -1452,13 +1674,9 @@ def launch(ctx, spec, manager, execute):
     return _execute_launch(ctx, intent, orig_spec, active, manager, execute)
 
 
-def recover(ctx, key: str, manager, *, fallback: ProviderFallback | None = None):
-    """Explicitly recover an existing AgentLaunch by key in this chat.
-
-    Preserves the immutable original request/spec verified against ``spec_hash``.
-    When ``fallback`` is provided, validates a strictly subscription-only route
-    and journals the authorized provider change without mutating ``request``.
-    """
+def _validate_recover_target(
+    ctx, key: str, manager, fallback: ProviderFallback | None
+) -> tuple[AgentLaunch, object, str]:
     from django_ergo.bots.agents import AgentSpec
 
     if not key or len(key) > MAX_KEY_LENGTH:
@@ -1488,6 +1706,26 @@ def recover(ctx, key: str, manager, *, fallback: ProviderFallback | None = None)
         raise ValueError(msg)
     if intent.status == SETTLED_NO_EFFECT_STATUS:
         raise ValueError(_blocked(intent))
+    if intent.worker_id is not None and fallback is not None and fallback.active:
+        msg = (
+            f"Cannot apply provider fallback to launch_key {key!r}: worker "
+            f"{intent.worker_id} already exists (status={intent.worker.status}); "
+            "reconcile/verify it and start a new launch_key if replacement is needed."
+        )
+        raise ValueError(msg)
+    return intent, orig_spec, expected_digest
+
+
+def recover(ctx, key: str, manager, *, fallback: ProviderFallback | None = None):
+    """Explicitly recover an existing AgentLaunch by key in this chat.
+
+    Preserves the immutable original request/spec verified against ``spec_hash``.
+    When ``fallback`` is provided, validates a strictly subscription-only route
+    and journals the authorized provider change without mutating ``request``.
+    """
+    intent, orig_spec, expected_digest = _validate_recover_target(
+        ctx, key, manager, fallback
+    )
 
     plan = _RecoveryContext(orig_spec=orig_spec, effective_spec=orig_spec)
     if fallback is not None and fallback.active:

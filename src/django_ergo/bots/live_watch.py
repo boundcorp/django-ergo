@@ -104,13 +104,14 @@ def stale_after() -> timedelta:
 # -- reports from the running processes --------------------------------------
 
 
-def report(
+def report(  # noqa: PLR0913
     instance: str,
     roles: list[str] | tuple[str, ...],
     revision: str,
     *,
     ready: bool,
     now: datetime | None = None,
+    notify_watches: bool | None = None,
 ) -> None:
     """Record what one running process runs, for each role it serves.
 
@@ -129,11 +130,25 @@ def report(
                 )
         except IntegrityError:  # the same instance raced itself; keep the newest
             RuntimeReport.objects.filter(instance=instance, role=role).update(**fields)
+    should_notify = (
+        api_settings.LIVE_WATCH_EVENT_SETTLE
+        if notify_watches is None
+        else notify_watches
+    )
+    if should_notify and ready and enabled():
+        settle_ready_watches(now=now)
 
 
-def withdraw(instance: str) -> int:
+def withdraw(instance: str, *, notify_watches: bool | None = None) -> int:
     """A process is stopping cleanly: its reports stop counting at once."""
     deleted, _ = RuntimeReport.objects.filter(instance=instance).delete()
+    should_notify = (
+        api_settings.LIVE_WATCH_EVENT_SETTLE
+        if notify_watches is None
+        else notify_watches
+    )
+    if deleted and should_notify and enabled():
+        settle_ready_watches()
     return deleted
 
 
@@ -418,17 +433,20 @@ def watches(session: ConversationSession, *, limit: int = 20) -> list[dict]:
 # -- checking and delivery ----------------------------------------------------
 
 
-def check_due(
-    now: datetime | None = None, registry: BotRegistry | None = None
+def _check_pending(
+    *,
+    now: datetime | None = None,
+    registry: BotRegistry | None = None,
+    settle_expired: bool = True,
 ) -> list[str]:
-    """Settle every pending watch whose revision is live or whose time is up.
-    Returns the ids settled here (one another checker settled is skipped)."""
     now = now or timezone.now()
     pending = list(
         LiveWatch.objects.filter(status=LiveWatchStatus.PENDING)
         .order_by("created_at")
         .values_list("id", "revision", "expires_at")[:CHECK_BATCH]
     )
+    if not pending:
+        return []
     verdicts: dict[str, Verdict] = {}
     settled = []
     for watch_id, revision, expires_at in pending:
@@ -437,13 +455,32 @@ def check_due(
         v = verdicts[revision]
         if v.live:
             outcome = LiveWatchStatus.LIVE
-        elif expires_at <= now:
+        elif settle_expired and expires_at <= now:
             outcome = LiveWatchStatus.EXPIRED
         else:
             continue
         if settle(watch_id, outcome, v, now=now, registry=registry) is not None:
             settled.append(str(watch_id))
     return settled
+
+
+def settle_ready_watches(
+    now: datetime | None = None, registry: BotRegistry | None = None
+) -> list[str]:
+    """Event-driven settlement for pending watches whose exact revision is now live.
+
+    Never expires watches prematurely and respects all required roles and
+    ``REVISION_ANCESTRY`` checks. Safe and idempotent across concurrent callers.
+    """
+    return _check_pending(now=now, registry=registry, settle_expired=False)
+
+
+def check_due(
+    now: datetime | None = None, registry: BotRegistry | None = None
+) -> list[str]:
+    """Settle every pending watch whose revision is live or whose time is up.
+    Returns the ids settled here (one another checker settled is skipped)."""
+    return _check_pending(now=now, registry=registry, settle_expired=True)
 
 
 def settle(
@@ -477,7 +514,15 @@ def settle(
 
 def _send(w: LiveWatch, v: Verdict, registry):
     from django_ergo.bots import messaging
+    from django_ergo.conversation.models import ThreadMessage
 
+    existing = ThreadMessage.objects.filter(
+        recipient_session=w.session,
+        sender_session__isnull=True,
+        metadata__live_watch=str(w.id),
+    ).first()
+    if existing is not None:
+        return existing
     return messaging.send_event(
         w.session,
         event_text(w, v),
@@ -573,16 +618,24 @@ def live_toolkit(ctx: ToolContext) -> FunctionToolkit:
     def notify(revision: str, note: str = "", hours: float | None = None) -> dict:
         w, created = watch(ctx.session, revision, note=note, hours=hours)
         now = verdict(w.revision)
+        if now.live and api_settings.LIVE_WATCH_EVENT_SETTLE:
+            settled = settle(w.id, LiveWatchStatus.LIVE, now)
+            if settled is not None:
+                w = settled
         return {
             "watch": describe(w),
             "created": created,
             "live_now": now.live,
             "missing": now.missing(),
             "note": (
-                "Armed. You'll get one event when it is live or the watch "
-                "expires; end your turn instead of polling."
-                if created
-                else "This chat already waits for that revision."
+                "Live now; notification event queued."
+                if w.status == LiveWatchStatus.LIVE
+                else (
+                    "Armed. You'll get one event when it is live or the watch "
+                    "expires; end your turn instead of polling."
+                    if created
+                    else "This chat already waits for that revision."
+                )
             ),
         }
 
