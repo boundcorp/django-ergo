@@ -113,6 +113,11 @@ class PagesPlugin(BotPlugin):
         return render_page(self.bot, source, user=ctx.user, title=title)
 
     def check(self, ctx: ToolContext, source: str, title: str = "") -> dict:
+        if any(not t.generic_reads for t in self.bot.tables):
+            return {
+                "ok": False,
+                "error": "Model page previews are unavailable for private tables",
+            }
         try:
             return {
                 "ok": True,

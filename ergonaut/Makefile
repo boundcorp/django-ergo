@@ -25,7 +25,7 @@ format:
 
 venv:
 	uv venv .venv
-	uv pip install -e "..[legacy,bots,browser,images,observability]" -e .
+	uv pip install -e "..[legacy,bots,browser,images,observability,telegram]" -e .
 
 precommit:
 	make format

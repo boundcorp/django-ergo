@@ -46,7 +46,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip uv
           uv venv -p 3.12 .venv
-          uv pip install -e "..[legacy,bots,images,observability]" -e . pytest-xdist
+          uv pip install -e "..[legacy,bots,images,observability,telegram]" -e . pytest-xdist
       # The Studio closure, race and refusal suites load the real bot from the
       # private ergo-bots repository, and no credential for it belongs in this
       # public one. They are excluded here on purpose and run only in ergo-bots'
@@ -92,7 +92,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip uv
           uv venv -p 3.12 .voice-venv
-          uv pip install --python .voice-venv/bin/python -e "..[legacy,bots,images,observability]" -e .
+          uv pip install --python .voice-venv/bin/python -e "..[legacy,bots,images,observability,telegram]" -e .
           uv pip install --python .voice-venv/bin/python -r realtime-voice-requirements.txt
       - name: Exercise native parser and durable normal-thread admission offline
         run: >-

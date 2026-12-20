@@ -61,6 +61,9 @@ def _model(model):
     ):
         msg = "Expected a concrete bot table"
         raise ValueError(msg)
+    from django_ergo.bots.tables import check_generic_reads
+
+    check_generic_reads(model)
     return model
 
 

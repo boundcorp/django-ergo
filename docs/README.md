@@ -17,6 +17,7 @@
 | [Browser control](browser.md)           | The `browser` plugin, a Chrome a person can sign in to, tunnels                                     |
 | [Bot reference](bots.md)                | Every bot.yaml key and official plugin option; private inference pools                              |
 | [Running Ergonaut](ergonaut.md)         | Commands, settings, the web app, reloading, containers, production, private inference               |
+| [Private Telegram archive bot](telegram-archive-bot.md) | Telethon runtime extra, `google_api` credentials, Gemini Decisions API schema, privacy contracts, bot migrations & page preview APIs |
 | [Google Antigravity (agy)](antigravity.md) | Google's agy CLI as an Orca coding worker: terms, guardrails, quota, sign-in |
 | [Worker chat tools](worker-tools.md) | Read-only Ergonaut history tools for every Orca coding worker (Claude, omp, Codex, agy), scoped like the starting bot |
 | [agy delegate plan](agy-delegate-plan.md) | Plan to take the #437 delegate engine from prototype to bot chat |

@@ -36,7 +36,7 @@ pytest = "*"
 pytest-django = "*"
 pytest-asyncio = "*"
 # Ergo itself. Dev installs it editable from the parent folder (make venv).
-django-ergo = {extras = ["legacy", "bots", "images", "observability"], version = "*"}
+django-ergo = {extras = ["legacy", "bots", "images", "observability", "telegram"], version = "*"}
 anthropic = "*"
 
 [tool.poetry.scripts]
