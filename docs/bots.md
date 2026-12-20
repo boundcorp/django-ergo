@@ -815,7 +815,7 @@ Each wake is a `Wake` row (in the admin), with limits so it can't loop:
 - A failure is final: a send that raises, a delivery that fails or a turn that
   ends without an answer marks the wake `failed`, and nothing retries it.
 - One pending wake per chat (a database constraint).
-- At most 3 wakes in a row: a wake scheduled after one fired counts as one more
+- At most 8 wakes in a row: a wake scheduled after one fired counts as one more
   unless the user wrote (or a bot.yaml schedule prompt arrived) in between.
   Replies from other chats and worker results don't reset it, since the bot can
   cause those itself. Past the cap the tool refuses and the bot tells the user.

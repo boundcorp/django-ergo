@@ -144,6 +144,7 @@ def test_concurrent_firers_send_one_message(tmp_path):
 
 @pytest.mark.django_db(transaction=True)
 def test_wakes_in_a_row_are_capped_until_a_human_or_a_schedule_writes(tmp_path):
+    assert wakes.MAX_CHAIN == 8
     _, _, session = chat(tmp_path)
     other = session.__class__.objects.create(user=session.user, bot_name="kitchen")
     for chain in range(1, wakes.MAX_CHAIN + 1):
@@ -152,15 +153,51 @@ def test_wakes_in_a_row_are_capped_until_a_human_or_a_schedule_writes(tmp_path):
         assert wakes.fire(wake.id, now=later(2 * chain)) is not None
         # As if it fired just now (the test fires it ahead of the clock).
         Wake.objects.filter(id=wake.id).update(fired_at=timezone.now())
-        # Messages the bot can cause itself don't reset the count.
+        text = wakes.wake_text(wake, later(2 * chain))
+        if chain == 7:
+            assert "This is wake 7 in a row (at most 8)." in text
+        elif chain == 8:
+            assert "This is wake 8 in a row, the last allowed before the user" in text
+        # Messages and automated events the bot can cause itself don't reset the count.
         messaging.send(other, session, "a reply from another thread")
+        messaging.send_event(
+            session,
+            "Automated worker update",
+            source="worker:1",
+            source_label="Worker",
+            metadata={"worker": "1"},
+        )
+        last = session.messages.order_by("-sequence").first()
+        SessionMessage.objects.create(
+            session=session,
+            role="user",
+            sequence=(last.sequence + 1) if last else 0,
+            author={"kind": "system", "ref": "worker:1"},
+        )
 
-    with pytest.raises(ValueError, match="3 wakes have already run in a row"):
+    with pytest.raises(ValueError, match="8 wakes have already run in a row"):
         wakes.schedule(session, "again", delay_minutes=1)
     assert not Wake.objects.filter(status="pending").exists()
 
     human_says(session)
     assert wakes.schedule(session, "fresh", delay_minutes=1).chain == 1
+    wakes.cancel(session)
+
+    # A Telegram user message resets the count too.
+    Wake.objects.filter(session=session).update(chain=wakes.MAX_CHAIN)
+    Wake.objects.filter(session=session, fired_at__isnull=False).update(
+        fired_at=timezone.now()
+    )
+    with pytest.raises(ValueError, match="8 wakes have already run in a row"):
+        wakes.schedule(session, "blocked before telegram user", delay_minutes=1)
+    last = session.messages.order_by("-sequence").first()
+    SessionMessage.objects.create(
+        session=session,
+        role="user",
+        sequence=(last.sequence + 1) if last else 0,
+        author={"kind": "telegram_user", "ref": "tg-123"},
+    )
+    assert wakes.schedule(session, "after telegram user", delay_minutes=1).chain == 1
     wakes.cancel(session)
 
     # A bot.yaml schedule prompt resets it too: the bot can't send one itself.
@@ -274,6 +311,7 @@ def test_the_tools_check_their_input(tmp_path):
     skill = next(d for d in bot.skill_defs if d.name == "wake")
     assert skill.always
     kit = skill.toolkits(ToolContext(bot=bot, session=session, user=session.user))[0]
+    assert "at most 8 run in a row" in kit.tools["ergo_wake_later"].description
 
     with pytest.raises(ValueError, match="Leave yourself a note"):
         kit.execute_tool("ergo_wake_later", {"note": " ", "delay_minutes": 5})
@@ -286,6 +324,18 @@ def test_the_tools_check_their_input(tmp_path):
     cancelled = json.loads(kit.execute_tool("ergo_wake_cancel", {}))
     assert cancelled["cancelled"] == 1
     assert json.loads(kit.execute_tool("ergo_wake_cancel", {}))["cancelled"] == 0
+
+    for step in range(1, 9):
+        scheduled = json.loads(
+            kit.execute_tool(
+                "ergo_wake_later", {"note": f"s{step}", "delay_minutes": 5}
+            )
+        )
+        assert scheduled["chain"] == step
+        assert wakes.fire(scheduled["wake_id"], now=later(6 * step)) is not None
+        Wake.objects.filter(id=scheduled["wake_id"]).update(fired_at=timezone.now())
+    with pytest.raises(ValueError, match="8 wakes have already run in a row"):
+        kit.execute_tool("ergo_wake_later", {"note": "s9", "delay_minutes": 5})
 
 
 @pytest.mark.django_db(transaction=True)
