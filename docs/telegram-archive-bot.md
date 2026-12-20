@@ -240,3 +240,21 @@ Isolated regression command (SQLite memory database; no dotenv/live settings):
 .venv/bin/pytest -q -o addopts='' --ds=tests.privacy_boundary.settings \
   --confcutdir=tests/privacy_boundary tests/privacy_boundary
 ```
+
+## Phase 1 rollout decision — Lee, 2026-12-20 18:42 UTC
+
+The companion bot uses the built-in `ConversationAttachment.file.storage` backend
+with separate hidden `TelegramAttachment` records: no archive
+`ConversationAttachment`/`SessionMessage` rows or automatic model context. Hash-keyed
+bot/owner paths under `ergo/attachments/telegram-private/` must not be publicly
+served or exposed as URLs. Reuse existing storage; no new PVC or storage service.
+This provides application ACL separation, not sandbox isolation from trusted code,
+same-UID processes or administrators. Verify the deployed backend remains private
+before admitting credentials or archive bytes.
+
+CDN-only attachments may remain visibly `deferred_cdn` for Phase 1, never falsely
+reported downloaded. Same-DC and cross-DC download paths remain included.
+Telegram credentials will be supplied later; inactive rollout must leave all
+credential-dependent work as no-ops and Decisions tagging disabled. Deploy this
+runtime privacy boundary first, then the companion bot; verify the effective root
+`providers.yaml` deny-inference policy before future credential activation.
