@@ -1747,9 +1747,17 @@ def test_fence_released_after_dispatch_settles_or_worker_finishes(
             return {
                 "dispatch": {
                     "id": intent.handle["dispatch"],
+                    "task_id": intent.handle["task"],
+                    "run_id": intent.handle["run"],
                     "status": "completed",
                     "assignee_handle": "term_done",
-                }
+                },
+                "worker": {
+                    "state": "succeeded",
+                    "worktreeId": intent.handle["worktree"],
+                    "agent_terminal_handle": "term_done",
+                },
+                "observation": {"status": "exited"},
             }
         if args[:2] == ["terminal", "show"]:
             calls.append(args)

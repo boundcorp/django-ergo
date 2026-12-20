@@ -38,6 +38,7 @@ from typing import TYPE_CHECKING
 
 from asgiref.sync import async_to_sync
 from django.core.exceptions import ValidationError
+from django.db import IntegrityError
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
@@ -1568,6 +1569,14 @@ def _report_worker_result(
     starter = ConversationSession.objects.filter(id=starter_id).first()
     if starter is None:
         return
+    worker_id = message.metadata.get("worker")
+    dedup_key = (
+        f"worker-result:{worker_id}" if worker_id else f"worker-result-msg:{message.pk}"
+    )[:128]
+    if ThreadMessage.objects.filter(
+        sender_session=session, request_key=dedup_key
+    ).exists():
+        return
     if ThreadMessage.objects.filter(
         sender_session=session,
         recipient_session=starter,
@@ -1583,6 +1592,7 @@ def _report_worker_result(
             starter,
             f"[Result of {title}]\n\n{text}",
             registry=registry,
+            request_key=dedup_key,
             metadata={
                 **envelope_from_metadata(message.metadata),
                 **return_policy(
@@ -1595,7 +1605,7 @@ def _report_worker_result(
                     ).first(),
                 ),
                 "report": True,
-                "worker": message.metadata.get("worker"),
+                "worker": worker_id,
                 **(
                     {"recurring_origin": message.metadata["recurring_origin"]}
                     if message.metadata.get("recurring_origin")
@@ -1603,7 +1613,7 @@ def _report_worker_result(
                 ),
             },
         )
-    except ValueError:
+    except (IntegrityError, ValueError):
         logger.warning("Couldn't report a worker result to %s", starter_id)
 
 

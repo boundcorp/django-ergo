@@ -268,6 +268,12 @@ DJANGO_ERGO = {
         ).split(",")
         if r.strip()
     ],
+    # Event-driven deploy watch settlement on RuntimeReport readiness/withdrawal.
+    # Default-off; activate with ERGONAUT_LIVE_WATCH_EVENT_SETTLE=1 and roll back
+    # with 0/unset (beat check_live_watches continues 30s polling).
+    "LIVE_WATCH_EVENT_SETTLE": (
+        os.environ.get("ERGONAUT_LIVE_WATCH_EVENT_SETTLE", "").strip().lower() in {"1", "true", "yes", "on"}
+    ),
     "REVISION_RESOLVER": "ergonaut.upgrades.revisions.resolve",
     "REVISION_ANCESTRY": "ergonaut.upgrades.revisions.contains",
     # The orchestrator block's open PRs come from the PRs bots and workers reported

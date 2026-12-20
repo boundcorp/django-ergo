@@ -889,12 +889,17 @@ chat's watches. A chat holds at most 5 pending watches.
 | `DJANGO_ERGO` key | Default | |
 | --- | --- | --- |
 | `LIVE_ROLES` | `[]` (off) | roles that must all run the revision |
+| `LIVE_WATCH_EVENT_SETTLE` | `False` | settle pending watches immediately when readiness/withdrawal changes make a revision live |
 | `LIVE_REPORT_STALE_SECONDS` | `120` | a report older than this stops counting |
 | `LIVE_WATCH_HOURS` / `LIVE_WATCH_MAX_HOURS` | `6` / `48` | default and longest watch |
 | `REVISION_RESOLVER` | none: full SHAs only | `callable(text) -> full commit` |
 | `REVISION_ANCESTRY` | none: exact match only | `callable(target, revision) -> True/False/None` |
 
 Ergonaut checks watches from beat every 30 seconds (`ergonaut.check_live_watches`).
+When `LIVE_WATCH_EVENT_SETTLE` is enabled, `report`, `withdraw` (only on
+meaningful revision/readiness/staleness changes and with a durable delivery
+route), and `ergo_notify_when_live` also settle ready watches immediately; setting
+it back to `False` reverts cleanly to beat polling with no schema changes.
 Without Ergonaut, have each process call `live_watch.report` every 30 seconds
 and `withdraw` on exit, and call `live_watch.check_due()` every 30-60 seconds.
 
