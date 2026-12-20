@@ -221,7 +221,7 @@ COPY --from=frontend /app/ergonaut/frontend/dist /app/frontend/dist
 # the few Ergonaut doesn't pin, which this pulls in (pure Python wheels).
 COPY pyproject.toml setup.py README.md HISTORY.md /ergo/
 COPY src/ /ergo/src/
-RUN uv pip install --no-cache-dir "/ergo[legacy,bots,browser,images,observability]" \
+RUN uv pip install --no-cache-dir "/ergo[legacy,bots,browser,images,observability,telegram]" \
     && uv pip install --python /app/.voice-venv/bin/python --no-cache-dir --no-deps /ergo \
     && rm -rf /ergo
 
