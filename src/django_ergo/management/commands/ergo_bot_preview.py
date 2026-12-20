@@ -158,7 +158,7 @@ class Command(BaseCommand):
         )
         self.stdout.write(json.dumps(result))
 
-    def preview(self, folder: Path, page: str, *, samples: bool) -> dict:
+    def preview(self, folder: Path, page: str, *, samples: bool) -> dict:  # noqa: C901
         from django_ergo.bots.definition import BotDefinition
         from django_ergo.bots.pages import PageError
         from django_ergo.bots.pages import page_text
@@ -187,6 +187,11 @@ class Command(BaseCommand):
             return {
                 "ok": False,
                 "error": f"The bot didn't load: {type(exc).__name__}: {exc}",
+            }
+        if any(not t.generic_reads for t in tables):
+            return {
+                "ok": False,
+                "error": "Model page previews are unavailable for private tables",
             }
         bot = SimpleNamespace(
             name=definition.name, definition=definition, tables=tables

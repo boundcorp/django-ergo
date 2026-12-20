@@ -178,3 +178,65 @@ The `bot_management` plugin also invokes `ergo_bot_makemigrations` automatically
   - `GET /api/bots/{bot_name}/files/{path}` (renders `.jhtml` sandboxed via `render_or_error`)
   - `GET /api/attachments/{attachment_id}/download?inline=true` (renders chat `.jhtml` attachments sandboxed)
   - `POST /api/bots/{bot}/actions/{name}` (executes `@page_action`, `ergo.table.*`, `ergo.ask`)
+
+## 6. Archive table read boundary and deployment contract
+
+`BotTable.generic_reads` is a boolean, inherited and `True` by default. Set
+`generic_reads = False` **and** `generic_writes = False` on every archive message,
+user, room and tag model. Leave Playbook at the defaults (`True` for both).
+This requires no database migration. The archive bot's tables are owned by its
+bot repository; this engine branch does not contain those model definitions.
+
+The flag hides the table from the automatic tables skill's instructions and
+context listing and excludes it from every generic table tool (including writes
+that could return a row). Direct schema/description/query/aggregation entry
+points refuse it. Forward FK names, `_id` aliases, nested traversal, filtering,
+exclusion, boolean predicates, projection, grouping and metrics cannot refer to
+a hidden target, including when the starting table is readable. Default row
+serialization omits such FKs. Unknown table tool calls give a concise error
+listing only readable tables. There are no separate generic table get, export
+or related tools in this source tree; any future ones must use these guards.
+
+Owner HTTP table browsing, trusted `ctx.table(...).objects`, Python schedules,
+and owner page rendering remain available. Model-facing page previews (both the
+pages plugin and `ergo_bot_preview`, also used by config-repo preview) refuse to
+render bots with hidden tables, before reading rows or generating samples.
+Custom Python tools, context callbacks, page action results and files are trusted
+code, not sandboxed by this flag: do not return archive content from them into
+model context. `private: true` restricts cross-bot access, not process access.
+
+There is **no supported bot-local blanket inference-disable option** in the
+current definition/runtime. The supported routing control is a valid policy in
+the registry's effective `providers.yaml`, at the top of a configured bot path
+(`ergonaut/apps/bots/loading.py:_add_providers`, `bots/providers.py:load_providers`):
+
+```yaml
+privacy:
+  archive_no_inference:
+    bots: [YOUR_EXACT_ARCHIVE_BOT_NAME]
+    allow: []
+```
+
+This policy blocks ordinary engine selection and ancillary engines (including
+titles/compaction); trusted Python schedules/tools/pages do not need an engine.
+Do not treat a file inside an individual bot directory as automatically active:
+`Bot.providers` reads the current registry provider configuration. Validate that
+the registry actually loaded this policy before admitting archive data; initial
+provider parse failure is logged and can leave default Providers in place.
+This task does not modify deployment configuration. If only bot-local edits are
+available, blanket inference disable is blocked pending registry policy adoption.
+Direct authorized Decisions HTTP helpers bypass engine routing and require their
+own explicit consent/data gate; the empty allow list is not an HTTP firewall.
+
+`ToolContext.secret(name)` uses exactly
+`name + "__" + re.sub(r"\W", "_", user.get_username()).upper()` when a user
+exists, then falls back to the unsuffixed name, then the supplied default.
+Protected names are rejected and empty values fall through. This formula was
+verified from source without reading any users or secret values.
+
+Isolated regression command (SQLite memory database; no dotenv/live settings):
+
+```bash
+.venv/bin/pytest -q -o addopts='' --ds=tests.privacy_boundary.settings \
+  --confcutdir=tests/privacy_boundary tests/privacy_boundary
+```

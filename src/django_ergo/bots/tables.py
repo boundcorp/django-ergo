@@ -83,6 +83,20 @@ class BotTableBase(ModelBase):
     """Gives each bot table its bot's app label and a namespaced table name."""
 
     def __new__(mcs, name, bases, attrs, **kwargs):
+        reads = attrs.get(
+            "generic_reads",
+            next(
+                (
+                    base.generic_reads
+                    for base in bases
+                    if hasattr(base, "generic_reads")
+                ),
+                True,
+            ),
+        )
+        if not isinstance(reads, bool):
+            msg = f"{name}: generic_reads must be a bool"
+            raise ValueError(msg)  # noqa: TRY004 — matches generic_writes validation
         policy = attrs.get(
             "generic_writes",
             next(
@@ -130,6 +144,7 @@ class BotTable(models.Model, metaclass=BotTableBase):
 
     # Controls generic table tools and page forms, not trusted ORM writes.
     generic_writes = True
+    generic_reads = True
 
     @classmethod
     def touch(cls) -> None:
@@ -244,6 +259,7 @@ def load_tables(
 
 
 def describe(table: type[BotTable]) -> str:
+    check_generic_reads(table)
     lines = [
         f"{table.__name__}: {(table.__doc__ or '').strip().splitlines()[0] if table.__doc__ else ''}".rstrip(
             ": "
@@ -299,6 +315,7 @@ def safe_relation(model: type[BotTable], field: models.Field) -> bool:
         and isinstance(target, type)
         and issubclass(target, BotTable)
         and target._meta.app_label == model._meta.app_label
+        and target.generic_reads
     )
 
 
@@ -308,6 +325,7 @@ def table_schema(model: type[BotTable]) -> dict:
 
     from django.core.serializers.json import DjangoJSONEncoder
 
+    check_generic_reads(model)
     writes = [op for op in WRITE_OPERATIONS if generic_write_allowed(model, op)]
     writable = set(writable_fields(model)) if {"add", "update"} & set(writes) else set()
     fields = []
@@ -446,6 +464,13 @@ def full_clean(obj: BotTable) -> None:
 WRITE_OPERATIONS = ("add", "update", "delete")
 
 
+def check_generic_reads(model: type[BotTable]) -> None:
+    """Guard model-facing access; trusted ORM and owner pages remain available."""
+    if not model.generic_reads:
+        msg = "Table is unavailable to model tools"
+        raise ValueError(msg)
+
+
 def generic_write_allowed(model: type[BotTable], operation: str) -> bool:
     """Return whether a generic tool or page may perform this operation."""
     if operation not in WRITE_OPERATIONS:
@@ -581,6 +606,7 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:  # noqa: C901
     from django_ergo.bots.tools import ToolError
     from django_ergo.bots.tools import bot_tool
 
+    tables = [t for t in tables if t.generic_reads]
     by_name = {t.__name__.lower(): t for t in tables}
     names = ", ".join(t.__name__ for t in tables)
 
@@ -765,3 +791,25 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:  # noqa: C901
     return [
         fn.__bot_tool__ for fn in (query, schema, aggregate, batch, add, update, delete)
     ]
+
+
+def table_skill(tables: list[type[BotTable]], requires: list[str]):
+    """The schema and toolkit used by automatic skill/context discovery."""
+    from django_ergo.bots.skillset import SkillDef
+    from django_ergo.bots.tools import FunctionToolkit
+
+    readable = [t for t in tables if t.generic_reads]
+    if not readable:
+        return None
+    tools = table_tools(readable)
+    return SkillDef(
+        "tables",
+        "Look up and change rows in this bot's tables: "
+        + ", ".join(t.__name__ for t in readable),
+        instructions="Use ergo_table_schema for writable fields and unique keys. "
+        "Set foreign keys using their _id field. Tables and their fields:\n"
+        + "\n".join(describe(t) for t in readable),
+        toolkits=lambda ctx: [FunctionToolkit(tools, ctx)],
+        requires=requires,
+        source="tables",
+    )

@@ -411,24 +411,10 @@ class Bot:
                     source="built-in",
                 )
             )
-        if self.tables:
-            from django_ergo.bots.tables import describe
-            from django_ergo.bots.tables import table_tools
+        from django_ergo.bots.tables import table_skill
 
-            tools = table_tools(self.tables)
-            defs.append(
-                SkillDef(
-                    "tables",
-                    "Look up and change rows in this bot's tables: "
-                    + ", ".join(t.__name__ for t in self.tables),
-                    instructions="Use ergo_table_schema for writable fields and unique keys. "
-                    "Set foreign keys using their _id field. Tables and their fields:\n"
-                    + "\n".join(describe(t) for t in self.tables),
-                    toolkits=lambda ctx, tools=tools: [FunctionToolkit(tools, ctx)],
-                    requires=requires.get("tables", []),
-                    source="tables",
-                )
-            )
+        if skill := table_skill(self.tables, requires.get("tables", [])):
+            defs.append(skill)
         for module in self.tool_modules:
             name = module.path.stem
             doc = (inspect.getdoc(module.module) if module.module else "") or ""
