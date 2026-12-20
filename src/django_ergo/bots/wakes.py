@@ -68,7 +68,7 @@ logger = logging.getLogger(__name__)
 
 MIN_DELAY = timedelta(minutes=1)
 MAX_DELAY = timedelta(hours=24)
-MAX_CHAIN = 3
+MAX_CHAIN = 8
 MAX_NOTE_CHARS = 2000
 # Authors of messages a person wrote (django_ergo.conversation.identity).
 HUMAN_KINDS = ("django_user", "telegram_user")
