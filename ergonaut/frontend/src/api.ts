@@ -222,12 +222,34 @@ export type GrantIssue = {
 
 export type FundingApproval = {
   budget_usd: string
-  expires_at: string
+  expires_at?: string | null
   accounts: string[]
   note: string
   budget_period: 'cumulative' | 'iso_week_utc'
   version: number // the funding revision last inspected; a stale one is refused
   convert_period?: boolean // explicit, audited cumulative <-> weekly conversion
+}
+
+export type PoolBudgetWrite = {
+  budget_usd: string
+  budget_period: 'cumulative' | 'iso_week_utc'
+  enabled: boolean
+  expires_at?: string | null
+  note?: string
+  version: number
+}
+
+export type WeeklyFamilySummary = {
+  family: string
+  mapped: number
+  total: number
+  enabled: boolean
+  weekly_usd: string | null
+  spent_usd: string
+  reserved_usd: string
+  expires_at: string | null
+  version: number
+  history_problem: string
 }
 
 export type WeeklyProviderBudget = {
@@ -251,8 +273,8 @@ export type WeeklyConsentWrite = {
   version: number
   weekly_usd: string
   enabled: boolean
-  valid_from: string
-  expires_at: string
+  valid_from?: string
+  expires_at?: string | null
   timezone: 'UTC'
   note: string
 }
@@ -268,6 +290,7 @@ export type PoolFunding = {
   configured_ceiling_usd: string | null
   configured_expires_at: string | null
   accounts: { identity: string; label: string; provider_type?: string }[]
+  weekly_families?: WeeklyFamilySummary[]
   spent_usd: string
   reserved_usd: string
   approval: {
@@ -1275,6 +1298,8 @@ export const api = {
     request<BotModels>('GET', `/bots/${bot}/models${session ? `?session=${encodeURIComponent(session)}` : ''}`),
   pools: () => request<PoolSettings>('GET', '/pools'),
   poolFunding: (pool: string) => request<PoolFunding>('GET', `/pools/${encodeURIComponent(pool)}/funding`),
+  savePoolBudget: (pool: string, body: PoolBudgetWrite) =>
+    request<PoolSettings>('POST', `/pools/${encodeURIComponent(pool)}/budget`, body),
   approveFunding: (pool: string, body: FundingApproval) =>
     request<PoolSettings>('POST', `/pools/${encodeURIComponent(pool)}/funding`, body),
   weeklyProviderBudget: (family: string) =>

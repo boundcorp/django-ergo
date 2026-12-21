@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type {
   ChatPools,
   FundingApproval,
+  PoolBudgetWrite,
   PoolEnvelopeCandidates,
   PoolFunding,
   PoolGrant,
@@ -70,6 +71,16 @@ function money(value: string | null | undefined) {
   return `$${Number(value ?? 0).toFixed(2)}`
 }
 
+function isNoExpiry(iso: string | null | undefined): boolean {
+  if (!iso) return true
+  const date = new Date(iso)
+  return Number.isNaN(date.getTime()) || date.getUTCFullYear() >= 2099
+}
+
+function formatExpiry(iso: string | null | undefined): string {
+  return isNoExpiry(iso) ? 'No expiry' : `until ${new Date(iso!).toLocaleDateString()}`
+}
+
 function GrantLine({ grant, onRevoke }: { grant: PoolGrant; onRevoke?: () => void }) {
   return (
     <li className="flex flex-wrap items-center gap-2 text-xs">
@@ -78,7 +89,9 @@ function GrantLine({ grant, onRevoke }: { grant: PoolGrant; onRevoke?: () => voi
         {grant.per_launch_usd != null ? ` · ${money(grant.per_launch_usd)} per coding launch` : ''}
       </span>
       <span className="text-muted">
-        {new Date(grant.valid_from).toLocaleString()} to {new Date(grant.expires_at).toLocaleString()}
+        {isNoExpiry(grant.expires_at)
+          ? 'No expiry'
+          : `${new Date(grant.valid_from).toLocaleString()} to ${new Date(grant.expires_at).toLocaleString()}`}
         {grant.source === 'config' ? ' · explicit funding, limited by configuration' : ''}
       </span>
       <span className="font-mono text-muted">{grant.routes.join(', ')}</span>
@@ -105,8 +118,12 @@ function Grants({
   const [budget, setBudget] = useState('')
   const [perLaunch, setPerLaunch] = useState('')
   // datetime-local is local wall-clock time; the server gets UTC (localTime.ts).
-  const [expires, setExpires] = useState(toLocalInput(pool.grant?.expires_at))
-  useEffect(() => setExpires(toLocalInput(pool.grant?.expires_at)), [pool.grant?.expires_at])
+  const initialExpiry = isNoExpiry(pool.grant?.expires_at) ? '' : toLocalInput(pool.grant?.expires_at)
+  const [expires, setExpires] = useState(initialExpiry)
+  useEffect(
+    () => setExpires(isNoExpiry(pool.grant?.expires_at) ? '' : toLocalInput(pool.grant?.expires_at)),
+    [pool.grant?.expires_at],
+  )
   if (!pool.metered) return <p className="text-xs text-muted">Subscriptions only: no spend grant needed.</p>
   return (
     <div className="flex flex-col gap-2 text-sm">
@@ -115,7 +132,9 @@ function Grants({
           <GrantLine grant={pool.grant} onRevoke={pool.manageable ? undefined : () => onRevoke(pool.grant!.id)} />
         </ul>
       ) : (
-        <p className="text-xs text-muted">You have no spend grant here: its metered routes refuse to send.</p>
+        !pool.manageable && (
+          <p className="text-xs text-muted">You have no spend grant here: its metered routes refuse to send.</p>
+        )
       )}
       {!!pool.grants?.length && (
         <div>
@@ -231,7 +250,7 @@ export function FundingForm({
           setError('')
           await onApprove({
             budget_usd: amount.trim(),
-            expires_at: fromLocalInput(expiry),
+            expires_at: expiry ? fromLocalInput(expiry) : null,
             accounts,
             note,
             budget_period: period,
@@ -257,7 +276,7 @@ export function FundingForm({
       {details.approval && (
         <p className="text-xs">
           Approved {details.approval.budget_period === 'iso_week_utc' ? 'recurring UTC weekly' : 'cumulative'} cap{' '}
-          {money(details.approval.budget_usd)} until {new Date(details.approval.expires_at).toLocaleString()}.
+          {money(details.approval.budget_usd)} ({formatExpiry(details.approval.expires_at)}).
         </p>
       )}
       <p className="text-xs text-muted">
@@ -306,12 +325,11 @@ export function FundingForm({
           />
         </label>
         <label className="flex flex-col text-xs">
-          Funding expiry
+          Funding expiry (optional)
           <input
             aria-label="Funding expiry"
             className="rounded-control border border-stroke bg-transparent px-2 py-1"
             type="datetime-local"
-            required
             value={expiry}
             onChange={e => setExpiry(e.target.value)}
           />
@@ -347,7 +365,7 @@ export function FundingForm({
       <button
         type="submit"
         className="self-start rounded-control border border-stroke px-3 py-1"
-        disabled={busy || !accounts.length || !amount.trim() || !expiry}
+        disabled={busy || !accounts.length || !amount.trim()}
       >
         Approve funding
       </button>
@@ -360,14 +378,175 @@ export function FundingForm({
   )
 }
 
+/** Single-step pool budget control: cap, period (weekly UTC or one-time), on/off, optional expiry. */
+export function PoolBudgetForm({
+  details,
+  busy,
+  onSave,
+}: {
+  details: PoolFunding
+  busy: boolean
+  onSave: (body: PoolBudgetWrite) => Promise<void>
+}) {
+  const existingPeriod = (details.approval?.budget_period ?? 'iso_week_utc') as 'cumulative' | 'iso_week_utc'
+  const families = details.weekly_families ?? []
+  const weeklyEnabled = families.length > 0 ? families.every(f => f.enabled) : !details.pending
+  const [amount, setAmount] = useState(details.approval?.budget_usd ?? '')
+  const [period, setPeriod] = useState<'cumulative' | 'iso_week_utc'>(existingPeriod)
+  const [enabled, setEnabled] = useState(
+    details.pending ? true : existingPeriod === 'iso_week_utc' ? weeklyEnabled : true,
+  )
+  const [useExpiry, setUseExpiry] = useState(!isNoExpiry(details.approval?.expires_at))
+  const [expiry, setExpiry] = useState(
+    isNoExpiry(details.approval?.expires_at) ? '' : toLocalInput(details.approval?.expires_at),
+  )
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    const nextPeriod = (details.approval?.budget_period ?? 'iso_week_utc') as 'cumulative' | 'iso_week_utc'
+    const nextFamilies = details.weekly_families ?? []
+    const nextWeeklyEnabled = nextFamilies.length > 0 ? nextFamilies.every(f => f.enabled) : !details.pending
+    setAmount(details.approval?.budget_usd ?? '')
+    setPeriod(nextPeriod)
+    setEnabled(details.pending ? true : nextPeriod === 'iso_week_utc' ? nextWeeklyEnabled : true)
+    const hasCustomExpiry = !isNoExpiry(details.approval?.expires_at)
+    setUseExpiry(hasCustomExpiry)
+    setExpiry(hasCustomExpiry ? toLocalInput(details.approval?.expires_at) : '')
+  }, [details])
+
+  const historyProblems = families.map(f => f.history_problem).filter(Boolean)
+  const activeWeekly = details.approval?.budget_period === 'iso_week_utc'
+  const capSummary = details.approval
+    ? `${activeWeekly ? 'Weekly cap' : 'Total cap'}: ${money(details.approval.budget_usd)}${activeWeekly ? ' / wk (UTC)' : ''}`
+    : 'No budget set'
+
+  return (
+    <form
+      className="flex flex-col gap-2.5 text-sm"
+      onSubmit={async e => {
+        e.preventDefault()
+        try {
+          setError('')
+          await onSave({
+            budget_usd: amount.trim() || '0',
+            budget_period: period,
+            enabled,
+            expires_at: useExpiry && expiry ? fromLocalInput(expiry) : null,
+            version: details.version ?? 0,
+          })
+        } catch (err) {
+          setError(message(err))
+        }
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span className="font-semibold">
+          {capSummary}
+          {details.approval && activeWeekly && !weeklyEnabled && ' · Paused'}
+        </span>
+        <span className="text-muted">
+          {money(details.spent_usd)} spent · {money(details.reserved_usd)} held
+          {details.approval ? ` · ${formatExpiry(details.approval.expires_at)}` : ''}
+          {details.configured_ceiling_usd != null ? ` · Ceiling ${money(details.configured_ceiling_usd)}` : ''}
+        </span>
+      </div>
+      {historyProblems.map(problem => (
+        <p key={problem} role="alert" className="text-xs text-danger">
+          {problem}
+        </p>
+      ))}
+      <div className="flex flex-wrap items-end gap-2">
+        <label className="flex flex-col gap-1 text-xs">
+          Cap (USD)
+          <input
+            aria-label="Budget cap (USD)"
+            className="w-28 rounded-control border border-stroke bg-transparent px-2.5 py-1.5 text-sm"
+            type="number"
+            min={enabled ? '0.01' : '0'}
+            max={period === 'iso_week_utc' ? '100' : '99999999.9999'}
+            step="0.01"
+            placeholder={details.configured_ceiling_usd ?? '10'}
+            required={enabled}
+            value={amount}
+            onChange={e => setAmount(e.target.value)}
+          />
+        </label>
+        <label className="flex flex-col gap-1 text-xs">
+          Period
+          <select
+            aria-label="Budget period"
+            className="rounded-control border border-stroke bg-transparent px-2.5 py-1.5 text-sm"
+            value={period}
+            onChange={e => setPeriod(e.target.value as 'cumulative' | 'iso_week_utc')}
+          >
+            <option value="iso_week_utc">Weekly (UTC)</option>
+            <option value="cumulative">One-time total</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1.5 pb-2 text-xs">
+          <input
+            type="checkbox"
+            className="accent-indigo-600"
+            checked={enabled}
+            onChange={e => setEnabled(e.target.checked)}
+          />
+          Enabled
+        </label>
+        <button
+          type="submit"
+          className="rounded-control border border-accent px-3.5 py-1.5 text-xs font-semibold text-accent hover:bg-raised disabled:opacity-40"
+          disabled={busy || (enabled && !amount.trim()) || (useExpiry && !expiry)}
+        >
+          {details.approval ? 'Update budget' : 'Save budget'}
+        </button>
+      </div>
+      <div className="flex flex-wrap items-center gap-3 text-xs text-muted">
+        <label className="flex items-center gap-1.5">
+          <input
+            type="checkbox"
+            className="accent-indigo-600"
+            checked={useExpiry}
+            onChange={e => {
+              setUseExpiry(e.target.checked)
+              if (!e.target.checked) setExpiry('')
+            }}
+          />
+          Set expiry date (optional)
+        </label>
+        {useExpiry && (
+          <input
+            aria-label="Optional budget expiry"
+            className="rounded-control border border-stroke bg-transparent px-2 py-1 text-xs"
+            type="datetime-local"
+            value={expiry}
+            onChange={e => setExpiry(e.target.value)}
+            required
+          />
+        )}
+      </div>
+      {error && (
+        <p role="alert" className="text-xs text-danger">
+          {error}
+        </p>
+      )}
+    </form>
+  )
+}
+
 function FundingControls({
   name,
+  pool,
   admin,
   onChanged,
+  onIssueGrant,
+  onRevokeGrant,
 }: {
   name: string
+  pool?: PoolRow
   admin: boolean
   onChanged: (data: PoolSettings) => void
+  onIssueGrant?: (body: { grantee: string; budget_usd: string; expires_at: string; per_launch_usd?: string }) => void
+  onRevokeGrant?: (id: string) => void
 }) {
   const [details, setDetails] = useState<PoolFunding | null>(null)
   const [candidates, setCandidates] = useState<PoolEnvelopeCandidates | null>(null)
@@ -399,71 +578,98 @@ function FundingControls({
       setBusy(false)
     }
   }
+  const grantCount = pool?.grants?.length ?? 0
   return (
     <div className="rounded-control border border-stroke p-3 flex flex-col gap-3">
       {details && (
-        <FundingForm details={details} busy={busy} onApprove={body => mutate(() => api.approveFunding(name, body))} />
+        <PoolBudgetForm details={details} busy={busy} onSave={body => mutate(() => api.savePoolBudget(name, body))} />
       )}
-      {details && <WeeklyFunding details={details} admin={admin} />}
-      {admin && candidates && (
-        <div className="flex flex-col gap-2 text-xs">
-          <p className="font-semibold">Admin: reconcile funding history</p>
-          {candidates.problem && <p>{candidates.problem}</p>}
-          <p>
-            Continue preserves an existing family's cap and holds. Prepare separate family creates no spend approval.
-            Restore lifts a revocation and adds no funding.
-          </p>
-          <label>
-            Admin note{' '}
-            <input
-              aria-label="Admin funding note"
-              maxLength={200}
-              value={note}
-              onChange={e => setNote(e.target.value)}
-              className="rounded-control border border-stroke bg-transparent px-2 py-1"
+      {candidates?.problem && (
+        <p role="alert" className="text-xs text-warning">
+          {candidates.problem}
+        </p>
+      )}
+      {details && (
+        <details className="border-t border-stroke/60 pt-2">
+          <summary className="cursor-pointer select-none text-xs text-muted hover:text-ink">
+            Advanced (per-model funding, family consent
+            {pool ? `, user grants${grantCount ? ` (${grantCount})` : ''}` : ''})
+          </summary>
+          <div className="mt-3 flex flex-col gap-4">
+            <FundingForm
+              details={details}
+              busy={busy}
+              onApprove={body => mutate(() => api.approveFunding(name, body))}
             />
-          </label>
-          {candidates.envelopes.map(envelope => (
-            <div key={envelope.id} className="flex flex-wrap items-center gap-2">
-              <span>
-                {envelope.pool}: {money(envelope.spent_usd)} spent, {money(envelope.reserved_usd)} held
-                {envelope.in_use ? ' · used by a current pool' : ''}
-              </span>
-              <button
-                type="button"
-                disabled={busy || !envelope.continuable || !!details?.envelope_id}
-                className="underline"
-                onClick={() => {
-                  void mutate(() => api.linkPoolEnvelope(name, { envelope: envelope.id, note })).catch(() => {})
-                }}
-              >
-                Continue existing family
-              </button>
-            </div>
-          ))}
-          <div className="flex flex-wrap gap-3">
-            <button
-              type="button"
-              disabled={busy}
-              className="underline"
-              onClick={() => {
-                void mutate(() => api.linkPoolEnvelope(name, { fund: true, note })).catch(() => {})
-              }}
-            >
-              {details?.envelope_id ? 'Approve account linkage (no funding)' : 'Prepare separate family'}
-            </button>
-            <button
-              type="button"
-              disabled={busy}
-              className="underline"
-              onClick={() => {
-                void mutate(() => api.linkPoolEnvelope(name, { restore: true, note })).catch(() => {})
-              }}
-            >
-              Restore revoked authority
-            </button>
+            <WeeklyFunding details={details} admin={admin} />
+            {admin && candidates && (
+              <div className="flex flex-col gap-2 text-xs">
+                <p className="font-semibold">Admin: reconcile funding history</p>
+                {candidates.problem && <p>{candidates.problem}</p>}
+                <p className="text-muted">
+                  Continue preserves an existing family's cap and holds. Prepare separate family creates no spend
+                  approval. Restore lifts a revocation and adds no funding.
+                </p>
+                <label>
+                  Admin note{' '}
+                  <input
+                    aria-label="Admin funding note"
+                    maxLength={200}
+                    value={note}
+                    onChange={e => setNote(e.target.value)}
+                    className="rounded-control border border-stroke bg-transparent px-2 py-1"
+                  />
+                </label>
+                {candidates.envelopes.map(envelope => (
+                  <div key={envelope.id} className="flex flex-wrap items-center gap-2">
+                    <span>
+                      {envelope.pool}: {money(envelope.spent_usd)} spent, {money(envelope.reserved_usd)} held
+                      {envelope.in_use ? ' · used by a current pool' : ''}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={busy || !envelope.continuable || !!details?.envelope_id}
+                      className="underline"
+                      onClick={() => {
+                        void mutate(() => api.linkPoolEnvelope(name, { envelope: envelope.id, note })).catch(() => {})
+                      }}
+                    >
+                      Continue existing family
+                    </button>
+                  </div>
+                ))}
+                <div className="flex flex-wrap gap-3">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="underline"
+                    onClick={() => {
+                      void mutate(() => api.linkPoolEnvelope(name, { fund: true, note })).catch(() => {})
+                    }}
+                  >
+                    {details?.envelope_id ? 'Approve account linkage (no funding)' : 'Prepare separate family'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    className="underline"
+                    onClick={() => {
+                      void mutate(() => api.linkPoolEnvelope(name, { restore: true, note })).catch(() => {})
+                    }}
+                  >
+                    Restore revoked authority
+                  </button>
+                </div>
+              </div>
+            )}
+            {pool && onIssueGrant && onRevokeGrant && (
+              <div className="border-t border-stroke/60 pt-3">
+                <p className="mb-2 text-xs font-semibold">Per-user spend grants</p>
+                <Grants pool={pool} onIssue={onIssueGrant} onRevoke={onRevokeGrant} />
+              </div>
+            )}
           </div>
-        </div>
+        </details>
       )}
       {error && (
         <p role="alert" className="text-xs text-danger">
@@ -555,38 +761,43 @@ export function PoolsSection() {
       )}
       {data.admin && (
         <div className="surface-card mt-4 flex flex-col gap-2 p-4 text-sm">
-          <button
-            type="button"
-            className="self-start rounded-control border border-stroke px-3 py-1"
-            disabled={data.paid_pause_version === undefined}
-            onClick={() => {
-              const change = changePaidPause(data, message => window.confirm(message))
-              if (change) save(change)
-            }}
-          >
-            {data.paid_paused ? 'Resume paid dispatch' : 'Pause paid dispatch'}
-          </button>
-          <form
-            className="flex gap-2"
-            onSubmit={e => {
-              e.preventDefault()
-              setAdminTarget(adminPool.trim())
-            }}
-          >
-            <label className="text-xs">
-              Manage funding for pool{' '}
-              <input
-                aria-label="Admin pool name"
-                value={adminPool}
-                onChange={e => setAdminPool(e.target.value)}
-                className="rounded-control border border-stroke bg-transparent px-2 py-1"
-                required
-              />
-            </label>
-            <button type="submit" className="underline">
-              Open funding controls
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              className="rounded-control border border-stroke px-3 py-1 hover:bg-raised"
+              disabled={data.paid_pause_version === undefined}
+              onClick={() => {
+                const change = changePaidPause(data, message => window.confirm(message))
+                if (change) save(change)
+              }}
+            >
+              {data.paid_paused ? 'Resume paid dispatch' : 'Pause paid dispatch'}
             </button>
-          </form>
+            <details className="text-xs text-muted">
+              <summary className="cursor-pointer select-none hover:text-ink">Manage another pool by name</summary>
+              <form
+                className="mt-2 flex items-center gap-2"
+                onSubmit={e => {
+                  e.preventDefault()
+                  setAdminTarget(adminPool.trim())
+                }}
+              >
+                <label className="text-xs">
+                  Pool name{' '}
+                  <input
+                    aria-label="Admin pool name"
+                    value={adminPool}
+                    onChange={e => setAdminPool(e.target.value)}
+                    className="rounded-control border border-stroke bg-transparent px-2 py-1"
+                    required
+                  />
+                </label>
+                <button type="submit" className="underline">
+                  Open
+                </button>
+              </form>
+            </details>
+          </div>
           {adminTarget && <FundingControls key={adminTarget} name={adminTarget} admin onChanged={setData} />}
         </div>
       )}
@@ -693,9 +904,16 @@ export function PoolsSection() {
               <p className="text-xs text-warning">Pending funding: configured budgets do not authorize spending.</p>
             )}
             {!data.legacy && pool.metered && pool.manageable && (
-              <FundingControls name={pool.name} admin={!!data.admin} onChanged={setData} />
+              <FundingControls
+                name={pool.name}
+                pool={pool}
+                admin={!!data.admin}
+                onChanged={setData}
+                onIssueGrant={body => save(api.issueGrant(pool.name, body))}
+                onRevokeGrant={id => save(api.revokeGrant(id))}
+              />
             )}
-            {!data.legacy && (
+            {!data.legacy && (!pool.metered || !pool.manageable) && (
               <Grants
                 pool={pool}
                 onIssue={body => save(api.issueGrant(pool.name, body))}

@@ -198,3 +198,69 @@ def test_funding_write_requires_version_and_period_and_never_converts_silently(c
     converted = {**silent, "convert_period": True}
     assert send(client, "post", "/api/pools/paid/funding", converted).status_code == 200
     assert client.get("/api/pools/paid/funding").json()["budget_period"] == "cumulative"
+
+
+def test_single_step_save_budget_without_expiry(client, kitchen):  # noqa: F811
+    """Admin can configure a recurring weekly pool budget in one step with no expiry."""
+    login(client, "lee")
+    client.logout()
+    login(client, "root", admin=True)
+    details = client.get("/api/pools/paid/funding").json()
+    assert details["pending"]
+    assert len(details["weekly_families"]) == 1
+    assert details["weekly_families"][0]["mapped"] == 0
+
+    body = {
+        "budget_usd": "10",
+        "budget_period": "iso_week_utc",
+        "enabled": True,
+        "version": details["version"],
+    }
+    resp = send(client, "post", "/api/pools/paid/budget", body)
+    assert resp.status_code == 200
+    # Stale version is still rejected with 409.
+    assert send(client, "post", "/api/pools/paid/budget", body).status_code == 409
+
+    after = client.get("/api/pools/paid/funding").json()
+    assert not after["pending"]
+    assert after["approval"]["budget_period"] == "iso_week_utc"
+    assert after["approval"]["budget_usd"] == "10.0000"
+    assert after["approval"]["expires_at"].startswith("2099-12-31")
+    assert after["weekly_families"][0]["mapped"] == 1
+    assert after["weekly_families"][0]["enabled"] is True
+    assert after["weekly_families"][0]["weekly_usd"] == "10.0000"
+
+    # Turning the weekly budget off works in one step without needing a new expiry.
+    off = send(
+        client,
+        "post",
+        "/api/pools/paid/budget",
+        {
+            "budget_usd": "10",
+            "budget_period": "iso_week_utc",
+            "enabled": False,
+            "version": after["version"],
+        },
+    )
+    assert off.status_code == 200
+    paused = client.get("/api/pools/paid/funding").json()
+    assert paused["weekly_families"][0]["enabled"] is False
+
+
+def test_non_admin_owner_still_cannot_auto_map_unmapped_weekly_provider(client, kitchen):  # noqa: F811
+    login(client, "lee")
+    details = client.get("/api/pools/paid/funding").json()
+    resp = send(
+        client,
+        "post",
+        "/api/pools/paid/budget",
+        {
+            "budget_usd": "10",
+            "budget_period": "iso_week_utc",
+            "enabled": True,
+            "version": details["version"],
+        },
+    )
+    assert resp.status_code == 403
+    assert not ProviderAccountMapping.objects.exists()
+    assert not ProviderWeeklyConsent.objects.exists()

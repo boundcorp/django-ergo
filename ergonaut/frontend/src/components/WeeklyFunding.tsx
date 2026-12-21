@@ -62,7 +62,11 @@ export function WeeklyProviderForm({
         if (!cancelled) setData(value)
       })
       .catch(e => {
-        if (!cancelled) setError(String(e.message || e))
+        if (!cancelled) {
+          const msg = String(e?.message || e)
+          // 404 before initial mapping is expected; only surface unexpected errors.
+          if (!msg.includes('explicit admin mapping')) setError(msg)
+        }
       })
     return () => {
       cancelled = true
@@ -80,10 +84,13 @@ export function WeeklyProviderForm({
       setBusy(false)
     }
   }
+  const inputCls = 'rounded-control border border-stroke bg-transparent px-2 py-1 text-xs'
+  const btnCls =
+    'self-start rounded-control border border-stroke px-3 py-1 text-xs font-medium hover:bg-raised disabled:opacity-40'
   return (
     <section className="border border-stroke rounded-control p-3 my-2 flex flex-col gap-2 text-xs">
       <p className="font-semibold">{family}: recurring provider budget · UTC</p>
-      <p>
+      <p className="text-muted">
         One aggregate cap across all bots, threads, models, accounts and keys. Maximum $100 each UTC ISO week (Monday
         00:00 to the next Monday 00:00 UTC). Unknown holds from prior weeks reduce availability until reconciled.
       </p>
@@ -95,14 +102,18 @@ export function WeeklyProviderForm({
         </p>
       )}
       {data?.accounts.map(a => (
-        <p key={a.id}>
+        <p key={a.id} className="text-muted">
           Account {a.account_label} · asserted by {a.actor_id} · {a.assertion}
         </p>
       ))}
-      {data?.history_problem && <p role="alert">{data.history_problem}</p>}
+      {data?.history_problem && (
+        <p role="alert" className="text-danger">
+          {data.history_problem}
+        </p>
+      )}
       {admin && (
         <form
-          className="flex flex-col gap-1"
+          className="flex flex-col gap-2"
           onSubmit={e => {
             e.preventDefault()
             void write(() =>
@@ -118,12 +129,13 @@ export function WeeklyProviderForm({
           }}
         >
           <p className="font-semibold">Admin account assertion</p>
-          <p>
+          <p className="text-muted">
             Assert the billing vendor and account using metadata only. Never enter or compare API key values. Owner:{' '}
             {details.owner}.
           </p>
           <select
             aria-label={`${family} account identity`}
+            className={inputCls}
             required
             value={identity}
             onChange={e => setIdentity(e.target.value)}
@@ -139,6 +151,7 @@ export function WeeklyProviderForm({
           </select>
           <input
             aria-label={`${family} account label`}
+            className={inputCls}
             placeholder="Billing account label"
             maxLength={200}
             required
@@ -147,6 +160,7 @@ export function WeeklyProviderForm({
           />
           <input
             aria-label={`${family} mapping assertion`}
+            className={inputCls}
             placeholder="Explicit vendor/account assertion"
             maxLength={200}
             required
@@ -155,16 +169,19 @@ export function WeeklyProviderForm({
           />
           <textarea
             aria-label={`${family} historical attempt IDs`}
+            className={inputCls}
             placeholder="Historical paid attempt UUIDs, if explicitly reconciled to this account"
             value={attempts}
             onChange={e => setAttempts(e.target.value)}
           />
-          <button disabled={busy || !identity || !label || !assertion}>Assert immutable account mapping</button>
+          <button className={btnCls} disabled={busy || !identity || !label || !assertion}>
+            Assert immutable account mapping
+          </button>
         </form>
       )}
       {data && (
         <form
-          className="flex flex-col gap-1"
+          className="flex flex-col gap-2"
           onSubmit={e => {
             e.preventDefault()
             void write(() =>
@@ -173,59 +190,67 @@ export function WeeklyProviderForm({
                 weekly_usd: amount,
                 enabled,
                 valid_from: new Date().toISOString(),
-                expires_at: fromLocalInput(expiry),
+                expires_at: expiry ? fromLocalInput(expiry) : null,
                 timezone: 'UTC',
                 note,
               }),
             )
           }}
         >
-          <label>
-            Recurring USD per UTC ISO week{' '}
-            <input
-              aria-label={`${family} weekly USD`}
-              type="number"
-              min="0"
-              max="100"
-              step="0.0001"
-              required
-              value={amount}
-              onChange={e => setAmount(e.target.value)}
-            />
-          </label>
-          <label>
-            Consent expiry{' '}
-            <input
-              aria-label={`${family} consent expiry`}
-              type="datetime-local"
-              required
-              value={expiry}
-              onChange={e => setExpiry(e.target.value)}
-            />
-          </label>
-          <label>
+          <div className="flex flex-wrap gap-2">
+            <label className="flex flex-col gap-1">
+              Recurring USD per UTC ISO week
+              <input
+                aria-label={`${family} weekly USD`}
+                className={inputCls}
+                type="number"
+                min="0"
+                max="100"
+                step="0.0001"
+                required
+                value={amount}
+                onChange={e => setAmount(e.target.value)}
+              />
+            </label>
+            <label className="flex flex-col gap-1">
+              Consent expiry (optional)
+              <input
+                aria-label={`${family} consent expiry`}
+                className={inputCls}
+                type="datetime-local"
+                value={expiry}
+                onChange={e => setExpiry(e.target.value)}
+              />
+            </label>
+          </div>
+          <label className="flex items-center gap-2">
             <input type="checkbox" checked={enabled} onChange={e => setEnabled(e.target.checked)} />
             Enable this provider independently
           </label>
           <input
             aria-label={`${family} consent note`}
+            className={inputCls}
             placeholder="Consent note"
             required
             maxLength={200}
             value={note}
             onChange={e => setNote(e.target.value)}
           />
-          <label>
+          <label className="flex items-center gap-2">
             <input type="checkbox" checked={acknowledged} onChange={e => setAcknowledged(e.target.checked)} />I
-            explicitly authorize these recurring weekly terms until expiry, subject to all existing privacy, pause and
-            grant restrictions.
+            explicitly authorize these recurring weekly terms, subject to all existing privacy, pause and grant
+            restrictions.
           </label>
-          <button disabled={busy || !acknowledged || !amount || !expiry || !note}>
+          <button className={btnCls} disabled={busy || !acknowledged || !amount || !note}>
             Save recurring consent v{data.version + 1}
           </button>
         </form>
       )}
-      {error && <p role="alert">{error}</p>}
+      {error && (
+        <p role="alert" className="text-danger">
+          {error}
+        </p>
+      )}
     </section>
   )
 }
