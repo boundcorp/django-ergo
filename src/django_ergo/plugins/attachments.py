@@ -15,10 +15,11 @@ Files come from three places: sent with a message, uploaded to the session
 
 - ``ergo_attachments_list``: the files in this session, or in another of
   the user's sessions (archived files only with ``include_archived``).
-- ``ergo_attachments_read``: a file's text (or a description of an image,
-  audio clip or binary file). Read and look take a file id, or a filename in
-  this chat or another (``session_id``), e.g. files another chat shared with
-  a message (see ``django_ergo.bots.orchestrator``).
+- ``ergo_attachments_read``: a file's text (or safely extracted metadata,
+  TOC, spine chapter text and image/diagram inventory for an ``.epub``), or
+  a description of an image, audio clip or binary file. Read and look take a
+  file id, or a filename in this chat or another (``session_id``), e.g.
+  files another chat shared with a message (see ``django_ergo.bots.orchestrator``).
 - ``ergo_attachments_create``: write a new text file into this session.
 - ``ergo_attachments_import``: with approval, copy an allowed host artifact into this chat.
   A file under one of the host's ``import_auto_approve`` directories (each
@@ -83,6 +84,12 @@ from django_ergo.conversation.attachments import read_text
 from django_ergo.conversation.attachments import replace_session_file
 from django_ergo.conversation.attachments import save_session_file
 from django_ergo.conversation.context import TextContextSource
+from django_ergo.conversation.epub import DEFAULT_EPUB_LIMITS
+from django_ergo.conversation.epub import EPUB_MEDIA_TYPE
+from django_ergo.conversation.epub import is_epub
+from django_ergo.conversation.epub import parse_epub_bytes
+from django_ergo.conversation.epub import read_bounded_bytes
+from django_ergo.conversation.epub import render_epub_bytes
 from django_ergo.conversation.text_window import DEFAULT_MAX_CHARS
 from django_ergo.conversation.text_window import read_chunk
 from django_ergo.conversation.text_window import read_window
@@ -143,26 +150,31 @@ def _checked_ids(attachment_ids: list[str]) -> list[str]:
     return ids
 
 
+def _validate_svg_artifact(data: bytes) -> str:
+    import xml.etree.ElementTree as ET
+
+    try:
+        text = data.decode("utf-8")
+        if "<!doctype" in text.lower() or "<!entity" in text.lower():
+            msg = "SVG document types and entities are not allowed"
+            raise ValueError(msg)
+        root = ET.fromstring(text)  # noqa: S314 — DTDs and entities rejected above
+    except (UnicodeDecodeError, ET.ParseError) as exc:
+        msg = "Invalid SVG"
+        raise ValueError(msg) from exc
+    if root.tag not in ("svg", "{http://www.w3.org/2000/svg}svg"):
+        msg = "Invalid SVG root"
+        raise ValueError(msg)
+    return "image/svg+xml"
+
+
 def _artifact_media_type(filename: str, data: bytes) -> str:
     """Validate common visual formats; unknown binaries remain downloads."""
     import io
-    import xml.etree.ElementTree as ET
 
     suffix = PurePosixPath(filename).suffix.lower()
     if suffix == ".svg":
-        try:
-            text = data.decode("utf-8")
-            if "<!doctype" in text.lower() or "<!entity" in text.lower():
-                msg = "SVG document types and entities are not allowed"
-                raise ValueError(msg)
-            root = ET.fromstring(text)  # noqa: S314 — DTDs and entities rejected above
-        except (UnicodeDecodeError, ET.ParseError) as exc:
-            msg = "Invalid SVG"
-            raise ValueError(msg) from exc
-        if root.tag not in ("svg", "{http://www.w3.org/2000/svg}svg"):
-            msg = "Invalid SVG root"
-            raise ValueError(msg)
-        return "image/svg+xml"
+        return _validate_svg_artifact(data)
     formats = {
         ".png": ("PNG", "image/png"),
         ".jpg": ("JPEG", "image/jpeg"),
@@ -188,6 +200,9 @@ def _artifact_media_type(filename: str, data: bytes) -> str:
             msg = "Invalid PDF"
             raise ValueError(msg)
         return "application/pdf"
+    if suffix == ".epub":
+        parse_epub_bytes(data)
+        return EPUB_MEDIA_TYPE
     return "application/octet-stream"
 
 
@@ -338,9 +353,19 @@ class AttachmentsPlugin(BotPlugin):
         expected_version: int | None = None,
     ) -> str:
         row = self.file_for(ctx, attachment_id, session_id)
+        epub = is_epub(row.media_type, row.filename) and bool(row.file)
         if is_text(row.media_type) and row.file:
             content = self._read_text_window(
                 row, start_line, end_line, start_byte, expected_sha256, expected_version
+            )
+        elif epub:
+            content = self._read_epub_window(
+                row,
+                start_line=start_line,
+                end_line=end_line,
+                start_byte=start_byte,
+                expected_sha256=expected_sha256,
+                expected_version=expected_version,
             )
         else:
             if start_line is not None or end_line is not None or start_byte is not None:
@@ -348,9 +373,39 @@ class AttachmentsPlugin(BotPlugin):
                 raise ValueError(msg)
             content = read_text(row)
         text = f"# {row.filename} ({row.media_type})\n\n{content}"
-        if not is_text(row.media_type):
+        if not is_text(row.media_type) and not epub:
             text += "\n\nThis isn't a text file; use ergo_attachments_look to see what's in it."
         return text
+
+    def _read_epub_window(  # noqa: PLR0913
+        self,
+        row,
+        *,
+        start_line,
+        end_line,
+        start_byte,
+        expected_sha256,
+        expected_version,
+    ) -> str:
+        """Safely parse and window an EPUB archive without disk extraction."""
+        version = int((row.metadata or {}).get("version", 1))
+        with row.file.open("rb") as handle:
+            raw, actual_sha = read_bounded_bytes(
+                handle, DEFAULT_EPUB_LIMITS.max_compressed_bytes
+            )
+        check_version(
+            row.filename, actual_sha, version, expected_sha256, expected_version
+        )
+        rendered = render_epub_bytes(raw, limits=DEFAULT_EPUB_LIMITS)
+        return read_window(
+            rendered.encode("utf-8"),
+            row.filename,
+            start_line=start_line,
+            end_line=end_line,
+            start_byte=start_byte,
+            sha256=actual_sha,
+            version=version,
+        )
 
     def _read_text_window(  # noqa: PLR0913
         self, row, start_line, end_line, start_byte, expected_sha256, expected_version
@@ -586,6 +641,8 @@ class AttachmentsPlugin(BotPlugin):
         row = self.file_for(ctx, attachment_id, session_id)
         if is_text(row.media_type):
             return self.read(ctx, attachment_id)
+        if is_epub(row.media_type, row.filename) and row.file:
+            return self.read(ctx, attachment_id, session_id)
         if not row.file:
             msg = f"{row.filename} has no stored copy to look at"
             raise ValueError(msg)
@@ -869,9 +926,9 @@ class AttachmentsPlugin(BotPlugin):
                     "listed; ergo_attachments_list with include_archived shows them)"
                 )
             return (
-                "Read text with ergo_attachments_read, look at images, PDFs and "
-                "videos with ergo_attachments_look (ergo_attachments_frames for "
-                "stills from a video); write with "
+                "Read text and EPUB books with ergo_attachments_read, look at "
+                "images, PDFs and videos with ergo_attachments_look "
+                "(ergo_attachments_frames for stills from a video); write with "
                 "ergo_attachments_create or ergo_attachments_update; clear old "
                 "files out of this list with ergo_attachments_archive.\n"
                 + "\n".join(lines)
@@ -912,7 +969,8 @@ class AttachmentsPlugin(BotPlugin):
             name="ergo_attachments_read",
             takes_context=True,
             description=(
-                "Read a file: its text, or a description of an image, audio clip or "
+                "Read a file: its text (or metadata, TOC, spine text and image/diagram "
+                "inventory for .epub books), or a description of an image, audio clip or "
                 "binary file. By id, or by filename in this chat or another (session_id). "
                 "Text is capped at 50,000 characters. A cut-off read ends with the exact "
                 "start_byte to continue from (UTF-8 byte offset; also works inside a very "

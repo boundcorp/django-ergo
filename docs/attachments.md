@@ -36,7 +36,7 @@ Its `attachments` skill gives:
 | Tool | Does |
 | --- | --- |
 | `ergo_attachments_list` | files in this chat, or another of the person's chats |
-| `ergo_attachments_read` | a file's text (or a short description of a non-text file) |
+| `ergo_attachments_read` | a file's text (or safely extracted metadata, TOC, spine text and image/diagram inventory for an `.epub`), or a short description of a non-text file |
 | `ergo_attachments_look(attachment_id, question)` | see an image, PDF or video: an image comes back in the tool result so the bot looks itself; a video goes to Gemini (below); other files go to the bot's model in a separate call that answers the question |
 | `ergo_attachments_frames(attachment_id, count or times)` | still frames from a video (up to 8, evenly spaced or at given seconds), which the bot sees itself and which are saved in the chat |
 | `ergo_attachments_create`, `ergo_attachments_update(attachment_id, content, expected_sha256?, expected_version?)` | write or replace a text file; optional preconditions refuse stale writes |
@@ -97,6 +97,52 @@ Listings and write results carry the file's `sha256` and `version`. A
 replace re-reads the row under a database lock, so concurrent writers (the
 bot's tools and the page writer) are serialised: the version advances by
 exactly one per write, and metadata another writer stored is kept.
+
+### Reading EPUB books safely
+
+`.epub` (`application/epub+zip`) attachments are parsed purely in memory by
+`django_ergo.conversation.epub` and read through `ergo_attachments_read` (or
+`ergo_attachments_look`, which delegates EPUBs to `read`). Native model message
+blocks still emit the standard file-id placeholder (`model_readable` stays
+`False`), so the bot reads EPUBs on demand with `ergo_attachments_read`.
+
+Output is formatted as canonical UTF-8 text and shares the exact `read_window`
+pagination and precondition contract (`start_line`, `end_line`, `start_byte`,
+`expected_sha256`, `expected_version`, 50,000-character pages, `stale_version`
+refusals) and all session/private-export authorization checks:
+
+- **Metadata**: Dublin Core title, creators, language, identifier, publisher,
+  date, subjects, rights, description, EPUB version, and cover image path.
+- **Table of contents**: full hierarchical TOC from EPUB 3 `nav` (`properties="nav"`)
+  or EPUB 2 NCX (`application/x-dtbncx+xml`).
+- **Images and diagrams**: inventory of `<img>`, inline `<svg>`, SVG spine
+  items, and cover images with archive path, chapter, paragraph, character
+  offset, caption (`<figcaption>`, `<title>`, `title`), and `alt`/`<desc>`.
+- **Spine text**: chapter text in spine reading order with inline image/diagram
+  markers and `<script>`, `<style>`, `<noscript>`, `<iframe>`, `<object>`, and
+  `<head>` omitted.
+
+Security limits (`EpubLimits` defaults, enforced deterministically with `EpubError`):
+
+- **Zero extraction, zero network, zero execution**: never extracts archive
+  members to disk, follows external URLs, or executes HTML/scripts.
+- **Bounded ZIP streaming**: max 25 MiB compressed input (`max_compressed_bytes`),
+  2,000 entries (`max_entries`), 5 MiB per entry (`max_entry_uncompressed_bytes`),
+  50 MiB aggregate uncompressed (`max_total_uncompressed_bytes`), and 100:1
+  decompression ratio (`max_decompression_ratio`, above 4 KiB). Limits are
+  enforced on actual streamed bytes as well as central-directory headers.
+- **Archive integrity & path safety**: rejects encrypted ZIP members, DRM in
+  `META-INF/encryption.xml` (only IDPF/Adobe font obfuscation is allowed),
+  compression methods other than `STORED`/`DEFLATED`, truncated/corrupt streams,
+  symlinks/special files, duplicate or case-colliding member names, backslashes,
+  absolute paths, traversal (`..` escaping the archive root, including
+  percent-encoded `%2e%2e`), and unsafe URL schemes (`file:`, `http:`/`https:` on
+  internal assets, `javascript:`, `vbscript:`, `data:`).
+- **XXE-safe bounded XML/XHTML**: Expat parsing with external entities and
+  internal DTD subsets forbidden, and hard caps on per-document XML size (2 MiB),
+  nesting depth (128), element count (100,000 per doc / 1,000,000 total),
+  attribute count/size (256 attrs / 64 KiB), text volume (2 MiB per doc), spine
+  length (1,000), TOC entries (5,000), images (5,000), and rendered text (10 MiB).
 
 While the skill is loaded, each turn's context lists the chat's files; while
 it isn't, the skill list shows how many there are, so the bot knows to load
