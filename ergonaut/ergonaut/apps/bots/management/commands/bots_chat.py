@@ -2,6 +2,7 @@ import asyncio
 
 from django.contrib.auth import get_user_model
 from django.core.management.base import BaseCommand, CommandError
+from django_ergo.conversation.identity import django_user_identity
 
 from ergonaut.apps.bots.loading import load_registry
 
@@ -37,7 +38,7 @@ class Command(BaseCommand):
                 return
             if not text.strip():
                 continue
-            result = await bot.ask(session, text)
+            result = await bot.ask(session, text, author=django_user_identity(user))
             while result.needs_approval:
                 names = ", ".join(a.tool_name for a in result.approvals)
                 previews = "\n\n".join(

@@ -1507,19 +1507,28 @@ async def send_message(request, session_id: str, data: MessageIn):
         await sync_to_async(archival.reopen)(session)  # a message brings an archived thread back
 
     # API keys can be held by automation; only an interactive authenticated
-    # Django session supplies an initiating human principal for host review.
-    def session_principal():
+    # Django session supplies an initiating human principal for host review,
+    # while any authenticated request still records its message_author user id.
+    def auth_principals() -> tuple[str | None, str | None]:
+        auth_user = getattr(request, "auth", None)
+        author_id = (
+            str(auth_user.pk) if auth_user is not None and getattr(auth_user, "is_authenticated", False) else None
+        )
         if request.headers.get("Authorization"):
-            return None
+            return None, author_id
         user = request.user
-        return str(user.pk) if user.is_authenticated and user.pk == request.auth.pk else None
+        interactive_id = (
+            str(user.pk) if user.is_authenticated and auth_user is not None and user.pk == auth_user.pk else None
+        )
+        return interactive_id, author_id or interactive_id
 
-    principal = await sync_to_async(session_principal, thread_sensitive=True)()
+    principal, author_user_id = await sync_to_async(auth_principals, thread_sensitive=True)()
     queued = await sync_to_async(queue_message)(
         session.id,
         data.text or "(see the attached files)",
         data.attachment_ids,
         authenticated_user_id=principal,
+        author_user_id=author_user_id,
         interrupt=data.mode == "interrupt",
     )
     return await sync_to_async(latest_turn)(session, queued=queued)
@@ -2441,7 +2450,8 @@ def ask_page_action(bot: Bot, args: Any, user, page: str) -> dict:
             raise PageActionError(400, f"{bot.name} has no chat named {chat!r}")
         target = async_to_sync(bot.chat_session)(user, chat)
         chat_label = chat
-    queue_message(target.id, text, [])
+    author_user_id = str(user.pk) if user is not None and getattr(user, "pk", None) is not None else None
+    queue_message(target.id, text, [], author_user_id=author_user_id)
     return {
         "session_id": str(target.id),
         "chat": chat_label,
