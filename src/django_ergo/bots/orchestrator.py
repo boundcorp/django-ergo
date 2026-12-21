@@ -761,7 +761,7 @@ REQUEST_KEY_MAX = 128
 LIFECYCLE_PARAMETERS = {
     "intent": {
         "type": "string",
-        "enum": ["", "followup", "new_work"],
+        "enum": ["followup", "new_work"],
         "description": "Resolved target: followup for a same-outcome correction; new_work for a distinct deliverable in a fresh top-level thread. No automatic topic classification.",
     },
     "request_key": {
