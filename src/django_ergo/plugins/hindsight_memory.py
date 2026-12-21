@@ -376,6 +376,12 @@ def _content_tokens(text: str) -> set[str]:
 def _scope_identifiers(text: str) -> set[str]:
     core = _strip_metadata_tail(text).lower()
     ids: set[str] = set()
+    # Amounts, dates, counts and limits are decision scope, not filler.
+    # False negatives are safer than merging distinct grants or constraints.
+    ids.update(f"number:{n}" for n in re.findall(r"\b\d+(?:[.,]\d+)*\b", core))
+    ids.update(f"amount:{n}" for n in re.findall(r"[$€£]\s*\d+(?:[.,]\d+)*", core))
+    ids.update(f"percent:{n}" for n in re.findall(r"\b\d+(?:\.\d+)?\s*%", core))
+    ids.update(f"numeric-code:{n}" for n in re.findall(r"\b\w*\d\w*\b", core))
     ids.update(f"#{m.group(1)}" for m in _BARE_PR_RE.finditer(core))
     for match in _REPO_PR_RE.finditer(core):
         ids.add(match.group(1))

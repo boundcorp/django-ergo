@@ -1410,3 +1410,19 @@ def test_dedup_does_not_alter_author_or_provenance_filtering(monkeypatch, events
     ):
         assert rendered(p, turn=blocked) == []
         assert (events[-1]["event"], events[-1]["outcome"]) == ("prefetch", "skipped")
+
+
+def test_dedup_never_merges_distinct_numeric_constraints():
+    from django_ergo.plugins.hindsight_memory import _similar
+
+    for first, second in [
+        ("$5", "$10"),
+        ("$5", "€5"),
+        ("5%", "10%"),
+        ("5 shots", "50 shots"),
+        ("2026-12-13", "2026-12-20"),
+    ]:
+        assert not _similar(
+            f"Lee approved a cumulative project image limit of {first} for the preview package only.",
+            f"Lee approved a cumulative project image limit of {second} for the preview package only.",
+        )
