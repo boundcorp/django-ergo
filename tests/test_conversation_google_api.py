@@ -244,6 +244,10 @@ def test_gemini_3_gets_documented_dummy_signature_when_none_stored():
     first, second = contents[1]["parts"]
     assert first["thoughtSignature"] == wire.DUMMY_SIGNATURE
     assert "thoughtSignature" not in second
+    _, contents = wire.to_contents(messages, model="gemini-4-neon")
+    first4, second4 = contents[1]["parts"]
+    assert first4["thoughtSignature"] == wire.DUMMY_SIGNATURE
+    assert "thoughtSignature" not in second4
     _, contents = wire.to_contents(messages, model="gemini-2.5-pro")
     assert "thoughtSignature" not in contents[1]["parts"][0]
 
@@ -269,6 +273,21 @@ def test_schema_is_reduced_to_the_gemini_subset():
     assert out["required"] == ["pt"]
 
 
+def test_clean_schema_strips_empty_enum_values():
+    schema = {
+        "type": "object",
+        "properties": {
+            "intent": {"type": "string", "enum": ["", "followup", "new_work"]},
+            "empty_only": {"type": "string", "enum": [""]},
+            "empty_const": {"type": "string", "const": ""},
+        },
+    }
+    out = wire.clean_schema(schema)
+    assert out["properties"]["intent"]["enum"] == ["followup", "new_work"]
+    assert "enum" not in out["properties"]["empty_only"]
+    assert "enum" not in out["properties"]["empty_const"]
+
+
 @pytest.mark.parametrize(
     ("model", "effort", "expected"),
     [
@@ -280,6 +299,13 @@ def test_schema_is_reduced_to_the_gemini_subset():
         ("gemini-3-pro-preview", "high", {"thinkingLevel": "high"}),
         ("gemini-3-flash-preview", "minimal", {"thinkingLevel": "minimal"}),
         ("gemini-3.1-pro-preview", "medium", {"thinkingLevel": "medium"}),
+        ("gemini-4-neon", "none", {"thinkingLevel": "low"}),
+        ("gemini-4-neon", "medium", {"thinkingLevel": "medium"}),
+        ("gemini-4-neon", "xhigh", {"thinkingLevel": "xhigh"}),
+        ("gemini-4-hydrogen", "xhigh", {"thinkingLevel": "xhigh"}),
+        ("gemini-4-carbon", "xhigh", {"thinkingLevel": "high"}),
+        ("gemini-4-helium", "minimal", {"thinkingLevel": "minimal"}),
+        ("gemini-4-helium", "xhigh", {"thinkingLevel": "high"}),
         ("gemini-2.0-flash", "high", None),
         ("gemini-2.5-flash", None, None),
     ],

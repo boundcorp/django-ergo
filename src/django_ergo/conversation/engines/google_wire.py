@@ -39,7 +39,7 @@ API_VERSION = "v1beta"
 KEY_ENVS = ("GEMINI_API_KEY", "GOOGLE_API_KEY")
 CALL_ID_PREFIX = "call_"
 # Documented stand-in for a signature we don't have (history from another
-# model, or stored without one). Gemini 3 rejects a function call without it.
+# model, or stored without one). Gemini 3 and 4 reject a function call without it.
 DUMMY_SIGNATURE = "skip_thought_signature_validator"
 
 # finishReason values that mean a safety system declined the content.
@@ -69,7 +69,7 @@ _EFFORTS = {
     "xhigh": 5,
     "max": 5,
 }
-_LEVEL_NAMES = ("minimal", "low", "medium", "high")
+_LEVEL_NAMES = ("minimal", "low", "medium", "high", "xhigh")
 # 2.5 thinking budgets per effort rank (1..5), and each model's allowed range.
 _BUDGETS = {1: 512, 2: 1024, 3: 8192, 4: 24576, 5: 32768}
 
@@ -149,7 +149,9 @@ def clean_schema(schema, defs: dict | None = None, depth: int = 0):  # noqa: C90
     if kind:
         out["type"] = kind
     if "const" in schema and "enum" not in schema:
-        out["enum"] = [schema["const"]]
+        const_val = schema["const"]
+        if const_val is not None and const_val != "":
+            out["enum"] = [const_val]
     for key, value in schema.items():
         if key not in _SCHEMA_KEYS or key == "type" or key == "title":  # noqa: PLR1714
             continue
@@ -157,6 +159,11 @@ def clean_schema(schema, defs: dict | None = None, depth: int = 0):  # noqa: C90
             out[key] = {k: clean_schema(v, defs, depth) for k, v in value.items()}
         elif key == "items":
             out[key] = clean_schema(value, defs, depth)
+        elif key == "enum" and isinstance(value, list):
+            # Gemini v1beta rejects empty-string enum values with 400 INVALID_ARGUMENT.
+            values = [v for v in value if v is not None and v != ""]
+            if values:
+                out[key] = values
         elif key == "anyOf" and isinstance(value, list):
             variants = [clean_schema(v, defs, depth) for v in value]
             plain = [v for v in variants if v != {"type": "null"}]
@@ -296,7 +303,7 @@ def to_contents(messages: list[dict], *, model: str = "") -> tuple[str, list[dic
     system: list[str] = []
     contents: list[dict] = []
     names: dict[str, str] = {}
-    signatures = model.removeprefix("models/").startswith("gemini-3")
+    signatures = model.removeprefix("models/").startswith(("gemini-3", "gemini-4"))
 
     def add(role: str, parts: list[dict]) -> None:
         if not parts:
@@ -339,11 +346,17 @@ def to_contents(messages: list[dict], *, model: str = "") -> tuple[str, list[dic
 
 
 def _allowed_levels(model: str) -> tuple[str, ...]:
+    if model.startswith("gemini-4"):
+        if "carbon" in model:
+            return ("low", "medium", "high")
+        if "helium" in model:
+            return ("minimal", "low", "medium", "high")
+        return ("low", "medium", "high", "xhigh")
     if "3-pro" in model and "3.1" not in model:
         return ("low", "high")
     if "3.1-pro" in model or "3.8" in model:
         return ("low", "medium", "high")
-    return _LEVEL_NAMES
+    return ("minimal", "low", "medium", "high")
 
 
 def _budget_range(model: str) -> tuple[int, int, bool]:
@@ -366,7 +379,7 @@ def thinking_config(
     """``generationConfig.thinkingConfig`` for ``model``, or None when the
     model doesn't take one.
 
-    Gemini 3 takes a ``thinkingLevel``, 2.5 a ``thinkingBudget`` (never both).
+    Gemini 3 and 4 take a ``thinkingLevel``, 2.5 a ``thinkingBudget`` (never both).
     ``effort`` (none/minimal/low/medium/high/xhigh) maps to the nearest value
     the model accepts; ``level`` / ``budget`` set one directly. Models that
     can't turn thinking off get their smallest setting for ``none``.
@@ -374,10 +387,12 @@ def thinking_config(
     name = model.removeprefix("models/")
     config: dict = {}
     rank = _EFFORTS.get(str(effort or "").lower())
-    if name.startswith("gemini-3"):
+    if name.startswith(("gemini-3", "gemini-4")):
         allowed = _allowed_levels(name)
         wanted = level or (
-            None if rank is None else _LEVEL_NAMES[min(max(rank - 1, 0), 3)]
+            None
+            if rank is None
+            else _LEVEL_NAMES[min(max(rank - 1, 0), len(_LEVEL_NAMES) - 1)]
         )
         if wanted:
             order = _LEVEL_NAMES
