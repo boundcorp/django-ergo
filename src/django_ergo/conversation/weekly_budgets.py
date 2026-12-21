@@ -27,6 +27,7 @@ from django_ergo.conversation.models import SpendControlAudit
 CUMULATIVE = "cumulative"
 WEEKLY = "iso_week_utc"
 MAX_WEEKLY_USD = Decimal("100")
+NO_EXPIRY = dt.datetime(2099, 12, 31, 23, 59, 59, tzinfo=dt.UTC)
 MAX_NOTE_LENGTH = 200
 IDENTITY_PARTS = 6
 # Wire type -> the vendor that type natively speaks to.
@@ -298,8 +299,8 @@ def set_consent(  # noqa: PLR0913 -- explicit recurring consent terms
     version,
     weekly_usd,
     enabled,
-    valid_from,
-    expires_at,
+    valid_from=None,
+    expires_at=None,
     note,
     timezone_name="UTC",
 ):
@@ -312,12 +313,14 @@ def set_consent(  # noqa: PLR0913 -- explicit recurring consent terms
     if amount > MAX_WEEKLY_USD or type(enabled) is not bool or timezone_name != "UTC":
         msg = "Weekly consent requires UTC, a boolean switch and at most $100 per provider per ISO week"
         raise ValueError(msg)
+    start = dt.datetime.now(dt.UTC) if valid_from is None else valid_from
+    end = NO_EXPIRY if expires_at is None else expires_at
     if (
-        not isinstance(valid_from, dt.datetime)
-        or timezone.is_naive(valid_from)
-        or not isinstance(expires_at, dt.datetime)
-        or timezone.is_naive(expires_at)
-        or expires_at <= valid_from
+        not isinstance(start, dt.datetime)
+        or timezone.is_naive(start)
+        or not isinstance(end, dt.datetime)
+        or timezone.is_naive(end)
+        or end <= start
     ):
         msg = "Consent requires an explicit timezone-aware validity window"
         raise ValueError(msg)
@@ -342,8 +345,8 @@ def set_consent(  # noqa: PLR0913 -- explicit recurring consent terms
             version=expected + 1,
             weekly_usd=amount,
             enabled=enabled,
-            valid_from=valid_from,
-            expires_at=expires_at,
+            valid_from=start,
+            expires_at=end,
             note=note,
         )
         SpendControlAudit.objects.create(

@@ -606,13 +606,14 @@ def approve_funding(  # noqa: PLR0913
         msg = "Funding cap must be positive, below 100000000, with at most 4 decimal places"
         raise ValueError(msg)
     start = valid_from if valid_from is not None else dt.datetime.now(dt.UTC)
+    end = weekly.NO_EXPIRY if expires_at is None else expires_at
     if (
         not isinstance(start, dt.datetime)
         or timezone.is_naive(start)
-        or not isinstance(expires_at, dt.datetime)
-        or timezone.is_naive(expires_at)
-        or expires_at <= start
-        or expires_at <= dt.datetime.now(dt.UTC)
+        or not isinstance(end, dt.datetime)
+        or timezone.is_naive(end)
+        or end <= start
+        or end <= dt.datetime.now(dt.UTC)
     ):
         msg = "Funding requires an explicit future expiry and an aware valid window"
         raise ValueError(msg)
@@ -651,7 +652,7 @@ def approve_funding(  # noqa: PLR0913
             actor=actor,
             budget_usd=amount,
             valid_from=start,
-            expires_at=expires_at,
+            expires_at=end,
             accounts=sorted(accounts),
             note=str(note)[:200],
         )
@@ -665,12 +666,177 @@ def approve_funding(  # noqa: PLR0913
                 **({"converted_from": converted_from} if converted_from else {}),
                 "budget_usd": str(amount),
                 "valid_from": start.isoformat(),
-                "expires_at": expires_at.isoformat(),
+                "expires_at": end.isoformat(),
                 "accounts": sorted(accounts),
             },
         )
         _settle(envelope, providers, owners, timezone.now())
     return approval
+
+
+def save_budget(  # noqa: C901, PLR0912, PLR0913, PLR0915
+    providers: Providers,
+    pool: str,
+    *,
+    by_id,
+    budget_usd,
+    budget_period: str = "iso_week_utc",
+    enabled: bool = True,
+    expires_at=None,
+    version: int,
+    note: str = "",
+):
+    """Single-step audited budget save for a pool owner or admin.
+
+    Preserves every spend-guard and weekly-budget safety invariant while
+    collapsing account mapping, provider weekly consent, and pool funding
+    approval into one atomic action with optional expiry (defaults to no expiry).
+    """
+    from django.contrib.auth import get_user_model
+    from django.db import transaction
+
+    from django_ergo.conversation import weekly_budgets as weekly
+    from django_ergo.conversation.models import ModelPoolState
+    from django_ergo.conversation.models import ProviderAccountMapping
+    from django_ergo.conversation.models import ProviderBudgetFamily
+    from django_ergo.conversation.models import SpendEnvelope
+
+    if type(enabled) is not bool:
+        msg = "enabled must be a boolean"
+        raise ValueError(msg)
+    if budget_period not in (weekly.CUMULATIVE, weekly.WEEKLY):
+        msg = "Funding period must be cumulative or iso_week_utc"
+        raise ValueError(msg)
+    if type(version) is not int:
+        msg = "Funding requires the version last inspected"
+        raise ValueError(msg)
+
+    providers = fresh_providers(providers)
+    config = providers.pools.get(pool)
+    owners = owner_ids(providers)
+    owner_id = owners.get(config.owner) if config and config.owner else None
+    actor = get_user_model().objects.filter(pk=by_id, is_active=True).first()
+    if actor is None or (not actor.is_superuser and actor.pk != owner_id):
+        msg = "Only the authenticated owner or an admin can save pool budgets"
+        raise PermissionError(msg)
+    if config is None or _config_terms(config, providers, owner_id) is None:
+        msg = "Funding requires a configured owner, ceiling and expiry"
+        raise ValueError(msg)
+
+    accounts = funding_accounts(providers, config)
+    if not accounts:
+        msg = "This pool has no configured metered accounts"
+        raise ValueError(msg)
+
+    amount = usd(budget_usd, "Budget cap")
+    if enabled and amount <= 0:
+        msg = "Budget cap must be positive when enabled"
+        raise ValueError(msg)
+    now = dt.datetime.now(dt.UTC)
+    end = weekly.NO_EXPIRY if expires_at is None else expires_at
+    if not isinstance(end, dt.datetime) or timezone.is_naive(end) or end <= now:
+        msg = (
+            "Expiry must be a future timezone-aware date-time "
+            "(or omitted for no expiry)"
+        )
+        raise ValueError(msg)
+    audit_note = (note or "").strip()[:200] or f"Updated {pool} budget via Routing UI"
+
+    with transaction.atomic():
+        envelope = SpendEnvelope.objects.filter(
+            key=config_envelope_key(pool, owner_id)
+        ).first()
+        latest = envelope.funding.order_by("-pk").first() if envelope else None
+        latest_version = latest.pk if latest else 0
+        if version != latest_version:
+            msg = "Funding changed since you inspected it; refresh before writing"
+            raise VersionConflict(msg)
+
+        if budget_period == weekly.WEEKLY:
+            families: list[str] = []
+            for identity in accounts:
+                canonical = weekly.account_identity(identity)
+                mapping = ProviderAccountMapping.objects.filter(
+                    identity=canonical
+                ).first()
+                if mapping is not None:
+                    family_id = mapping.family_id
+                else:
+                    family_id = weekly.family_of(identity)
+                    if not actor.is_superuser:
+                        msg = (
+                            "Recurring funding requires an admin to map this "
+                            "provider account once"
+                        )
+                        raise PermissionError(msg)
+                    mapping = weekly.assert_mapping(
+                        actor_id=actor.pk,
+                        owner_id=owner_id,
+                        identity=identity,
+                        account_label=f"{pool} ({family_id or 'provider'})",
+                        assertion=f"Pool {pool} billing account",
+                        family=family_id,
+                    )
+                    family_id = mapping.family_id
+                if family_id not in families:
+                    families.append(family_id)
+
+            for family_id in families:
+                family = ProviderBudgetFamily.objects.get(pk=family_id)
+                latest_consent = family.consents.order_by("-version").first()
+                consent_version = latest_consent.version if latest_consent else 0
+                weekly.set_consent(
+                    actor_id=actor.pk,
+                    family_id=family_id,
+                    version=consent_version,
+                    weekly_usd=amount,
+                    enabled=enabled,
+                    valid_from=now,
+                    expires_at=end,
+                    note=audit_note,
+                )
+
+            if amount > 0:
+                approve_funding(
+                    providers,
+                    pool,
+                    by_id=actor.pk,
+                    budget_usd=amount,
+                    expires_at=end,
+                    valid_from=now,
+                    accounts=accounts,
+                    note=audit_note,
+                    budget_period=weekly.WEEKLY,
+                    version=version,
+                    convert_period=bool(
+                        latest is not None and latest.budget_period != weekly.WEEKLY
+                    ),
+                )
+        else:
+            if amount > 0:
+                approve_funding(
+                    providers,
+                    pool,
+                    by_id=actor.pk,
+                    budget_usd=amount,
+                    expires_at=end,
+                    valid_from=now,
+                    accounts=accounts,
+                    note=audit_note,
+                    budget_period=weekly.CUMULATIVE,
+                    version=version,
+                    convert_period=bool(
+                        latest is not None and latest.budget_period != weekly.CUMULATIVE
+                    ),
+                )
+            if not enabled:
+                state = ModelPoolState.objects.filter(name=pool).first()
+                update_pool_state(
+                    pool,
+                    providers,
+                    version=state.version if state else 0,
+                    enabled=False,
+                )
 
 
 def _switched_off_accounts() -> set[str]:

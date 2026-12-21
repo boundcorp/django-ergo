@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { PoolFunding } from '../api'
-import { FundingForm } from './Pools'
+import { FundingForm, PoolBudgetForm } from './Pools'
 
 const details: PoolFunding = {
   pool: 'paid',
@@ -71,5 +71,54 @@ describe('explicit funding consent form', () => {
     expect(html).toContain('<option value="iso_week_utc" selected="">')
     expect(html).not.toContain('<option value="cumulative" selected="">')
     expect(html).not.toContain('Convert funding period') // same kind: no conversion
+  })
+})
+
+describe('simplified single-step pool budget form', () => {
+  test('renders clean weekly cap form with expiry optional and hidden by default', () => {
+    const html = renderToStaticMarkup(createElement(PoolBudgetForm, { details, busy: false, onSave: async () => {} }))
+    expect(html).toContain('No budget set')
+    expect(html).toContain('Budget cap (USD)')
+    expect(html).toContain('Weekly (UTC)')
+    expect(html).toContain('Set expiry date (optional)')
+    expect(html).toContain('Save budget')
+    expect(html).not.toContain('type="datetime-local"')
+  })
+  test('shows No expiry for far-future sentinel and Update budget when funded', () => {
+    const funded: PoolFunding = {
+      ...details,
+      pending: false,
+      version: 2,
+      weekly_families: [
+        {
+          family: 'openai',
+          mapped: 1,
+          total: 1,
+          enabled: true,
+          weekly_usd: '10',
+          spent_usd: '1',
+          reserved_usd: '0',
+          expires_at: '2099-12-31T23:59:59+00:00',
+          version: 1,
+          history_problem: '',
+        },
+      ],
+      approval: {
+        id: 2,
+        budget_period: 'iso_week_utc',
+        budget_usd: '10',
+        valid_from: '2026-01-01T00:00:00Z',
+        expires_at: '2099-12-31T23:59:59+00:00',
+        accounts: ['exact-account-model'],
+        actor_id: 1,
+      },
+    }
+    const html = renderToStaticMarkup(
+      createElement(PoolBudgetForm, { details: funded, busy: false, onSave: async () => {} }),
+    )
+    expect(html).toContain('Weekly cap: $10.00 / wk (UTC)')
+    expect(html).toContain('No expiry')
+    expect(html).toContain('Update budget')
+    expect(html).not.toContain('2099')
   })
 })

@@ -62,13 +62,24 @@ class FundingIn(Schema):
     model_config = ConfigDict(extra="forbid")
 
     budget_usd: str
-    expires_at: datetime
+    expires_at: datetime | None = None
     valid_from: datetime | None = None
     accounts: list[str]
     note: str = ""
     budget_period: str
     version: StrictInt
     convert_period: StrictBool = False  # explicit audited cumulative <-> weekly change
+
+
+class BudgetIn(Schema):
+    model_config = ConfigDict(extra="forbid")
+
+    budget_usd: str
+    budget_period: str = "iso_week_utc"
+    enabled: StrictBool = True
+    expires_at: datetime | None = None
+    note: str = ""
+    version: StrictInt
 
 
 class WeeklyMappingIn(Schema):
@@ -88,9 +99,9 @@ class WeeklyConsentIn(Schema):
     version: StrictInt
     weekly_usd: str
     enabled: StrictBool
-    valid_from: datetime
-    expires_at: datetime
-    timezone: str
+    valid_from: datetime | None = None
+    expires_at: datetime | None = None
+    timezone: str = "UTC"
     note: str
 
 
@@ -174,7 +185,8 @@ def pools_settings(request):
 
 
 def _funding_view(name: str, actor_id=None):
-    from django_ergo.conversation.models import SpendEnvelope
+    from django_ergo.conversation import weekly_budgets as weekly
+    from django_ergo.conversation.models import ProviderAccountMapping, ProviderBudgetFamily, SpendEnvelope
     from django_ergo.conversation.spend_guard import family_spent_and_reserved
 
     providers = pools.fresh_providers(registry().providers)
@@ -187,15 +199,61 @@ def _funding_view(name: str, actor_id=None):
     approval = envelope.funding.order_by("-pk").first() if envelope else None
     spent, held = family_spent_and_reserved(envelope.pk) if envelope else (0, 0)
     choices = []
+    family_totals: dict[str, dict[str, int]] = {}
     for ref in pools.pool_refs(providers, config, metered=True):
         provider, model = providers.find(ref)
+        ident = pools.transport_identity(provider, model.name)
         choices.append(
             {
-                "identity": pools.transport_identity(provider, model.name),
+                "identity": ident,
                 "provider_type": provider.type,
                 "label": f"{ref} · {provider.account or provider.api_key_env or 'SDK default account'}",
             }
         )
+        try:
+            fam = weekly.family_of(ident)
+            canonical = weekly.account_identity(ident)
+        except ValueError:
+            fam = ""
+            canonical = ""
+        if fam:
+            counts = family_totals.setdefault(fam, {"mapped": 0, "total": 0})
+            counts["total"] += 1
+            if canonical and ProviderAccountMapping.objects.filter(identity=canonical).exists():
+                counts["mapped"] += 1
+    weekly_families = []
+    for fam, counts in family_totals.items():
+        if ProviderBudgetFamily.objects.filter(pk=fam).exists():
+            inspected = weekly.inspect_family(fam)
+            weekly_families.append(
+                {
+                    "family": fam,
+                    "mapped": counts["mapped"],
+                    "total": counts["total"],
+                    "enabled": inspected["enabled"],
+                    "weekly_usd": inspected["weekly_usd"],
+                    "spent_usd": inspected["spent_usd"],
+                    "reserved_usd": inspected["reserved_usd"],
+                    "expires_at": inspected["expires_at"],
+                    "version": inspected["version"],
+                    "history_problem": inspected["history_problem"],
+                }
+            )
+        else:
+            weekly_families.append(
+                {
+                    "family": fam,
+                    "mapped": counts["mapped"],
+                    "total": counts["total"],
+                    "enabled": False,
+                    "weekly_usd": None,
+                    "spent_usd": "0",
+                    "reserved_usd": "0",
+                    "expires_at": None,
+                    "version": 0,
+                    "history_problem": "",
+                }
+            )
     return {
         "pool": name,
         "owner": config.owner,
@@ -207,6 +265,7 @@ def _funding_view(name: str, actor_id=None):
         "configured_ceiling_usd": str(config.budget_usd) if config.budget_usd is not None else None,
         "configured_expires_at": config.expires_at.isoformat() if config.expires_at else None,
         "accounts": choices,
+        "weekly_families": weekly_families,
         "spent_usd": str(spent),
         "reserved_usd": str(held),
         "approval": {
@@ -227,6 +286,24 @@ def _funding_view(name: str, actor_id=None):
 def funding_details(request, name: str):
     _manager(request, name)
     return _apply(_funding_view, name, request.auth.pk)
+
+
+@router.post("/pools/{name}/budget")
+def save_budget(request, name: str, data: BudgetIn):
+    _manager(request, name)
+    _apply(
+        pools.save_budget,
+        registry().providers,
+        name,
+        by_id=request.auth.pk,
+        budget_usd=data.budget_usd,
+        budget_period=data.budget_period,
+        enabled=data.enabled,
+        expires_at=data.expires_at,
+        note=data.note,
+        version=data.version,
+    )
+    return _settings(request)
 
 
 @router.post("/pools/{name}/funding")
