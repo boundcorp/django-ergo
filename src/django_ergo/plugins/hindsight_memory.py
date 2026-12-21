@@ -203,22 +203,428 @@ def _tokens(text: str) -> set[str]:
     return set(_WORDS.findall(text.lower()))
 
 
+_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "by",
+        "for",
+        "from",
+        "has",
+        "have",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "their",
+        "this",
+        "to",
+        "was",
+        "were",
+        "will",
+        "with",
+    }
+)
+_METADATA_TAIL_RE = re.compile(
+    r"(?:\s*\|\s*(?:when|context|source|chat|thread|bot)\s*:.*)+$",
+    re.IGNORECASE,
+)
+_POLARITY_TOKENS = frozenset(
+    {
+        "not",
+        "never",
+        "no",
+        "off",
+        "on",
+        "disable",
+        "disabled",
+        "enable",
+        "enabled",
+        "allow",
+        "allowed",
+        "forbid",
+        "forbidden",
+        "cancel",
+        "cancelled",
+        "canceled",
+        "withdraw",
+        "withdrawn",
+    }
+)
+_PLATFORM_SCOPE_TOKENS = frozenset(
+    {"android", "ios", "web", "telegram", "staging", "prod", "production"}
+)
+_PR_URL_RE = re.compile(
+    r"https?://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)\b", re.IGNORECASE
+)
+_REPO_PR_RE = re.compile(r"\b([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)\b")
+_DIRECT_NAME_PR_RE = re.compile(r"(?<![/\w.-])([A-Za-z][A-Za-z0-9_.-]{1,63})#(\d+)\b")
+_NAME_PR_LABEL_RE = re.compile(
+    r"\b([A-Za-z][A-Za-z0-9_.-]{1,63})\s+(?:pr|pull request)\s*#?(\d+)\b",
+    re.IGNORECASE,
+)
+_BARE_PR_RE = re.compile(r"(?<![A-Za-z0-9_./-])#(\d+)\b")
+_REPO_SLUG_RE = re.compile(
+    r"\b([A-Za-z0-9_.-]*[A-Za-z][A-Za-z0-9_.-]*/[A-Za-z0-9_.-]*[A-Za-z][A-Za-z0-9_.-]*)\b"
+)
+_VERSION_RE = re.compile(r"\b\d+\.\d+(?:\.\d+)+\b")
+_ALNUM_CODE_RE = re.compile(
+    r"\b(?:[a-z]+\d+[a-z0-9]*|\d+[a-z]+[a-z0-9]*)\b", re.IGNORECASE
+)
+_UNIT_OR_ORDINAL_RE = re.compile(
+    r"^\d+(?:st|nd|rd|th|z|s|ms|h|m|d|k|x|kb|mb|gb|gib)$", re.IGNORECASE
+)
+_NON_REPO_QUALIFIERS = frozenset(
+    {
+        "a",
+        "about",
+        "all",
+        "an",
+        "any",
+        "approved",
+        "as",
+        "at",
+        "blocked",
+        "both",
+        "by",
+        "check",
+        "close",
+        "closed",
+        "created",
+        "draft",
+        "each",
+        "failing",
+        "first",
+        "fix",
+        "fixed",
+        "for",
+        "from",
+        "in",
+        "into",
+        "issue",
+        "issues",
+        "last",
+        "latest",
+        "linked",
+        "merge",
+        "merged",
+        "my",
+        "new",
+        "next",
+        "of",
+        "old",
+        "on",
+        "open",
+        "opened",
+        "other",
+        "our",
+        "passing",
+        "pending",
+        "pr",
+        "previous",
+        "prs",
+        "pull",
+        "ready",
+        "related",
+        "reopen",
+        "review",
+        "revert",
+        "reverted",
+        "same",
+        "see",
+        "some",
+        "that",
+        "the",
+        "their",
+        "these",
+        "this",
+        "those",
+        "to",
+        "update",
+        "updated",
+        "via",
+        "with",
+        "your",
+    }
+)
+
+
+def _strip_metadata_tail(text: str) -> str:
+    stripped = _METADATA_TAIL_RE.sub("", text).strip()
+    return stripped or text.strip()
+
+
+def _content_tokens(text: str) -> set[str]:
+    core = _strip_metadata_tail(text)
+    tokens = _tokens(core)
+    filtered = tokens - _STOPWORDS
+    return filtered or tokens
+
+
+def _scope_identifiers(text: str) -> set[str]:
+    core = _strip_metadata_tail(text).lower()
+    ids: set[str] = set()
+    # Amounts, dates, counts and limits are decision scope, not filler.
+    # False negatives are safer than merging distinct grants or constraints.
+    ids.update(f"number:{n}" for n in re.findall(r"\b\d+(?:[.,]\d+)*\b", core))
+    ids.update(f"amount:{n}" for n in re.findall(r"[$€£]\s*\d+(?:[.,]\d+)*", core))
+    ids.update(f"percent:{n}" for n in re.findall(r"\b\d+(?:\.\d+)?\s*%", core))
+    ids.update(f"numeric-code:{n}" for n in re.findall(r"\b\w*\d\w*\b", core))
+    ids.update(f"#{m.group(1)}" for m in _BARE_PR_RE.finditer(core))
+    for match in _REPO_PR_RE.finditer(core):
+        ids.add(match.group(1))
+        ids.add(f"#{match.group(2)}")
+    for match in _PR_URL_RE.finditer(core):
+        ids.add(match.group(1))
+        ids.add(f"#{match.group(2)}")
+    ids.update(_REPO_SLUG_RE.findall(core))
+    ids.update(_VERSION_RE.findall(core))
+    for code in _ALNUM_CODE_RE.findall(core):
+        if not _UNIT_OR_ORDINAL_RE.match(code):
+            ids.add(code)
+    words = _tokens(core)
+    ids.update(words & _POLARITY_TOKENS)
+    ids.update(words & _PLATFORM_SCOPE_TOKENS)
+    return ids
+
+
+def _repo_aliases(repo: str) -> set[str]:
+    norm = repo.strip().lower().removesuffix(".git")
+    if not norm:
+        return set()
+    aliases = {norm}
+    if "/" in norm:
+        aliases.add(norm.rsplit("/", 1)[-1])
+    return aliases
+
+
+MIN_OVERLAP_TOKENS = 5
+DUPLICATE_OVERLAP_JACCARD = 0.55
+DUPLICATE_OVERLAP_CONTAINMENT = 0.85
+
+
+def _bind_known_repo_prs(
+    text: str, bare: set[str], known_repos: set[str] | None, scoped: dict[str, set[str]]
+) -> None:
+    if not known_repos or not bare:
+        return
+    lower = text.lower()
+    mentioned: set[str] = set()
+    for repo in known_repos:
+        aliases = _repo_aliases(repo)
+        if any(
+            re.search(rf"(?<![\w/-]){re.escape(a)}(?![\w/-])", lower) for a in aliases
+        ):
+            mentioned.update(aliases)
+    if mentioned:
+        for num in bare:
+            scoped.setdefault(num, set()).update(mentioned)
+
+
+def _extract_scoped_prs(
+    text: str, *, known_repos: set[str] | None = None
+) -> tuple[dict[str, set[str]], set[str]]:
+    """Extract PR -> repo aliases and bare PR numbers from text."""
+    scoped: dict[str, set[str]] = {}
+    for pattern in (_PR_URL_RE, _REPO_PR_RE):
+        for match in pattern.finditer(text):
+            scoped.setdefault(match.group(2), set()).update(
+                _repo_aliases(match.group(1))
+            )
+    for pattern in (_DIRECT_NAME_PR_RE, _NAME_PR_LABEL_RE):
+        for match in pattern.finditer(text):
+            name = match.group(1).lower()
+            if name not in _NON_REPO_QUALIFIERS:
+                scoped.setdefault(match.group(2), set()).update(_repo_aliases(name))
+    bare = {match.group(1) for match in _BARE_PR_RE.finditer(text)}
+    _bind_known_repo_prs(text, bare, known_repos, scoped)
+    return scoped, bare
+
+
+def _hit_metadata_repos(hit: dict, all_prs: set[str]) -> set[str]:
+    meta_repos: set[str] = set()
+    meta = hit.get("metadata")
+    if isinstance(meta, dict):
+        if meta.get("repo"):
+            meta_repos.update(_repo_aliases(str(meta["repo"])))
+        if meta.get("number") and str(meta["number"]).isdigit():
+            all_prs.add(str(meta["number"]))
+    for tag in hit.get("tags") or ():
+        tag_str = str(tag)
+        if tag_str.startswith("repo:"):
+            meta_repos.update(_repo_aliases(tag_str[5:]))
+    return meta_repos
+
+
+def _hit_repo_evidence(hit: dict) -> tuple[dict[str, set[str]], set[str], set[str]]:
+    """Return (pr_to_repos, all_pr_numbers, all_repo_aliases) for a recalled hit."""
+    text = str(hit.get("text") or "")
+    scoped, bare = _extract_scoped_prs(text)
+    all_prs = set(scoped) | bare
+    all_repos: set[str] = {alias for repos in scoped.values() for alias in repos} | {
+        alias for slug in _REPO_SLUG_RE.findall(text) for alias in _repo_aliases(slug)
+    }
+
+    doc_id = str(hit.get("document_id") or "")
+    if doc_id.startswith("pr:") and "#" in doc_id[3:]:
+        doc_repo, doc_num = doc_id[3:].rsplit("#", 1)
+        if doc_num.isdigit():
+            aliases = _repo_aliases(doc_repo)
+            scoped.setdefault(doc_num, set()).update(aliases)
+            all_prs.add(doc_num)
+            all_repos.update(aliases)
+
+    meta_repos = _hit_metadata_repos(hit, all_prs)
+    all_repos.update(meta_repos)
+    for num in all_prs:
+        if meta_repos:
+            scoped.setdefault(num, set()).update(meta_repos)
+    return scoped, all_prs, all_repos
+
+
+def _pr_disambiguation_reason(
+    hit: dict, query_scoped_prs: dict[str, set[str]]
+) -> tuple[str, str] | None:
+    """Detect cross-repo or unscoped PR-number collisions against repo-scoped queries."""
+    if not query_scoped_prs:
+        return None
+    hit_scoped, hit_prs, hit_repos = _hit_repo_evidence(hit)
+    shared_prs = hit_prs & set(query_scoped_prs)
+    if not shared_prs:
+        return None
+    hit_words = _tokens(str(hit.get("text") or "")) | hit_repos
+    for num in sorted(shared_prs):
+        expected = query_scoped_prs[num]
+        bound = hit_scoped.get(num, set())
+        if bound & expected:
+            continue
+        if bound:
+            return "cross_repo_pr_mismatch", num
+        if hit_words & expected:
+            continue
+        if hit_repos:
+            return "cross_repo_pr_mismatch", num
+        return "unscoped_pr_collision", num
+    return None
+
+
 def _similar(a: str, b: str) -> bool:
-    ta, tb = _tokens(a), _tokens(b)
-    if not ta or not tb:
+    ca, cb = _content_tokens(a), _content_tokens(b)
+    if not ca or not cb:
         return a.strip().lower() == b.strip().lower()
-    return len(ta & tb) / len(ta | tb) >= DUPLICATE_SIMILARITY or ta <= tb or tb <= ta
+    if _scope_identifiers(a) != _scope_identifiers(b):
+        return False
+    jaccard = len(ca & cb) / len(ca | cb)
+    if jaccard >= DUPLICATE_SIMILARITY:
+        return True
+    min_len = min(len(ca), len(cb))
+    return (
+        min_len >= MIN_OVERLAP_TOKENS
+        and jaccard >= DUPLICATE_OVERLAP_JACCARD
+        and (len(ca & cb) / min_len) >= DUPLICATE_OVERLAP_CONTAINMENT
+    )
+
+
+def _hit_quality(hit: dict) -> tuple[float, int, int, int]:
+    """Higher tuple = higher quality item when breaking ties between near-duplicates."""
+    raw_score = hit.get("score")
+    score = float(raw_score) if isinstance(raw_score, int | float) else 0.0
+    text = str(hit.get("text") or "")
+    not_truncated = int(not text.rstrip().endswith(TRUNCATED_SUFFIX))
+    has_provenance = int(
+        bool(hit.get("document_id") or hit.get("tags") or hit.get("metadata"))
+    )
+    return (
+        score,
+        not_truncated,
+        has_provenance,
+        len(_content_tokens(text)),
+    )
+
+
+def _suppressed_entry(
+    hit: dict, reason: str, *, kept_id: str = "", pr: str = ""
+) -> dict:
+    entry = {"id": hit["id"], "scope": hit["scope"], "reason": reason}
+    if kept_id:
+        entry["kept_id"] = kept_id
+    if pr:
+        entry["pr"] = pr
+    return entry
+
+
+def _find_duplicate_match(hit: dict, chosen: list[dict]) -> tuple[int, str] | None:
+    for idx, other in enumerate(chosen):
+        if _similar(hit["text"], other["text"]):
+            same_id = bool(hit["id"] and hit["id"] == other["id"])
+            return idx, ("exact_id" if same_id else "near_duplicate")
+    return None
+
+
+def _dedup_hits(
+    candidates: list[dict],
+    limit: int,
+    *,
+    query: str = "",
+    known_repos: set[str] | None = None,
+    bot_limit: int | None = None,
+) -> tuple[list[dict], list[dict]]:
+    """Conservatively suppress near-duplicates and cross-repo PR collisions."""
+    query_scoped_prs, _ = _extract_scoped_prs(query, known_repos=known_repos)
+    chosen: list[dict] = []
+    suppressed: list[dict] = []
+    bot_kept = 0
+    for hit in candidates:
+        pr_mismatch = _pr_disambiguation_reason(hit, query_scoped_prs)
+        if pr_mismatch is not None:
+            reason, pr_num = pr_mismatch
+            suppressed.append(_suppressed_entry(hit, reason, pr=pr_num))
+            continue
+
+        matched = _find_duplicate_match(hit, chosen)
+        if matched is not None:
+            idx, match_reason = matched
+            other = chosen[idx]
+            if (
+                hit["scope"] == other["scope"]
+                and match_reason == "near_duplicate"
+                and _hit_quality(hit) > _hit_quality(other)
+            ):
+                chosen[idx] = hit
+                suppressed.append(
+                    _suppressed_entry(other, match_reason, kept_id=hit["id"])
+                )
+            else:
+                suppressed.append(
+                    _suppressed_entry(hit, match_reason, kept_id=other["id"])
+                )
+            continue
+
+        if bot_limit is not None and hit["scope"] == "bot" and bot_kept >= bot_limit:
+            continue
+        if len(chosen) >= limit:
+            break
+        chosen.append(hit)
+        if hit["scope"] == "bot":
+            bot_kept += 1
+    return chosen, suppressed
 
 
 def _merge(first: list[dict], shared: list[dict], limit: int) -> list[dict]:
     """Bot-scoped hits first, then user-wide ones, without near-duplicates."""
-    chosen: list[dict] = []
-    for hit in [*first, *shared]:
-        if len(chosen) >= limit:
-            break
-        if any(_similar(hit["text"], other["text"]) for other in chosen):
-            continue
-        chosen.append(hit)
+    chosen, _ = _dedup_hits([*first, *shared], limit)
     return chosen
 
 
@@ -916,11 +1322,28 @@ class HindsightMemoryPlugin(BotPlugin):
             self._recall_payload(query, scope, floor),
             timeout,
         )
-        return [
-            {"id": str(item.get("id") or ""), "text": item["text"], "scope": label}
-            for item in data.get("results", [])
-            if item.get("text")
-        ]
+        hits = []
+        for item in data.get("results", []):
+            if not item.get("text"):
+                continue
+            hit: dict = {
+                "id": str(item.get("id") or ""),
+                "text": item["text"],
+                "scope": label,
+            }
+            score = item.get("score")
+            if score is None:
+                score = item.get("rerank_score")
+            if isinstance(score, int | float):
+                hit["score"] = float(score)
+            if item.get("document_id"):
+                hit["document_id"] = str(item["document_id"])
+            if isinstance(item.get("tags"), list):
+                hit["tags"] = [str(t) for t in item["tags"]]
+            if isinstance(item.get("metadata"), dict):
+                hit["metadata"] = dict(item["metadata"])
+            hits.append(hit)
+        return hits
 
     def _recall(self, session, query: str, *, timeout: float) -> str:
         """The explicit memory_recall tool: user-wide, no floor, observation-first."""
@@ -1012,11 +1435,38 @@ class HindsightMemoryPlugin(BotPlugin):
             ),
         }
 
-    def _choose(self, got: dict[str, list[dict]], limit: int) -> list[dict]:
+    def _known_repos(self) -> set[str]:
+        repos: set[str] = set()
+        definition = getattr(self.bot, "definition", None)
+        for repo in getattr(definition, "pull_requests", None) or []:
+            repos.add(str(repo))
+        pr_events = getattr(self, "pr_events", None)
+        for repo in getattr(pr_events, "repos", None) or []:
+            repos.add(str(repo))
+        return repos
+
+    def _select_hits(
+        self, got: dict[str, list[dict]], limit: int, *, query: str = ""
+    ) -> tuple[list[dict], list[dict]]:
+        known_repos = self._known_repos()
         if self.scope == "user":
-            return _merge([], got.get("user", []), limit)
+            return _dedup_hits(
+                got.get("user", []), limit, query=query, known_repos=known_repos
+            )
         first_n = max(1, limit - 2)
-        return _merge(got.get("bot", [])[:first_n], got.get("shared", []), limit)
+        return _dedup_hits(
+            [*got.get("bot", []), *got.get("shared", [])],
+            limit,
+            query=query,
+            known_repos=known_repos,
+            bot_limit=first_n,
+        )
+
+    def _choose(
+        self, got: dict[str, list[dict]], limit: int, *, query: str = ""
+    ) -> list[dict]:
+        hits, _ = self._select_hits(got, limit, query=query)
+        return hits
 
     def prefetch_block(self, session, message: str, bot: str = "") -> dict:  # noqa: C901, PLR0912
         """{"text", "details", "models", "hits"} within the timeout."""
@@ -1055,7 +1505,7 @@ class HindsightMemoryPlugin(BotPlugin):
                     )
                 else:
                     got[label] = future.result()
-            hits = self._choose(got, limit)
+            hits, suppressed = self._select_hits(got, limit, query=message)
             if not hits and pending:
                 outcome = "timeout"
                 logger.warning("Hindsight prefetch timed out for bank %s", self.bank)
@@ -1070,6 +1520,8 @@ class HindsightMemoryPlugin(BotPlugin):
                     {"id": h["id"], "scope": h["scope"], "text": h["text"][:500]}
                     for h in hits
                 ],
+                suppressed_facts=suppressed,
+                suppressed_count=len(suppressed),
             )
             if models_list:
                 details["mental_models"] = [m["id"] for m in models_list]

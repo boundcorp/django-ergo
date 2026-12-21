@@ -274,7 +274,14 @@ def clear_stop(session_id) -> None:
         client.delete(_stop_key(session_id))
 
 
-def push_message(session_id, text: str, attachment_ids: list[str] | None = None, *, authenticated_user_id=None) -> str:
+def push_message(
+    session_id,
+    text: str,
+    attachment_ids: list[str] | None = None,
+    *,
+    authenticated_user_id=None,
+    author_user_id=None,
+) -> str:
     """Queue a message for the session's turn. Returns its id (to unsend it)."""
     item_id = uuid.uuid4().hex
     item = json.dumps(
@@ -283,6 +290,7 @@ def push_message(session_id, text: str, attachment_ids: list[str] | None = None,
             "text": text,
             "attachment_ids": [str(a) for a in attachment_ids or []],
             "authenticated_user_id": authenticated_user_id,
+            "author_user_id": author_user_id,
             "queued_at": time.time(),
         }
     )
@@ -415,13 +423,33 @@ def combine(items: list[dict]) -> tuple[str, list[str]]:
 
 
 def authenticated_author(items, session):
-    """Attribute a batch only when every item came from the same logged-in owner."""
+    """Attribute a batch to its authenticated Django user.
+
+    Only an interactive session batch from the session's owner carries
+    ``authenticated_by: "ergonaut_session"`` (for host review and ``owner_turn``).
+    API-key, page-action, and non-owner turns from one authenticated user carry
+    ``django_user_identity`` without ``authenticated_by``; mixed or unattributed
+    batches return ``None``.
+    """
+    from django.contrib.auth import get_user_model
     from django_ergo.conversation.identity import django_user_identity
 
-    ids = {item.get("authenticated_user_id") for item in items}
-    if len(ids) != 1 or None in ids or ids != {str(session.user_id)}:
+    interactive_ids = {item.get("authenticated_user_id") for item in items}
+    author_ids = {item.get("author_user_id") or item.get("authenticated_user_id") for item in items}
+    if (
+        len(interactive_ids) == 1
+        and None not in interactive_ids
+        and interactive_ids == {str(session.user_id)}
+        and author_ids == interactive_ids
+    ):
+        return {**django_user_identity(session.user), "authenticated_by": "ergonaut_session"}
+    if len(author_ids) != 1 or None in author_ids:
         return None
-    return {**django_user_identity(session.user), "authenticated_by": "ergonaut_session"}
+    author_id = next(iter(author_ids))
+    if author_id == str(session.user_id):
+        return django_user_identity(session.user)
+    sender = get_user_model().objects.filter(pk=author_id, is_active=True).first()
+    return django_user_identity(sender) if sender is not None else None
 
 
 def remove_uploads(rows) -> None:
@@ -801,12 +829,19 @@ def queue_message(
     *,
     interrupt: bool = False,
     authenticated_user_id=None,
+    author_user_id=None,
 ) -> bool:
     """Send a message: it steers the running turn, or starts one. ``interrupt`` stops the
     running turn first, so the message starts the next one. Returns as queue_turn does."""
     if interrupt:
         request_stop(session_id)
-    push_message(session_id, text, attachment_ids, authenticated_user_id=authenticated_user_id)
+    push_message(
+        session_id,
+        text,
+        attachment_ids,
+        authenticated_user_id=authenticated_user_id,
+        author_user_id=author_user_id,
+    )
     return queue_turn(session_id)
 
 

@@ -1100,3 +1100,329 @@ def test_sanitized_fleet_before_after_survival_within_observed_budgets():
     # Baseline dropped the vast majority (including 100% of Storytime); fix keeps 100%.
     assert naive_survived <= 1
     assert fixed_survived == total_facts
+
+
+# -- conservative dedup & repo-scoped PR disambiguation ------------------------
+
+
+def _recall_items(*items):
+    response = Mock()
+    response.json.return_value = {"results": list(items)}
+    return response
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_dedup_suppresses_near_duplicates_and_records_safe_metadata(monkeypatch):
+    """Audit-shaped near-duplicates (with metadata tails) are suppressed before render."""
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, json, headers, timeout: (
+            _recall_items(
+                {
+                    "id": "ac79bc5d",
+                    "text": (
+                        "Pending B2 approval for three yes/no calls in Episode B2. "
+                        "| When: 2026-12-16"
+                    ),
+                },
+                {
+                    "id": "8a9f1e57",
+                    "text": (
+                        "Pending B2 approval for three yes/no calls in Episode B2. "
+                        "| When: 2026-12-17"
+                    ),
+                },
+                {
+                    "id": "f3291cce",
+                    "text": (
+                        "Episode B2 has pending B2 approval for three yes/no calls."
+                    ),
+                },
+                {
+                    "id": "distinct-bot",
+                    "text": "Storytime uses free Ryan D3 voice as the default.",
+                },
+            )
+            if "tag_groups" in json
+            else _recall_items(
+                {
+                    "id": "ac79bc5d",
+                    "text": (
+                        "Pending B2 approval for three yes/no calls in Episode B2. "
+                        "| When: 2026-12-16"
+                    ),
+                },
+                {
+                    "id": "shared-release-order-1",
+                    "text": "Keep batch release order #357 -> #356 -> #355 for deploy.",
+                },
+                {
+                    "id": "shared-release-order-2",
+                    "text": "Batch release order #357 -> #356 -> #355 for deploy.",
+                },
+            )
+        ),
+    )
+    p = plugin({"top_k": 5})
+    [section] = rendered(p, message="check B2 approvals and release order")
+    hs = section.details["hindsight"]
+    assert hs["ids"] == ["ac79bc5d", "distinct-bot", "shared-release-order-1"]
+    assert [f["scope"] for f in hs["facts"]] == ["bot", "bot", "shared"]
+    assert hs["recalled_count"] == 3
+    assert hs["dropped_fact_ids"] == []
+    assert hs["truncated"] is False
+    assert hs["suppressed_count"] == 4
+    reasons = {(s["id"], s["scope"]): s for s in hs["suppressed_facts"]}
+    assert reasons[("8a9f1e57", "bot")]["reason"] == "near_duplicate"
+    assert reasons[("8a9f1e57", "bot")]["kept_id"] == "ac79bc5d"
+    assert reasons[("f3291cce", "bot")]["reason"] == "near_duplicate"
+    assert reasons[("ac79bc5d", "shared")]["reason"] == "exact_id"
+    assert reasons[("shared-release-order-2", "shared")]["reason"] == "near_duplicate"
+    # No raw text or payload fields leak into suppressed_facts.
+    for entry in hs["suppressed_facts"]:
+        assert set(entry) <= {"id", "scope", "reason", "kept_id", "pr"}
+        assert "Pending B2" not in str(entry)
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_dedup_preserves_higher_quality_item_and_bot_provenance(monkeypatch):
+    """Within a scope, non-truncated/higher-score beats stub; across scopes, bot wins."""
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, json, headers, timeout: (
+            _recall_items(
+                {
+                    "id": "bot-stub",
+                    "score": 0.70,
+                    "text": (
+                        "Studio-first ownership keeps durable jobs in Studio... [truncated]"
+                    ),
+                },
+                {
+                    "id": "bot-full",
+                    "score": 0.85,
+                    "document_id": "ergonaut-turn-10",
+                    "text": (
+                        "Studio-first ownership keeps durable jobs, rendering, and receipts in Studio."
+                    ),
+                },
+                {
+                    "id": "bot-shared-dup",
+                    "text": "Keep batch release order #357 -> #356 -> #355 for deploy.",
+                },
+            )
+            if "tag_groups" in json
+            else _recall_items(
+                {
+                    "id": "shared-dup-of-bot",
+                    "score": 0.99,
+                    "text": "Keep batch release order #357 -> #356 -> #355 for deploy.",
+                }
+            )
+        ),
+    )
+    [section] = rendered(plugin({"top_k": 5}), message="Studio-first ownership")
+    hs = section.details["hindsight"]
+    assert hs["ids"] == ["bot-full", "bot-shared-dup"]
+    assert [f["scope"] for f in hs["facts"]] == ["bot", "bot"]
+    assert "bot-full" in hs["ids"]
+    suppressed = {s["id"]: s for s in hs["suppressed_facts"]}
+    assert suppressed["bot-stub"]["reason"] == "near_duplicate"
+    assert suppressed["bot-stub"]["kept_id"] == "bot-full"
+    # Bot-scoped provenance wins over shared pass even with higher shared score.
+    assert suppressed["shared-dup-of-bot"]["scope"] == "shared"
+    assert suppressed["shared-dup-of-bot"]["kept_id"] == "bot-shared-dup"
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_dedup_does_not_suppress_distinct_scoped_decisions_or_short_facts(monkeypatch):
+    """Distinct PRs, episodes, platforms, polarities, and short nuances survive."""
+    distinct = [
+        "RevenueCat billing flags stay off until Android 1.0.3 checks pass.",
+        "RevenueCat billing flags stay off until iOS 1.0.3 checks pass.",
+        "Pending B2 approval for three yes/no calls.",
+        "Pending C2 approval for three yes/no calls.",
+        "PR #355 was merged cleanly.",
+        "PR #356 was merged cleanly.",
+        "Keep RevenueCat webhook flags off in prod.",
+        "Turn RevenueCat webhook flags on in prod.",
+        "Use D3",
+        "Storytime uses D3 for previews while ElevenLabs v4 stays paid upgrade only.",
+    ]
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, json, headers, timeout: (
+            _recall_items(
+                *[{"id": f"f-{i}", "text": t} for i, t in enumerate(distinct[:8])]
+            )
+            if "tag_groups" in json
+            else _recall_items(
+                *[{"id": f"f-{i + 8}", "text": t} for i, t in enumerate(distinct[8:])]
+            )
+        ),
+    )
+    [section] = rendered(plugin({"top_k": 12}), message="check all decisions")
+    hs = section.details["hindsight"]
+    assert hs["suppressed_count"] == 0
+    assert hs["suppressed_facts"] == []
+    assert len(hs["ids"]) == 10
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_repo_scoped_pr_disambiguation_stops_cross_repo_collision(monkeypatch):
+    """Reproduce audit cce110c4: Storytime #371 must not inject Nov23 bare/other-repo #371."""
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, json, headers, timeout: (
+            _recall_items(
+                {
+                    "id": "4376128d",
+                    "text": "PRs #371 and #391 were merged. | When: 2026-11-23",
+                },
+                {
+                    "id": "other-repo-pr",
+                    "document_id": "pr:boundcorp/django-ergo#371",
+                    "tags": ["repo:boundcorp/django-ergo"],
+                    "text": "GitHub pull request boundcorp/django-ergo#371 merged fix.",
+                },
+                {
+                    "id": "storytime-pr-371",
+                    "text": "Storytime PR #371 updated WebVTT caption handling.",
+                },
+                {
+                    "id": "storytime-general",
+                    "text": "Storytime defaults to free Ryan D3 voice.",
+                },
+            )
+            if "tag_groups" in json
+            else _recall_items(
+                {
+                    "id": "tagged-storytime-pr",
+                    "tags": ["repo:boundcorp/storytime"],
+                    "metadata": {"repo": "boundcorp/storytime", "number": "371"},
+                    "text": "PR #371 added caption export validation.",
+                }
+            )
+        ),
+    )
+    p = plugin({"top_k": 5})
+    for query in (
+        "Check Storytime PR #371 status",
+        "Check boundcorp/storytime#371",
+        "See https://github.com/boundcorp/storytime/pull/371",
+    ):
+        [section] = rendered(p, message=query)
+        hs = section.details["hindsight"]
+        assert hs["ids"] == [
+            "storytime-pr-371",
+            "storytime-general",
+            "tagged-storytime-pr",
+        ]
+        suppressed = {s["id"]: s for s in hs["suppressed_facts"]}
+        assert suppressed["4376128d"] == {
+            "id": "4376128d",
+            "scope": "bot",
+            "reason": "unscoped_pr_collision",
+            "pr": "371",
+        }
+        assert suppressed["other-repo-pr"] == {
+            "id": "other-repo-pr",
+            "scope": "bot",
+            "reason": "cross_repo_pr_mismatch",
+            "pr": "371",
+        }
+
+    # Unscoped query ("PR #371" without a repo) does not suppress bare #371 facts,
+    # nor does a common verb ("Merged PR #371") act as a bogus repo name.
+    for unscoped_query in ("What happened in PR #371?", "Check merged PR #371"):
+        [section] = rendered(p, message=unscoped_query)
+        hs = section.details["hindsight"]
+        assert "4376128d" in hs["ids"]
+        assert hs["suppressed_count"] == 0
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_dedup_preserves_452_truncation_telemetry_with_models(monkeypatch):
+    """Dedup metadata coexists with #452 reserve/truncation telemetry."""
+    memory._models_cache.clear()
+    models_by_id, facts = _storytime_fixture()
+    monkeypatch.setattr(httpx, "get", _mock_models_get(models_by_id))
+    monkeypatch.setattr(
+        httpx,
+        "post",
+        lambda url, json, headers, timeout: (
+            _recall_items(
+                {"id": "bot-0", "text": facts[0]},
+                {"id": "bot-0-dup", "text": f"{facts[0]} | When: 2026-12-05"},
+            )
+            if "tag_groups" in json
+            else _recall_items(
+                {"id": "sh-1", "text": facts[1]},
+                {"id": "sh-2", "text": facts[2]},
+            )
+        ),
+    )
+    p = plugin({"mental_models": ["bot-storytime", "app-storytime"], "top_k": 5})
+    ctx = ToolContext(bot=p.bot, session=session(), turn={})
+    [source] = p.always_context_sources(ctx, "Update shot rules")
+    section = source.render(493)
+    assert section is not None
+    assert section.tokens <= 493
+    hs = section.details["hindsight"]
+    assert hs["ids"] == ["bot-0", "sh-1", "sh-2"]
+    assert hs["recalled_count"] == 3
+    assert hs["dropped_fact_ids"] == []
+    assert hs["truncated"] is True
+    assert hs["mental_models"] == ["bot-storytime", "app-storytime"]
+    assert hs["suppressed_count"] == 1
+    assert hs["suppressed_facts"] == [
+        {
+            "id": "bot-0-dup",
+            "scope": "bot",
+            "reason": "near_duplicate",
+            "kept_id": "bot-0",
+        }
+    ]
+
+
+@override_settings(HINDSIGHT_URL="http://hindsight.test:8888")
+def test_dedup_does_not_alter_author_or_provenance_filtering(monkeypatch, events):
+    """Missing/null author remains backward compatible; forwarded/bot/system stay skipped."""
+    monkeypatch.setattr(
+        httpx, "post", Mock(return_value=recall_response("Alice likes tea"))
+    )
+    p = plugin()
+    # Missing/null author (backward compatibility) still runs prefetch.
+    [sec] = rendered(p, turn={})
+    assert "Alice likes tea" in sec.body
+    # Forwarded, bot, and system turns stay skipped.
+    for blocked in (
+        {
+            "message_author": {"kind": "django_user", "ref": "1"},
+            "message_provenance": {"kind": "forwarded"},
+        },
+        {"message_author": {"kind": "bot", "ref": "devbox"}},
+        {"message_author": {"kind": "system", "ref": "ergo"}},
+    ):
+        assert rendered(p, turn=blocked) == []
+        assert (events[-1]["event"], events[-1]["outcome"]) == ("prefetch", "skipped")
+
+
+def test_dedup_never_merges_distinct_numeric_constraints():
+    from django_ergo.plugins.hindsight_memory import _similar
+
+    for first, second in [
+        ("$5", "$10"),
+        ("$5", "€5"),
+        ("5%", "10%"),
+        ("5 shots", "50 shots"),
+        ("2026-12-13", "2026-12-20"),
+    ]:
+        assert not _similar(
+            f"Lee approved a cumulative project image limit of {first} for the preview package only.",
+            f"Lee approved a cumulative project image limit of {second} for the preview package only.",
+        )

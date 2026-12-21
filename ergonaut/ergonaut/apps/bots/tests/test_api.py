@@ -609,15 +609,143 @@ def test_only_interactive_messages_receive_authenticated_author(client, cook, us
         ).status_code
         == 200
     )
-    rows = (
-        ConversationSession.objects.get(id=session_id)
-        .messages.filter(role="user", content_blocks__block_type="text")
-        .order_by("sequence")
-    )
+    session = ConversationSession.objects.get(id=session_id)
+    rows = session.messages.filter(role="user", content_blocks__block_type="text").order_by("sequence")
     first, second = list(rows)
     assert first.author.get("authenticated_by") == "ergonaut_session"
     assert first.author.get("ref") == str(cook.pk)
+    assert second.author.get("kind") == "django_user"
+    assert second.author.get("ref") == str(cook.pk)
     assert "authenticated_by" not in second.author
+
+    # StructuredCall.metadata persists authenticated message_author for both direct web
+    # and API-key/CNC turns, while only direct interactive web gets ergonaut_session.
+    calls = list(session.structured_calls.filter(kind="chat_reply").order_by("created_at"))
+    assert len(calls) == 2
+    assert calls[0].metadata["message_author"]["authenticated_by"] == "ergonaut_session"
+    assert calls[0].metadata["message_author"]["ref"] == str(cook.pk)
+    assert calls[1].metadata["message_author"]["kind"] == "django_user"
+    assert calls[1].metadata["message_author"]["ref"] == str(cook.pk)
+    assert "authenticated_by" not in calls[1].metadata["message_author"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_evidence_author_provenance_across_web_api_forwarded_bot_system_and_legacy(
+    client, cook, admin_user, use_bots, monkeypatch
+):
+    from django.contrib.auth import get_user_model
+    from django.test import Client
+    from django_ergo.bots import messaging
+    from django_ergo.conversation.models import ConversationSession
+
+    from ergonaut.apps.bots import tasks
+    from ergonaut.apps.bots.tasks import authenticated_author, queue_message
+    from ergonaut.apps.users.models import ApiKey
+
+    monkeypatch.setattr(tasks, "start_daemon", lambda fn, *a, **kw: fn(*a, **kw))
+
+    User = get_user_model()
+    other = User.objects.create_user(username="other-user", email="other@example.com")
+    other_session = ConversationSession.objects.create(user=other, bot_name="kitchen", metadata={"bot_role": "root"})
+
+    use_bots(
+        say("Superuser web."),
+        say("API key."),
+        say("Event."),
+        say("Forwarded."),
+        say("Bot msg."),
+        say("Legacy."),
+    )
+
+    # 1. Superuser direct web turn to another user's session keeps superuser identity
+    #    without elevating to owner_turn (no authenticated_by: ergonaut_session).
+    admin_client = Client()
+    admin_client.force_login(admin_user)
+    assert (
+        post(
+            admin_client,
+            f"/api/sessions/{other_session.id}/messages",
+            {"text": "Admin check"},
+        ).status_code
+        == 200
+    )
+    web_call = other_session.structured_calls.filter(kind="chat_reply").latest("created_at")
+    assert web_call.metadata["message_author"]["kind"] == "django_user"
+    assert web_call.metadata["message_author"]["ref"] == str(admin_user.pk)
+    assert "authenticated_by" not in web_call.metadata["message_author"]
+
+    # 2. API-key / remote CNC-style request by admin_user also records django_user identity.
+    _, key = ApiKey.issue(admin_user, "cnc-remote")
+    api = Client()
+    assert (
+        api.post(
+            f"/api/sessions/{other_session.id}/messages",
+            json.dumps({"text": "CNC turn"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        ).status_code
+        == 200
+    )
+    api_call = other_session.structured_calls.filter(kind="chat_reply").latest("created_at")
+    assert api_call.metadata["message_author"]["kind"] == "django_user"
+    assert api_call.metadata["message_author"]["ref"] == str(admin_user.pk)
+    assert "authenticated_by" not in api_call.metadata["message_author"]
+
+    # 3. System event never becomes human.
+    messaging.send_event(other_session, "Worker completed", source="worker:1", source_label="Worker")
+    event_call = other_session.structured_calls.filter(kind="chat_reply").latest("created_at")
+    assert event_call.metadata["message_author"]["kind"] == "system"
+    assert event_call.metadata["message_provenance"]["kind"] == "event"
+
+    # 4. Forwarded message preserves original author and forwarded provenance.
+    sender_session = ConversationSession.objects.create(user=cook, bot_name="kitchen", metadata={"bot_role": "root"})
+    forwarded_author = {"kind": "django_user", "ref": str(cook.pk), "display_name": "cook"}
+    messaging.send(
+        sender_session,
+        other_session,
+        "Please handle this",
+        metadata={
+            "forwarded": True,
+            "message_author": forwarded_author,
+            "message_provenance": {
+                "kind": "forwarded",
+                "origin": {"session_id": str(sender_session.id), "timestamp": "2026-12-21T00:00:00+00:00"},
+            },
+        },
+    )
+    fwd_call = other_session.structured_calls.filter(kind="chat_reply").latest("created_at")
+    assert fwd_call.metadata["message_author"] == forwarded_author
+    assert fwd_call.metadata["message_provenance"]["kind"] == "forwarded"
+
+    # 4b. Bot-to-bot message stays bot-authored and never becomes human.
+    messaging.send(sender_session, other_session, "Bot status report", metadata={"report": True})
+    bot_call = other_session.structured_calls.filter(kind="chat_reply").latest("created_at")
+    assert bot_call.metadata["message_author"]["kind"] == "bot"
+    assert bot_call.metadata["message_author"]["ref"] == "kitchen"
+    assert bot_call.metadata["message_provenance"]["kind"] == "report"
+
+    # 5. Backward compatibility: legacy/unattributed or mixed-user inbox batches return None.
+    assert authenticated_author([{"text": "legacy"}], other_session) is None
+    assert (
+        authenticated_author(
+            [
+                {"text": "a", "authenticated_user_id": str(other.pk)},
+                {"text": "b", "author_user_id": str(admin_user.pk)},
+            ],
+            other_session,
+        )
+        is None
+    )
+    # Pre-deploy interactive item (authenticated_user_id only, no author_user_id) still works.
+    legacy_interactive = authenticated_author(
+        [{"text": "old-web", "authenticated_user_id": str(other.pk)}], other_session
+    )
+    assert legacy_interactive["authenticated_by"] == "ergonaut_session"
+    assert legacy_interactive["ref"] == str(other.pk)
+    # Direct queue_message with missing author still runs cleanly (null message_author).
+    queue_message(other_session.id, "Unattributed legacy")
+    legacy_call = other_session.structured_calls.filter(kind="chat_reply").latest("created_at")
+    assert "message_author" not in legacy_call.metadata
 
 
 @pytest.mark.django_db(transaction=True)

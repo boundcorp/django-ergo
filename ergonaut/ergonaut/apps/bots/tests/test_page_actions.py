@@ -187,7 +187,10 @@ def test_built_in_table_actions_share_table_validation_and_honor_page_writes(cli
 @pytest.mark.django_db(transaction=True)
 def test_ergo_ask_posts_through_the_chat_queue(client, kitchen, cook, monkeypatch):
     queued = []
-    monkeypatch.setattr("ergonaut.api.bots.queue_message", lambda *args: queued.append(args) or False)
+    monkeypatch.setattr(
+        "ergonaut.api.bots.queue_message",
+        lambda *args, **kwargs: queued.append((args, kwargs)) or False,
+    )
 
     def ask(text, chat):
         return call(
@@ -207,11 +210,12 @@ def test_ergo_ask_posts_through_the_chat_queue(client, kitchen, cook, monkeypatc
     assert (
         thread["chat"] == "Plan brunch" and sessions[thread["session_id"]].parent_id == sessions[main["session_id"]].id
     )
-    assert [entry[1] for entry in queued] == [
+    assert [entry[0][1] for entry in queued] == [
         "From the Pantry page: Need flour",
         "From the Pantry page: Plan dinner",
         "From the Pantry page: Plan brunch",
     ]
+    assert all(entry[1] == {"author_user_id": str(cook.pk)} for entry in queued)
     invalid = ask("", "main")
     assert (invalid.status_code, invalid.json()["detail"]) == (400, "ergo.ask: text must be a non-empty string")
 
