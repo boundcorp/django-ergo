@@ -4,6 +4,8 @@ import json
 import os
 from urllib.parse import urlsplit
 
+from django_ergo.conversation.inference_policy import FIREWORKS_BASE_URL
+from django_ergo.conversation.inference_policy import FIREWORKS_KEY_ENV
 from django_ergo.conversation.inference_policy import effective_anthropic_base_url
 from django_ergo.conversation.inference_policy import effective_openai_base_url
 
@@ -11,6 +13,7 @@ KEY_ENVS = {
     "openai": ["OPENAI_API_KEY"],
     "claude": ["ANTHROPIC_API_KEY"],
     "google": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+    "fireworks_metered": [FIREWORKS_KEY_ENV],
 }
 
 
@@ -25,6 +28,8 @@ def identity(kind, transport, config, *, key_env="", account="", model=""):  # n
         endpoint = effective_anthropic_base_url(endpoint)
     elif kind == "google":
         endpoint = endpoint or "https://generativelanguage.googleapis.com/v1beta"
+    elif kind == "fireworks_metered":
+        endpoint = FIREWORKS_BASE_URL
     parsed = urlsplit(str(endpoint))
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         msg = "Guarded endpoint must not contain URL credentials, query or fragment"

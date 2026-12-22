@@ -149,15 +149,17 @@ from django_ergo.protected_env import is_protected_env
 
 PROVIDERS_FILE = "providers.yaml"
 ROUTING_FILE = "routing.md"
-ENGINE_TYPES = ("openai", "claude", "google")
+ENGINE_TYPES = ("openai", "claude", "google", "fireworks_metered")
 # Worker-only subscriptions: no chat engine, only coding agents (bots.routing.WORKER_AGENTS).
 WORKER_TYPES = ("omp", "antigravity")
 PROVIDER_TYPES = (*ENGINE_TYPES, *WORKER_TYPES)
 GOOGLE_KEY_ENV = "GEMINI_API_KEY"
+FIREWORKS_METERED_KEY_ENV = "FIREWORKS_API_KEY"
 TRANSPORTS = {
     "openai": ("api", "cli"),
     "claude": ("api", "cli"),
     "google": ("api",),
+    "fireworks_metered": ("api",),
     "omp": ("cli",),
     "antigravity": ("cli",),
 }
@@ -288,11 +290,11 @@ class Provider:
                 if self.type == "antigravity"
                 else bool(shutil.which("omp"))
             )
-        if self.transport == "cli" and self.type == "openai":
-            from django_ergo.conversation.engines.codex_cli import codex_installed
-
-            return codex_installed(self.config.get("command", ""))
         if self.transport == "cli":
+            if self.type == "openai":
+                from django_ergo.conversation.engines.codex_cli import codex_installed
+
+                return codex_installed(self.config.get("command", ""))
             from django_ergo.conversation.engines.claude_code import claude_installed
 
             return claude_installed(self.config.get("command", ""))
@@ -300,7 +302,10 @@ class Provider:
             from django_ergo.conversation.engines.google_wire import configured
 
             return configured(self.api_key_env)
-        return not self.api_key_env or bool(os.environ.get(self.api_key_env))
+        key_env = self.api_key_env or (
+            FIREWORKS_METERED_KEY_ENV if self.type == "fireworks_metered" else ""
+        )
+        return not key_env or bool(os.environ.get(key_env))
 
 
 @dataclass
@@ -402,7 +407,7 @@ class Providers:
         return provider.type, config, provider.api_key_env
 
     @classmethod
-    def from_dict(cls, data: dict) -> Providers:  # noqa: C901
+    def from_dict(cls, data: dict) -> Providers:  # noqa: C901, PLR0912, PLR0915
         if not isinstance(data, dict):
             msg = f"{PROVIDERS_FILE} must be a mapping"
             raise ProvidersError(msg)
@@ -428,6 +433,9 @@ class Providers:
             if billing not in BILLING_KINDS:
                 msg = f"Provider {name!r}: billing must be one of {', '.join(BILLING_KINDS)}"
                 raise ProvidersError(msg)
+            if kind == "fireworks_metered" and billing != METERED:
+                msg = f"Provider {name!r}: fireworks_metered must use billing: metered"
+                raise ProvidersError(msg)
             provider = Provider(
                 name=str(name),
                 type=kind,
@@ -435,7 +443,11 @@ class Providers:
                 api_key_env=str(
                     spec.get("api_key_env")
                     or spec.get("key_env")
-                    or (GOOGLE_KEY_ENV if kind == "google" else "")
+                    or (
+                        FIREWORKS_METERED_KEY_ENV
+                        if kind == "fireworks_metered"
+                        else (GOOGLE_KEY_ENV if kind == "google" else "")
+                    )
                 ),
                 config=dict(spec.get("config") or {}),
                 account=_worker_account(name, kind, spec),
@@ -494,18 +506,29 @@ class Providers:
         result._check_public()
         return result
 
+    def _check_public_ref(
+        self, ref: str, where: str, *, allow_metered_fw: bool = False
+    ) -> None:
+        if self.is_private(ref):
+            msg = f"{where}: {ref!r} is private; public routes cannot reference private pools"
+            raise ProvidersError(msg)
+        if (
+            not allow_metered_fw
+            and (found := self.find(ref))
+            and found[0].type == "fireworks_metered"
+        ):
+            msg = f"{where}: {ref!r} uses fireworks_metered; select it through a metered pool"
+            raise ProvidersError(msg)
+
     def _check_public(self) -> None:
         """No public provider, model, default, tier or agent names a private one."""
         for provider in self.providers.values():
             self._check_public_provider(provider)
-        if self.is_private(self.default):
-            msg = f"default {self.default!r} is private; the default must be a public model"
-            raise ProvidersError(msg)
+        if self.default:
+            self._check_public_ref(self.default, "default")
         for tier, refs in self.routing.tiers.items():
             for ref in refs:
-                if self.is_private(ref):
-                    msg = f"tiers.{tier}: {ref!r} is private; tiers are public only"
-                    raise ProvidersError(msg)
+                self._check_public_ref(ref, f"tiers.{tier}")
         for tier, choices in self.routing.agents.items():
             for choice in choices:
                 if self.is_private(choice.model) or self.is_private(choice.provider):
@@ -517,15 +540,29 @@ class Providers:
         if provider.name in self.pool_names() or names_private_model(provider.name):
             msg = f"{where}: the name is reserved for {PRIVATE_POOLS_KEY}"
             raise ProvidersError(msg)
-        if is_protected_env(provider.api_key_env):
+        if is_protected_env(provider.api_key_env) and not (
+            provider.type == "fireworks_metered"
+            and provider.api_key_env == FIREWORKS_METERED_KEY_ENV
+        ):
             msg = f"{where}: {provider.api_key_env} is reserved for {PRIVATE_POOLS_KEY}"
             raise ProvidersError(msg)
         for model in provider.models.values():
             if self.is_private(model.name):
                 msg = f"{where}: {model.name!r} is a private model; list it under {PRIVATE_POOLS_KEY}"
                 raise ProvidersError(msg)
+        self._check_public_endpoints(provider, where)
+
+    @staticmethod
+    def _check_public_endpoints(provider: Provider, where: str) -> None:
         configs = (provider.config, *(m.config for m in provider.models.values()))
         for config in configs:
+            if provider.type == "fireworks_metered":
+                for key in ("base_url", "api_base", "endpoint", "url", "api_key"):
+                    if config.get(key) is not None:
+                        msg = (
+                            f"{where}: {key} can't be configured for fireworks_metered"
+                        )
+                        raise ProvidersError(msg)
             for key in ("base_url", "api_base", "endpoint"):
                 if is_private_host(url_host(config.get(key))):
                     msg = f"{where}: {key} points at a private inference endpoint"

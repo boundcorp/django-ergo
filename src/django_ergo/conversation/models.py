@@ -17,6 +17,7 @@ class EngineType(models.TextChoices):
     CLAUDE = "claude", "Claude"
     OPENAI = "openai", "OpenAI"
     FIREWORKS = "fireworks", "Fireworks (private pool)"
+    FIREWORKS_METERED = "fireworks_metered", "Fireworks (metered)"
     GOOGLE = "google", "Google Gemini"
 
 

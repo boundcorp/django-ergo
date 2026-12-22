@@ -958,7 +958,9 @@ class Bot:
                 "through a private pool selector (private_pools in providers.yaml)"
             )
             raise PolicyError(msg)
-        if is_protected_env(key_env):
+        if is_protected_env(key_env) and not (
+            engine_type == "fireworks_metered" and key_env == "FIREWORKS_API_KEY"
+        ):
             msg = f"Bot {self.name!r}: {key_env} is reserved for private inference"
             raise PolicyError(msg)
         with_effort(config, engine_type, transport, self.session_effort(session))
@@ -980,6 +982,14 @@ class Bot:
             from django_ergo.conversation.engines.google_wire import configured
 
             if not configured(key_env):
+                msg = f"Bot {self.name!r} needs the {key_env} environment variable"
+                raise RuntimeError(msg)
+            config["api_key_env"] = key_env
+            return
+        if engine_type == "fireworks_metered":
+            # Metered Fireworks reads FIREWORKS_API_KEY at send time inside its
+            # guarded transport; the key itself never enters config.
+            if not os.environ.get(key_env):
                 msg = f"Bot {self.name!r} needs the {key_env} environment variable"
                 raise RuntimeError(msg)
             config["api_key_env"] = key_env

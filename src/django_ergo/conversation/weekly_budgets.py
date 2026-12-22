@@ -31,13 +31,19 @@ NO_EXPIRY = dt.datetime(2099, 12, 31, 23, 59, 59, tzinfo=dt.UTC)
 MAX_NOTE_LENGTH = 200
 IDENTITY_PARTS = 6
 # Wire type -> the vendor that type natively speaks to.
-FAMILIES = {"openai": "openai", "google": "google", "claude": "anthropic"}
+FAMILIES = {
+    "openai": "openai",
+    "google": "google",
+    "claude": "anthropic",
+    "fireworks_metered": "fireworks",
+}
 # The first-party API host of each vendor. An OpenAI-compatible endpoint is
 # billed by whoever owns its host, whatever wire type it speaks.
 VENDOR_HOSTS = {
     "api.openai.com": "openai",
     "generativelanguage.googleapis.com": "google",
     "api.anthropic.com": "anthropic",
+    "api.fireworks.ai": "fireworks",
 }
 LEDGER_PREFIX = "grant:"  # InferenceRequest.pool of metered (spend_guard) attempts
 
