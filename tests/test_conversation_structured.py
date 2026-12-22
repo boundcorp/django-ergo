@@ -1318,3 +1318,70 @@ async def test_authenticated_approval_binds_persisted_batch_and_pending(user, ta
             ]
     finally:
         authenticated_approval_batch.reset(token)
+
+
+async def test_soft_budget_warning_fires_once_at_80_percent_and_wraps_up_at_100(user):
+    responses = [
+        claude_tool("lookup", {"q": f"q{i}"}, tool_id=f"t{i}") for i in range(1, 100)
+    ] + [claude_tool("submit_output", VALID_PLAN, tool_id="t100")]
+    engine = claude_engine(*responses)
+    spec = StructuredCallSpec(
+        kind="planner",
+        system_prompt="Plan carefully.",
+        response_model=Plan,
+        toolkits=[LookupToolkit()],
+        max_turns=100,
+        wrap_up=True,
+    )
+
+    result = await run_structured_call(spec, "Plan", user=user, engine=engine)
+
+    assert result.ok
+    assert result.call.turns_used == 100
+    calls = engine._client.calls
+    assert len(calls) == 100
+    expected_warning = (
+        "20 tool calls remaining in this turn — dispatch your worker or wrap up cleanly"
+    )
+    for idx in range(79):
+        assert expected_warning not in calls[idx]["system"]
+    assert expected_warning in calls[79]["system"]
+    assert "lookup" in [t["name"] for t in calls[79]["tools"]]
+    for idx in range(80, 99):
+        assert "tool calls remaining in this turn" not in calls[idx]["system"]
+    assert [t["name"] for t in calls[99]["tools"]] == ["submit_output"]
+    assert "last step" in calls[99]["system"]
+    assert "tool calls remaining in this turn" not in calls[99]["system"]
+
+
+async def test_soft_budget_warning_not_duplicated_across_pause_resume(user):
+    toolkit = ApprovalToolkit()
+    engine = claude_engine(
+        *[claude_tool("lookup", {"q": f"q{i}"}, tool_id=f"l{i}") for i in range(1, 8)],
+        claude_tool("delete_all", {"scope": "tmp"}, tool_id="d8"),
+        claude_tool("lookup", {"q": "q9"}, tool_id="l9"),
+        claude_tool("submit_output", VALID_PLAN, tool_id="s10"),
+    )
+    spec = StructuredCallSpec(
+        kind="planner",
+        system_prompt="Plan carefully.",
+        response_model=Plan,
+        toolkits=[LookupToolkit(), toolkit],
+        max_turns=10,
+        wrap_up=True,
+    )
+
+    paused = await run_structured_call(
+        spec, "Plan", user=user, engine=engine, allow_approvals=True
+    )
+    assert paused.status == StructuredCallStatus.AWAITING_APPROVAL
+    assert paused.call.turns_used == 8
+    assert paused.call.metadata.get("soft_budget_warning_sent") is True
+    assert "2 tool calls remaining" in engine._client.calls[7]["system"]
+
+    done = await structured.resume_structured_call(
+        spec, paused.call, {"d8": True}, engine=engine
+    )
+    assert done.ok
+    assert "tool calls remaining" not in engine._client.calls[8]["system"]
+    assert "last step" in engine._client.calls[9]["system"]

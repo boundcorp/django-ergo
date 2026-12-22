@@ -122,7 +122,7 @@ def chat_reply_spec(
     toolkits: list[Toolkit] | None = None,
     *,
     instructions: str = "",
-    max_turns: int = 50,
+    max_turns: int = 100,
     max_tokens: int | None = None,
     updates: ConversationSession | None = None,
 ) -> StructuredCallSpec:

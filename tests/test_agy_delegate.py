@@ -4363,3 +4363,231 @@ pools:
     assert result.text == "Pooled agy reply."
     assert result.call.engine_type == "antigravity"
     assert (result.call.metadata or {}).get("delegate_skipped") is None
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegate_bridge_warns_once_at_80_percent_and_stops_at_100(tmp_path):
+    from django_ergo.conversation.adapters import ClaudeToolAdapter
+    from django_ergo.conversation.delegate import DelegateToolBridge
+    from django_ergo.conversation.models import MessageBlock
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.structured import StructuredCallSpec
+    from django_ergo.conversation.structured import _MemoryTranscript
+    from django_ergo.conversation.structured import _Run
+    from django_ergo.conversation.tool_dispatch import ToolError
+    from django_ergo.conversation.toolkit import Toolkit
+    from tests.test_conversation_structured import Plan
+    from tests.test_conversation_structured import claude_engine
+
+    class MixedToolkit(Toolkit):
+        def has_tool(self, tool_name):
+            return tool_name in {"ping", "boom"}
+
+        def execute_tool(self, tool_name, arguments):
+            if tool_name == "boom":
+                msg = "bad input"
+                raise ToolError(msg, category="invalid_argument")
+            return {"n": arguments["n"]}
+
+        def get_tools_schema(self, adapter):
+            return [
+                {"name": "ping", "input_schema": {"type": "object"}},
+                {"name": "boom", "input_schema": {"type": "object"}},
+            ]
+
+        def render_overview(self):
+            return ""
+
+    user = await User.objects.acreate(username="bridge-budget")
+    session = await ConversationSession.objects.acreate(user=user, bot_name="ficsit")
+    engine = claude_engine()
+    spec = StructuredCallSpec(
+        kind="chat_reply",
+        response_model=Plan,
+        toolkits=[MixedToolkit()],
+        max_turns=100,
+        output_tool_name="send_reply",
+    )
+    call = await StructuredCall.objects.acreate(
+        kind="chat_reply", user=user, session=session, request="go"
+    )
+    transcript = _MemoryTranscript(engine, call, [])
+    run = _Run(engine, transcript, call, spec, user, None, allow_approvals=False)
+    run.adapter = ClaudeToolAdapter()
+    bridge = DelegateToolBridge(run, max_calls=100)
+
+    expected_warning = (
+        "20 tool calls remaining in this turn — dispatch your worker or wrap up cleanly"
+    )
+    for i in range(1, 101):
+        tool_name = "boom" if i == 80 else "ping"
+        res = await bridge.call_tool({"name": tool_name, "arguments": {"n": i}})
+        texts = [block["text"] for block in res["content"]]
+        if i == 80:
+            assert res["isError"] is True
+            # Structured JSON error payload in content[0] remains valid JSON.
+            payload = json.loads(texts[0])
+            assert payload["category"] == "invalid_argument"
+            assert payload["error"] == "bad input"
+            assert texts[1] == expected_warning
+        else:
+            assert res["isError"] is False
+            assert len(texts) == 1
+            assert json.loads(texts[0]) == {"n": i}
+
+    # Transcript keeps clean tool results without the injected warning text.
+    assert len(transcript.messages) == 200
+    assert "tool calls remaining" not in json.dumps(transcript.messages)
+    assert not await MessageBlock.objects.filter(
+        message__session=session, tool_result_content__contains="tool calls remaining"
+    ).aexists()
+
+    # Call 101 hits the hard stop at 100.
+    over = await bridge.call_tool({"name": "ping", "arguments": {"n": 101}})
+    assert over["isError"] is True
+    assert "limit of 100 tool calls" in over["content"][0]["text"]
+
+
+def _fake_bridge_run():
+    from django_ergo.conversation.adapters import ClaudeToolAdapter
+    from django_ergo.conversation.structured import StructuredCallSpec
+    from django_ergo.conversation.toolkit import Toolkit
+    from tests.test_conversation_structured import Plan
+
+    class SimpleToolkit(Toolkit):
+        def has_tool(self, tool_name):
+            return tool_name == "ping"
+
+        def execute_tool(self, tool_name, arguments):
+            return f"pong-{arguments['n']}"
+
+        def get_tools_schema(self, adapter):
+            return [{"name": "ping", "input_schema": {"type": "object"}}]
+
+        def render_overview(self):
+            return ""
+
+    async def append_tool_exchange(_calls):
+        return None
+
+    async def run_tool(name, args, _tool_id, **_kwargs):
+        if name == "send_reply":
+            return "Validation error", True
+        return f"pong-{args['n']}", False
+
+    return SimpleNamespace(
+        spec=StructuredCallSpec(
+            kind="chat_reply",
+            response_model=Plan,
+            toolkits=[SimpleToolkit()],
+            max_turns=100,
+            output_tool_name="send_reply",
+        ),
+        toolkits=[SimpleToolkit()],
+        adapter=ClaudeToolAdapter(),
+        transcript=SimpleNamespace(append_tool_exchange=append_tool_exchange),
+        submit=SimpleNamespace(),
+        fence=None,
+        call=SimpleNamespace(metadata={}),
+        needs_approval=lambda _name: False,
+        run_tool=run_tool,
+    )
+
+
+@pytest.mark.asyncio
+async def test_delegate_bridge_accounts_for_previous_calls_and_skips_output_tool():
+    from django_ergo.conversation.delegate import DelegateToolBridge
+
+    fake_run = _fake_bridge_run()
+    # Resumed segment: 30 previous calls, 70 remaining -> call 50 hits 80/100 (20 left).
+    bridge = DelegateToolBridge(fake_run, max_calls=70, previous_calls=30)
+    for i in range(1, 50):
+        res = await bridge.call_tool({"name": "ping", "arguments": {"n": i}})
+        assert len(res["content"]) == 1
+
+    # Output tool at call 80 skips the warning and leaves warning_sent False.
+    out_res = await bridge.call_tool({"name": "send_reply", "arguments": {"x": 1}})
+    assert len(out_res["content"]) == 1
+    assert bridge.warning_sent is False
+
+    # Next non-output call (total 81, 19 left) gets the warning once.
+    warn_res = await bridge.call_tool({"name": "ping", "arguments": {"n": 50}})
+    assert [b["text"] for b in warn_res["content"]] == [
+        "pong-50",
+        "19 tool calls remaining in this turn — dispatch your worker or wrap up cleanly",
+    ]
+    assert bridge.warning_sent is True
+
+    # Subsequent calls and a new resumed bridge with warning_sent=True never duplicate.
+    next_res = await bridge.call_tool({"name": "ping", "arguments": {"n": 51}})
+    assert len(next_res["content"]) == 1
+
+    resumed_after_warning = DelegateToolBridge(
+        fake_run, max_calls=15, previous_calls=85, warning_sent=True
+    )
+    after = await resumed_after_warning.call_tool(
+        {"name": "ping", "arguments": {"n": 86}}
+    )
+    assert len(after["content"]) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegated_turn_persists_warning_flag_across_pause_resume(tmp_path, agy):
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    tools = TOOLS.replace(
+        '@bot_tool(description="Count',
+        '@bot_tool(repeat_safe=True, description="Count',
+    )
+    bot = load_bot(
+        tmp_path,
+        FICSIT_YAML + "    max_turns: 10\n",
+        tools=tools,
+    )
+    session = await owner_chat(bot)
+    # 7 read calls + 1 approval-gated call (call 8 = 80% of 10 -> pauses before result).
+    agy.plan(
+        *[
+            {"call": "pantry_count", "arguments": {"item": f"item-{i}"}}
+            for i in range(1, 8)
+        ],
+        {"call": "add_to_list", "arguments": {"item": "milk", "qty": 1}},
+    )
+    paused = await bot.ask(session, "Count and add milk")
+    assert paused.needs_approval
+    call = paused.call
+    assert call.metadata["delegate_tool_call_count"] == 8
+    assert call.metadata["delegate_budget_warning_sent"] is False
+
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-warn",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    await call.asave(update_fields=["metadata"])
+
+    # After resume, call 9 (1 remaining) warns once; send_reply finishes cleanly.
+    agy.plan(
+        {"call": "pantry_count", "arguments": {"item": "final"}},
+        reply("Done."),
+    )
+    token = authenticated_approval_batch.set(batch)
+    try:
+        done = await bot.resume(session, {tool_id: True})
+    finally:
+        authenticated_approval_batch.reset(token)
+
+    assert done.call.status == StructuredCallStatus.COMPLETED
+    assert done.call.metadata["delegate_budget_warning_sent"] is True
+    final_call = [e for e in agy.log() if e.get("call") == "pantry_count"][-1]
+    assert [b["text"] for b in final_call["result"]["content"]][1] == (
+        "1 tool calls remaining in this turn — dispatch your worker or wrap up cleanly"
+    )

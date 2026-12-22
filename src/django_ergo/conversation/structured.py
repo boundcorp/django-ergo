@@ -797,6 +797,25 @@ def _budget_stop(
     _fail(call, meter.explain(call, stop), BUDGET_ERROR_CATEGORY)
 
 
+MIN_SOFT_BUDGET_TURNS = 5
+
+
+def soft_budget_threshold(total_budget: int) -> int | None:
+    """Return the 80% call/step threshold when the budget is large enough."""
+    if total_budget < MIN_SOFT_BUDGET_TURNS:
+        return None
+    threshold = (total_budget * 4) // MIN_SOFT_BUDGET_TURNS
+    return threshold if threshold < total_budget else None
+
+
+def soft_budget_warning(remaining: int) -> str:
+    """Concise wrap-up notice shown once when 80% of a turn budget is used."""
+    return (
+        f"{remaining} tool calls remaining in this turn — "
+        "dispatch your worker or wrap up cleanly"
+    )
+
+
 def _wrap_up_note(spec: StructuredCallSpec, max_turns: int) -> str:
     return (
         f"This is your last step for this turn ({max_turns} steps used). "
@@ -1156,6 +1175,8 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
     max_turns = (
         spec.max_turns if meter is None else min(spec.max_turns, meter.budget.max_turns)
     )
+    threshold = soft_budget_threshold(max_turns)
+    soft_warned = bool((call.metadata or {}).get("soft_budget_warning_sent", False))
     parsed = None
     approvals: list[PendingApproval] = []
     finished = False
@@ -1173,6 +1194,17 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
         if spec.wrap_up and run.submit is not None and call.turns_used == max_turns:
             schemas = collect_toolkit_schemas([run.submit], run.adapter) or None
             note = _wrap_up_note(spec, max_turns)
+        elif (
+            not soft_warned
+            and threshold is not None
+            and threshold <= call.turns_used < max_turns
+        ):
+            note = soft_budget_warning(max_turns - call.turns_used)
+            soft_warned = True
+            call.metadata = {
+                **(call.metadata or {}),
+                "soft_budget_warning_sent": True,
+            }
         try:
             if meter is None:
                 events = await _with_retry(

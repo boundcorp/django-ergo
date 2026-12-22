@@ -38,7 +38,7 @@ engine:
   config: {model: gpt-6-luna}
   api_key_env: BOUNDCORP_OPENAI_KEY      # default: the SDK's OPENAI_API_KEY
 timezone: America/Los_Angeles
-max_turns: 50                    # model calls one reply may use, tool calls included
+max_turns: 100                   # model calls one reply may use, tool calls included
 tools: [tools/github.py]
 permissions:
   users: [lee]                   # who may use it (default: everyone)

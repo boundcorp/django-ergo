@@ -855,3 +855,39 @@ def test_forwarded_authorization_must_match_a_current_signed_in_original():
     # Another turn of the target has no user message of its own: nothing carries over.
     call.first_sequence = 1
     assert verify() == (None, "no_user_message")
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_bash_review_allows_valid_timeout_seconds_and_rejects_invalid(
+    tmp_path, monkeypatch
+):
+    bad_batch = claude_tool(
+        "ergo_bash_run", {"command": "pwd", "timeout_seconds": True}, tool_id="t2"
+    )
+    bad_batch.content.append(
+        SimpleNamespace(
+            type="tool_use",
+            id="t3",
+            name="ergo_bash_run",
+            input={"command": "pwd", "timeout_seconds": 301},
+        )
+    )
+    bot, session, user, engine = await reviewed(
+        tmp_path,
+        monkeypatch,
+        claude_tool(
+            "ergo_bash_run", {"command": "pwd", "timeout_seconds": 240}, tool_id="t1"
+        ),
+        bad_batch,
+    )
+    paused = await bot.ask(
+        session, "Check directory with timeout", author=signed_in(user)
+    )
+    assert [a.tool_use_id for a in paused.approvals] == ["t2", "t3"]
+    assert "t1" in await results(session)
+    assert len(engine.calls) == 1
+    assert [e["reason"] for e in await audit(session)] == [
+        "reviewer_allow",
+        "arguments",
+        "arguments",
+    ]

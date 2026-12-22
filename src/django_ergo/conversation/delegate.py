@@ -36,6 +36,8 @@ from typing import Any
 from asgiref.sync import sync_to_async
 
 from django_ergo.conversation.engine import session_system_prompt
+from django_ergo.conversation.structured import soft_budget_threshold
+from django_ergo.conversation.structured import soft_budget_warning
 from django_ergo.conversation.tool_dispatch import collect_toolkit_schemas
 
 if TYPE_CHECKING:
@@ -304,9 +306,19 @@ def build_prompt(history: str, tool_name: str | None) -> str:
 class DelegateToolBridge:
     """Answers the relay's ``tools/list`` and ``tools/call`` for one turn."""
 
-    def __init__(self, run, *, max_calls: int):
+    def __init__(
+        self,
+        run,
+        *,
+        max_calls: int,
+        previous_calls: int = 0,
+        warning_sent: bool = False,
+    ):
         self.run = run
         self.max_calls = max_calls
+        self.previous_calls = previous_calls
+        self.total_budget = previous_calls + max_calls
+        self.warning_sent = warning_sent
         self.calls = 0
         self.steps: list[dict] = []
         self.token = secrets.token_urlsafe(32)
@@ -316,6 +328,24 @@ class DelegateToolBridge:
         self.steered = False
         self.lock = asyncio.Lock()
         self.active_connections: set[asyncio.Task] = set()
+
+    def _maybe_budget_warning(self, name: str, outcome: str) -> str:
+        output_tool = getattr(getattr(self.run, "spec", None), "output_tool_name", None)
+        if (
+            self.warning_sent
+            or name == output_tool
+            or outcome in {"limit", "approval_pending", "revoked"}
+        ):
+            return ""
+        threshold = soft_budget_threshold(self.total_budget)
+        if threshold is None:
+            return ""
+        total_calls = self.previous_calls + self.calls
+        remaining = self.total_budget - total_calls
+        if total_calls >= threshold and remaining > 0:
+            self.warning_sent = True
+            return soft_budget_warning(remaining)
+        return ""
 
     def list_tools(self) -> dict:
         schemas = collect_toolkit_schemas(self.run.toolkits, self.run.adapter)
@@ -387,14 +417,15 @@ class DelegateToolBridge:
                 "seconds": round(time.monotonic() - started, 3),
             }
         )
-        return _tool_result(result, is_error=is_error)
+        notice = self._maybe_budget_warning(name, outcome)
+        return _tool_result(result, is_error=is_error, notice=notice)
 
     async def _dispatch(self, name: str, args: dict, tool_id: str):  # noqa: C901, PLR0911
         from django_ergo.conversation.structured import _REVOKED
 
         run = self.run
         if self.calls >= self.max_calls:
-            return TOOL_LIMIT.format(limit=self.max_calls), True, "limit"
+            return TOOL_LIMIT.format(limit=self.total_budget), True, "limit"
         self.calls += 1
         if run.needs_approval(name):
             # Only the toolkit's own automatic review can let it through without
@@ -510,9 +541,12 @@ class DelegateToolBridge:
             await asyncio.gather(*self.active_connections, return_exceptions=True)
 
 
-def _tool_result(result: Any, *, is_error: bool) -> dict:
+def _tool_result(result: Any, *, is_error: bool, notice: str = "") -> dict:
     text = result if isinstance(result, str) else json.dumps(result, default=str)
-    return {"isError": bool(is_error), "content": [{"type": "text", "text": text}]}
+    content = [{"type": "text", "text": text}]
+    if notice:
+        content.append({"type": "text", "text": notice})
+    return {"isError": bool(is_error), "content": content}
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +660,15 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
         )
         return StructuredCallResult(call=call, parsed=None)
     previous_calls = int((call.metadata or {}).get("delegate_tool_call_count", 0))
-    bridge = DelegateToolBridge(run, max_calls=max(spec.max_turns - previous_calls, 0))
+    warning_sent = bool(
+        (call.metadata or {}).get("delegate_budget_warning_sent", False)
+    )
+    bridge = DelegateToolBridge(
+        run,
+        max_calls=max(spec.max_turns - previous_calls, 0),
+        previous_calls=previous_calls,
+        warning_sent=warning_sent,
+    )
 
     async def should_stop() -> bool:
         # agy's headless run can't take a message mid-turn. A stop ends it; a
@@ -706,6 +748,7 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     call.metadata = {
         **(call.metadata or {}),
         "delegate_tool_call_count": previous_calls + bridge.calls,
+        "delegate_budget_warning_sent": bridge.warning_sent,
         "delegate_previous_segments": prior_segments,
         "delegate": {
             "agent": "antigravity",

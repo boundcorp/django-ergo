@@ -615,11 +615,26 @@ async def _decide(ctx: ToolContext, plugin, arguments: dict, out: _Outcome) -> N
     if config is None:
         out.reason = "not_configured"
         return
-    command, cwd = arguments.get("command"), arguments.get("cwd") or ""
+    if not isinstance(arguments, dict):
+        out.reason = "arguments"
+        return
+    command = arguments.get("command")
+    raw_cwd = arguments.get("cwd")
+    cwd = "" if raw_cwd is None else raw_cwd
+    timeout_seconds = arguments.get("timeout_seconds")
+    max_timeout = getattr(plugin, "max_timeout", 300)
     if (
-        set(arguments) - {"command", "cwd"}
+        set(arguments) - {"command", "cwd", "timeout_seconds"}
         or not isinstance(command, str)
         or not isinstance(cwd, str)
+        or (
+            timeout_seconds is not None
+            and (
+                isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, int)
+                or not 1 <= timeout_seconds <= max_timeout
+            )
+        )
     ):
         out.reason = "arguments"
         return
