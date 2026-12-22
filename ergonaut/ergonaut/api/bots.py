@@ -185,6 +185,7 @@ class RequestOut(Schema):
     status: str
     reply: str
     approvals: list[dict] = []  # "out", waiting: the tool calls the other chat waits for the user to approve
+    approval_call_id: str | None = None
     created_at: datetime
     updated_at: datetime
 

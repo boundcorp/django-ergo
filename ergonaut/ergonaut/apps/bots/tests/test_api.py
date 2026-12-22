@@ -2993,3 +2993,48 @@ def test_delegated_approval_valid_owner_records_shown_verified_and_queues(client
     assert evidence["actor_id"] == str(cook.pk)
     assert evidence["decisions"] == {pending[0]["id"]: True}
     assert len(queued) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_parent_chat_request_exposes_approval_call_id_for_delegated_child_approval(client, cook, use_bots, monkeypatch):
+    from django_ergo.conversation.models import ConversationSession, ThreadMessage
+
+    from ergonaut.api import bots as bots_api
+
+    use_bots(say("hi"))
+    root = post(client, "/api/bots/kitchen/root").json()
+    parent = ConversationSession.objects.get(id=root["id"])
+    thread = ConversationSession.objects.create(
+        user=cook, bot_name="kitchen", parent=parent, metadata={"bot_role": "thread", "title": "Meals"}
+    )
+    ThreadMessage.objects.create(sender_session=parent, recipient_session=thread, text="Order milk", status="waiting")
+    call = _make_delegated_pending_call(thread, cook, expired=False)
+    pending = call.metadata["pending_approvals"]
+
+    detail = client.get(f"/api/sessions/{root['id']}").json()
+    [req] = detail["requests"]
+    assert req["direction"] == "out"
+    assert req["status"] == "waiting"
+    assert req["approvals"] == pending
+    assert req["approval_call_id"] == str(call.pk)
+
+    queued = []
+    monkeypatch.setattr(bots_api, "queue_turn", lambda session_id, **kwargs: queued.append(kwargs) or True)
+
+    response = post(
+        client,
+        f"/api/sessions/{req['other_session_id']}/approvals",
+        {
+            "decisions": {a["id"]: True for a in req["approvals"]},
+            "shown_approvals": req["approvals"],
+            "shown_call_id": req["approval_call_id"],
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["queued"] is True
+    call.refresh_from_db()
+    [evidence] = call.metadata["authenticated_approval_decisions"]
+    assert evidence["shown_verified"] is True
+    assert evidence["call_id"] == str(call.pk)
+    assert evidence["decisions"] == {pending[0]["id"]: True}
+    assert len(queued) == 1

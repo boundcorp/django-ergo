@@ -2408,12 +2408,14 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                         run.toolkits, item, revisions
                     ):
                         reasons.append("tool_revision_mismatch")
-        if call.session_id is not None and await sync_to_async(
-            owner_only_refusal, thread_sensitive=True
-        )(
-            session,
-            active.owner,
-            bot_owner_only=getattr(active, "bot_owner_only", None),
+        if (
+            call.session_id is not None
+            and getattr(active, "delegates_turn", False)
+            and await sync_to_async(owner_only_refusal, thread_sensitive=True)(
+                session,
+                active.owner,
+                bot_owner_only=getattr(active, "bot_owner_only", None),
+            )
         ):
             reasons.append("owner_only_refusal")
         if (
