@@ -2369,43 +2369,70 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         batch = authenticated_approval_batch.get()
         revisions = (call.metadata or {}).get("delegate_tool_revisions")
         approving_any = any(value is True for value in decisions.values())
+        reasons: list[str] = []
+        if revalidate_digest:
+            reasons.append("revalidate_digest")
+        if bool(getattr(active, "hard_refusal", "")):
+            reasons.append("hard_refusal")
+        if any(
+            key in (call.metadata or {}) for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+        ):
+            reasons.append("forbidden_envelope_keys")
+        if approving_any and _delegate_approval_expired(call.metadata):
+            reasons.append("expired")
+        if not getattr(active, "delegates_turn", False):
+            reasons.append("engine_not_delegated")
+        if call.session_id is None:
+            reasons.append("missing_session")
+        if not isinstance(pending, list) or len(pending) != 1:
+            reasons.append("invalid_pending_count")
+        if not isinstance(batch, dict):
+            reasons.append("missing_batch")
+        else:
+            if batch.get("shown_verified") is not True:
+                reasons.append("shown_verified")
+            if call.session_id is not None and str(batch.get("actor_id")) != str(
+                session.user_id
+            ):
+                reasons.append("actor_mismatch")
+            if batch.get("decisions") != decisions:
+                reasons.append("decisions_mismatch")
+        if isinstance(pending, list):
+            for item in pending:
+                if not isinstance(item, dict):
+                    reasons.append("invalid_pending_item")
+                elif decisions.get(item.get("id")) is True:
+                    if not run.needs_approval(item.get("name", "")):
+                        reasons.append("approval_gate_removed")
+                    if not _delegate_tool_revision_matches(
+                        run.toolkits, item, revisions
+                    ):
+                        reasons.append("tool_revision_mismatch")
         if (
-            revalidate_digest
-            or bool(getattr(active, "hard_refusal", ""))
-            or any(
-                key in (call.metadata or {}) for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS
-            )
-            or (approving_any and _delegate_approval_expired(call.metadata))
-            or not getattr(active, "delegates_turn", False)
-            or call.session_id is None
-            or not isinstance(pending, list)
-            or len(pending) != 1
-            or not isinstance(batch, dict)
-            or batch.get("shown_verified") is not True
-            or str(batch.get("actor_id")) != str(session.user_id)
-            or batch.get("decisions") != decisions
-            or any(
-                not isinstance(item, dict)
-                or (
-                    decisions.get(item.get("id")) is True
-                    and (
-                        not run.needs_approval(item.get("name", ""))
-                        or not _delegate_tool_revision_matches(
-                            run.toolkits, item, revisions
-                        )
-                    )
-                )
-                for item in pending
-            )
-            or await sync_to_async(owner_only_refusal, thread_sensitive=True)(
+            call.session_id is not None
+            and getattr(active, "delegates_turn", False)
+            and await sync_to_async(owner_only_refusal, thread_sensitive=True)(
                 session,
                 active.owner,
                 bot_owner_only=getattr(active, "bot_owner_only", None),
             )
-            or not await sync_to_async(_current_pending_review, thread_sensitive=True)(
+        ):
+            reasons.append("owner_only_refusal")
+        if (
+            isinstance(pending, list)
+            and len(pending) == 1
+            and not await sync_to_async(_current_pending_review, thread_sensitive=True)(
                 call.pk, pending
             )
         ):
+            reasons.append("not_current_pending_review")
+        if reasons:
+            log.warning(
+                "Delegated approval resume rejected for call=%s session=%s reasons=%s",
+                call.pk,
+                call.session_id,
+                ",".join(reasons),
+            )
             msg = "Delegated approval requires the authenticated owner and the current displayed call"
             raise StructuredCallError(msg)
     if revalidate_digest:

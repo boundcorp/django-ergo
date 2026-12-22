@@ -130,7 +130,11 @@ The web client shows each tool's complete input and submits the displayed batch
 and structured-call ID with its decision. The API rejects a batch or call ID
 that differs from the locked current pending call; only a match supplies `ctx.approval_decision`.
 Legacy approval requests without the displayed batch can still answer ordinary
-tools, but cannot supply authenticated approval evidence to a tool.
+tools, but cannot supply authenticated approval evidence to a tool. Delegated
+(`antigravity`) turns require both `shown_call_id` and `shown_approvals` from
+the active session owner and fail fast (`403`/`400`/`409`) when ownership,
+displayed-batch evidence, or approval expiry checks fail rather than queuing a
+doomed resume.
 
 After a scoped policy changes, the active session owner may explicitly POST
 `/api/sessions/{session_id}/approvals/revalidate` with `call_id` and

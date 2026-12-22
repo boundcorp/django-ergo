@@ -153,3 +153,73 @@ async def test_a_reconnect_resumes_after_the_last_event_id(async_client, fast):
     # The browser sends the id back when it reconnects to the same URL.
     _, event = await first_event(await async_client.get(url, headers={"Last-Event-ID": "2"}))
     assert min(m["line"] for m in event["messages"]) >= 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.django_db(transaction=True)
+async def test_stream_emits_requests_update_when_waiting_request_approval_changes(async_client, fast):
+    from django_ergo.conversation.models import ThreadMessage
+
+    user = await login(async_client, "cook")
+    parent = await ConversationSession.objects.acreate(user=user, bot_name="kitchen", engine_type="claude")
+    thread = await ConversationSession.objects.acreate(
+        user=user,
+        bot_name="kitchen",
+        parent=parent,
+        engine_type="antigravity",
+        metadata={"bot_role": "thread", "title": "Meals"},
+    )
+    await ThreadMessage.objects.acreate(
+        sender_session=parent, recipient_session=thread, text="Order milk", status="waiting"
+    )
+    response = await async_client.get(f"/api/sessions/{parent.id}/events")
+    assert response.status_code == 200
+
+    approval_1 = {"id": "toolu_1", "name": "order", "input": {"item": "milk"}}
+    approval_2 = {"id": "toolu_2", "name": "order", "input": {"item": "eggs"}}
+    state: dict[str, str] = {}
+
+    async def write():
+        await asyncio.sleep(0.2)
+        call_1 = await thread.structured_calls.acreate(
+            kind="chat_reply",
+            user=user,
+            engine_type="antigravity",
+            status="awaiting_approval",
+            metadata={"pending_approvals": [approval_1]},
+        )
+        state["call_1"] = str(call_1.pk)
+        await asyncio.sleep(0.2)
+        call_1.status = "completed"
+        await call_1.asave(update_fields=["status"])
+        call_2 = await thread.structured_calls.acreate(
+            kind="chat_reply",
+            user=user,
+            engine_type="antigravity",
+            status="awaiting_approval",
+            metadata={"pending_approvals": [approval_2]},
+        )
+        state["call_2"] = str(call_2.pk)
+        await asyncio.sleep(0.2)
+        call_2.status = "completed"
+        await call_2.asave(update_fields=["status"])
+
+    writer = asyncio.create_task(write())
+
+    def cleared_after_changes(events):
+        snapshots = [e["requests"][0] for e in events if e.get("requests")]
+        saw_first = any(s.get("approval_call_id") == state.get("call_1") for s in snapshots if "call_1" in state)
+        saw_second = any(s.get("approval_call_id") == state.get("call_2") for s in snapshots if "call_2" in state)
+        return saw_first and saw_second and snapshots[-1].get("approval_call_id") is None
+
+    events = await asyncio.wait_for(read_events(response, cleared_after_changes), timeout=5)
+    await writer
+
+    request_snapshots = [e["requests"][0] for e in events if e.get("requests")]
+    assert all(r["status"] == "waiting" for r in request_snapshots)
+    assert request_snapshots[0]["approval_call_id"] is None
+    assert request_snapshots[0]["approvals"] == []
+    assert any(r["approval_call_id"] == state["call_1"] and r["approvals"] == [approval_1] for r in request_snapshots)
+    assert any(r["approval_call_id"] == state["call_2"] and r["approvals"] == [approval_2] for r in request_snapshots)
+    assert request_snapshots[-1]["approval_call_id"] is None
+    assert request_snapshots[-1]["approvals"] == []

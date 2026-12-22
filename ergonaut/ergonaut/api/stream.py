@@ -63,7 +63,15 @@ def _snapshot(session_id, after: int, seen: dict):
             for m in SessionSource(session, first_line=max(after, 0), include_attribution=False).messages()
         ]
     requests = requests_out(session)
-    key = [(r["id"], r["status"]) for r in requests]
+    key = [
+        (
+            r["id"],
+            r["status"],
+            r.get("approval_call_id"),
+            tuple(a.get("id") for a in r.get("approvals", [])),
+        )
+        for r in requests
+    ]
     if seen.get("requests") == key:
         requests = None
     else:
