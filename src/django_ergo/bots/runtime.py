@@ -1095,7 +1095,38 @@ class Bot:
             privacy_session=session,
         )
 
-    def make_engine(  # noqa: C901, PLR0913
+    def _try_delegate_spec(  # noqa: PLR0913
+        self,
+        session: ConversationSession | None,
+        model: str,
+        *,
+        purpose: str,
+        turn: dict | None,
+        allow_fallback: bool,
+        allow_delegate: bool,
+    ) -> tuple[EngineSpec | None, dict | None]:
+        if model or not allow_delegate or purpose != "chat":
+            return None, None
+        from django_ergo.bots.delegate import delegate_enabled
+        from django_ergo.bots.delegate import select_delegate
+
+        if not delegate_enabled(self):
+            return None, None
+        fallback_mode = self.definition.delegate.get("fallback") or "none"
+        fallback_spec = (
+            self._normal_engine_spec(session=session, model=model)
+            if allow_fallback and fallback_mode == "engine" and not self._pooled()
+            else None
+        )
+        return select_delegate(
+            self,
+            session=session,
+            turn=turn,
+            fallback_spec=fallback_spec,
+            allow_fallback=allow_fallback,
+        )
+
+    def make_engine(  # noqa: C901, PLR0912, PLR0913
         self,
         session: ConversationSession | None = None,
         model: str = "",
@@ -1115,16 +1146,37 @@ class Bot:
             if privacy.restricted and not self.private_pool:
                 msg = f"Privacy policy {privacy.label()} covers this chat"
                 raise PolicyError(msg)
-        decision, model = self._pool_dispatch(session, model, decision, purpose)
-        spec, skipped = self._select_engine_spec(
+        delegated, skipped = self._try_delegate_spec(
             session,
             model,
+            purpose=purpose,
             turn=turn,
             allow_fallback=allow_fallback,
             allow_delegate=allow_delegate,
         )
-        if decision is not None:
-            self._check_dispatch(spec, decision)
+        if delegated is not None:
+            spec = delegated
+            decision = None
+        else:
+            decision, model = self._pool_dispatch(session, model, decision, purpose)
+            spec, extra_skipped = self._select_engine_spec(
+                session,
+                model,
+                turn=turn,
+                allow_fallback=allow_fallback,
+                allow_delegate=False,
+            )
+            if skipped is not None:
+                skipped = {
+                    **skipped,
+                    "fallback_engine": (
+                        f"{spec.engine_type}/{spec.config.get('model') or ''}"
+                    ),
+                }
+            elif extra_skipped is not None:
+                skipped = extra_skipped
+            if decision is not None:
+                self._check_dispatch(spec, decision)
         if self._engine_factory is not None:
             if self.private_pool:
                 msg = "Private pool engines cannot use an engine factory override"
@@ -2029,15 +2081,24 @@ class Bot:
             metadata["message_author"] = author
         for plugin in self.plugins:
             await _maybe_await(plugin.before_turn(session, message))
-        if budget is None or self._pooled():
-            # Routing may move the chat to another (priced) model. With pools
-            # it is also the turn's spend and route authority, so it always runs.
-            await sync_to_async(self.route, thread_sensitive=True)(session)
         from django_ergo.bots.delegate import delegate_enabled
+        from django_ergo.bots.delegate import select_delegate
+
+        delegate_handles_turn = False
+        if delegate_enabled(self) and budget is None and self._pooled():
+            delegated, _ = await sync_to_async(select_delegate, thread_sensitive=True)(
+                self, session=session, turn=metadata, allow_fallback=True
+            )
+            delegate_handles_turn = delegated is not None
+        if not delegate_handles_turn and (budget is None or self._pooled()):
+            # Routing may move the chat to another (priced) model. With pools
+            # it is also the turn's spend and route authority, so it always runs
+            # unless agy delegate owns this chat turn.
+            await sync_to_async(self.route, thread_sensitive=True)(session)
 
         if delegate_enabled(self):
             turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(
-                session, turn=metadata
+                session, turn=metadata, allow_delegate=budget is None
             )
         else:
             turn_engine = await sync_to_async(self.make_engine, thread_sensitive=True)(

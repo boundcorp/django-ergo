@@ -4273,3 +4273,93 @@ def test_per_turn_mcp_server_name_isolation(tmp_path):
     engine = AgyDelegateEngine({"owner": "lee@example.com"})
     argv = engine.argv(server_name=turn_server)
     assert f"mcp({turn_server}/*)" in argv[argv.index("--settings") + 1]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_pooled_bot_runs_agy_delegate_even_when_pools_are_exhausted(
+    tmp_path, agy, monkeypatch
+):
+    """When pools are configured (e.g. subs rolled over to an unfunded/capped
+    paid-gemini pool), an eligible owner-only turn still delegates to agy
+    instead of being shadowed or blocked by pool routing."""
+    from django_ergo.bots.providers import parse_providers
+    from django_ergo.conversation.models import ModelPoolPreference
+
+    pooled_cfg = parse_providers(
+        """
+default: auto/medium
+providers:
+  claude:
+    type: claude
+    transport: cli
+    models: [claude-opus-5-5]
+  google-ai:
+    type: antigravity
+    transport: cli
+  google:
+    type: google
+    api_key_env: TEST_POOL_GOOGLE_KEY
+    models:
+      - {name: gemini-4-neon, price: {input: 2, output: 12}}
+tiers:
+  medium: [claude/claude-opus-5-5]
+agents:
+  medium:
+    - {agent: antigravity, model: antigravity/gemini-4-neon-high, provider: google-ai}
+auto_rollover: true
+pools:
+  - name: subs
+    label: Subscriptions
+    rollover_out: true
+    routes: [google-ai, claude]
+  - name: paid-gemini
+    label: Paid Gemini API
+    owner: lee
+    allow_auto_entry: true
+    routes: [google]
+    budget_usd: 10
+    expires: 2099-12-31
+    tiers: {medium: [google/gemini-4-neon]}
+"""
+    )
+    monkeypatch.setenv("TEST_POOL_GOOGLE_KEY", "test-key")
+    monkeypatch.setattr(Bot, "providers", property(lambda self: pooled_cfg))
+
+    bot = load_bot(
+        tmp_path,
+        f"""
+        name: ficsit
+        description: Pooled delegate test
+        engine: {{config: {{model: auto/medium}}}}
+        tools: [tools/pantry.py]
+        chats: {{main: {{skills: [pantry]}}}}
+        delegate:
+          agent: antigravity
+          enabled: true
+          owner: {OWNER}
+          model: gemini-4-neon-high
+          timeout_seconds: 20
+          fallback: engine
+        permissions: {{users: [{OWNER}]}}
+        """,
+    )
+    user = User.objects.create_user(username="lee", email=OWNER)
+    # Simulate claude exhausted and active pool stuck on unfunded paid-gemini.
+    ModelPoolPreference.objects.create(
+        key=f"user:{user.pk}",
+        user=user,
+        active_pool="paid-gemini",
+        rolled_from="subs",
+    )
+    ProviderUsage.objects.update_or_create(
+        provider="claude",
+        defaults={"windows": {"five_hour": {"used": 100.0}, "weekly": {"used": 23.0}}},
+    )
+    quota(used=10.0)
+    agy.plan({"reply": "Pooled agy reply."})
+
+    session = asyncio.run(bot.create_session(user))
+    result = asyncio.run(bot.ask(session, "Still working on free Gemini?"))
+    assert result.text == "Pooled agy reply."
+    assert result.call.engine_type == "antigravity"
+    assert (result.call.metadata or {}).get("delegate_skipped") is None
