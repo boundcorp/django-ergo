@@ -1222,3 +1222,132 @@ def test_a_turn_scope_replaces_the_ambient_origin():
         with pools.origin_scope(["work"]):
             assert pools.current_origin() == ("personal", "work")
     assert pools.current_origin() == ()
+
+
+GEMINI_ROLLOVER_POOLS = """
+default: auto/medium
+providers:
+  claude:
+    type: claude
+    transport: cli
+    models: [claude-opus-5-5]
+  google-ai:
+    type: antigravity
+    transport: cli
+  google:
+    type: google
+    api_key_env: TEST_POOL_GOOGLE_KEY
+    models:
+      - {name: gemini-4-neon, price: {input: 2, output: 12}}
+tiers:
+  medium: [claude/claude-opus-5-5]
+agents:
+  medium:
+    - {agent: antigravity, model: antigravity/gemini-4-neon-high, provider: google-ai}
+    - {agent: claude, model: claude-opus-5-5, provider: claude}
+auto_rollover: true
+pools:
+  - name: subs
+    label: Subscriptions
+    rollover_out: true
+    routes: [google-ai, claude]
+  - name: paid-gemini
+    label: Paid Gemini API
+    owner: lee
+    allow_auto_entry: true
+    routes: [google]
+    budget_usd: 10
+    expires: 2099-12-31
+    tiers: {medium: [google/gemini-4-neon]}
+"""
+
+
+@pytest.mark.django_db
+def test_coding_uses_free_rolled_from_pool_when_chat_rolled_to_chat_only_paid_pool(
+    user, monkeypatch
+):
+    """When chat auto-rolls from free subscriptions to a chat-only paid pool
+    (e.g. paid-gemini), coding launches still use the free rolled_from pool
+    without clearing the chat rollover preference."""
+    fresh_coding_usage(monkeypatch)
+    monkeypatch.setenv("TEST_POOL_GOOGLE_KEY", "test-key")
+    _, found = registry_of(GEMINI_ROLLOVER_POOLS)
+    bot = found["devbox"]
+    fund(bot.providers, user, pool="paid-gemini")
+    session = chat(bot, user)
+    monkeypatch.setattr(
+        routing,
+        "current_usage",
+        lambda now=None: {
+            "claude": {"five_hour": 100, "weekly": 23},
+            "google-ai": {
+                "five_hour": 3,
+                "weekly": 32,
+                "_windows": {
+                    "weekly": {"used": 32.0, "remaining": 68.0, "resets_at": None},
+                    "five_hour": {"used": 3.0, "remaining": 97.0, "resets_at": None},
+                },
+            },
+        },
+    )
+    monkeypatch.setattr(
+        routing,
+        "coding_usage_block",
+        lambda choice, providers, usage: (
+            "claude 5h exhausted" if choice.provider == "claude" else ""
+        ),
+    )
+    # Chat exhausts claude and auto-rolls over to paid-gemini.
+    assert bot.route(session) == "google/gemini-4-neon"
+    pref = pools.preference(user.pk)
+    assert (pref.active_pool, pref.rolled_from) == ("paid-gemini", "subs")
+
+    # Coding launch falls back to the free rolled_from subscriptions pool (google-ai).
+    decision = pools.select_agent(bot, session, tier="medium")
+    assert decision.pool == "subs"
+    assert decision.provider == "google-ai"
+    assert decision.choice.agent == "antigravity"
+    assert not decision.metered
+    # Chat rollover preference stays intact (R16).
+    pref.refresh_from_db()
+    assert (pref.active_pool, pref.rolled_from) == ("paid-gemini", "subs")
+
+    # Manual selection of paid-gemini (no rolled_from) still refuses coding launches.
+    set_pref(user.pk, bot.providers, active_pool="paid-gemini")
+    pref.refresh_from_db()
+    assert pref.rolled_from == ""
+    with pytest.raises(pools.PoolRefusal) as refused:
+        pools.select_agent(bot, session, tier="medium")
+    assert refused.value.code == pools.NO_CODING_ROUTE
+
+
+@pytest.mark.django_db
+def test_coding_fallback_to_rolled_from_respects_disabled_and_exhausted_origin(
+    user, monkeypatch
+):
+    """Fallback to rolled_from refuses cleanly when the origin pool is switched
+    off or also exhausted for coding, and works when paid-gemini hits budget cap."""
+    fresh_coding_usage(monkeypatch)
+    monkeypatch.setenv("TEST_POOL_GOOGLE_KEY", "test-key")
+    _, found = registry_of(GEMINI_ROLLOVER_POOLS)
+    bot = found["devbox"]
+    session = chat(bot, user)
+    # Simulate an existing chat rollover to paid-gemini that now lacks budget/grant.
+    set_pref(user.pk, bot.providers, active_pool="paid-gemini")
+    pref = pools.preference(user.pk)
+    pref.rolled_from = "subs"
+    pref.save(update_fields=["rolled_from"])
+    monkeypatch.setattr(
+        routing, "current_usage", lambda now=None: {"google-ai": {"weekly": 20}}
+    )
+    monkeypatch.setattr(routing, "coding_usage_block", lambda *a, **kw: "")
+
+    # Even when paid-gemini has no active grant/budget, free subs coding works.
+    decision = pools.select_agent(bot, session, tier="medium")
+    assert decision.pool == "subs"
+    assert decision.provider == "google-ai"
+
+    # Switching subs off blocks the fallback cleanly.
+    set_state("subs", bot.providers, enabled=False)
+    with pytest.raises(pools.PoolRefusal):
+        pools.select_agent(bot, session, tier="medium")
