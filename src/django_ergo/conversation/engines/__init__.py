@@ -17,4 +17,9 @@ ENGINE_REGISTRY = {
         "fireworks",
         "api",
     ): "django_ergo.conversation.engines.fireworks_api.FireworksAPIEngine",
+    # Metered pool routes on Fireworks; strictly requires a MeteredGuard.
+    (
+        "fireworks_metered",
+        "api",
+    ): "django_ergo.conversation.engines.fireworks_metered.FireworksMeteredEngine",
 }

@@ -439,6 +439,7 @@ SDK_KEY_ENVS = {
     "openai": ("OPENAI_API_KEY",),
     "claude": ("ANTHROPIC_API_KEY",),
     "google": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+    "fireworks_metered": ("FIREWORKS_API_KEY",),
 }
 
 
