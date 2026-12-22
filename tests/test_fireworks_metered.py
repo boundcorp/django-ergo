@@ -269,6 +269,30 @@ async def test_metered_fireworks_pool_send_prices_and_redacts(mock_fw, tmp_path)
     # = 0.00024 + 0.0000012 + 0.0006 = $0.0008412
     assert row.cost_usd == Decimal("0.0008412")
 
+    # Historical image_url attachments are replaced with text notes so
+    # multi-media rooms (e.g. Telegram) work cleanly under the text-only spend guard.
+    resp = await engine.complete(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "check this"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,AAAA"},
+                    },
+                ],
+            }
+        ]
+    )
+    assert (
+        "".join(e.text or "" for e in resp.events if e.event_type == "text")
+        == "pong from ds41"
+    )
+    sent_messages = json.loads(mock_fw.requests[-1].content)["messages"]
+    assert all(part["type"] == "text" for part in sent_messages[0]["content"])
+    assert "image_url attachment omitted" in sent_messages[0]["content"][1]["text"]
+
 
 async def sync_fund(providers, owner, ident):
     from asgiref.sync import sync_to_async
