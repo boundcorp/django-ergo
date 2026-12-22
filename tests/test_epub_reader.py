@@ -38,19 +38,26 @@ def _raises_epub_error():
     raise _MissingEpubError
 
 
-def _build_zip(entries: list[tuple[str, bytes | tuple[bytes, int, int]]]) -> bytes:
+def _build_zip(
+    entries: list[
+        tuple[str, bytes | tuple[bytes, int, int] | tuple[bytes, int, int, bytes]]
+    ],
+) -> bytes:
     """Build a ZIP archive in memory.
 
-    Each value may be raw ``bytes`` or ``(raw_bytes, compress_type, external_attr)``.
+    Each value may be raw ``bytes``, ``(raw_bytes, compress_type, external_attr)``,
+    or ``(raw_bytes, compress_type, external_attr, extra)``.
     """
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for name, spec in entries:
             if isinstance(spec, tuple):
-                data, compress_type, external_attr = spec
+                data, compress_type, external_attr, *rest = spec
                 info = zipfile.ZipInfo(name)
                 info.compress_type = compress_type
                 info.external_attr = external_attr
+                if rest:
+                    info.extra = rest[0]
                 zf.writestr(info, data)
             else:
                 compress = (
@@ -58,6 +65,64 @@ def _build_zip(entries: list[tuple[str, bytes | tuple[bytes, int, int]]]) -> byt
                 )
                 zf.writestr(name, spec, compress_type=compress)
     return buf.getvalue()
+
+
+def _make_unicode_path_extra(
+    raw_cd_name: bytes,
+    unicode_name: bytes,
+    *,
+    version: int = 1,
+    crc32_override: int | None = None,
+) -> bytes:
+    crc = zlib.crc32(raw_cd_name) if crc32_override is None else crc32_override
+    payload = struct.pack("<BL", version, crc) + unicode_name
+    return struct.pack("<HH", 0x7075, len(payload)) + payload
+
+
+def _patch_zip_entry_bytes(
+    raw_zip: bytes,
+    placeholder: bytes,
+    raw_name: bytes,
+    *,
+    patch_cd_name: bool = True,
+    patch_lh_name: bool = True,
+) -> bytes:
+    assert len(placeholder) == len(raw_name)
+    raw = bytearray(raw_zip)
+    cd_idx = raw.rfind(placeholder)
+    lh_idx = raw.find(placeholder)
+    assert 0 <= lh_idx < cd_idx
+    if patch_lh_name:
+        raw[lh_idx : lh_idx + len(placeholder)] = raw_name
+    if patch_cd_name:
+        raw[cd_idx : cd_idx + len(placeholder)] = raw_name
+    return bytes(raw)
+
+
+def _patch_zip_header_fields(
+    raw_zip: bytes,
+    name_bytes: bytes,
+    *,
+    cd_flag_bits_or: int = 0,
+    lh_flag_bits_or: int = 0,
+    cd_extract_version: int | None = None,
+) -> bytes:
+    raw = bytearray(raw_zip)
+    cd_idx = raw.rfind(name_bytes)
+    lh_idx = raw.find(name_bytes)
+    assert 0 <= lh_idx < cd_idx
+    lh_start = raw.rfind(b"PK\x03\x04", 0, lh_idx)
+    cd_start = raw.rfind(b"PK\x01\x02", 0, cd_idx)
+    assert lh_start >= 0 and cd_start >= 0
+    if lh_flag_bits_or:
+        lh_flags = struct.unpack_from("<H", raw, lh_start + 6)[0] | lh_flag_bits_or
+        struct.pack_into("<H", raw, lh_start + 6, lh_flags)
+    if cd_flag_bits_or:
+        cd_flags = struct.unpack_from("<H", raw, cd_start + 8)[0] | cd_flag_bits_or
+        struct.pack_into("<H", raw, cd_start + 8, cd_flags)
+    if cd_extract_version is not None:
+        struct.pack_into("<H", raw, cd_start + 6, cd_extract_version)
+    return bytes(raw)
 
 
 def _container_xml(opf_path: str = "OEBPS/content.opf") -> bytes:
@@ -504,12 +569,29 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
             "OEBPS\\text\\ch1.xhtml",
             "OEBPS//text/ch1.xhtml",
             "OEBPS/./text/ch1.xhtml",
-            "OEBPS/\x00bad.xhtml",
+            "OEBPS/\x01bad.xhtml",
         ]
         for bad in bad_names:
             entries = [*_sample_epub3_entries(), (bad, b"evil")]
             with self.subTest(bad=bad), _raises_epub_error():
                 parse_epub_bytes(_build_zip(entries))
+
+        # Real NUL byte in CD + local header (ZipFile.writestr truncates str at \x00)
+        nul_raw_name = b"OEBPS/sneaky.txt\x00../../etc/passwd"
+        nul_placeholder = "OEBPS/placeholder_00000000000.txt"
+        nul_zip = _patch_zip_entry_bytes(
+            _build_zip([*_sample_epub3_entries(), (nul_placeholder, b"evil")]),
+            nul_placeholder.encode("ascii"),
+            nul_raw_name,
+        )
+        caught_nul_msg = ""
+        try:
+            parse_epub_bytes(nul_zip)
+        except EpubError as exc:
+            caught_nul_msg = str(exc)
+        else:
+            raise _MissingEpubError
+        assert "control characters" in caught_nul_msg
 
         # Symlink in external_attr
         symlink_attr = (stat.S_IFLNK | 0o777) << 16
@@ -1654,9 +1736,38 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
         finally:
             tracemalloc.stop()
         assert unique_nodes == 753
-        assert unique_peak < 30 * 1024 * 1024
+        # Flat dict[tuple[str, str], str] trades ~10 MiB for 150k 2-tuples on
+        # single-node-heavy XML while cutting 100k-node peak by ~52% below;
+        # still far below the >75 MiB un-interned 512B-NS amplification floor.
+        assert unique_peak < 40 * 1024 * 1024
         first_b = unique_root.children[0].children[0].children[0]
         assert first_b.get_ns_attr(valid_512_ns, "k0") == ""
+        assert first_b.attrs == {}
+
+        # 100,000 elements x 2 distinct-NS attrs stays compact with flat ns_attrs + _EMPTY_ATTRS
+        valid_512_ns_b = "urn:b:" + ("y" * 506)
+        dense_xml = (
+            '<?xml version="1.0"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml">'
+            f'<body><svg xmlns:a="{valid_512_ns}" xmlns:b="{valid_512_ns_b}">'
+            + ('<b a:k="1" b:m="2"/>' * 99_997)
+            + "</svg></body></html>"
+        ).encode()
+        tracemalloc.start()
+        try:
+            dense_root, dense_nodes = _parse_xml_bytes(
+                dense_xml, "dense-ns-attrs.xhtml", DEFAULT_EPUB_LIMITS
+            )
+            _, dense_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert dense_nodes == 100_000
+        assert dense_peak < 45 * 1024 * 1024
+        dense_b = dense_root.children[0].children[0].children[0]
+        assert dense_b.attrs == {}
+        assert dense_b.get_ns_attr(valid_512_ns, "k") == "1"
+        assert dense_b.get_ns_attr(valid_512_ns_b, "m") == "2"
+        assert list(dense_b.iter_attrs_by_local("m")) == ["2"]
 
         # Namespaced attribute lookups (epub:type, xlink:href, arbitrary *:href) work
         custom_href_xhtml = (
@@ -1959,3 +2070,193 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
                         ]
                     )
                 )
+
+    def test_zip_unicode_path_extra_and_orig_filename_validation(self):
+        # 1. 0x7075 zip-slip alias: raw CD/LH name ../../etc/passwd with valid-CRC32 0x7075 -> OEBPS/innocent.txt
+        raw_evil = b"../../etc/passwd"
+        placeholder_evil = "OEBPS/innoc.txt!"
+        assert len(raw_evil) == len(placeholder_evil)
+        extra_innocent = _make_unicode_path_extra(raw_evil, b"OEBPS/innocent.txt")
+        zip_slip_alias = _patch_zip_entry_bytes(
+            _build_zip(
+                [
+                    *_sample_epub3_entries(),
+                    (
+                        placeholder_evil,
+                        (b"secret", zipfile.ZIP_DEFLATED, 0, extra_innocent),
+                    ),
+                ]
+            ),
+            placeholder_evil.encode("ascii"),
+            raw_evil,
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(zip_slip_alias)
+
+        # 2. 0x7075 embedded-NUL payload with valid CRC32
+        raw_safe = b"OEBPS/safe_target.txt"
+        extra_nul = _make_unicode_path_extra(
+            raw_safe, b"OEBPS/innocent.txt\x00../../etc/passwd"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    [
+                        *_sample_epub3_entries(),
+                        (
+                            raw_safe.decode("ascii"),
+                            (b"payload", zipfile.ZIP_DEFLATED, 0, extra_nul),
+                        ),
+                    ]
+                )
+            )
+
+        # 3. 0x7075 cross-entry alias collisions (orig_filename <-> filename, case-insensitive)
+        # Entry A: orig=OEBPS/extra/a.txt, 0x7075 -> OEBPS/extra/b.txt
+        # Entry B: orig=OEBPS/extra/c.txt, 0x7075 -> OEBPS/extra/A.TXT
+        extra_a_to_b = _make_unicode_path_extra(
+            b"OEBPS/extra/a.txt", b"OEBPS/extra/b.txt"
+        )
+        extra_c_to_a = _make_unicode_path_extra(
+            b"OEBPS/extra/c.txt", b"OEBPS/extra/A.TXT"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    [
+                        *_sample_epub3_entries(),
+                        (
+                            "OEBPS/extra/a.txt",
+                            (b"one", zipfile.ZIP_DEFLATED, 0, extra_a_to_b),
+                        ),
+                        (
+                            "OEBPS/extra/c.txt",
+                            (b"two", zipfile.ZIP_DEFLATED, 0, extra_c_to_a),
+                        ),
+                    ]
+                )
+            )
+
+        # Reverse direction: Entry A: OEBPS/extra/b.txt (0x7075 -> OEBPS/extra/a.txt),
+        # Entry B: OEBPS/extra/B.TXT (no 0x7075)
+        extra_b_to_a = _make_unicode_path_extra(
+            b"OEBPS/extra/b.txt", b"OEBPS/extra/a.txt"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    [
+                        *_sample_epub3_entries(),
+                        (
+                            "OEBPS/extra/b.txt",
+                            (b"one", zipfile.ZIP_DEFLATED, 0, extra_b_to_a),
+                        ),
+                        ("OEBPS/extra/B.TXT", b"two"),
+                    ]
+                )
+            )
+
+        # 4. Malformed TLV extra headers, short 0x7075, bad UTF-8, bad non-matching CRC32, dir mismatch
+        bad_extras = [
+            b"\x75\x70",  # truncated TLV header (< 4 bytes)
+            struct.pack("<HH", 0x7075, 10)
+            + b"\x01\x00\x00\x00\x00abc",  # truncated payload
+            struct.pack("<HH", 0x7075, 3) + b"\x01\x00\x00",  # 0x7075 < 5 bytes
+            _make_unicode_path_extra(b"OEBPS/e.txt", b"\xff\xfe"),  # invalid UTF-8
+            _make_unicode_path_extra(
+                b"OEBPS/e.txt", b"../../etc/passwd", crc32_override=0xDEADBEEF
+            ),  # non-matching CRC32 smuggling
+            _make_unicode_path_extra(
+                b"OEBPS/e.txt", b"OEBPS/e_dir/"
+            ),  # file vs directory mismatch
+        ]
+        for bad_extra in bad_extras:
+            with self.subTest(bad_extra=bad_extra), _raises_epub_error():
+                parse_epub_bytes(
+                    _build_zip(
+                        [
+                            *_sample_epub3_entries(),
+                            (
+                                "OEBPS/e.txt",
+                                (b"x", zipfile.ZIP_DEFLATED, 0, bad_extra),
+                            ),
+                        ]
+                    )
+                )
+
+        # 5. Positive test: legitimate non-ASCII 0x7075 Unicode Path entry parses cleanly
+        # CP437 raw CD name b"OEBPS/text/caf\x9b_1.xhtml" -> UTF-8 0x7075 "OEBPS/text/café_1.xhtml"
+        entries = dict(_sample_epub3_entries())
+        entries["OEBPS/content.opf"] = entries["OEBPS/content.opf"].replace(
+            b'href="text/ch2.xhtml"',
+            b'href="text/caf\xc3\xa9_1.xhtml"',
+        )
+        ch2_bytes = entries.pop("OEBPS/text/ch2.xhtml")
+        placeholder_cp437 = "OEBPS/text/caf_11.xhtml"
+        raw_cp437 = b"OEBPS/text/caf\x9b_1.xhtml"
+        utf8_target = "OEBPS/text/café_1.xhtml".encode()
+        assert len(placeholder_cp437) == len(raw_cp437)
+        legit_extra = _make_unicode_path_extra(raw_cp437, utf8_target)
+        raw_legit_zip = _patch_zip_entry_bytes(
+            _build_zip(
+                [
+                    *list(entries.items()),
+                    (
+                        placeholder_cp437,
+                        (ch2_bytes, zipfile.ZIP_DEFLATED, 0, legit_extra),
+                    ),
+                ]
+            ),
+            placeholder_cp437.encode("ascii"),
+            raw_cp437,
+        )
+        doc = parse_epub_bytes(raw_legit_zip)
+        assert len(doc.chapters) == 2
+        assert doc.chapters[1].path == "OEBPS/text/café_1.xhtml"
+
+    def test_malformed_zip_headers_raise_epub_error_not_stdlib_exceptions(self):
+        # 1. extract_version = 64 (> 63) raises EpubError, not NotImplementedError
+        base_zip = _build_zip(_sample_epub3_entries())
+        placeholder = b"OEBPS/text/ch1.xhtml"
+        high_ver_zip = _patch_zip_header_fields(
+            base_zip,
+            placeholder,
+            cd_extract_version=64,
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(high_ver_zip)
+
+        # 2. Flag bit 0x0800 (UTF-8) + invalid UTF-8 0xff in central-directory filename
+        bad_utf8_name = b"OEBPS/text/ch\xff.xhtml"
+        assert len(bad_utf8_name) == len(placeholder)
+        bad_cd_utf8_zip = _patch_zip_entry_bytes(
+            _patch_zip_header_fields(
+                base_zip,
+                placeholder,
+                cd_flag_bits_or=0x0800,
+            ),
+            placeholder,
+            bad_utf8_name,
+            patch_cd_name=True,
+            patch_lh_name=False,
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(bad_cd_utf8_zip)
+
+        # 3. Flag bit 0x0800 (UTF-8) + invalid UTF-8 0xff in local-file-header filename only
+        # (ZipFile.__init__ succeeds via valid CD; _ArchiveReader.read_member hits it in zf.open)
+        bad_lh_utf8_zip = _patch_zip_entry_bytes(
+            _patch_zip_header_fields(
+                base_zip,
+                placeholder,
+                lh_flag_bits_or=0x0800,
+            ),
+            placeholder,
+            bad_utf8_name,
+            patch_cd_name=False,
+            patch_lh_name=True,
+        )
+        with zipfile.ZipFile(io.BytesIO(bad_lh_utf8_zip), "r") as zf:
+            assert len(zf.infolist()) == len(_sample_epub3_entries())
+        with _raises_epub_error():
+            parse_epub_bytes(bad_lh_utf8_zip)

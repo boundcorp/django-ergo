@@ -33,6 +33,11 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import PurePosixPath
+from types import MappingProxyType
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
 
 EPUB_MEDIA_TYPE = "application/epub+zip"
 _EPUB_ZIP_ALIAS_TYPES = frozenset(
@@ -93,6 +98,9 @@ _ZIP64_LOCATOR_BYTES = 20
 _ZIP64_EOCD_SIG = b"PK\x06\x06"
 _ZIP64_EOCD_MIN_BYTES = 56
 _ZIP_STRONG_ENCRYPT_MASK = 0x41
+_ZIP_EXTRA_UNICODE_PATH_ID = 0x7075
+_ZIP_TLV_HEADER_BYTES = 4
+_ZIP_UNICODE_PATH_MIN_BYTES = 5
 
 _SKIP_HTML_TAGS = frozenset(
     {"script", "style", "noscript", "template", "iframe", "object", "embed", "head"}
@@ -251,6 +259,9 @@ class _ManifestItem:
     properties: frozenset[str]
 
 
+_EMPTY_ATTRS: Mapping[str, str] = MappingProxyType({})
+
+
 class _XmlNode:
     __slots__ = ("attrs", "children", "local", "ns", "ns_attrs")
 
@@ -258,8 +269,8 @@ class _XmlNode:
         self,
         ns: str,
         local: str,
-        attrs: dict[str, str],
-        ns_attrs: dict[str, dict[str, str]] | None = None,
+        attrs: Mapping[str, str],
+        ns_attrs: dict[tuple[str, str], str] | None = None,
     ):
         self.ns = ns
         self.local = local
@@ -270,20 +281,20 @@ class _XmlNode:
     def get_ns_attr(self, ns: str, local: str) -> str | None:
         if self.ns_attrs is None:
             return None
-        by_local = self.ns_attrs.get(ns)
-        return None if by_local is None else by_local.get(local)
+        return self.ns_attrs.get((ns, local))
 
     def iter_attrs_by_local(self, local: str):
-        if local in self.attrs:
-            yield self.attrs[local]
-        prefix_suffix = f":{local}"
-        for key, val in self.attrs.items():
-            if key.endswith(prefix_suffix):
-                yield val
+        if self.attrs:
+            if local in self.attrs:
+                yield self.attrs[local]
+            prefix_suffix = f":{local}"
+            for key, val in self.attrs.items():
+                if key.endswith(prefix_suffix):
+                    yield val
         if self.ns_attrs is not None:
-            for by_local in self.ns_attrs.values():
-                if local in by_local:
-                    yield by_local[local]
+            for (_attr_ns, attr_local), val in self.ns_attrs.items():
+                if attr_local == local:
+                    yield val
 
 
 def is_epub(media_type: str, filename: str = "") -> bool:
@@ -618,6 +629,106 @@ def _check_entry_sizes(
         raise EpubError(msg)
 
 
+def _validate_unicode_path_extra(
+    info: zipfile.ZipInfo,
+    limits: EpubLimits,
+    *,
+    is_dir: bool,
+) -> None:
+    extra = info.extra
+    if not extra:
+        return
+    offset = 0
+    total = len(extra)
+    while offset < total:
+        if offset + _ZIP_TLV_HEADER_BYTES > total:
+            msg = (
+                "Malformed truncated ZIP extra header in EPUB entry: "
+                f"{_err_repr(info.filename)}"
+            )
+            raise EpubError(msg)
+        header_id, data_size = struct.unpack_from("<HH", extra, offset)
+        payload_start = offset + _ZIP_TLV_HEADER_BYTES
+        payload_end = payload_start + data_size
+        if payload_end > total:
+            msg = (
+                "Truncated ZIP extra field payload in EPUB entry: "
+                f"{_err_repr(info.filename)}"
+            )
+            raise EpubError(msg)
+        if header_id == _ZIP_EXTRA_UNICODE_PATH_ID:
+            if data_size < _ZIP_UNICODE_PATH_MIN_BYTES:
+                msg = (
+                    "Malformed Info-ZIP Unicode Path extra field in EPUB entry: "
+                    f"{_err_repr(info.filename)}"
+                )
+                raise EpubError(msg)
+            raw_name_bytes = extra[
+                payload_start + _ZIP_UNICODE_PATH_MIN_BYTES : payload_end
+            ]
+            try:
+                unicode_name = raw_name_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                msg = (
+                    "Invalid UTF-8 in Info-ZIP Unicode Path extra field for "
+                    f"EPUB entry {_err_repr(info.filename)}: {exc}"
+                )
+                raise EpubError(msg) from exc
+            _, extra_is_dir = _validate_member_name(unicode_name, limits)
+            if extra_is_dir != is_dir:
+                msg = (
+                    "Mismatched directory status in Info-ZIP Unicode Path extra field "
+                    f"for EPUB entry {_err_repr(info.filename)}"
+                )
+                raise EpubError(msg)
+        offset = payload_end
+
+
+class _ZipNameTracker:
+    def __init__(self) -> None:
+        self.seen_raw: set[str] = set()
+        self.seen_orig_raw: set[str] = set()
+        self.seen_lower: set[str] = set()
+        self.seen_orig_lower: set[str] = set()
+        self.dir_paths: set[str] = set()
+
+    def validate(self, info: zipfile.ZipInfo, limits: EpubLimits) -> tuple[str, bool]:
+        if info.filename in self.seen_raw:
+            msg = f"Duplicate EPUB archive member: {_err_repr(info.filename)}"
+            raise EpubError(msg)
+        self.seen_raw.add(info.filename)
+
+        if info.orig_filename in self.seen_orig_raw:
+            msg = f"Duplicate raw EPUB archive member: {_err_repr(info.orig_filename)}"
+            raise EpubError(msg)
+        self.seen_orig_raw.add(info.orig_filename)
+
+        canonical, is_dir = _validate_member_name(info.filename, limits)
+        orig_canonical, orig_is_dir = _validate_member_name(info.orig_filename, limits)
+        if orig_is_dir != is_dir:
+            msg = (
+                "Mismatched directory status between ZIP filename and raw name in "
+                f"EPUB entry: {_err_repr(info.filename)}"
+            )
+            raise EpubError(msg)
+        _validate_unicode_path_extra(info, limits, is_dir=is_dir)
+
+        lowered = canonical.lower()
+        orig_lowered = orig_canonical.lower()
+        if (
+            lowered in self.seen_lower
+            or orig_lowered in self.seen_orig_lower
+            or lowered in self.seen_orig_lower
+            or orig_lowered in self.seen_lower
+        ):
+            msg = f"Ambiguous or duplicate EPUB archive member: {_err_repr(info.filename)}"
+            raise EpubError(msg)
+
+        self.seen_lower.add(lowered)
+        self.seen_orig_lower.add(orig_lowered)
+        return canonical, is_dir
+
+
 def _validate_zip_entries(
     infos: list[zipfile.ZipInfo],
     compressed_size: int,
@@ -627,33 +738,24 @@ def _validate_zip_entries(
         msg = f"EPUB has {len(infos)} entries, exceeding limit of {limits.max_entries}"
         raise EpubError(msg)
 
-    seen_raw: set[str] = set()
-    seen_lower: set[str] = set()
-    dir_paths: set[str] = set()
+    tracker = _ZipNameTracker()
     members: dict[str, zipfile.ZipInfo] = {}
     declared_total = 0
 
     for info in infos:
-        if info.filename in seen_raw:
-            msg = f"Duplicate EPUB archive member: {_err_repr(info.filename)}"
-            raise EpubError(msg)
-        seen_raw.add(info.filename)
-
         file_type = _check_entry_flags_and_type(info)
-        canonical, is_dir = _validate_member_name(info.filename, limits)
-        lowered = canonical.lower()
+        canonical, is_dir = tracker.validate(info, limits)
 
         if is_dir:
             if file_type == stat.S_IFREG or info.file_size > 0:
                 msg = f"Invalid directory entry in EPUB archive: {_err_repr(info.filename)}"
                 raise EpubError(msg)
-            if canonical in members or lowered in seen_lower:
+            if canonical in members:
                 msg = (
                     f"Ambiguous duplicate EPUB archive path: {_err_repr(info.filename)}"
                 )
                 raise EpubError(msg)
-            dir_paths.add(canonical)
-            seen_lower.add(lowered)
+            tracker.dir_paths.add(canonical)
             continue
 
         if file_type == stat.S_IFDIR:
@@ -662,7 +764,7 @@ def _validate_zip_entries(
                 f"{_err_repr(info.filename)}"
             )
             raise EpubError(msg)
-        if canonical in dir_paths or lowered in seen_lower:
+        if canonical in tracker.dir_paths:
             msg = f"Ambiguous or duplicate EPUB archive member: {_err_repr(info.filename)}"
             raise EpubError(msg)
 
@@ -675,7 +777,6 @@ def _validate_zip_entries(
             )
             raise EpubError(msg)
 
-        seen_lower.add(lowered)
         members[canonical] = info
 
     return members
@@ -799,6 +900,7 @@ class _ArchiveReader:
             RuntimeError,
             NotImplementedError,
             struct.error,
+            UnicodeDecodeError,
         ) as exc:
             msg = f"Corrupt or unsupported EPUB entry {_err_repr(path)}: {exc}"
             raise EpubError(msg) from exc
@@ -1029,6 +1131,7 @@ class _XmlTreeBuilder:
         self.ns_decl_count = 0
         self._ns_intern: dict[str, str] = {}
         self._intern: dict[str, str] = {}
+        self._ns_key_intern: dict[tuple[str, str], tuple[str, str]] = {}
 
     def _intern_ns(self, value: str) -> str:
         return self._ns_intern.setdefault(value, value)
@@ -1039,6 +1142,15 @@ class _XmlTreeBuilder:
         if len(self._intern) < _XML_INTERN_LIMIT:
             self._intern[value] = value
         return value
+
+    def _intern_ns_attr_key(self, ns: str, local: str) -> tuple[str, str]:
+        key = (self._intern_ns(ns), local)
+        cached = self._ns_key_intern.get(key)
+        if cached is not None:
+            return cached
+        if len(self._ns_key_intern) < _XML_INTERN_LIMIT:
+            self._ns_key_intern[key] = key
+        return key
 
     def on_start_namespace(self, prefix: str | None, uri: str | None) -> None:
         self.ns_decl_count += 1
@@ -1118,9 +1230,11 @@ class _XmlTreeBuilder:
     def _parse_node_attrs(
         self,
         raw_attrs: dict[str, str],
-    ) -> tuple[dict[str, str], dict[str, dict[str, str]] | None]:
-        attrs: dict[str, str] = {}
-        ns_attrs: dict[str, dict[str, str]] | None = None
+    ) -> tuple[Mapping[str, str], dict[tuple[str, str], str] | None]:
+        if not raw_attrs:
+            return _EMPTY_ATTRS, None
+        attrs: dict[str, str] | None = None
+        ns_attrs: dict[tuple[str, str], str] | None = None
         for attr_qname, attr_val in raw_attrs.items():
             if len(attr_qname) > self.limits.max_xml_attr_bytes:
                 msg = (
@@ -1137,15 +1251,12 @@ class _XmlTreeBuilder:
             if attr_ns:
                 if ns_attrs is None:
                     ns_attrs = {}
-                interned_ns = self._intern_ns(attr_ns)
-                by_local = ns_attrs.get(interned_ns)
-                if by_local is None:
-                    by_local = {}
-                    ns_attrs[interned_ns] = by_local
-                by_local[interned_local] = attr_val
+                ns_attrs[self._intern_ns_attr_key(attr_ns, interned_local)] = attr_val
             else:
+                if attrs is None:
+                    attrs = {}
                 attrs[interned_local] = attr_val
-        return attrs, ns_attrs
+        return (_EMPTY_ATTRS if attrs is None else attrs), ns_attrs
 
     def on_start_element(self, qname: str, raw_attrs: dict[str, str]) -> None:
         self.node_count += 1
@@ -2276,7 +2387,14 @@ def parse_epub_bytes(
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(data), "r")
-    except (zipfile.BadZipFile, OSError, EOFError, struct.error) as exc:
+    except (
+        zipfile.BadZipFile,
+        OSError,
+        EOFError,
+        struct.error,
+        NotImplementedError,
+        UnicodeDecodeError,
+    ) as exc:
         msg = f"Invalid or truncated EPUB ZIP archive: {exc}"
         raise EpubError(msg) from exc
 
