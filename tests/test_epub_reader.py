@@ -1122,3 +1122,344 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
         pos64 = raw64.rfind(b"PK\x05\x06")
         struct.pack_into("<H", raw64, pos64 + 10, 0xFFFF)
         _precheck_eocd_entries(bytes(raw64), 2_000)
+
+        # Spoofed EOCD total_entries=1 or 0xFFFF on a ZIP exceeding max_entries
+        # is rejected directly by _precheck_eocd_entries without opening ZipFile.
+        many_entries = [
+            *_sample_epub3_entries(),
+            *((f"OEBPS/extra/f{i}.txt", b"x") for i in range(25)),
+        ]
+        raw_many = bytearray(_build_zip(many_entries))
+        many_eocd = raw_many.rfind(b"PK\x05\x06")
+        assert many_eocd >= 0
+
+        spoofed_one = bytearray(raw_many)
+        struct.pack_into("<HH", spoofed_one, many_eocd + 8, 1, 1)
+        with _raises_epub_error():
+            _precheck_eocd_entries(bytes(spoofed_one), 10)
+        with mock.patch("zipfile.ZipFile") as mock_zf:
+            with _raises_epub_error():
+                parse_epub_bytes(bytes(spoofed_one), limits=EpubLimits(max_entries=10))
+            mock_zf.assert_not_called()
+
+        spoofed_ffff = bytearray(raw_many)
+        struct.pack_into("<HH", spoofed_ffff, many_eocd + 8, 0xFFFF, 0xFFFF)
+        with _raises_epub_error():
+            _precheck_eocd_entries(bytes(spoofed_ffff), 10)
+
+        # Synthetic ZIP64 EOCD record + locator with total_entries > max_entries
+        base_zip = bytearray(_build_zip(_sample_epub3_entries()))
+        base_eocd = base_zip.rfind(b"PK\x05\x06")
+        assert base_eocd >= 0
+        _, _, _, _, base_cd_size, base_cd_offset, _ = struct.unpack_from(
+            "<HHHHIIH", base_zip, base_eocd + 4
+        )
+        zip64_pos = base_eocd
+        zip64_rec = struct.pack(
+            "<4sQHHIIQQQQ",
+            b"PK\x06\x06",
+            44,
+            45,
+            45,
+            0,
+            0,
+            2_500,
+            2_500,
+            base_cd_size,
+            base_cd_offset,
+        )
+        zip64_loc = struct.pack("<4sIQI", b"PK\x06\x07", 0, zip64_pos, 1)
+        eocd_ffff = struct.pack(
+            "<4sHHHHIIH",
+            b"PK\x05\x06",
+            0,
+            0,
+            0xFFFF,
+            0xFFFF,
+            base_cd_size,
+            base_cd_offset,
+            0,
+        )
+        with _raises_epub_error():
+            _precheck_eocd_entries(
+                bytes(base_zip[:base_eocd]) + zip64_rec + zip64_loc + eocd_ffff, 2_000
+            )
+
+    def test_rejects_oversized_paths_deep_segments_and_manifest_item_cap(self):
+        # ZIP member path exceeding max_path_bytes
+        long_member = "OEBPS/" + ("x" * 1_100) + ".txt"
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip([*_sample_epub3_entries(), (long_member, b"x")])
+            )
+
+        # Resolved href exceeding max_path_bytes
+        base = dict(_sample_epub3_entries())
+        long_rel_img = (
+            b'<?xml version="1.0"?>'
+            b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            b'<img src="' + (b"a" * 1_050) + b'.png" alt="x"/>'
+            b"</body></html>"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(list({**base, "OEBPS/text/ch1.xhtml": long_rel_img}.items()))
+            )
+
+        # Raw href exceeding 2 * max_path_bytes
+        huge_href = (
+            b'<?xml version="1.0"?>'
+            b'<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            b'<a href="' + (b"%61" * 700) + b'.xhtml">link</a>'
+            b"</body></html>"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(list({**base, "OEBPS/text/ch1.xhtml": huge_href}.items()))
+            )
+
+        # ZIP member path exceeding max_path_segments (64)
+        deep_member = "/".join(["a"] * 65) + "/file.txt"
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip([*_sample_epub3_entries(), (deep_member, b"x")])
+            )
+
+        # Relative href exceeding max_path_segments (both raw ./ chain and resolved depth)
+        dot_chain = "./" * 65 + "arch.png"
+        dot_xhtml = (
+            '<?xml version="1.0"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            f'<img src="{dot_chain}" alt="x"/></body></html>'
+        ).encode()
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(list({**base, "OEBPS/text/ch1.xhtml": dot_xhtml}.items()))
+            )
+
+        deep_base_dir = "/".join(["d"] * 40)
+        deep_opf_entries = dict(base)
+        deep_opf_entries["META-INF/container.xml"] = _container_xml(
+            f"{deep_base_dir}/content.opf"
+        )
+        deep_opf_entries[f"{deep_base_dir}/content.opf"] = base["OEBPS/content.opf"]
+        deep_opf_entries[f"{deep_base_dir}/text/ch1.xhtml"] = (
+            '<?xml version="1.0"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            '<img src="' + ("sub/" * 30) + 'arch.png" alt="x"/></body></html>'
+        ).encode()
+        deep_opf_entries[f"{deep_base_dir}/text/ch2.xhtml"] = base[
+            "OEBPS/text/ch2.xhtml"
+        ]
+        with _raises_epub_error():
+            parse_epub_bytes(_build_zip(list(deep_opf_entries.items())))
+
+        # Manifest item count exceeding max_manifest_items
+        items_xml = "\n".join(
+            f'<item id="m{i}" href="items/f{i}.xhtml" media-type="application/xhtml+xml"/>'
+            for i in range(4_001)
+        )
+        big_manifest_opf = (
+            '<?xml version="1.0"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            "<metadata/><manifest>"
+            '<item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>'
+            + items_xml
+            + '</manifest><spine><itemref idref="ch1"/></spine></package>'
+        ).encode()
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    list({**base, "OEBPS/content.opf": big_manifest_opf}.items())
+                )
+            )
+
+    def test_validates_all_svg_image_elements_not_just_first(self):
+        base = dict(_sample_epub3_entries())
+        for bad_second in ("file:///etc/passwd", "https://evil.example/ssrf"):
+            inline_svg_xhtml = (
+                '<?xml version="1.0"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" '
+                'xmlns:xlink="http://www.w3.org/1999/xlink"><body>'
+                "<svg>"
+                '<image xlink:href="../images/arch.png"/>'
+                f'<image xlink:href="{bad_second}"/>'
+                "</svg></body></html>"
+            ).encode()
+            with self.subTest(inline=bad_second), _raises_epub_error():
+                parse_epub_bytes(
+                    _build_zip(
+                        list({**base, "OEBPS/text/ch1.xhtml": inline_svg_xhtml}.items())
+                    )
+                )
+
+            svg_opf = (
+                b'<?xml version="1.0"?>'
+                b'<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+                b'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>SVG</dc:title></metadata>'
+                b"<manifest>"
+                b'<item id="s1" href="fig.svg" media-type="image/svg+xml"/>'
+                b'<item id="ok" href="images/arch.png" media-type="image/png"/>'
+                b"</manifest>"
+                b'<spine><itemref idref="s1"/></spine></package>'
+            )
+            svg_doc = (
+                '<?xml version="1.0"?>'
+                '<svg xmlns="http://www.w3.org/2000/svg" '
+                'xmlns:xlink="http://www.w3.org/1999/xlink">'
+                '<image xlink:href="images/arch.png"/>'
+                f'<image xlink:href="{bad_second}"/>'
+                "</svg>"
+            ).encode()
+            with self.subTest(spine=bad_second), _raises_epub_error():
+                parse_epub_bytes(
+                    _build_zip(
+                        [
+                            ("mimetype", b"application/epub+zip"),
+                            ("META-INF/container.xml", _container_xml("content.opf")),
+                            ("content.opf", svg_opf),
+                            ("fig.svg", svg_doc),
+                            ("images/arch.png", b"\x89PNG\r\n\x1a\narch"),
+                        ]
+                    )
+                )
+
+    def test_font_obfuscation_bypasses_and_encrypted_key_rejected(self):
+        base = dict(_sample_epub3_entries())
+
+        # 1. Duplicate manifest href spoofing font/ttf after image/png
+        dup_manifest_entries = dict(base)
+        dup_manifest_entries["OEBPS/content.opf"] = dup_manifest_entries[
+            "OEBPS/content.opf"
+        ].replace(
+            b"</manifest>",
+            b'<item id="spoof" href="images/arch.png" media-type="font/ttf"/></manifest>',
+        )
+        dup_manifest_entries["META-INF/encryption.xml"] = (
+            b'<?xml version="1.0"?>'
+            b'<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            b'<EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#">'
+            b'<EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>'
+            b'<CipherData><CipherReference URI="OEBPS/images/arch.png"/></CipherData>'
+            b"</EncryptedData></encryption>"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(_build_zip(list(dup_manifest_entries.items())))
+
+        # 2. Case-mismatched CipherReference URI vs mixed-case manifest href
+        case_entries = dict(base)
+        case_entries["OEBPS/content.opf"] = case_entries["OEBPS/content.opf"].replace(
+            b"</manifest>",
+            b'<item id="fake" href="Text/Fake.ttf" media-type="application/xhtml+xml"/></manifest>',
+        )
+        case_entries["OEBPS/Text/Fake.ttf"] = b"<html/>"
+        case_entries["META-INF/encryption.xml"] = (
+            b'<?xml version="1.0"?>'
+            b'<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            b'<EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#">'
+            b'<EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>'
+            b'<CipherData><CipherReference URI="oebps/text/fake.ttf"/></CipherData>'
+            b"</EncryptedData></encryption>"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(_build_zip(list(case_entries.items())))
+
+        # 3. <EncryptedKey> unconditionally rejected in META-INF/encryption.xml
+        enc_key_entries = dict(base)
+        enc_key_entries["OEBPS/content.opf"] = enc_key_entries[
+            "OEBPS/content.opf"
+        ].replace(
+            b"</manifest>",
+            b'<item id="f" href="fonts/book.woff2" media-type="font/woff2"/></manifest>',
+        )
+        enc_key_entries["OEBPS/fonts/book.woff2"] = b"wOF2"
+        enc_key_entries["META-INF/encryption.xml"] = (
+            b'<?xml version="1.0"?>'
+            b'<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            b'<EncryptedKey xmlns="http://www.w3.org/2001/04/xmlenc#">'
+            b'<EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>'
+            b"</EncryptedKey>"
+            b'<EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#">'
+            b'<EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>'
+            b'<CipherData><CipherReference URI="OEBPS/fonts/book.woff2"/></CipherData>'
+            b"</EncryptedData></encryption>"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(_build_zip(list(enc_key_entries.items())))
+
+        # 4. Protected spine/OPF/nav path even if spoofed with .ttf and font/ttf
+        spine_spoof = dict(base)
+        spine_spoof["OEBPS/content.opf"] = (
+            b'<?xml version="1.0"?>'
+            b'<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            b"<metadata/>"
+            b"<manifest>"
+            b'<item id="ch1" href="text/ch1.ttf" media-type="font/ttf"/>'
+            b"</manifest>"
+            b'<spine><itemref idref="ch1"/></spine></package>'
+        )
+        spine_spoof["OEBPS/text/ch1.ttf"] = b"fontdata"
+        spine_spoof["META-INF/encryption.xml"] = (
+            b'<?xml version="1.0"?>'
+            b'<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            b'<EncryptedData xmlns="http://www.w3.org/2001/04/xmlenc#">'
+            b'<EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>'
+            b'<CipherData><CipherReference URI="OEBPS/text/ch1.ttf"/></CipherData>'
+            b"</EncryptedData></encryption>"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(_build_zip(list(spine_spoof.items())))
+
+    def test_nested_figcaption_inside_figure_scales_linearly(self):
+        entries = dict(_sample_epub3_entries())
+        depth = 55
+        opening = "".join(
+            f"<figure><figcaption>cap{d} "
+            + "".join(f"<span>i{d}_{j}</span>" for j in range(25))
+            for d in range(depth)
+        ).encode()
+        closing = b"</figcaption></figure>" * depth
+        entries["OEBPS/text/ch1.xhtml"] = (
+            b'<?xml version="1.0"?><html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            + opening
+            + closing
+            + b"</body></html>"
+        )
+        t0 = time.monotonic()
+        doc = parse_epub_bytes(_build_zip(list(entries.items())))
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0
+        assert "cap0" in doc.chapters[0].text
+
+    def test_percent_encoded_control_or_backslash_in_fragment_and_err_repr(self):
+        base = dict(_sample_epub3_entries())
+        for bad_frag in ("#sec%001", "#sec%0a1", "#sec%5cevil"):
+            base_copy = dict(base)
+            base_copy["OEBPS/text/ch1.xhtml"] = (
+                '<?xml version="1.0"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+                f'<p><a href="{bad_frag}">bad</a></p></body></html>'
+            ).encode()
+            with self.subTest(frag=bad_frag), _raises_epub_error():
+                parse_epub_bytes(_build_zip(list(base_copy.items())))
+
+        # Long untrusted entity name is truncated by _err_repr in error messages
+        long_entity = "e" * 400
+        bad_entity_xhtml = (
+            '<?xml version="1.0"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            f"<p>&{long_entity};</p></body></html>"
+        ).encode()
+        caught_msg = ""
+        try:
+            parse_epub_bytes(
+                _build_zip(
+                    list({**base, "OEBPS/text/ch1.xhtml": bad_entity_xhtml}.items())
+                )
+            )
+        except EpubError as exc:
+            caught_msg = str(exc)
+        else:
+            raise _MissingEpubError
+        assert len(caught_msg) < 350
+        assert "..." in caught_msg

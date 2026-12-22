@@ -135,17 +135,20 @@ Security limits (`EpubLimits` defaults, enforced deterministically with `EpubErr
   decompression ratio (`max_decompression_ratio`, above 4 KiB). Limits are
   enforced on actual streamed bytes as well as central-directory headers.
 - **Archive integrity & path safety**: rejects encrypted ZIP members, DRM in
-  `META-INF/encryption.xml` (only IDPF/Adobe font obfuscation is allowed),
+  `META-INF/encryption.xml` (only IDPF/Adobe font obfuscation targeting actual
+  font resources is allowed; `<EncryptedKey>` is unconditionally rejected),
   compression methods other than `STORED`/`DEFLATED`, truncated/corrupt streams,
   symlinks/special files, duplicate or case-colliding member names, backslashes,
-  absolute paths, traversal (`..` escaping the archive root, including
-  percent-encoded `%2e%2e`), and unsafe URL schemes (`file:`, `http:`/`https:` on
-  internal assets, `javascript:`, `vbscript:`, `data:`).
+  absolute paths, paths exceeding 1,024 UTF-8 bytes (`max_path_bytes`) or 64
+  segments (`max_path_segments`), traversal (`..` escaping the archive root,
+  including percent-encoded `%2e%2e`), and unsafe URL schemes (`file:`,
+  `http:`/`https:` on internal assets, `javascript:`, `vbscript:`, `data:`).
 - **XXE-safe bounded XML/XHTML**: Expat parsing with external entities and
   internal DTD subsets forbidden, and hard caps on per-document XML size (2 MiB),
   nesting depth (128), element count (100,000 per doc / 1,000,000 total),
-  attribute count/size (256 attrs / 64 KiB), text volume (2 MiB per doc), spine
-  length (1,000), TOC entries (5,000), images (5,000), and rendered text (10 MiB).
+  attribute count/size (256 attrs / 64 KiB), text volume (2 MiB per doc),
+  manifest items (4,000), spine length (1,000), TOC entries (5,000), images
+  (5,000), and rendered text (10 MiB).
 
 While the skill is loaded, each turn's context lists the chat's files; while
 it isn't, the skill list shows how many there are, so the bot knows to load
