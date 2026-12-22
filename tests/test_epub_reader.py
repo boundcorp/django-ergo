@@ -2260,3 +2260,227 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
             assert len(zf.infolist()) == len(_sample_epub3_entries())
         with _raises_epub_error():
             parse_epub_bytes(bad_lh_utf8_zip)
+
+    def test_zip_unicode_path_version_duplicate_bad_crc_and_py311_parity(self):
+        # 1. Non-v1 0x7075 record (version=0 and version=2) raises EpubError
+        for bad_version in (0, 2):
+            extra_bad_ver = _make_unicode_path_extra(
+                b"OEBPS/e.txt",
+                b"OEBPS/e.txt",
+                version=bad_version,
+            )
+            with self.subTest(version=bad_version), _raises_epub_error():
+                parse_epub_bytes(
+                    _build_zip(
+                        [
+                            *_sample_epub3_entries(),
+                            (
+                                "OEBPS/e.txt",
+                                (b"x", zipfile.ZIP_DEFLATED, 0, extra_bad_ver),
+                            ),
+                        ]
+                    )
+                )
+
+        # 2. Duplicate 0x7075 records on a single entry raise EpubError
+        dup_extra = _make_unicode_path_extra(
+            b"OEBPS/e.txt", b"OEBPS/e1.txt"
+        ) + _make_unicode_path_extra(b"OEBPS/e.txt", b"OEBPS/e2.txt")
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    [
+                        *_sample_epub3_entries(),
+                        ("OEBPS/e.txt", (b"x", zipfile.ZIP_DEFLATED, 0, dup_extra)),
+                    ]
+                )
+            )
+
+        # 3. Cross-entry collision via bad-CRC 0x7075 alias on Python 3.12+
+        bad_crc_extra = _make_unicode_path_extra(
+            b"OEBPS/extra/a.txt",
+            b"OEBPS/extra/b.txt",
+            crc32_override=0xDEADBEEF,
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    [
+                        *_sample_epub3_entries(),
+                        (
+                            "OEBPS/extra/a.txt",
+                            (b"one", zipfile.ZIP_DEFLATED, 0, bad_crc_extra),
+                        ),
+                        ("OEBPS/extra/B.TXT", b"two"),
+                    ]
+                )
+            )
+
+        # File-vs-directory collision via bad-CRC 0x7075 alias
+        dir_mode = (stat.S_IFDIR | 0o755) << 16
+        bad_crc_dir_extra = _make_unicode_path_extra(
+            b"OEBPS/extra_dir/",
+            b"OEBPS/alias_dir/",
+            crc32_override=0xDEADBEEF,
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    [
+                        *_sample_epub3_entries(),
+                        (
+                            "OEBPS/extra_dir/",
+                            (b"", zipfile.ZIP_STORED, dir_mode, bad_crc_dir_extra),
+                        ),
+                        ("OEBPS/ALIAS_DIR", b"conflict"),
+                    ]
+                )
+            )
+
+        # 4. Simulated Python 3.11 parity (zipfile leaves info.filename == info.orig_filename)
+        entries = dict(_sample_epub3_entries())
+        entries["OEBPS/content.opf"] = entries["OEBPS/content.opf"].replace(
+            b'href="text/ch2.xhtml"',
+            b'href="text/caf\xc3\xa9_1.xhtml"',
+        )
+        ch2_bytes = entries.pop("OEBPS/text/ch2.xhtml")
+        placeholder_cp437 = "OEBPS/text/caf_11.xhtml"
+        raw_cp437 = b"OEBPS/text/caf\x9b_1.xhtml"
+        utf8_target = "OEBPS/text/café_1.xhtml".encode()
+        legit_extra = _make_unicode_path_extra(raw_cp437, utf8_target)
+        raw_legit_zip = _patch_zip_entry_bytes(
+            _build_zip(
+                [
+                    *list(entries.items()),
+                    (
+                        placeholder_cp437,
+                        (ch2_bytes, zipfile.ZIP_DEFLATED, 0, legit_extra),
+                    ),
+                ]
+            ),
+            placeholder_cp437.encode("ascii"),
+            raw_cp437,
+        )
+        with mock.patch.object(zipfile.ZipInfo, "_decodeExtra", return_value=None):
+            doc = parse_epub_bytes(raw_legit_zip)
+            assert len(doc.chapters) == 2
+            assert doc.chapters[1].path == "OEBPS/text/café_1.xhtml"
+
+            # Cross-entry collision must also fail when zipfile does not rewrite info.filename
+            collision_extra = _make_unicode_path_extra(
+                raw_cp437,
+                b"OEBPS/extra/target.txt",
+            )
+            raw_collision_zip = _patch_zip_entry_bytes(
+                _build_zip(
+                    [
+                        *_sample_epub3_entries(),
+                        (
+                            placeholder_cp437,
+                            (b"one", zipfile.ZIP_DEFLATED, 0, collision_extra),
+                        ),
+                        ("OEBPS/extra/TARGET.TXT", b"two"),
+                    ]
+                ),
+                placeholder_cp437.encode("ascii"),
+                raw_cp437,
+            )
+            with _raises_epub_error():
+                parse_epub_bytes(raw_collision_zip)
+
+    def test_zip_header_offset_bounds_and_seek_errors_raise_epub_error(self):
+        from django_ergo.conversation.epub import _ArchiveReader
+
+        # 1. End-to-end crafted ZIP64 extra field with header_offset >= 2**63 on file & directory
+        for entry_name, spec_extra in (
+            ("OEBPS/extra.txt", (b"data", zipfile.ZIP_DEFLATED, 0)),
+            ("OEBPS/bad_dir/", (b"", zipfile.ZIP_STORED, (stat.S_IFDIR | 0o755) << 16)),
+        ):
+            zip64_extra = struct.pack("<HHQ", 0x0001, 8, 1 << 63)
+            raw = bytearray(
+                _build_zip(
+                    [
+                        *_sample_epub3_entries(),
+                        (entry_name, (*spec_extra, zip64_extra)),
+                    ]
+                )
+            )
+            cd_idx = raw.rfind(entry_name.encode("ascii"))
+            cd_start = raw.rfind(b"PK\x01\x02", 0, cd_idx)
+            assert cd_start >= 0
+            struct.pack_into("<I", raw, cd_start + 42, 0xFFFF_FFFF)
+            with self.subTest(entry_name=entry_name), _raises_epub_error():
+                parse_epub_bytes(bytes(raw))
+
+        # 2. End-to-end negative info.header_offset via crafted EOCD offset_cd (negative concat)
+        base_zip = bytearray(_build_zip(_sample_epub3_entries()))
+        eocd_idx = base_zip.rfind(b"PK\x05\x06")
+        assert eocd_idx >= 0
+        # Shift offset_cd well past len(base_zip) so ZipFile computes negative concat -> negative header_offset
+        struct.pack_into("<I", base_zip, eocd_idx + 16, len(base_zip) + 10_000)
+        with _raises_epub_error():
+            parse_epub_bytes(bytes(base_zip))
+
+        # 3. Directly on _ArchiveReader.read_member with negative and >= 2**63 header_offset
+        clean_zip = _build_zip(_sample_epub3_entries())
+        for bad_offset in (-1, 1 << 63):
+            with (
+                self.subTest(bad_offset=bad_offset),
+                zipfile.ZipFile(io.BytesIO(clean_zip), "r") as zf,
+            ):
+                members = {info.filename: info for info in zf.infolist()}
+                members["OEBPS/text/ch1.xhtml"].header_offset = bad_offset
+                reader = _ArchiveReader(zf, members, len(clean_zip), EpubLimits())
+                with _raises_epub_error():
+                    reader.read_member("OEBPS/text/ch1.xhtml")
+
+        # 4. ValueError / OverflowError from ZipFile.infolist() converts to EpubError
+        for exc in (ValueError("bad seek"), OverflowError("offset too large")):
+            with (
+                self.subTest(exc=type(exc).__name__),
+                mock.patch.object(zipfile.ZipFile, "infolist", side_effect=exc),
+                _raises_epub_error(),
+            ):
+                parse_epub_bytes(clean_zip)
+
+    def test_malformed_ipv6_urls_raise_epub_error_not_value_error(self):
+        from django_ergo.conversation.epub import _is_allowed_doctype
+
+        # 1. OPF manifest / internal href (_resolve_internal_href)
+        for bad_href in ("http://[::1", "//[bad"):
+            entries = dict(_sample_epub3_entries())
+            entries["OEBPS/content.opf"] = entries["OEBPS/content.opf"].replace(
+                b'href="text/ch1.xhtml"',
+                f'href="{bad_href}"'.encode(),
+            )
+            with self.subTest(opf_href=bad_href), _raises_epub_error():
+                parse_epub_bytes(_build_zip(list(entries.items())))
+
+        # 2. XHTML chapter <a href=...> link (_validate_chapter_link)
+        for bad_link in ("http://[::1", "//[bad"):
+            entries = dict(_sample_epub3_entries())
+            entries["OEBPS/text/ch1.xhtml"] = (
+                b'<?xml version="1.0" encoding="UTF-8"?>\n'
+                b'<html xmlns="http://www.w3.org/1999/xhtml">\n'
+                b"  <head><title>Ch1</title></head>\n"
+                + f'  <body><p><a href="{bad_link}">bad</a></p></body>\n'.encode()
+                + b"</html>\n"
+            )
+            with self.subTest(chapter_link=bad_link), _raises_epub_error():
+                parse_epub_bytes(_build_zip(list(entries.items())))
+
+        # 3. XML DOCTYPE system identifier (_is_allowed_doctype)
+        assert not _is_allowed_doctype(
+            "html", "http://[::1", "-//W3C//DTD XHTML 1.1//EN"
+        )
+        entries = dict(_sample_epub3_entries())
+        entries["OEBPS/text/ch1.xhtml"] = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN" "http://[::1">\n'
+            b'<html xmlns="http://www.w3.org/1999/xhtml">\n'
+            b"  <head><title>Ch1</title></head>\n"
+            b"  <body><p>Hello</p></body>\n"
+            b"</html>\n"
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(_build_zip(list(entries.items())))

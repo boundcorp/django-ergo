@@ -101,6 +101,16 @@ _ZIP_STRONG_ENCRYPT_MASK = 0x41
 _ZIP_EXTRA_UNICODE_PATH_ID = 0x7075
 _ZIP_TLV_HEADER_BYTES = 4
 _ZIP_UNICODE_PATH_MIN_BYTES = 5
+_ZIP_OPEN_EXCEPTIONS = (
+    zipfile.BadZipFile,
+    OSError,
+    EOFError,
+    struct.error,
+    NotImplementedError,
+    UnicodeDecodeError,
+    ValueError,
+    OverflowError,
+)
 
 _SKIP_HTML_TAGS = frozenset(
     {"script", "style", "noscript", "template", "iframe", "object", "embed", "head"}
@@ -629,17 +639,65 @@ def _check_entry_sizes(
         raise EpubError(msg)
 
 
+def _parse_unicode_path_record(
+    info: zipfile.ZipInfo,
+    payload: bytes,
+    limits: EpubLimits,
+    *,
+    is_dir: bool,
+) -> tuple[str, str, bool]:
+    if len(payload) < _ZIP_UNICODE_PATH_MIN_BYTES:
+        msg = (
+            "Malformed Info-ZIP Unicode Path extra field in EPUB entry: "
+            f"{_err_repr(info.filename)}"
+        )
+        raise EpubError(msg)
+    version, extra_crc32 = struct.unpack_from("<BL", payload, 0)
+    if version != 1:
+        msg = (
+            f"Unsupported Info-ZIP Unicode Path version ({version}) in EPUB entry: "
+            f"{_err_repr(info.filename)}"
+        )
+        raise EpubError(msg)
+    raw_name_bytes = payload[_ZIP_UNICODE_PATH_MIN_BYTES:]
+    try:
+        unicode_name = raw_name_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        msg = (
+            "Invalid UTF-8 in Info-ZIP Unicode Path extra field for "
+            f"EPUB entry {_err_repr(info.filename)}: {exc}"
+        )
+        raise EpubError(msg) from exc
+    extra_canonical, extra_is_dir = _validate_member_name(unicode_name, limits)
+    if extra_is_dir != is_dir:
+        msg = (
+            "Mismatched directory status in Info-ZIP Unicode Path extra field "
+            f"for EPUB entry {_err_repr(info.filename)}"
+        )
+        raise EpubError(msg)
+    crc_matches = False
+    if (info.flag_bits & 0x800) == 0:
+        try:
+            raw_cd_name_bytes = info.orig_filename.encode("cp437")
+        except UnicodeEncodeError:
+            crc_matches = False
+        else:
+            crc_matches = extra_crc32 == zlib.crc32(raw_cd_name_bytes)
+    return unicode_name, extra_canonical, crc_matches
+
+
 def _validate_unicode_path_extra(
     info: zipfile.ZipInfo,
     limits: EpubLimits,
     *,
     is_dir: bool,
-) -> None:
+) -> tuple[str, str, bool] | None:
     extra = info.extra
     if not extra:
-        return
+        return None
     offset = 0
     total = len(extra)
+    unicode_alias: tuple[str, str, bool] | None = None
     while offset < total:
         if offset + _ZIP_TLV_HEADER_BYTES > total:
             msg = (
@@ -657,52 +715,33 @@ def _validate_unicode_path_extra(
             )
             raise EpubError(msg)
         if header_id == _ZIP_EXTRA_UNICODE_PATH_ID:
-            if data_size < _ZIP_UNICODE_PATH_MIN_BYTES:
+            if unicode_alias is not None:
                 msg = (
-                    "Malformed Info-ZIP Unicode Path extra field in EPUB entry: "
+                    "Duplicate Info-ZIP Unicode Path extra field in EPUB entry: "
                     f"{_err_repr(info.filename)}"
                 )
                 raise EpubError(msg)
-            raw_name_bytes = extra[
-                payload_start + _ZIP_UNICODE_PATH_MIN_BYTES : payload_end
-            ]
-            try:
-                unicode_name = raw_name_bytes.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                msg = (
-                    "Invalid UTF-8 in Info-ZIP Unicode Path extra field for "
-                    f"EPUB entry {_err_repr(info.filename)}: {exc}"
-                )
-                raise EpubError(msg) from exc
-            _, extra_is_dir = _validate_member_name(unicode_name, limits)
-            if extra_is_dir != is_dir:
-                msg = (
-                    "Mismatched directory status in Info-ZIP Unicode Path extra field "
-                    f"for EPUB entry {_err_repr(info.filename)}"
-                )
-                raise EpubError(msg)
+            unicode_alias = _parse_unicode_path_record(
+                info,
+                extra[payload_start:payload_end],
+                limits,
+                is_dir=is_dir,
+            )
         offset = payload_end
+    return unicode_alias
 
 
 class _ZipNameTracker:
     def __init__(self) -> None:
         self.seen_raw: set[str] = set()
-        self.seen_orig_raw: set[str] = set()
         self.seen_lower: set[str] = set()
-        self.seen_orig_lower: set[str] = set()
         self.dir_paths: set[str] = set()
 
-    def validate(self, info: zipfile.ZipInfo, limits: EpubLimits) -> tuple[str, bool]:
-        if info.filename in self.seen_raw:
-            msg = f"Duplicate EPUB archive member: {_err_repr(info.filename)}"
-            raise EpubError(msg)
-        self.seen_raw.add(info.filename)
-
-        if info.orig_filename in self.seen_orig_raw:
-            msg = f"Duplicate raw EPUB archive member: {_err_repr(info.orig_filename)}"
-            raise EpubError(msg)
-        self.seen_orig_raw.add(info.orig_filename)
-
+    def validate(
+        self,
+        info: zipfile.ZipInfo,
+        limits: EpubLimits,
+    ) -> tuple[str, bool, set[str]]:
         canonical, is_dir = _validate_member_name(info.filename, limits)
         orig_canonical, orig_is_dir = _validate_member_name(info.orig_filename, limits)
         if orig_is_dir != is_dir:
@@ -711,22 +750,31 @@ class _ZipNameTracker:
                 f"EPUB entry: {_err_repr(info.filename)}"
             )
             raise EpubError(msg)
-        _validate_unicode_path_extra(info, limits, is_dir=is_dir)
 
-        lowered = canonical.lower()
-        orig_lowered = orig_canonical.lower()
-        if (
-            lowered in self.seen_lower
-            or orig_lowered in self.seen_orig_lower
-            or lowered in self.seen_orig_lower
-            or orig_lowered in self.seen_lower
-        ):
+        raw_aliases: set[str] = {info.filename, info.orig_filename}
+        canonical_aliases: set[str] = {canonical, orig_canonical}
+
+        unicode_alias = _validate_unicode_path_extra(info, limits, is_dir=is_dir)
+        if unicode_alias is not None:
+            extra_raw, extra_canonical, crc_matches = unicode_alias
+            raw_aliases.add(extra_raw)
+            canonical_aliases.add(extra_canonical)
+            # Python 3.11 zipfile does not apply 0x7075 to info.filename; mirror 3.12+.
+            if (info.flag_bits & 0x800) == 0 and crc_matches:
+                canonical = extra_canonical
+
+        if any(alias in self.seen_raw for alias in raw_aliases):
+            msg = f"Duplicate EPUB archive member: {_err_repr(info.filename)}"
+            raise EpubError(msg)
+
+        lowered_aliases = {alias.lower() for alias in canonical_aliases}
+        if any(lowered in self.seen_lower for lowered in lowered_aliases):
             msg = f"Ambiguous or duplicate EPUB archive member: {_err_repr(info.filename)}"
             raise EpubError(msg)
 
-        self.seen_lower.add(lowered)
-        self.seen_orig_lower.add(orig_lowered)
-        return canonical, is_dir
+        self.seen_raw.update(raw_aliases)
+        self.seen_lower.update(lowered_aliases)
+        return canonical, is_dir, canonical_aliases
 
 
 def _validate_zip_entries(
@@ -744,18 +792,24 @@ def _validate_zip_entries(
 
     for info in infos:
         file_type = _check_entry_flags_and_type(info)
-        canonical, is_dir = tracker.validate(info, limits)
+        if info.header_offset < 0 or info.header_offset >= compressed_size:
+            msg = (
+                f"Invalid header offset ({info.header_offset}) in EPUB entry: "
+                f"{_err_repr(info.filename)}"
+            )
+            raise EpubError(msg)
+        canonical, is_dir, canonical_aliases = tracker.validate(info, limits)
 
         if is_dir:
             if file_type == stat.S_IFREG or info.file_size > 0:
                 msg = f"Invalid directory entry in EPUB archive: {_err_repr(info.filename)}"
                 raise EpubError(msg)
-            if canonical in members:
+            if any(alias in members for alias in canonical_aliases):
                 msg = (
                     f"Ambiguous duplicate EPUB archive path: {_err_repr(info.filename)}"
                 )
                 raise EpubError(msg)
-            tracker.dir_paths.add(canonical)
+            tracker.dir_paths.update(canonical_aliases)
             continue
 
         if file_type == stat.S_IFDIR:
@@ -764,7 +818,7 @@ def _validate_zip_entries(
                 f"{_err_repr(info.filename)}"
             )
             raise EpubError(msg)
-        if canonical in tracker.dir_paths:
+        if any(alias in tracker.dir_paths for alias in canonical_aliases):
             msg = f"Ambiguous or duplicate EPUB archive member: {_err_repr(info.filename)}"
             raise EpubError(msg)
 
@@ -893,14 +947,9 @@ class _ArchiveReader:
         except EpubError:
             raise
         except (
-            zipfile.BadZipFile,
+            *_ZIP_OPEN_EXCEPTIONS,
             zlib.error,
-            EOFError,
-            OSError,
             RuntimeError,
-            NotImplementedError,
-            struct.error,
-            UnicodeDecodeError,
         ) as exc:
             msg = f"Corrupt or unsupported EPUB entry {_err_repr(path)}: {exc}"
             raise EpubError(msg) from exc
@@ -979,6 +1028,13 @@ def _resolve_segments(
     return resolved
 
 
+def _safe_urlsplit(url: str) -> urllib.parse.SplitResult | None:
+    try:
+        return urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+
+
 def _resolve_internal_href(  # noqa: PLR0913
     base_segments: tuple[str, ...],
     raw_href: str,
@@ -1004,9 +1060,10 @@ def _resolve_internal_href(  # noqa: PLR0913
         msg = f"Unexpected URL fragment in EPUB {context}: {_err_repr(raw_href)}"
         raise EpubError(msg)
 
-    parsed = urllib.parse.urlsplit(path_part)
+    parsed = _safe_urlsplit(path_part)
     if (
-        parsed.scheme
+        parsed is None
+        or parsed.scheme
         or parsed.netloc
         or parsed.query
         or path_part.startswith(("/", "//"))
@@ -1055,7 +1112,10 @@ def _validate_chapter_link(
             msg = f"Unsafe characters in chapter link: {_err_repr(raw_href)}"
             raise EpubError(msg)
         return
-    parsed = urllib.parse.urlsplit(cleaned)
+    parsed = _safe_urlsplit(cleaned)
+    if parsed is None:
+        msg = f"Malformed URL in EPUB chapter link: {_err_repr(raw_href)}"
+        raise EpubError(msg)
     if parsed.scheme:
         if parsed.scheme.lower() in _SAFE_PROSE_SCHEMES:
             return
@@ -1085,19 +1145,19 @@ def _is_allowed_doctype(
 ) -> bool:
     if name.lower() not in {"html", "ncx", "svg"}:
         return False
-    if pubid is None and sysid is None:
-        return True
     if pubid and not any(
         pubid.startswith(prefix) for prefix in _ALLOWED_PUBLIC_DOCTYPES
     ):
         return False
-    if sysid:
-        parsed = urllib.parse.urlsplit(sysid)
-        if parsed.scheme not in {"http", "https"} or (
-            parsed.hostname not in _ALLOWED_DOCTYPE_HOSTS
-        ):
-            return False
-    return True
+    if not sysid:
+        return True
+    parsed = _safe_urlsplit(sysid)
+    if parsed is None or parsed.scheme not in {"http", "https"}:
+        return False
+    try:
+        return parsed.hostname in _ALLOWED_DOCTYPE_HOSTS
+    except ValueError:
+        return False
 
 
 def _split_qname(qname: str) -> tuple[str, str]:
@@ -2387,19 +2447,17 @@ def parse_epub_bytes(
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(data), "r")
-    except (
-        zipfile.BadZipFile,
-        OSError,
-        EOFError,
-        struct.error,
-        NotImplementedError,
-        UnicodeDecodeError,
-    ) as exc:
+    except _ZIP_OPEN_EXCEPTIONS as exc:
         msg = f"Invalid or truncated EPUB ZIP archive: {exc}"
         raise EpubError(msg) from exc
 
     with zf:
-        members = _validate_zip_entries(zf.infolist(), len(data), limits)
+        try:
+            infos = zf.infolist()
+        except _ZIP_OPEN_EXCEPTIONS as exc:
+            msg = f"Invalid or truncated EPUB ZIP archive: {exc}"
+            raise EpubError(msg) from exc
+        members = _validate_zip_entries(infos, len(data), limits)
         reader = _ArchiveReader(zf, members, len(data), limits)
         _validate_mimetype(reader)
         obfuscated_paths = _check_encryption(reader)
