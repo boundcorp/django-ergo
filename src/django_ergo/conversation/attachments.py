@@ -41,6 +41,9 @@ from typing import NoReturn
 from django.core.files.base import ContentFile
 from django.core.files.base import File
 
+from django_ergo.conversation.epub import EPUB_MEDIA_TYPE
+from django_ergo.conversation.epub import is_epub
+from django_ergo.conversation.epub import read_epub_from_file
 from django_ergo.conversation.inference_policy import assert_public_endpoint
 from django_ergo.conversation.inference_policy import effective_openai_base_url
 from django_ergo.conversation.text_window import split_lines
@@ -91,9 +94,9 @@ class Attachment:
     @classmethod
     def from_path(cls, path: str | Path, media_type: str | None = None, **kwargs):
         path = Path(path)
-        guessed = media_type or mimetypes.guess_type(path.name)[0]
+        resolved_type = media_type or guess_media_type(path.name)
         return cls(
-            media_type=guessed or "application/octet-stream",
+            media_type=resolved_type,
             data=path.read_bytes(),
             filename=path.name,
             **kwargs,
@@ -311,8 +314,11 @@ TEXT_MEDIA_TYPES = {
 
 
 def guess_media_type(filename: str, default: str = "application/octet-stream") -> str:
-    if Path(filename).suffix.lower() == ".jhtml":
+    suffix = Path(filename).suffix.lower()
+    if suffix == ".jhtml":
         return "text/x-jhtml"  # a live page (django_ergo.bots.pages)
+    if suffix == ".epub":
+        return EPUB_MEDIA_TYPE
     guessed = mimetypes.guess_type(filename)[0]
     if guessed:
         return guessed
@@ -767,7 +773,13 @@ def _store(row: ConversationAttachment, data: bytes | File) -> None:
 
 
 def read_text(row: ConversationAttachment, limit: int = 50_000) -> str:
-    """A text file's contents, or a short description for other files."""
+    """A text file's contents, extracted EPUB text, or a short description for other files."""
+    if is_epub(row.media_type, row.filename) and row.file:
+        with row.file.open("rb") as handle:
+            rendered, _ = read_epub_from_file(handle)
+        if len(rendered) > limit:
+            return rendered[:limit] + f"\n[truncated at {limit} characters]"
+        return rendered
     if not is_text(row.media_type) or not row.file:
         text = describe(row)
         if row.transcript:
