@@ -116,18 +116,22 @@ try:
         rp.write_text(rules, encoding="utf-8")
     mcp_path = td / ".agents" / "mcp_config.json"
     mcp_path.parent.mkdir(parents=True, exist_ok=True)
+    server_name = bootstrap["server_name"]
     mcp_cfg = {
         "mcpServers": {
-            bootstrap["server_name"]: {
+            server_name: {
                 "command": sys.executable,
                 "args": ["-I", str(bridge), remote_sock],
-                "env": {"ERGO_BRIDGE_TOKEN": bootstrap["token"]},
+                "env": {
+                    "ERGO_BRIDGE_TOKEN": bootstrap["token"],
+                    "ERGO_MCP_SERVER_NAME": server_name,
+                },
             }
         }
     }
     mcp_path.write_text(json.dumps(mcp_cfg, indent=2), encoding="utf-8")
     mcp_path.chmod(0o600)
-    hook_cmd = shlex.join([sys.executable, "-I", str(bridge), "--hook"])
+    hook_cmd = shlex.join([sys.executable, "-I", str(bridge), "--hook", server_name])
     hooks_cfg = {
         "hooks": {
             "PreToolUse": [
@@ -227,17 +231,23 @@ class DelegateResult:
     pre_start: bool = False
 
 
-def agy_settings() -> dict:
+def agy_settings(server_name: str = MCP_SERVER_NAME) -> dict:
     """The ``--settings`` for a delegated turn: Ergo's MCP tools allowed, agy's own denied."""
     return {
         "toolPermission": "request-review",
         "allowNonWorkspaceAccess": False,
-        "permissions": {"allow": [f"mcp({MCP_SERVER_NAME}/*)"], "deny": AGY_DENY},
+        "permissions": {"allow": [f"mcp({server_name}/*)"], "deny": AGY_DENY},
     }
 
 
-def write_workspace(
-    root: Path, *, rules: str, socket_path: str, token: str, python: str
+def write_workspace(  # noqa: PLR0913
+    root: Path,
+    *,
+    rules: str,
+    socket_path: str,
+    token: str,
+    python: str,
+    server_name: str = MCP_SERVER_NAME,
 ) -> None:
     """The turn's workspace: the bot's rules, the MCP config and the tool
     guard hook, nothing else."""
@@ -246,10 +256,13 @@ def write_workspace(
         (root / RULES_FILE).write_text(rules, encoding="utf-8")
     config = {
         "mcpServers": {
-            MCP_SERVER_NAME: {
+            server_name: {
                 "command": python,
                 "args": ["-I", str(BRIDGE_SCRIPT), socket_path],
-                "env": {"ERGO_BRIDGE_TOKEN": token},
+                "env": {
+                    "ERGO_BRIDGE_TOKEN": token,
+                    "ERGO_MCP_SERVER_NAME": server_name,
+                },
             }
         }
     }
@@ -257,7 +270,10 @@ def write_workspace(
     path = root / MCP_CONFIG_FILE
     path.write_text(json.dumps(config, indent=2), encoding="utf-8")
     path.chmod(0o600)
-    hook = shlex.join([python, "-I", str(BRIDGE_SCRIPT), "--hook"])
+    hook_args = [python, "-I", str(BRIDGE_SCRIPT), "--hook"]
+    if server_name != MCP_SERVER_NAME:
+        hook_args.append(server_name)
+    hook = shlex.join(hook_args)
     (root / HOOKS_FILE).write_text(
         agy_workspace.pre_tool_use_hooks(HOOK_NAME, hook, matcher=".*"),
         encoding="utf-8",
@@ -359,7 +375,7 @@ class AgyDelegateEngine(ClaudeAPIEngine):
 
     # -- the turn ------------------------------------------------------------
 
-    def argv(self) -> list[str]:
+    def argv(self, *, server_name: str = MCP_SERVER_NAME) -> list[str]:
         from django_ergo.settings import api_settings
 
         command = self.command or str(
@@ -372,7 +388,7 @@ class AgyDelegateEngine(ClaudeAPIEngine):
             "--input-format=stream-json",
             "--output-format=stream-json",
             "--settings",
-            json.dumps(agy_settings()),
+            json.dumps(agy_settings(server_name)),
         ]
         if self.agy_model:
             args += ["--model", self.agy_model]
@@ -419,6 +435,9 @@ class AgyDelegateEngine(ClaudeAPIEngine):
         if self.instructions_via == "prompt" and rules:
             prompt = f"{rules}\n\n---\n\n{prompt}"
         started = time.monotonic()
+        # Scope the MCP server name per turn so concurrent delegated turns do not
+        # share a single MCP schema cache key.
+        server_name = f"{MCP_SERVER_NAME}-{secrets.token_hex(6)}"
         if use_ssh:
             remote_sock = f"/tmp/ergo-agy-{secrets.token_hex(12)}.sock"  # noqa: S108
             exec_argv = self.ssh_argv(remote_sock=remote_sock, local_sock=socket_path)
@@ -427,13 +446,13 @@ class AgyDelegateEngine(ClaudeAPIEngine):
             stdin_payload = (
                 json.dumps(
                     {
-                        "argv": self.argv(),
+                        "argv": self.argv(server_name=server_name),
                         "remote_sock": remote_sock,
                         "token": token,
                         "rules": rules if self.instructions_via == "rules" else "",
                         "user_event": user_event(prompt).decode("utf-8"),
                         "bridge_source": BRIDGE_SCRIPT.read_text(encoding="utf-8"),
-                        "server_name": MCP_SERVER_NAME,
+                        "server_name": server_name,
                         "hook_name": HOOK_NAME,
                     }
                 )
@@ -447,8 +466,9 @@ class AgyDelegateEngine(ClaudeAPIEngine):
                 socket_path=socket_path,
                 token=token,
                 python=sys.executable,
+                server_name=server_name,
             )
-            exec_argv = self.argv()
+            exec_argv = self.argv(server_name=server_name)
             spawn_cwd = str(root)
             env = {**os.environ, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
             stdin_payload = user_event(prompt)

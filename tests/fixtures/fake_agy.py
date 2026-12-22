@@ -100,7 +100,8 @@ def main():
         }
     )
     config = json.loads(Path(".agents/mcp_config.json").read_text())
-    server = Mcp(config["mcpServers"]["ergo"])
+    server_name, server_spec = next(iter(config["mcpServers"].items()))
+    server = Mcp(server_spec)
     server.request("initialize", {"protocolVersion": "2024-11-05"})
     tools = [t["name"] for t in server.request("tools/list", {})["tools"]]
     log({"tools": tools})
@@ -114,7 +115,7 @@ def main():
         if "call" in step:
             emit({"event": "step_update", "tool": step["call"], "status": "running"})
             denied = pre_tool_use(
-                "call_mcp_tool", {"ServerName": "ergo", "ToolName": step["call"]}
+                "call_mcp_tool", {"ServerName": server_name, "ToolName": step["call"]}
             )
             if denied:
                 log({"call": step["call"], "denied": denied})

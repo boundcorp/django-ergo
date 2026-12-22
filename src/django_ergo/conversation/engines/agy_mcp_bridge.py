@@ -57,16 +57,17 @@ def relay(path: str, token: str, method: str, params: dict) -> dict:
     return {"isError": True, "content": [{"type": "text", "text": text}]}
 
 
-def hook_decision(event) -> dict:
+def hook_decision(event, server_name: str = SERVER_NAME) -> dict:
     """The PreToolUse answer: defer to agy's policy (which ``--settings`` allows)
     for this server's tools, deny anything else. agy runs a tool whose hook
     fails, so any bad input is a deny, never an error."""
+    expected = server_name or SERVER_NAME
     name = ""
     try:
         call = event.get("toolCall") or {}
         name = str(call.get("name") or "")
         args = call.get("args") or {}
-        if name == "call_mcp_tool" and args.get("ServerName") == SERVER_NAME:
+        if name == "call_mcp_tool" and args.get("ServerName") == expected:
             return {"decision": "allow", "reason": "an Ergo bot tool"}
     except Exception:  # noqa: BLE001, S110 — denied below
         pass
@@ -74,22 +75,23 @@ def hook_decision(event) -> dict:
     return {
         "decision": "deny",
         "reason": f"{what} is not available in an Ergo bot turn; "
-        f"use the {SERVER_NAME} MCP server's tools.",
+        f"use the {expected} MCP server's tools.",
     }
 
 
-def hook() -> None:
+def hook(server_name: str = SERVER_NAME) -> None:
     try:
         event = json.loads(sys.stdin.read() or "{}")
     except Exception:  # noqa: BLE001
         event = {}
-    sys.stdout.write(json.dumps(hook_decision(event)) + "\n")
+    sys.stdout.write(json.dumps(hook_decision(event, server_name=server_name)) + "\n")
     sys.stdout.flush()
 
 
 def main() -> None:
     path = sys.argv[1]
     token = os.environ.get("ERGO_BRIDGE_TOKEN", "")
+    server_name = os.environ.get("ERGO_MCP_SERVER_NAME") or SERVER_NAME
     for line in sys.stdin:
         try:
             request = json.loads(line)
@@ -102,7 +104,7 @@ def main() -> None:
             result = {
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "ergo", "version": "1"},
+                "serverInfo": {"name": server_name, "version": "1"},
             }
         elif method in ("tools/list", "tools/call"):
             result = relay(path, token, method, request.get("params") or {})
@@ -123,7 +125,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == [HOOK_FLAG]:
-        hook()
+    _args = sys.argv[1:]
+    if _args and _args[0] == HOOK_FLAG:
+        hook(_args[1] if len(_args) > 1 and _args[1] else SERVER_NAME)
     else:
         main()

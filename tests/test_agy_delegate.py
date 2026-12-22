@@ -349,7 +349,8 @@ async def test_agy_runs_the_turn_and_calls_the_bots_tools_over_mcp(tmp_path, agy
         "--output-format=stream-json",
     ]
     assert started["argv"][-2:] == ["--model", "gemini-4-neon-high"]
-    assert started["settings"]["permissions"]["allow"] == ["mcp(ergo/*)"]
+    (allow_rule,) = started["settings"]["permissions"]["allow"]
+    assert re.fullmatch(r"mcp\(ergo-[0-9a-f]{12}/\*\)", allow_rule)
     assert "command(*)" in started["settings"]["permissions"]["deny"]
     assert started["rules"] == ""
     assert "You manage Satisfactory blueprints." in started["prompt"]
@@ -4129,3 +4130,146 @@ def sync(fn):
     from asgiref.sync import sync_to_async
 
     return sync_to_async(fn, thread_sensitive=True)
+
+
+def test_delegate_allow_unapproved_exec_opt_in(tmp_path):
+    """Explicit delegate.allow_unapproved_exec: true bypasses only the mixed
+    unapproved-exec/approval-gated refusal while preserving all owner/channel/privacy guards."""
+    from types import SimpleNamespace
+
+    from django_ergo.bots.definition import BotDefinition
+    from django_ergo.bots.delegate import delegate_refusal
+
+    class UnapprovedPlugin:
+        name = "bash"
+
+        def delegate_unapproved_exec(self):
+            return True
+
+        def toolkits(self, _ctx):
+            return []
+
+        def agent_managers(self):
+            return {}
+
+    class GatedPlugin:
+        name = "kubectl"
+
+        def delegate_unapproved_exec(self):
+            return False
+
+        def toolkits(self, _ctx):
+            from django_ergo.bots.tools import FunctionToolkit
+            from django_ergo.bots.tools import bot_tool
+
+            @bot_tool(requires_approval=True)
+            def kubectl_run() -> str:
+                """Run kubectl."""
+                return "ok"
+
+            return [FunctionToolkit([kubectl_run])]
+
+        def agent_managers(self):
+            return {}
+
+    def make_bot(
+        extra_delegate: str = "",
+        users: str = '["lee@example.com"]',
+        private: bool = False,
+    ):
+        d = tmp_path / f"bot-{abs(hash((extra_delegate, users, private)))}"
+        d.mkdir(exist_ok=True)
+        (d / "agents.md").write_text("hi", encoding="utf-8")
+        (d / "bot.yaml").write_text(
+            f"""
+name: devbox
+description: test
+private: {"true" if private else "false"}
+permissions:
+  users: {users}
+delegate:
+  agent: antigravity
+  enabled: true
+  owner: lee@example.com
+{extra_delegate}
+""",
+            encoding="utf-8",
+        )
+        defn = BotDefinition.load(d)
+        return SimpleNamespace(
+            name="devbox",
+            definition=defn,
+            plugins=[UnapprovedPlugin(), GatedPlugin()],
+            private_pool=None,
+            providers=providers(),
+            tool_modules=[],
+            skill_tool_modules={},
+            tables=[],
+        )
+
+    # Default (omitted): refused by indirect_approval_bypass_refusal.
+    assert "can bypass approval-gated tools" in delegate_refusal(make_bot())
+    # Explicit opt-in on owner-only bot: allowed.
+    assert delegate_refusal(make_bot("  allow_unapproved_exec: true\n")) == ""
+    # Opt-in never weakens owner-only or private guards.
+    assert "permissions.users" in delegate_refusal(
+        make_bot("  allow_unapproved_exec: true\n", users="[]")
+    )
+    assert "private" in delegate_refusal(
+        make_bot("  allow_unapproved_exec: true\n", private=True)
+    )
+
+
+def test_per_turn_mcp_server_name_isolation(tmp_path):
+    """Per-turn MCP server names isolate concurrent delegated turns in settings,
+    workspace mcp_config/hooks, and the PreToolUse hook guard."""
+    import json
+
+    from django_ergo.conversation.engines.agy_delegate import AgyDelegateEngine
+    from django_ergo.conversation.engines.agy_delegate import agy_settings
+    from django_ergo.conversation.engines.agy_delegate import write_workspace
+    from django_ergo.conversation.engines.agy_mcp_bridge import hook_decision
+
+    turn_server = "ergo-a1b2c3d4e5f6"
+    settings = agy_settings(turn_server)
+    assert settings["permissions"]["allow"] == [f"mcp({turn_server}/*)"]
+
+    write_workspace(
+        tmp_path,
+        rules="",
+        socket_path="/tmp/test.sock",
+        token="tok",
+        python="/usr/bin/python3",
+        server_name=turn_server,
+    )
+    mcp_cfg = json.loads((tmp_path / ".agents" / "mcp_config.json").read_text())
+    assert list(mcp_cfg["mcpServers"]) == [turn_server]
+    assert (
+        mcp_cfg["mcpServers"][turn_server]["env"]["ERGO_MCP_SERVER_NAME"] == turn_server
+    )
+    hooks_text = (tmp_path / ".agents" / "hooks.json").read_text()
+    assert f"--hook {turn_server}" in hooks_text
+
+    # Hook allows only this turn's server name and denies default "ergo" or another turn.
+    assert (
+        hook_decision(
+            {
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": turn_server},
+                }
+            },
+            server_name=turn_server,
+        )["decision"]
+        == "allow"
+    )
+    assert (
+        hook_decision(
+            {"toolCall": {"name": "call_mcp_tool", "args": {"ServerName": "ergo"}}},
+            server_name=turn_server,
+        )["decision"]
+        == "deny"
+    )
+    engine = AgyDelegateEngine({"owner": "lee@example.com"})
+    argv = engine.argv(server_name=turn_server)
+    assert f"mcp({turn_server}/*)" in argv[argv.index("--settings") + 1]
