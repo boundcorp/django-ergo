@@ -146,8 +146,8 @@ Security limits (`EpubLimits` defaults, enforced deterministically with `EpubErr
 - **XXE-safe bounded XML/XHTML**: Expat parsing with external entities and
   internal DTD subsets forbidden, and hard caps on per-document XML size (2 MiB),
   nesting depth (128), element count (100,000 per doc / 1,000,000 total),
-  attribute count/size (256 attrs / 64 KiB), namespace declaration count/size
-  (256 decls / 512 B), text volume (2 MiB per doc),
+  attribute count/size (256 attrs / 64 KiB), namespace URI/declaration count and
+  size (256 distinct URIs / 10,000 decls / 512 B), text volume (2 MiB per doc),
   manifest items (4,000), spine length (1,000), TOC entries (5,000), images
   (5,000), and rendered text (10 MiB).
 

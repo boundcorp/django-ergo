@@ -45,6 +45,7 @@ _EPUB_ZIP_ALIAS_TYPES = frozenset(
 )
 _ALLOWED_COMPRESS_TYPES = frozenset({zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED})
 _CHUNK_BYTES = 65_536
+_XML_INTERN_LIMIT = 4_096
 _NS_SEP = "\n"
 
 _OPF_NS = "http://www.idpf.org/2007/opf"
@@ -86,7 +87,7 @@ _ZIP_CD_SIG = b"PK\x01\x02"
 _ZIP_CD_MIN_BYTES = 46
 _ZIP_EOCD_SIG = b"PK\x05\x06"
 _ZIP_EOCD_MIN_BYTES = 22
-_ZIP_EOCD_MAX_SEARCH = 65_535 + _ZIP_EOCD_MIN_BYTES
+_ZIP_EOCD_MAX_SEARCH = (1 << 16) + _ZIP_EOCD_MIN_BYTES
 _ZIP64_LOCATOR_SIG = b"PK\x06\x07"
 _ZIP64_LOCATOR_BYTES = 20
 _ZIP64_EOCD_SIG = b"PK\x06\x06"
@@ -171,7 +172,8 @@ class EpubLimits:
     max_xml_attrs_per_node: int = 256
     max_xml_attr_bytes: int = 65_536
     max_xml_ns_bytes: int = 512
-    max_xml_ns_decls: int = 256
+    max_xml_ns_uris: int = 256
+    max_xml_ns_decls: int = 10_000
     max_xml_text_bytes: int = 2 * 1024 * 1024
     max_path_bytes: int = 1_024
     max_path_segments: int = 64
@@ -250,13 +252,38 @@ class _ManifestItem:
 
 
 class _XmlNode:
-    __slots__ = ("attrs", "children", "local", "ns")
+    __slots__ = ("attrs", "children", "local", "ns", "ns_attrs")
 
-    def __init__(self, ns: str, local: str, attrs: dict[str, str]):
+    def __init__(
+        self,
+        ns: str,
+        local: str,
+        attrs: dict[str, str],
+        ns_attrs: dict[str, dict[str, str]] | None = None,
+    ):
         self.ns = ns
         self.local = local
         self.attrs = attrs
+        self.ns_attrs = ns_attrs
         self.children: list[_XmlNode | str] = []
+
+    def get_ns_attr(self, ns: str, local: str) -> str | None:
+        if self.ns_attrs is None:
+            return None
+        by_local = self.ns_attrs.get(ns)
+        return None if by_local is None else by_local.get(local)
+
+    def iter_attrs_by_local(self, local: str):
+        if local in self.attrs:
+            yield self.attrs[local]
+        prefix_suffix = f":{local}"
+        for key, val in self.attrs.items():
+            if key.endswith(prefix_suffix):
+                yield val
+        if self.ns_attrs is not None:
+            for by_local in self.ns_attrs.values():
+                if local in by_local:
+                    yield by_local[local]
 
 
 def is_epub(media_type: str, filename: str = "") -> bool:
@@ -470,23 +497,17 @@ def _check_eocd_record(data: bytes, pos: int, max_entries: int) -> None:
 
 def _precheck_eocd_entries(data: bytes, max_entries: int) -> None:
     """Reject archives claiming or containing > ``max_entries`` before building infolist."""
+    if (
+        len(data) >= _ZIP_EOCD_MIN_BYTES
+        and data[-_ZIP_EOCD_MIN_BYTES:-18] == _ZIP_EOCD_SIG
+        and data[-2:] == b"\x00\x00"
+    ):
+        _check_eocd_record(data, len(data) - _ZIP_EOCD_MIN_BYTES, max_entries)
+        return
     search_start = max(0, len(data) - _ZIP_EOCD_MAX_SEARCH)
-    end = len(data)
-    fallback_pos: int | None = None
-    while end > search_start:
-        pos = data.rfind(_ZIP_EOCD_SIG, search_start, end)
-        if pos == -1:
-            break
-        if pos + _ZIP_EOCD_MIN_BYTES <= len(data):
-            if fallback_pos is None:
-                fallback_pos = pos
-            comment_len = struct.unpack_from("<H", data, pos + 20)[0]
-            if pos + _ZIP_EOCD_MIN_BYTES + comment_len == len(data):
-                _check_eocd_record(data, pos, max_entries)
-                return
-        end = pos
-    if fallback_pos is not None:
-        _check_eocd_record(data, fallback_pos, max_entries)
+    pos = data.rfind(_ZIP_EOCD_SIG, search_start)
+    if pos != -1 and pos + _ZIP_EOCD_MIN_BYTES <= len(data):
+        _check_eocd_record(data, pos, max_entries)
 
 
 def _has_control_char(text: str) -> bool:
@@ -1006,10 +1027,18 @@ class _XmlTreeBuilder:
         self.node_count = 0
         self.text_chars = 0
         self.ns_decl_count = 0
+        self._ns_intern: dict[str, str] = {}
         self._intern: dict[str, str] = {}
 
+    def _intern_ns(self, value: str) -> str:
+        return self._ns_intern.setdefault(value, value)
+
     def _intern_str(self, value: str) -> str:
-        return self._intern.setdefault(value, value)
+        if value in self._intern:
+            return self._intern[value]
+        if len(self._intern) < _XML_INTERN_LIMIT:
+            self._intern[value] = value
+        return value
 
     def on_start_namespace(self, prefix: str | None, uri: str | None) -> None:
         self.ns_decl_count += 1
@@ -1034,6 +1063,17 @@ class _XmlTreeBuilder:
                 f"limit in {_err_repr(self.label)}"
             )
             raise EpubError(msg)
+        if uri:
+            if (
+                uri not in self._ns_intern
+                and len(self._ns_intern) >= self.limits.max_xml_ns_uris
+            ):
+                msg = (
+                    f"EPUB XML distinct namespace URI count exceeds "
+                    f"{self.limits.max_xml_ns_uris} in {_err_repr(self.label)}"
+                )
+                raise EpubError(msg)
+            self._intern_ns(uri)
 
     def forbid_dtd(self, *_args) -> None:
         msg = f"XML DTD/entity declarations are not allowed in {_err_repr(self.label)}"
@@ -1075,6 +1115,38 @@ class _XmlTreeBuilder:
             raise EpubError(msg)
         self.on_char_data(resolved)
 
+    def _parse_node_attrs(
+        self,
+        raw_attrs: dict[str, str],
+    ) -> tuple[dict[str, str], dict[str, dict[str, str]] | None]:
+        attrs: dict[str, str] = {}
+        ns_attrs: dict[str, dict[str, str]] | None = None
+        for attr_qname, attr_val in raw_attrs.items():
+            if len(attr_qname) > self.limits.max_xml_attr_bytes:
+                msg = (
+                    f"EPUB XML attribute name exceeds limit in {_err_repr(self.label)}"
+                )
+                raise EpubError(msg)
+            if len(attr_val) > self.limits.max_xml_attr_bytes:
+                msg = (
+                    f"EPUB XML attribute value exceeds limit in {_err_repr(self.label)}"
+                )
+                raise EpubError(msg)
+            attr_ns, attr_local = _split_qname(attr_qname)
+            interned_local = self._intern_str(attr_local)
+            if attr_ns:
+                if ns_attrs is None:
+                    ns_attrs = {}
+                interned_ns = self._intern_ns(attr_ns)
+                by_local = ns_attrs.get(interned_ns)
+                if by_local is None:
+                    by_local = {}
+                    ns_attrs[interned_ns] = by_local
+                by_local[interned_local] = attr_val
+            else:
+                attrs[interned_local] = attr_val
+        return attrs, ns_attrs
+
     def on_start_element(self, qname: str, raw_attrs: dict[str, str]) -> None:
         self.node_count += 1
         if self.node_count > self.max_nodes:
@@ -1092,25 +1164,9 @@ class _XmlTreeBuilder:
         if len(raw_attrs) > self.limits.max_xml_attrs_per_node:
             msg = f"EPUB XML attribute count exceeds limit in {_err_repr(self.label)}"
             raise EpubError(msg)
-        attrs: dict[str, str] = {}
-        for attr_qname, attr_val in raw_attrs.items():
-            if len(attr_qname) > self.limits.max_xml_attr_bytes:
-                msg = (
-                    f"EPUB XML attribute name exceeds limit in {_err_repr(self.label)}"
-                )
-                raise EpubError(msg)
-            if len(attr_val) > self.limits.max_xml_attr_bytes:
-                msg = (
-                    f"EPUB XML attribute value exceeds limit in {_err_repr(self.label)}"
-                )
-                raise EpubError(msg)
-            _, attr_local = _split_qname(attr_qname)
-            interned_qname = self._intern_str(attr_qname)
-            interned_local = self._intern_str(attr_local)
-            attrs[interned_qname] = attr_val
-            attrs.setdefault(interned_local, attr_val)
+        attrs, ns_attrs = self._parse_node_attrs(raw_attrs)
         ns, local = _split_qname(qname)
-        node = _XmlNode(self._intern_str(ns), self._intern_str(local), attrs)
+        node = _XmlNode(self._intern_ns(ns), self._intern_str(local), attrs, ns_attrs)
         if self.stack:
             self.stack[-1].children.append(node)
         else:
@@ -1128,6 +1184,22 @@ class _XmlTreeBuilder:
             raise EpubError(msg)
         if self.stack and chunk:
             self.stack[-1].children.append(chunk)
+
+
+def _feed_expat_parser(parser, data: bytes, label: str) -> None:
+    try:
+        offset = 0
+        while offset < len(data):
+            parser.Parse(data[offset : offset + _CHUNK_BYTES], False)  # noqa: FBT003
+            if len(parser.intern) > _XML_INTERN_LIMIT:
+                parser.intern.clear()
+            offset += _CHUNK_BYTES
+        parser.Parse(b"", True)  # noqa: FBT003
+    except EpubError:
+        raise
+    except xml.parsers.expat.ExpatError as exc:
+        msg = f"Malformed XML in {_err_repr(label)}: {exc}"
+        raise EpubError(msg) from exc
 
 
 def _parse_xml_bytes(  # noqa: PLR0913
@@ -1183,17 +1255,7 @@ def _parse_xml_bytes(  # noqa: PLR0913
     parser.EndElementHandler = builder.on_end_element
     parser.CharacterDataHandler = builder.on_char_data
 
-    try:
-        offset = 0
-        while offset < len(data):
-            parser.Parse(data[offset : offset + _CHUNK_BYTES], False)  # noqa: FBT003
-            offset += _CHUNK_BYTES
-        parser.Parse(b"", True)  # noqa: FBT003
-    except EpubError:
-        raise
-    except xml.parsers.expat.ExpatError as exc:
-        msg = f"Malformed XML in {_err_repr(label)}: {exc}"
-        raise EpubError(msg) from exc
+    _feed_expat_parser(parser, data, label)
 
     if len(builder.roots) != 1:
         msg = f"Malformed XML root in {_err_repr(label)}"
@@ -1667,7 +1729,7 @@ def _parse_ncx_toc(reader: _ArchiveReader, ncx_path: str) -> list[EpubTocEntry]:
 
 def _is_toc_nav(nav_el: _XmlNode) -> bool:
     epub_type = (
-        nav_el.attrs.get(f"{_OPS_NS}{_NS_SEP}type") or nav_el.attrs.get("type") or ""
+        nav_el.get_ns_attr(_OPS_NS, "type") or nav_el.attrs.get("type") or ""
     ).lower()
     if "toc" in epub_type.split():
         return True
@@ -1767,8 +1829,8 @@ def _validate_embedded_node_urls(
 ) -> None:
     if node.local == "a":
         seen: set[str] = set()
-        for key in ("href", f"{_XLINK_NS}{_NS_SEP}href", "xlink:href"):
-            if (raw := (node.attrs.get(key) or "").strip()) and raw not in seen:
+        for raw_val in node.iter_attrs_by_local("href"):
+            if (raw := raw_val.strip()) and raw not in seen:
                 seen.add(raw)
                 _validate_chapter_link(base_segments, raw, current_path, limits)
     if node.local == "object" and (obj_data := (node.attrs.get("data") or "").strip()):
@@ -1795,7 +1857,6 @@ def _svg_image_href(
     chapter_path: str,
     limits: EpubLimits,
 ) -> str:
-    preferred_keys = (f"{_XLINK_NS}{_NS_SEP}href", "href", "xlink:href")
     candidates: list[str] = []
     seen_raw: set[str] = set()
 
@@ -1805,13 +1866,11 @@ def _svg_image_href(
             seen_raw.add(val)
             candidates.append(val)
 
-    for key in preferred_keys:
-        _add_candidate(el.attrs.get(key))
-    for key, val in el.attrs.items():
-        if key not in preferred_keys and (
-            _split_qname(key)[1] == "href" or key.endswith(":href")
-        ):
-            _add_candidate(val)
+    _add_candidate(el.get_ns_attr(_XLINK_NS, "href"))
+    _add_candidate(el.attrs.get("href"))
+    _add_candidate(el.attrs.get("xlink:href"))
+    for raw_val in el.iter_attrs_by_local("href"):
+        _add_candidate(raw_val)
 
     first_resolved = ""
     for raw in candidates:
@@ -1858,13 +1917,10 @@ def _svg_details(
     stack: list[_XmlNode] = [svg_node]
     while stack:
         el = stack.pop()
-        if el is not svg_node:
-            _validate_embedded_node_urls(el, chapter_dir_segments, chapter_path, limits)
-            if el.local in _SKIP_HTML_TAGS:
-                _validate_svg_subtree_urls(
-                    el, chapter_dir_segments, chapter_path, limits
-                )
-                continue
+        _validate_embedded_node_urls(el, chapter_dir_segments, chapter_path, limits)
+        if el.local in _SKIP_HTML_TAGS:
+            _validate_svg_subtree_urls(el, chapter_dir_segments, chapter_path, limits)
+            continue
         if el.local in {"title", "desc", "text", "tspan"}:
             if text := _html_node_text(el):
                 target = (

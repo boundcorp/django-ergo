@@ -1325,6 +1325,32 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
                     )
                 )
 
+        # Standalone image/svg+xml spine item with non-<svg> root <object> (N-NEW-2)
+        svg_opf = (
+            b'<?xml version="1.0"?>'
+            b'<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            b'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>SVG</dc:title></metadata>'
+            b"<manifest>"
+            b'<item id="s1" href="fig.svg" media-type="image/svg+xml"/>'
+            b"</manifest>"
+            b'<spine><itemref idref="s1"/></spine></package>'
+        )
+        for bad_root in (
+            b'<?xml version="1.0"?><object xmlns="http://www.w3.org/1999/xhtml" data="https://evil.example/x"/>',
+            b'<?xml version="1.0"?><template xmlns="http://www.w3.org/1999/xhtml"><image href="https://evil.example/x.png"/></template>',
+        ):
+            with self.subTest(bad_svg_root=bad_root), _raises_epub_error():
+                parse_epub_bytes(
+                    _build_zip(
+                        [
+                            ("mimetype", b"application/epub+zip"),
+                            ("META-INF/container.xml", _container_xml("content.opf")),
+                            ("content.opf", svg_opf),
+                            ("fig.svg", bad_root),
+                        ]
+                    )
+                )
+
     def test_font_obfuscation_bypasses_and_encrypted_key_rejected(self):
         base = dict(_sample_epub3_entries())
 
@@ -1516,7 +1542,7 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
                 )
             )
 
-        # Excessive namespace declaration count (> max_xml_ns_decls)
+        # Excessive distinct namespace URI count (> max_xml_ns_uris = 256)
         many_decls = " ".join(f'xmlns:n{i}="urn:n:{i}"' for i in range(260))
         too_many_ns_xhtml = (
             '<?xml version="1.0"?>'
@@ -1528,6 +1554,22 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
                 _build_zip(
                     list({**base, "OEBPS/text/ch1.xhtml": too_many_ns_xhtml}.items())
                 )
+            )
+
+        # Excessive total namespace declaration count (> max_xml_ns_decls)
+        redundant_55 = "".join(
+            '<svg xmlns="http://www.w3.org/2000/svg"/>' for _ in range(55)
+        )
+        too_many_decls_xhtml = (
+            '<?xml version="1.0"?>'
+            f'<html xmlns="http://www.w3.org/1999/xhtml"><body>{redundant_55}</body></html>'
+        ).encode()
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    list({**base, "OEBPS/text/ch1.xhtml": too_many_decls_xhtml}.items())
+                ),
+                limits=EpubLimits(max_xml_ns_decls=50),
             )
 
         # Valid 512-byte namespace repeated across 5,000 elements uses bounded memory
@@ -1563,6 +1605,72 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
         }
         doc = parse_epub_bytes(_build_zip(list(stored_entries.items())))
         assert len(doc.chapters) == 2
+
+    def test_redundant_xmlns_allowed_and_unique_attrs_bounded(self):
+        from django_ergo.conversation.epub import DEFAULT_EPUB_LIMITS
+        from django_ergo.conversation.epub import _parse_xml_bytes
+
+        base = dict(_sample_epub3_entries())
+
+        # >256 redundant inline xmlns declarations for the same URI succeed (N-NEW-1)
+        redundant_300 = "".join(
+            f'<svg xmlns="http://www.w3.org/2000/svg"><title>Eq {i}</title></svg>'
+            for i in range(300)
+        )
+        many_redundant_xhtml = (
+            '<?xml version="1.0"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml">'
+            f"<body><p>Math</p>{redundant_300}</body></html>"
+        ).encode()
+        redundant_doc = parse_epub_bytes(
+            _build_zip(
+                list({**base, "OEBPS/text/ch1.xhtml": many_redundant_xhtml}.items())
+            )
+        )
+        assert len(redundant_doc.chapters) == 2
+
+        # Unique prefixed attributes with 512-byte ns avoid memory amplification (M-NEW-4)
+        valid_512_ns = "urn:" + ("x" * 508)
+        unique_chunks = []
+        attr_idx = 0
+        for _ in range(750):
+            attr_list = " ".join(f'a:k{attr_idx + j}=""' for j in range(200))
+            attr_idx += 200
+            unique_chunks.append(f"<b {attr_list}/>")
+        unique_attr_xml = (
+            '<?xml version="1.0"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml">'
+            f'<body><svg xmlns="{valid_512_ns}" xmlns:a="{valid_512_ns}">'
+            + "".join(unique_chunks)
+            + "</svg></body></html>"
+        ).encode()
+        assert 1_500_000 <= len(unique_attr_xml) <= DEFAULT_EPUB_LIMITS.max_xml_bytes
+        tracemalloc.start()
+        try:
+            unique_root, unique_nodes = _parse_xml_bytes(
+                unique_attr_xml, "unique-attrs.xhtml", DEFAULT_EPUB_LIMITS
+            )
+            _, unique_peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert unique_nodes == 753
+        assert unique_peak < 30 * 1024 * 1024
+        first_b = unique_root.children[0].children[0].children[0]
+        assert first_b.get_ns_attr(valid_512_ns, "k0") == ""
+
+        # Namespaced attribute lookups (epub:type, xlink:href, arbitrary *:href) work
+        custom_href_xhtml = (
+            b'<?xml version="1.0"?>'
+            b'<html xmlns="http://www.w3.org/1999/xhtml" '
+            b'xmlns:custom="urn:custom">'
+            b'<body><a href="ch2.xhtml" custom:href="javascript:alert(1)">x</a></body></html>'
+        )
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    list({**base, "OEBPS/text/ch1.xhtml": custom_href_xhtml}.items())
+                )
+            )
 
     def test_eocd_precheck_parser_differential_bypasses(self):
         from django_ergo.conversation.epub import _precheck_eocd_entries
@@ -1712,12 +1820,72 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
             parse_epub_bytes(valid_prepended_z64).metadata.title == "Safe Parsing Guide"
         )
 
+    def test_eocd_precheck_decoy_and_65558_window(self):
+        from django_ergo.conversation.epub import _precheck_eocd_entries
+
+        def _assert_precheck_rejects(archive_bytes: bytes) -> None:
+            with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
+                assert len(zf.infolist()) == 30
+            with _raises_epub_error():
+                _precheck_eocd_entries(archive_bytes, 10)
+            with mock.patch("zipfile.ZipFile") as mock_zf:
+                with _raises_epub_error():
+                    parse_epub_bytes(archive_bytes, limits=EpubLimits(max_entries=10))
+                mock_zf.assert_not_called()
+
+        thirty_entries = [
+            *_sample_epub3_entries(),
+            *((f"OEBPS/extra/f{i}.txt", b"x") for i in range(22)),
+        ]
+        raw_30 = bytearray(_build_zip(thirty_entries))
+        eocd_pos = raw_30.rfind(b"PK\x05\x06")
+
+        # Bypass 2D (M-NEW-5): earlier decoy EOCD P1 matching EOF while real EOCD P2
+        # has >max_entries entries and 1 trailing byte after P2
+        decoy_prefix_len = 100
+        real_plus_trailer_len = len(raw_30) + 1
+        decoy_eocd = struct.pack(
+            "<4sHHHHIIH",
+            b"PK\x05\x06",
+            0,
+            0,
+            1,
+            1,
+            0,
+            0,
+            real_plus_trailer_len,
+        )
+        bypass_2d = (b"\x00" * decoy_prefix_len) + decoy_eocd + bytes(raw_30) + b"\x00"
+        _assert_precheck_rejects(bypass_2d)
+
+        # Bypass 2E (M-NEW-5): EOCD at len(data) - 65_557 and len(data) - 65_558
+        eocd_at_65557 = bytearray(raw_30)
+        struct.pack_into("<H", eocd_at_65557, eocd_pos + 20, 65_535)
+        eocd_at_65557.extend(b"c" * 65_535)
+        bytes_65557 = bytes(eocd_at_65557)
+        assert len(bytes_65557) - eocd_pos == 65_557
+        _assert_precheck_rejects(bytes_65557)
+
+        bytes_65558 = bytes_65557 + b"\x00"
+        assert len(bytes_65558) - eocd_pos == 65_558
+        if getattr(zipfile, "ZIP_MAX_COMMENT", 65_535) >= 65_536:
+            _assert_precheck_rejects(bytes_65558)
+        else:
+            with _raises_epub_error():
+                _precheck_eocd_entries(bytes_65558, 10)
+            with mock.patch("zipfile.ZipFile") as mock_zf:
+                with _raises_epub_error():
+                    parse_epub_bytes(bytes_65558, limits=EpubLimits(max_entries=10))
+                mock_zf.assert_not_called()
+
     def test_svg_dual_href_and_nested_skip_element_validation(self):
         base = dict(_sample_epub3_entries())
         cases = [
             '<image xlink:href="../images/arch.png" href="file:///etc/passwd"/>',
             '<image href="../images/arch.png" xlink:href="https://evil.example/x.png"/>',
+            '<image xmlns:custom="urn:custom" custom:href="https://evil.example/x.png"/>',
             '<object data="https://evil.example/x"/>',
+            '<template><image href="https://evil.example/x.png"/></template>',
             '<title><image href="https://evil.example/x.png"/></title>',
             '<desc><image href="https://evil.example/x.png"/></desc>',
             '<text><tspan><object data="https://evil.example/x"/></tspan></text>',
@@ -1762,6 +1930,32 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
                             ("content.opf", svg_opf),
                             ("fig.svg", spine_svg),
                             ("images/arch.png", b"\x89PNG\r\n\x1a\narch"),
+                        ]
+                    )
+                )
+
+        # Standalone image/svg+xml spine item with non-<svg> root <object> (N-NEW-2)
+        svg_opf = (
+            b'<?xml version="1.0"?>'
+            b'<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            b'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>SVG</dc:title></metadata>'
+            b"<manifest>"
+            b'<item id="s1" href="fig.svg" media-type="image/svg+xml"/>'
+            b"</manifest>"
+            b'<spine><itemref idref="s1"/></spine></package>'
+        )
+        for bad_root in (
+            b'<?xml version="1.0"?><object xmlns="http://www.w3.org/1999/xhtml" data="https://evil.example/x"/>',
+            b'<?xml version="1.0"?><template xmlns="http://www.w3.org/1999/xhtml"><image href="https://evil.example/x.png"/></template>',
+        ):
+            with self.subTest(bad_svg_root=bad_root), _raises_epub_error():
+                parse_epub_bytes(
+                    _build_zip(
+                        [
+                            ("mimetype", b"application/epub+zip"),
+                            ("META-INF/container.xml", _container_xml("content.opf")),
+                            ("content.opf", svg_opf),
+                            ("fig.svg", bad_root),
                         ]
                     )
                 )
