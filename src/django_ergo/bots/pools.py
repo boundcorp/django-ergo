@@ -3228,20 +3228,64 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
             reason=(receipt or {}).get("reason", ""),
         )
 
+    def _fallback_rolled_from(refusal: PoolRefusal) -> Decision | None:
+        if not snap.rolled_from or snap.rolled_from == refusal.pool:
+            return None
+        active_view = snap.get(snap.active_pool) if snap.active_pool else None
+        active_has_no_coding = (
+            active_view is not None
+            and refusal.pool == active_view.name
+            and bool(tier)
+            and not any(
+                admitted(c, tier_of(tier))
+                for c in agent_candidates(
+                    bot_providers, active_view.pool, tier_of(tier)
+                )
+            )
+        )
+        if (
+            refusal.code not in (NO_CODING_ROUTE, UNCONFINABLE)
+            and not active_has_no_coding
+        ):
+            return None
+        origin = snap.get(snap.rolled_from)
+        if (
+            origin is None
+            or origin.pool.metered
+            or origin.problem() is not None
+            or (privacy.restricted and not _pool_permitted(snap, origin, privacy))
+        ):
+            return None
+        try:
+            fallback = attempt(origin)
+        except PoolRefusal:
+            return None
+        fallback.mode = "auto"
+        fallback.rollover = []
+        fallback.pool = origin.name
+        fallback.pool_label = origin.title
+        fallback.legacy = origin.pool.legacy
+        fallback.scope = snap.active_scope
+        fallback.revision = snap.revision(origin)
+        return fallback
+
     try:
         decision = _walk(snap, privacy, CODING, attempt)
     except PoolRefusal as refusal:
-        if record:
-            _record(
-                bot=bot,
-                session=session,
-                user_id=user_id,
-                consumer=CODING,
-                requested=requested,
-                refusal=refusal,
-                mode="manual" if snap.active_pool else "auto",
-            )
-        raise
+        fallback = _fallback_rolled_from(refusal)
+        if fallback is None:
+            if record:
+                _record(
+                    bot=bot,
+                    session=session,
+                    user_id=user_id,
+                    consumer=CODING,
+                    requested=requested,
+                    refusal=refusal,
+                    mode="manual" if snap.active_pool else "auto",
+                )
+            raise
+        decision = fallback
     if decision.metered:
         decision.origin = privacy.names
         decision.privacy = privacy
