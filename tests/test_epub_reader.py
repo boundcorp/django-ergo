@@ -9,6 +9,7 @@ import stat
 import struct
 import tempfile
 import time
+import tracemalloc
 import unittest
 import zipfile
 import zlib
@@ -1463,3 +1464,304 @@ class EpubSecurityAndAdversarialTests(unittest.TestCase):
             raise _MissingEpubError
         assert len(caught_msg) < 350
         assert "..." in caught_msg
+
+    def test_xml_namespace_uri_limits_and_interning(self):
+        base = dict(_sample_epub3_entries())
+
+        # Oversized default xmlns (> max_xml_ns_bytes = 512)
+        long_ns = "https://example.com/" + ("n" * 520)
+        oversized_default_ns = (
+            '<?xml version="1.0"?>'
+            f'<html xmlns="{long_ns}"><body><p>hi</p></body></html>'
+        ).encode()
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    list({**base, "OEBPS/text/ch1.xhtml": oversized_default_ns}.items())
+                )
+            )
+
+        # Oversized prefixed xmlns:a on elements and attributes
+        oversized_elem_prefix_ns = (
+            '<?xml version="1.0"?>'
+            f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:a="{long_ns}">'
+            "<body><a:p>hi</a:p></body></html>"
+        ).encode()
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    list(
+                        {
+                            **base,
+                            "OEBPS/text/ch1.xhtml": oversized_elem_prefix_ns,
+                        }.items()
+                    )
+                )
+            )
+
+        oversized_attr_prefix_ns = (
+            '<?xml version="1.0"?>'
+            f'<html xmlns="http://www.w3.org/1999/xhtml" xmlns:a="{long_ns}">'
+            '<body><p a:k="v">hi</p></body></html>'
+        ).encode()
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    list(
+                        {
+                            **base,
+                            "OEBPS/text/ch1.xhtml": oversized_attr_prefix_ns,
+                        }.items()
+                    )
+                )
+            )
+
+        # Excessive namespace declaration count (> max_xml_ns_decls)
+        many_decls = " ".join(f'xmlns:n{i}="urn:n:{i}"' for i in range(260))
+        too_many_ns_xhtml = (
+            '<?xml version="1.0"?>'
+            f'<html xmlns="http://www.w3.org/1999/xhtml" {many_decls}>'
+            "<body><p>hi</p></body></html>"
+        ).encode()
+        with _raises_epub_error():
+            parse_epub_bytes(
+                _build_zip(
+                    list({**base, "OEBPS/text/ch1.xhtml": too_many_ns_xhtml}.items())
+                )
+            )
+
+        # Valid 512-byte namespace repeated across 5,000 elements uses bounded memory
+        from django_ergo.conversation.epub import DEFAULT_EPUB_LIMITS
+        from django_ergo.conversation.epub import _parse_xml_bytes
+
+        valid_512_ns = "urn:" + ("x" * 508)
+        assert len(valid_512_ns.encode("utf-8")) == 512
+        repeated_elems = '<b a:k="1"/>' * 5_000
+        bounded_svg = (
+            '<?xml version="1.0"?>'
+            '<html xmlns="http://www.w3.org/1999/xhtml">'
+            f'<body><svg xmlns="{valid_512_ns}" xmlns:a="{valid_512_ns}">'
+            f"{repeated_elems}</svg></body></html>"
+        ).encode()
+        tracemalloc.start()
+        try:
+            root_node, node_count = _parse_xml_bytes(
+                bounded_svg, "bounded.xhtml", DEFAULT_EPUB_LIMITS
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert node_count == 5_003
+        assert peak < 5 * 1024 * 1024
+        svg_node = root_node.children[0].children[0]
+        assert svg_node.children[0].ns is svg_node.children[1].ns
+        assert svg_node.children[0].local is svg_node.children[1].local
+
+        stored_entries = {
+            **base,
+            "OEBPS/text/ch1.xhtml": (bounded_svg, zipfile.ZIP_STORED, 0),
+        }
+        doc = parse_epub_bytes(_build_zip(list(stored_entries.items())))
+        assert len(doc.chapters) == 2
+
+    def test_eocd_precheck_parser_differential_bypasses(self):
+        from django_ergo.conversation.epub import _precheck_eocd_entries
+
+        def _assert_precheck_rejects(archive_bytes: bytes) -> None:
+            with zipfile.ZipFile(io.BytesIO(archive_bytes), "r") as zf:
+                assert len(zf.infolist()) == 30
+            with _raises_epub_error():
+                _precheck_eocd_entries(archive_bytes, 10)
+            with mock.patch("zipfile.ZipFile") as mock_zf:
+                with _raises_epub_error():
+                    parse_epub_bytes(archive_bytes, limits=EpubLimits(max_entries=10))
+                mock_zf.assert_not_called()
+
+        thirty_entries = [
+            *_sample_epub3_entries(),
+            *((f"OEBPS/extra/f{i}.txt", b"x") for i in range(22)),
+        ]
+        raw_30 = bytearray(_build_zip(thirty_entries))
+        eocd_pos = raw_30.rfind(b"PK\x05\x06")
+        _, _, _, _, real_size_cd, real_offset_cd, _ = struct.unpack_from(
+            "<HHHHIIH", raw_30, eocd_pos + 4
+        )
+
+        # Bypass 2A: fake 1-entry PK\x01\x02 at offset_cd=0 while real CD is at endrec_pos - size_cd
+        fake_cd_entry = (
+            struct.pack(
+                "<4sHHHHHHIIIHHHHHII",
+                b"PK\x01\x02",
+                20,
+                20,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+            + b"a"
+        )
+        prefix_pad = fake_cd_entry.ljust(real_offset_cd, b"\x00")
+        bypass_2a = bytearray(prefix_pad + raw_30)
+        struct.pack_into(
+            "<HHII", bypass_2a, len(prefix_pad) + eocd_pos + 8, 1, 1, real_size_cd, 0
+        )
+        _assert_precheck_rejects(bytes(bypass_2a))
+
+        # Bypass 2B: ZIP64 Locator + ZIP64 EOCD without 0xFFFF / 0xFFFFFFFF 32-bit sentinels
+        cd_bytes = bytes(raw_30[real_offset_cd : real_offset_cd + real_size_cd])
+        z64_pos_2b = real_offset_cd + len(cd_bytes)
+        z64_rec_2b = struct.pack(
+            "<4sQHHIIQQQQ",
+            b"PK\x06\x06",
+            44,
+            45,
+            45,
+            0,
+            0,
+            30,
+            30,
+            real_size_cd,
+            real_offset_cd,
+        )
+        z64_loc_2b = struct.pack("<4sIQI", b"PK\x06\x07", 0, z64_pos_2b, 1)
+        eocd_no_sentinel = struct.pack("<4sHHHHIIH", b"PK\x05\x06", 0, 0, 1, 1, 0, 0, 0)
+        bypass_2b = (
+            bytes(raw_30[:real_offset_cd])
+            + cd_bytes
+            + z64_rec_2b
+            + z64_loc_2b
+            + eocd_no_sentinel
+        )
+        _assert_precheck_rejects(bypass_2b)
+
+        # Bypass 2C: shifted ZIP64 archive with prepended bytes (zip64_pos != loc_pos - 56)
+        z64_rec_spoof_count = struct.pack(
+            "<4sQHHIIQQQQ",
+            b"PK\x06\x06",
+            44,
+            45,
+            45,
+            0,
+            0,
+            1,
+            1,
+            real_size_cd,
+            real_offset_cd,
+        )
+        eocd_ffff = struct.pack(
+            "<4sHHHHIIH",
+            b"PK\x05\x06",
+            0,
+            0,
+            0xFFFF,
+            0xFFFF,
+            0xFFFFFFFF,
+            0xFFFFFFFF,
+            0,
+        )
+        unshifted_z64 = (
+            bytes(raw_30[:real_offset_cd])
+            + cd_bytes
+            + z64_rec_spoof_count
+            + z64_loc_2b
+            + eocd_ffff
+        )
+        bypass_2c = (b"PREPENDED_GARBAGE_" * 10) + unshifted_z64
+        _assert_precheck_rejects(bypass_2c)
+
+        # Valid prepended ZIP64 archive within max_entries passes cleanly
+        valid_8 = bytearray(_build_zip(_sample_epub3_entries()))
+        v_eocd = valid_8.rfind(b"PK\x05\x06")
+        _, _, _, _, v_cd_size, v_cd_offset, _ = struct.unpack_from(
+            "<HHHHIIH", valid_8, v_eocd + 4
+        )
+        v_z64_rec = struct.pack(
+            "<4sQHHIIQQQQ",
+            b"PK\x06\x06",
+            44,
+            45,
+            45,
+            0,
+            0,
+            8,
+            8,
+            v_cd_size,
+            v_cd_offset,
+        )
+        v_z64_loc = struct.pack("<4sIQI", b"PK\x06\x07", 0, v_eocd, 1)
+        valid_prepended_z64 = (
+            (b"PREPENDED" * 8)
+            + bytes(valid_8[:v_eocd])
+            + v_z64_rec
+            + v_z64_loc
+            + eocd_ffff
+        )
+        _precheck_eocd_entries(valid_prepended_z64, 2_000)
+        assert (
+            parse_epub_bytes(valid_prepended_z64).metadata.title == "Safe Parsing Guide"
+        )
+
+    def test_svg_dual_href_and_nested_skip_element_validation(self):
+        base = dict(_sample_epub3_entries())
+        cases = [
+            '<image xlink:href="../images/arch.png" href="file:///etc/passwd"/>',
+            '<image href="../images/arch.png" xlink:href="https://evil.example/x.png"/>',
+            '<object data="https://evil.example/x"/>',
+            '<title><image href="https://evil.example/x.png"/></title>',
+            '<desc><image href="https://evil.example/x.png"/></desc>',
+            '<text><tspan><object data="https://evil.example/x"/></tspan></text>',
+        ]
+        for fragment in cases:
+            inline_xhtml = (
+                '<?xml version="1.0"?>'
+                '<html xmlns="http://www.w3.org/1999/xhtml" '
+                'xmlns:xlink="http://www.w3.org/1999/xlink"><body>'
+                f"<svg>{fragment}</svg>"
+                "</body></html>"
+            ).encode()
+            with self.subTest(inline=fragment), _raises_epub_error():
+                parse_epub_bytes(
+                    _build_zip(
+                        list({**base, "OEBPS/text/ch1.xhtml": inline_xhtml}.items())
+                    )
+                )
+
+            svg_opf = (
+                b'<?xml version="1.0"?>'
+                b'<package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+                b'<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>SVG</dc:title></metadata>'
+                b"<manifest>"
+                b'<item id="s1" href="fig.svg" media-type="image/svg+xml"/>'
+                b"</manifest>"
+                b'<spine><itemref idref="s1"/></spine></package>'
+            )
+            spine_svg = (
+                '<?xml version="1.0"?>'
+                '<svg xmlns="http://www.w3.org/2000/svg" '
+                'xmlns:xlink="http://www.w3.org/1999/xlink">'
+                f"{fragment.replace('../images/arch.png', 'images/arch.png')}"
+                "</svg>"
+            ).encode()
+            with self.subTest(spine=fragment), _raises_epub_error():
+                parse_epub_bytes(
+                    _build_zip(
+                        [
+                            ("mimetype", b"application/epub+zip"),
+                            ("META-INF/container.xml", _container_xml("content.opf")),
+                            ("content.opf", svg_opf),
+                            ("fig.svg", spine_svg),
+                            ("images/arch.png", b"\x89PNG\r\n\x1a\narch"),
+                        ]
+                    )
+                )

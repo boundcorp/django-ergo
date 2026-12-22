@@ -170,6 +170,8 @@ class EpubLimits:
     max_total_xml_nodes: int = 1_000_000
     max_xml_attrs_per_node: int = 256
     max_xml_attr_bytes: int = 65_536
+    max_xml_ns_bytes: int = 512
+    max_xml_ns_decls: int = 256
     max_xml_text_bytes: int = 2 * 1024 * 1024
     max_path_bytes: int = 1_024
     max_path_segments: int = 64
@@ -340,23 +342,44 @@ class _LineAccumulator:
 # -- archive security ---------------------------------------------------------
 
 
-def _parse_zip64_eocd(
+def _unpack_zip64_eocd_at(
     data: bytes,
-    eocd_pos: int,
+    z64_pos: int,
+    loc_pos: int,
 ) -> tuple[int, int, int, int] | None:
-    """Return ``(zip64_pos, total_entries, size_cd, offset_cd)`` if ZIP64 EOCD exists."""
-    loc_pos = eocd_pos - _ZIP64_LOCATOR_BYTES
-    if loc_pos < 0 or data[loc_pos : loc_pos + 4] != _ZIP64_LOCATOR_SIG:
+    """Return ``(zip64_pos, total_entries, size_cd, offset_cd)`` at ``z64_pos``."""
+    if z64_pos < 0 or z64_pos + _ZIP64_EOCD_MIN_BYTES > loc_pos:
         return None
-    _, zip64_pos, _ = struct.unpack_from("<IQI", data, loc_pos + 4)
-    if zip64_pos < 0 or zip64_pos + _ZIP64_EOCD_MIN_BYTES > loc_pos:
-        return None
-    if data[zip64_pos : zip64_pos + 4] != _ZIP64_EOCD_SIG:
+    if data[z64_pos : z64_pos + 4] != _ZIP64_EOCD_SIG:
         return None
     _, _, _, _, _, _, total_entries, size_cd, offset_cd = struct.unpack_from(
-        "<QHHIIQQQQ", data, zip64_pos + 4
+        "<QHHIIQQQQ", data, z64_pos + 4
     )
-    return zip64_pos, total_entries, size_cd, offset_cd
+    return z64_pos, total_entries, size_cd, offset_cd
+
+
+def _parse_zip64_eocd_candidates(
+    data: bytes,
+    eocd_pos: int,
+) -> list[tuple[int, int, int, int]]:
+    """Return valid ZIP64 EOCD records matching stdlib ``_EndRecData64`` and locator."""
+    loc_pos = eocd_pos - _ZIP64_LOCATOR_BYTES
+    if loc_pos < 0 or data[loc_pos : loc_pos + 4] != _ZIP64_LOCATOR_SIG:
+        return []
+    _, loc_zip64_pos, _ = struct.unpack_from("<IQI", data, loc_pos + 4)
+
+    candidates: list[tuple[int, int, int, int]] = []
+    # Match zipfile._EndRecData64 unconditionally: it reads PK\x06\x06 directly at
+    # loc_pos - 56 regardless of 32-bit sentinel values or locator zip64_pos.
+    stdlib_pos = loc_pos - _ZIP64_EOCD_MIN_BYTES
+    if stdlib_rec := _unpack_zip64_eocd_at(data, stdlib_pos, loc_pos):
+        candidates.append(stdlib_rec)
+    # Also inspect the locator's zip64_pos if distinct (e.g., extensible ZIP64 EOCD).
+    if loc_zip64_pos != stdlib_pos and (
+        loc_rec := _unpack_zip64_eocd_at(data, loc_zip64_pos, loc_pos)
+    ):
+        candidates.append(loc_rec)
+    return candidates
 
 
 def _find_cd_bounds(
@@ -364,43 +387,41 @@ def _find_cd_bounds(
     endrec_pos: int,
     size_cd: int,
     offset_cd: int,
-) -> tuple[int, int] | None:
+) -> list[tuple[int, int]]:
+    """Return distinct valid ``PK\\x01\\x02`` CD ranges, prioritizing ``endrec_pos - size_cd``."""
     if size_cd <= 0:
-        return None
+        return []
+    bounds: list[tuple[int, int]] = []
+    inferred_start = endrec_pos - size_cd
+    if inferred_start >= 0 and data[inferred_start : inferred_start + 4] == _ZIP_CD_SIG:
+        bounds.append((inferred_start, endrec_pos))
     if (
-        offset_cd + size_cd <= endrec_pos
+        offset_cd >= 0
+        and offset_cd + size_cd <= endrec_pos
         and data[offset_cd : offset_cd + 4] == _ZIP_CD_SIG
     ):
-        return offset_cd, offset_cd + size_cd
-    alt_start = endrec_pos - size_cd
-    if alt_start >= 0 and data[alt_start : alt_start + 4] == _ZIP_CD_SIG:
-        return alt_start, endrec_pos
-    return None
+        pair = (offset_cd, offset_cd + size_cd)
+        if pair not in bounds:
+            bounds.append(pair)
+    return bounds
 
 
-def _resolve_eocd_counts(
+def _resolve_eocd_candidates(
     data: bytes,
     eocd_pos: int,
     total_entries: int,
     size_cd: int,
     offset_cd: int,
-) -> tuple[int, int, int, int]:
-    endrec_pos = eocd_pos
-    if (
-        total_entries == 0xFFFF  # noqa: PLR2004
-        or size_cd == 0xFFFFFFFF  # noqa: PLR2004
-        or offset_cd == 0xFFFFFFFF  # noqa: PLR2004
-    ):
-        if zip64 := _parse_zip64_eocd(data, eocd_pos):
-            zip64_pos, z64_entries, z64_size_cd, z64_offset_cd = zip64
-            endrec_pos = zip64_pos
-            if total_entries == 0xFFFF:  # noqa: PLR2004
-                total_entries = z64_entries
-            if size_cd == 0xFFFFFFFF:  # noqa: PLR2004
-                size_cd = z64_size_cd
-            if offset_cd == 0xFFFFFFFF:  # noqa: PLR2004
-                offset_cd = z64_offset_cd
-    return endrec_pos, total_entries, size_cd, offset_cd
+) -> list[tuple[bool, int, int, int, int]]:
+    """Return ``(is_zip64, endrec_pos, total_entries, size_cd, offset_cd)`` candidates."""
+    candidates: list[tuple[bool, int, int, int, int]] = [
+        (True, zip64_pos, z64_entries, z64_size_cd, z64_offset_cd)
+        for zip64_pos, z64_entries, z64_size_cd, z64_offset_cd in (
+            _parse_zip64_eocd_candidates(data, eocd_pos)
+        )
+    ]
+    candidates.append((False, eocd_pos, total_entries, size_cd, offset_cd))
+    return candidates
 
 
 def _walk_cd_entries(
@@ -426,29 +447,46 @@ def _walk_cd_entries(
         cd_cursor = next_cursor
 
 
+def _check_eocd_record(data: bytes, pos: int, max_entries: int) -> None:
+    _, _, _, total_entries, size_cd, offset_cd, _ = struct.unpack_from(
+        "<HHHHIIH", data, pos + 4
+    )
+    seen_bounds: set[tuple[int, int]] = set()
+    for (
+        is_zip64,
+        endrec_pos,
+        cand_entries,
+        cand_size_cd,
+        cand_offset_cd,
+    ) in _resolve_eocd_candidates(data, pos, total_entries, size_cd, offset_cd):
+        if (is_zip64 or cand_entries != 0xFFFF) and cand_entries > max_entries:  # noqa: PLR2004
+            msg = f"EPUB has {cand_entries} entries, exceeding limit of {max_entries}"
+            raise EpubError(msg)
+        for bounds in _find_cd_bounds(data, endrec_pos, cand_size_cd, cand_offset_cd):
+            if bounds not in seen_bounds:
+                seen_bounds.add(bounds)
+                _walk_cd_entries(data, bounds[0], bounds[1], max_entries)
+
+
 def _precheck_eocd_entries(data: bytes, max_entries: int) -> None:
     """Reject archives claiming or containing > ``max_entries`` before building infolist."""
     search_start = max(0, len(data) - _ZIP_EOCD_MAX_SEARCH)
     end = len(data)
+    fallback_pos: int | None = None
     while end > search_start:
         pos = data.rfind(_ZIP_EOCD_SIG, search_start, end)
         if pos == -1:
-            return
+            break
         if pos + _ZIP_EOCD_MIN_BYTES <= len(data):
-            _, _, _, total_entries, size_cd, offset_cd, comment_len = (
-                struct.unpack_from("<HHHHIIH", data, pos + 4)
-            )
+            if fallback_pos is None:
+                fallback_pos = pos
+            comment_len = struct.unpack_from("<H", data, pos + 20)[0]
             if pos + _ZIP_EOCD_MIN_BYTES + comment_len == len(data):
-                endrec_pos, total_entries, size_cd, offset_cd = _resolve_eocd_counts(
-                    data, pos, total_entries, size_cd, offset_cd
-                )
-                if total_entries != 0xFFFF and total_entries > max_entries:  # noqa: PLR2004
-                    msg = f"EPUB has {total_entries} entries, exceeding limit of {max_entries}"
-                    raise EpubError(msg)
-                if bounds := _find_cd_bounds(data, endrec_pos, size_cd, offset_cd):
-                    _walk_cd_entries(data, bounds[0], bounds[1], max_entries)
+                _check_eocd_record(data, pos, max_entries)
                 return
         end = pos
+    if fallback_pos is not None:
+        _check_eocd_record(data, fallback_pos, max_entries)
 
 
 def _has_control_char(text: str) -> bool:
@@ -967,6 +1005,35 @@ class _XmlTreeBuilder:
         self.roots: list[_XmlNode] = []
         self.node_count = 0
         self.text_chars = 0
+        self.ns_decl_count = 0
+        self._intern: dict[str, str] = {}
+
+    def _intern_str(self, value: str) -> str:
+        return self._intern.setdefault(value, value)
+
+    def on_start_namespace(self, prefix: str | None, uri: str | None) -> None:
+        self.ns_decl_count += 1
+        if self.ns_decl_count > self.limits.max_xml_ns_decls:
+            msg = (
+                f"EPUB XML namespace declaration count exceeds "
+                f"{self.limits.max_xml_ns_decls} in {_err_repr(self.label)}"
+            )
+            raise EpubError(msg)
+        if (
+            prefix is not None
+            and len(prefix.encode("utf-8")) > self.limits.max_xml_ns_bytes
+        ):
+            msg = (
+                f"EPUB XML namespace prefix exceeds {self.limits.max_xml_ns_bytes}-byte "
+                f"limit in {_err_repr(self.label)}"
+            )
+            raise EpubError(msg)
+        if uri is not None and len(uri.encode("utf-8")) > self.limits.max_xml_ns_bytes:
+            msg = (
+                f"EPUB XML namespace URI exceeds {self.limits.max_xml_ns_bytes}-byte "
+                f"limit in {_err_repr(self.label)}"
+            )
+            raise EpubError(msg)
 
     def forbid_dtd(self, *_args) -> None:
         msg = f"XML DTD/entity declarations are not allowed in {_err_repr(self.label)}"
@@ -1019,21 +1086,31 @@ class _XmlTreeBuilder:
                 f"in {_err_repr(self.label)}"
             )
             raise EpubError(msg)
+        if len(qname) > self.limits.max_xml_attr_bytes:
+            msg = f"EPUB XML element name exceeds limit in {_err_repr(self.label)}"
+            raise EpubError(msg)
         if len(raw_attrs) > self.limits.max_xml_attrs_per_node:
             msg = f"EPUB XML attribute count exceeds limit in {_err_repr(self.label)}"
             raise EpubError(msg)
         attrs: dict[str, str] = {}
         for attr_qname, attr_val in raw_attrs.items():
+            if len(attr_qname) > self.limits.max_xml_attr_bytes:
+                msg = (
+                    f"EPUB XML attribute name exceeds limit in {_err_repr(self.label)}"
+                )
+                raise EpubError(msg)
             if len(attr_val) > self.limits.max_xml_attr_bytes:
                 msg = (
                     f"EPUB XML attribute value exceeds limit in {_err_repr(self.label)}"
                 )
                 raise EpubError(msg)
             _, attr_local = _split_qname(attr_qname)
-            attrs[attr_qname] = attr_val
-            attrs.setdefault(attr_local, attr_val)
+            interned_qname = self._intern_str(attr_qname)
+            interned_local = self._intern_str(attr_local)
+            attrs[interned_qname] = attr_val
+            attrs.setdefault(interned_local, attr_val)
         ns, local = _split_qname(qname)
-        node = _XmlNode(ns, local, attrs)
+        node = _XmlNode(self._intern_str(ns), self._intern_str(local), attrs)
         if self.stack:
             self.stack[-1].children.append(node)
         else:
@@ -1101,6 +1178,7 @@ def _parse_xml_bytes(  # noqa: PLR0913
     parser.AttlistDeclHandler = builder.forbid_dtd
     parser.ExternalEntityRefHandler = builder.on_external_entity
     parser.SkippedEntityHandler = builder.on_skipped_entity
+    parser.StartNamespaceDeclHandler = builder.on_start_namespace
     parser.StartElementHandler = builder.on_start_element
     parser.EndElementHandler = builder.on_end_element
     parser.CharacterDataHandler = builder.on_char_data
@@ -1681,28 +1759,89 @@ def _parse_nav_toc(reader: _ArchiveReader, nav_path: str) -> list[EpubTocEntry]:
 # -- chapter & image/diagram extraction ---------------------------------------
 
 
+def _validate_embedded_node_urls(
+    node: _XmlNode,
+    base_segments: tuple[str, ...],
+    current_path: str,
+    limits: EpubLimits,
+) -> None:
+    if node.local == "a":
+        seen: set[str] = set()
+        for key in ("href", f"{_XLINK_NS}{_NS_SEP}href", "xlink:href"):
+            if (raw := (node.attrs.get(key) or "").strip()) and raw not in seen:
+                seen.add(raw)
+                _validate_chapter_link(base_segments, raw, current_path, limits)
+    if node.local == "object" and (obj_data := (node.attrs.get("data") or "").strip()):
+        _resolve_internal_href(
+            base_segments,
+            obj_data,
+            current_path=current_path,
+            context="object data",
+            limits=limits,
+        )
+    if node.local == "img" and (src := (node.attrs.get("src") or "").strip()):
+        _resolve_internal_href(
+            base_segments,
+            src,
+            current_path=current_path,
+            context="image src",
+            limits=limits,
+        )
+
+
 def _svg_image_href(
     el: _XmlNode,
     chapter_dir_segments: tuple[str, ...],
     chapter_path: str,
     limits: EpubLimits,
 ) -> str:
-    raw = (
-        el.attrs.get(f"{_XLINK_NS}{_NS_SEP}href")
-        or el.attrs.get("href")
-        or el.attrs.get("xlink:href")
-        or ""
-    )
-    if not raw.strip():
-        return ""
-    resolved, _ = _resolve_internal_href(
-        chapter_dir_segments,
-        raw,
-        current_path=chapter_path,
-        context="SVG image",
-        limits=limits,
-    )
-    return resolved
+    preferred_keys = (f"{_XLINK_NS}{_NS_SEP}href", "href", "xlink:href")
+    candidates: list[str] = []
+    seen_raw: set[str] = set()
+
+    def _add_candidate(raw: str | None) -> None:
+        val = (raw or "").strip()
+        if val and val not in seen_raw:
+            seen_raw.add(val)
+            candidates.append(val)
+
+    for key in preferred_keys:
+        _add_candidate(el.attrs.get(key))
+    for key, val in el.attrs.items():
+        if key not in preferred_keys and (
+            _split_qname(key)[1] == "href" or key.endswith(":href")
+        ):
+            _add_candidate(val)
+
+    first_resolved = ""
+    for raw in candidates:
+        resolved, _ = _resolve_internal_href(
+            chapter_dir_segments,
+            raw,
+            current_path=chapter_path,
+            context="SVG image",
+            limits=limits,
+        )
+        if not first_resolved:
+            first_resolved = resolved
+    return first_resolved
+
+
+def _validate_svg_subtree_urls(
+    root: _XmlNode,
+    chapter_dir_segments: tuple[str, ...],
+    chapter_path: str,
+    limits: EpubLimits,
+) -> None:
+    stack: list[_XmlNode] = [
+        c for c in reversed(root.children) if isinstance(c, _XmlNode)
+    ]
+    while stack:
+        el = stack.pop()
+        _validate_embedded_node_urls(el, chapter_dir_segments, chapter_path, limits)
+        if el.local == "image":
+            _svg_image_href(el, chapter_dir_segments, chapter_path, limits)
+        stack.extend(c for c in reversed(el.children) if isinstance(c, _XmlNode))
 
 
 def _svg_details(
@@ -1719,8 +1858,13 @@ def _svg_details(
     stack: list[_XmlNode] = [svg_node]
     while stack:
         el = stack.pop()
-        if el is not svg_node and el.local in _SKIP_HTML_TAGS:
-            continue
+        if el is not svg_node:
+            _validate_embedded_node_urls(el, chapter_dir_segments, chapter_path, limits)
+            if el.local in _SKIP_HTML_TAGS:
+                _validate_svg_subtree_urls(
+                    el, chapter_dir_segments, chapter_path, limits
+                )
+                continue
         if el.local in {"title", "desc", "text", "tspan"}:
             if text := _html_node_text(el):
                 target = (
@@ -1731,6 +1875,7 @@ def _svg_details(
                     else text_parts
                 )
                 target.append(text)
+            _validate_svg_subtree_urls(el, chapter_dir_segments, chapter_path, limits)
             continue
         if el.local == "image":
             href = _svg_image_href(el, chapter_dir_segments, chapter_path, limits)
@@ -1866,20 +2011,9 @@ class _ChapterExtractor:
         self._emit(" " + _image_marker(img) + " ")
 
     def _validate_node_urls(self, node: _XmlNode) -> None:
-        if node.local == "a" and (href := (node.attrs.get("href") or "").strip()):
-            _validate_chapter_link(
-                self.chapter_dir_segments, href, self.item.path, self.reader.limits
-            )
-        if node.local == "object" and (
-            obj_data := (node.attrs.get("data") or "").strip()
-        ):
-            _resolve_internal_href(
-                self.chapter_dir_segments,
-                obj_data,
-                current_path=self.item.path,
-                context="object data",
-                limits=self.reader.limits,
-            )
+        _validate_embedded_node_urls(
+            node, self.chapter_dir_segments, self.item.path, self.reader.limits
+        )
 
     def _extract_head_title(self, head_node: _XmlNode) -> None:
         if self.doc_title:
