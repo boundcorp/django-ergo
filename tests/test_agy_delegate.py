@@ -4591,3 +4591,61 @@ async def test_delegated_turn_persists_warning_flag_across_pause_resume(tmp_path
     assert [b["text"] for b in final_call["result"]["content"]][1] == (
         "1 tool calls remaining in this turn — dispatch your worker or wrap up cleanly"
     )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("reason", ["shown_verified", "expired"])
+async def test_delegate_resume_logs_warning_with_rejection_reason(
+    tmp_path, agy, caplog, reason
+):
+    import logging
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    await sync(quota)()
+    bot = load_bot(tmp_path, FICSIT_YAML)
+    session = await owner_chat(bot)
+    agy.plan({"call": "add_to_list", "arguments": {"item": "milk"}})
+    paused = await bot.ask(session, "Add milk")
+    call = paused.call
+    pending = call.metadata["pending_approvals"]
+    tool_id = pending[0]["id"]
+    batch = {
+        "id": "batch-log-1",
+        "actor_id": str(session.user_id),
+        "call_id": str(call.pk),
+        "decisions": {tool_id: True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": reason != "shown_verified",
+    }
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    if reason == "expired":
+        call.metadata["delegate_approval_expires_at"] = (
+            timezone.now() - timedelta(minutes=5)
+        ).isoformat()
+    await call.asave(update_fields=["metadata"])
+
+    token = authenticated_approval_batch.set(batch)
+    try:
+        with caplog.at_level(logging.WARNING):
+            resumed = await bot.resume(session, {tool_id: True})
+    finally:
+        authenticated_approval_batch.reset(token)
+
+    assert resumed.call is None
+    fresh = await StructuredCall.objects.aget(pk=call.pk)
+    assert fresh.status == StructuredCallStatus.AWAITING_APPROVAL
+    warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any(str(call.pk) in msg and reason in msg for msg in warnings), warnings
+    assert any(
+        str(session.id) in msg
+        and str(call.pk) in msg
+        and "antigravity" in msg
+        and "Delegated approval requires" in msg
+        for msg in warnings
+    ), warnings

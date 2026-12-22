@@ -2382,7 +2382,14 @@ class Bot:
                     control=control,
                     revalidate_digest=revalidate_digest,
                 )
-            except StructuredCallError:
+            except StructuredCallError as exc:
+                logger.warning(
+                    "Bot.resume rejected for session %s call %s (engine_type=%s): %s",
+                    session.id,
+                    call.pk,
+                    call.engine_type,
+                    exc,
+                )
                 return TurnResult(session=session)  # someone else answered it first
             result = TurnResult.from_call(session, outcome)
             for plugin in self.plugins:

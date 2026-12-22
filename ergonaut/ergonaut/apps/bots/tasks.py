@@ -635,6 +635,11 @@ def answer_approval(
 
             integrity_ok, _ = verify_call_service_envelope(bot, pending)
             if not integrity_ok:
+                logger.warning(
+                    "Approval resume aborted for session %s call %s: envelope integrity verification failed",
+                    session_id,
+                    pending.pk,
+                )
                 return
         waiting = sorted(a["id"] for a in (pending.metadata or {}).get("pending_approvals", [])) if pending else []
         if pending is not None and (approval_ids is None or sorted(approval_ids) == waiting):
@@ -658,6 +663,13 @@ def answer_approval(
                     or batch.get("pending_sha256")
                     != approval_pending_digest((pending.metadata or {}).get("pending_approvals", []))
                 ):
+                    logger.warning(
+                        "Approval batch verification failed for session %s call %s authenticated_approval_id=%s (found=%s)",
+                        session_id,
+                        pending.pk,
+                        authenticated_approval_id,
+                        batch is not None,
+                    )
                     return
             control = InboxControl(session)
             token = authenticated_approval_batch.set(batch)

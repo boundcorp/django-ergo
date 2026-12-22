@@ -1659,6 +1659,7 @@ async def dismiss_call(request, call_id: str):
 def record_authenticated_approval(call_id, user, approve, approval_ids, expected_pending, request_payload, *, bot=None):
     """Persist the authenticated answer before handing it to a worker."""
     from django_ergo.bots.service_intake import verify_call_service_envelope
+    from django_ergo.conversation.structured import _delegate_approval_expired
     from django_ergo.conversation.toolkit import approval_pending_digest
 
     with transaction.atomic():
@@ -1666,6 +1667,14 @@ def record_authenticated_approval(call_id, user, approve, approval_ids, expected
         integrity_ok, _service_row = verify_call_service_envelope(bot, call, lock_row=True)
         if not integrity_ok:
             raise HttpError(409, "Call provenance failed integrity verification")
+        delegated = call.engine_type == "antigravity"
+        if delegated and (
+            call.session is None
+            or call.session.user_id is None
+            or str(user.pk) != str(call.session.user_id)
+            or not user.is_active
+        ):
+            raise HttpError(403, "Only the active session owner can answer a delegated approval")
         pending = (call.metadata or {}).get("pending_approvals", [])
         waiting = sorted(item["id"] for item in pending)
         latest = (
@@ -1683,14 +1692,21 @@ def record_authenticated_approval(call_id, user, approve, approval_ids, expected
         ):
             raise HttpError(409, "That approval was already answered")
         shown = request_payload.get("shown_approvals")
+        shown_call_id = request_payload.get("shown_call_id")
+        if delegated and (shown is None or shown_call_id is None):
+            raise HttpError(
+                400,
+                "Delegated approval requires shown_call_id and shown_approvals for the current pending call",
+            )
         if shown is not None and approval_pending_digest(shown) != approval_pending_digest(pending):
             raise HttpError(409, "The displayed approval no longer matches the pending call")
-        shown_call_id = request_payload.get("shown_call_id")
         if shown_call_id is not None and shown_call_id != str(call.pk):
             raise HttpError(409, "The displayed call is no longer current")
         decisions = approve if isinstance(approve, dict) else dict.fromkeys(waiting, approve)
         if sorted(decisions) != waiting:
             raise HttpError(409, "That approval was already answered")
+        if delegated and any(decisions.values()) and _delegate_approval_expired(call.metadata):
+            raise HttpError(409, "That delegated approval has expired; deny it or send a new message to retry")
         entry = {
             "id": str(uuid.uuid4()),
             "actor_id": str(user.pk),

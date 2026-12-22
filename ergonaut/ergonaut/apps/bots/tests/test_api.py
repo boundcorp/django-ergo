@@ -2786,3 +2786,210 @@ def test_explicit_resolve_records_late_reports_and_direct_user_reply_reopens(cli
     assert response.json()["text"] == "User correction handled"
     session.refresh_from_db()
     assert session.status == "active"
+
+
+def _make_delegated_pending_call(session, cook, *, expired: bool = False):
+    from datetime import timedelta
+
+    from django_ergo.conversation.models import StructuredCall, StructuredCallStatus
+
+    pending = [{"id": "toolu_del_1", "name": "order", "input": {"item": "milk"}}]
+    delta = timedelta(minutes=-5 if expired else 10)
+    return StructuredCall.objects.create(
+        session=session,
+        user=cook,
+        kind="chat_reply",
+        request="Order milk",
+        engine_type="antigravity",
+        model_name="agy",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        metadata={
+            "pending_approvals": pending,
+            "delegate_approval_expires_at": (timezone.now() + delta).isoformat(),
+        },
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "payload_kind",
+    ["missing_both", "missing_call_id", "missing_approvals"],
+)
+def test_delegated_approval_requires_shown_call_id_and_shown_approvals(
+    client, cook, use_bots, monkeypatch, payload_kind
+):
+    from django_ergo.conversation.models import ConversationSession
+
+    from ergonaut.api import bots as bots_api
+
+    use_bots(say("hi"))
+    root = post(client, "/api/bots/kitchen/root").json()
+    session = ConversationSession.objects.get(pk=root["id"])
+    call = _make_delegated_pending_call(session, cook)
+    pending = call.metadata["pending_approvals"]
+
+    queued = []
+    monkeypatch.setattr(bots_api, "queue_turn", lambda session_id, **kwargs: queued.append(kwargs) or True)
+
+    payload = {"approve": True}
+    if payload_kind == "missing_call_id":
+        payload["shown_approvals"] = pending
+    elif payload_kind == "missing_approvals":
+        payload["shown_call_id"] = str(call.pk)
+
+    response = post(client, f"/api/sessions/{root['id']}/approvals", payload)
+    assert response.status_code == 400
+    assert "shown_call_id" in response.json()["detail"]
+    call.refresh_from_db()
+    assert call.status == "awaiting_approval"
+    assert not call.metadata.get("authenticated_approval_decisions")
+    assert queued == []
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("approve", [True, False])
+def test_delegated_approval_rejects_non_owner_even_superuser(client, cook, use_bots, monkeypatch, approve):
+    from django_ergo.conversation.models import ConversationSession
+
+    from ergonaut.api import bots as bots_api
+
+    use_bots(say("hi"))
+    root = post(client, "/api/bots/kitchen/root").json()
+    session = ConversationSession.objects.get(pk=root["id"])
+    call = _make_delegated_pending_call(session, cook)
+    pending = call.metadata["pending_approvals"]
+
+    admin = get_user_model().objects.create_superuser("admin-del", "admin-del@example.com", "pw")
+    assert post(client, "/api/auth/login", {"username": "admin-del", "password": "pw"}).status_code == 200
+    assert str(admin.pk) != str(cook.pk)
+
+    queued = []
+    monkeypatch.setattr(bots_api, "queue_turn", lambda session_id, **kwargs: queued.append(kwargs) or True)
+
+    response = post(
+        client,
+        f"/api/sessions/{root['id']}/approvals",
+        {
+            "approve": approve,
+            "shown_approvals": pending,
+            "shown_call_id": str(call.pk),
+        },
+    )
+    assert response.status_code == 403
+    call.refresh_from_db()
+    assert call.status == "awaiting_approval"
+    assert not call.metadata.get("authenticated_approval_decisions")
+    assert queued == []
+
+
+@pytest.mark.django_db(transaction=True)
+def test_delegated_approval_rejects_inactive_owner(client, cook, use_bots):
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from ninja.errors import HttpError
+
+    from ergonaut.api import bots as bots_api
+
+    use_bots(say("hi"))
+    root = post(client, "/api/bots/kitchen/root").json()
+    session = ConversationSession.objects.get(pk=root["id"])
+    call = _make_delegated_pending_call(session, cook)
+    pending = call.metadata["pending_approvals"]
+    cook.is_active = False
+    cook.save(update_fields=["is_active"])
+
+    with pytest.raises(HttpError) as exc_info:
+        bots_api.record_authenticated_approval(
+            call.pk,
+            cook,
+            True,
+            [pending[0]["id"]],
+            approval_pending_digest(pending),
+            {"approve": True, "shown_approvals": pending, "shown_call_id": str(call.pk)},
+        )
+    assert exc_info.value.status_code == 403
+    call.refresh_from_db()
+    assert not call.metadata.get("authenticated_approval_decisions")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_delegated_approval_expired_rejects_approve_but_allows_deny(client, cook, use_bots, monkeypatch):
+    from django_ergo.conversation.models import ConversationSession
+
+    from ergonaut.api import bots as bots_api
+
+    use_bots(say("hi"))
+    root = post(client, "/api/bots/kitchen/root").json()
+    session = ConversationSession.objects.get(pk=root["id"])
+    call = _make_delegated_pending_call(session, cook, expired=True)
+    pending = call.metadata["pending_approvals"]
+
+    queued = []
+    monkeypatch.setattr(bots_api, "queue_turn", lambda session_id, **kwargs: queued.append(kwargs) or True)
+
+    approve_resp = post(
+        client,
+        f"/api/sessions/{root['id']}/approvals",
+        {
+            "approve": True,
+            "shown_approvals": pending,
+            "shown_call_id": str(call.pk),
+        },
+    )
+    assert approve_resp.status_code == 409
+    assert "expired" in approve_resp.json()["detail"]
+    call.refresh_from_db()
+    assert call.status == "awaiting_approval"
+    assert not call.metadata.get("authenticated_approval_decisions")
+    assert queued == []
+
+    deny_resp = post(
+        client,
+        f"/api/sessions/{root['id']}/approvals",
+        {
+            "approve": False,
+            "shown_approvals": pending,
+            "shown_call_id": str(call.pk),
+        },
+    )
+    assert deny_resp.status_code == 200
+    assert deny_resp.json()["queued"] is True
+    call.refresh_from_db()
+    [evidence] = call.metadata["authenticated_approval_decisions"]
+    assert evidence["shown_verified"] is True
+    assert evidence["decisions"] == {pending[0]["id"]: False}
+    assert len(queued) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_delegated_approval_valid_owner_records_shown_verified_and_queues(client, cook, use_bots, monkeypatch):
+    from django_ergo.conversation.models import ConversationSession
+
+    from ergonaut.api import bots as bots_api
+
+    use_bots(say("hi"))
+    root = post(client, "/api/bots/kitchen/root").json()
+    session = ConversationSession.objects.get(pk=root["id"])
+    call = _make_delegated_pending_call(session, cook, expired=False)
+    pending = call.metadata["pending_approvals"]
+
+    queued = []
+    monkeypatch.setattr(bots_api, "queue_turn", lambda session_id, **kwargs: queued.append(kwargs) or True)
+
+    response = post(
+        client,
+        f"/api/sessions/{root['id']}/approvals",
+        {
+            "approve": True,
+            "shown_approvals": pending,
+            "shown_call_id": str(call.pk),
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["queued"] is True
+    call.refresh_from_db()
+    [evidence] = call.metadata["authenticated_approval_decisions"]
+    assert evidence["shown_verified"] is True
+    assert evidence["actor_id"] == str(cook.pk)
+    assert evidence["decisions"] == {pending[0]["id"]: True}
+    assert len(queued) == 1
