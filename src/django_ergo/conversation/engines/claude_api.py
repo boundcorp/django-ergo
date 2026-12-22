@@ -196,9 +196,10 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
             return await guard.call(
                 kwargs, self.spend_adapter, lambda: self._send_message(**kwargs)
             )
-        from django_ergo.conversation.spend_guard import check_unguarded_dispatch
+        if self.transport_type == "api":
+            from django_ergo.conversation.spend_guard import check_unguarded_dispatch
 
-        await check_unguarded_dispatch()
+            await check_unguarded_dispatch()
         return await self._send_message(**kwargs)
 
     async def _send_message(self, **kwargs):
