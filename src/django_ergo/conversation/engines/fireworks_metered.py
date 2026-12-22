@@ -53,6 +53,34 @@ def wire_model_id(model: str) -> str:
     return f"{WIRE_MODEL_PREFIX}{model}"
 
 
+def _text_only_messages(messages):
+    """Replace non-text content parts (e.g. historical image_url attachments)
+    with a short text note so text-only metered Fireworks models can serve
+    chats with image history without sending unpriced image tokens."""
+    if not isinstance(messages, list):
+        return messages
+    out = []
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            out.append(msg)
+            continue
+        parts = []
+        for part in msg["content"]:
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in ("text", "refusal"):
+                parts.append(part)
+            else:
+                label = kind or "non-text"
+                parts.append(
+                    {
+                        "type": "text",
+                        "text": f"[{label} attachment omitted on text-only metered model]",
+                    }
+                )
+        out.append({**msg, "content": parts})
+    return out
+
+
 @dataclass
 class _Attempt:
     engine: FireworksMeteredEngine
@@ -200,6 +228,8 @@ class FireworksMeteredEngine(OpenAIAPIEngine):
         if kwargs.get("stream"):
             msg = "The metered Fireworks engine doesn't stream"
             raise PolicyError(msg)
+        if "messages" in kwargs:
+            kwargs = {**kwargs, "messages": _text_only_messages(kwargs["messages"])}
         guard.check_transport(self._transport_identity)
         return await guard.call(
             kwargs, self.spend_adapter, lambda: self._send_completion(kwargs)
