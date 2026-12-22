@@ -31,6 +31,7 @@ bot.yaml::
       instructions_via: prompt         # rules are not loaded in headless agy; or rules
       history_messages: 40             # recent messages passed as context
       fallback: none                   # or engine: fall back to bot's engine before agy starts
+      allow_unapproved_exec: false     # explicit opt-in to pair unapproved bash/orca with approval-gated tools
     root:                              # context budget for main and named chats
       recent: 15
       budget_tokens: 8000
@@ -413,6 +414,7 @@ DELEGATE_KEYS = (
     "instructions_via",
     "history_messages",
     "fallback",
+    "allow_unapproved_exec",
 )
 DELEGATE_AGENTS = ("antigravity",)
 _DELEGATE_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]*")
@@ -454,6 +456,7 @@ def _delegate(data: dict) -> dict:
         "instructions_via": via,
         "history_messages": int(raw.get("history_messages") or 40),
         "fallback": fallback,
+        "allow_unapproved_exec": raw.get("allow_unapproved_exec") is True,
     }
 
 

@@ -281,9 +281,10 @@ def delegate_refusal(bot: Bot) -> str:
     shared = sorted(names & SHARED_CHANNEL_PLUGINS)
     if shared:
         return f"plugins {', '.join(shared)} open the bot to other people"
-    bypass = indirect_approval_bypass_refusal(bot)
-    if bypass:
-        return bypass
+    if not config.get("allow_unapproved_exec"):
+        bypass = indirect_approval_bypass_refusal(bot)
+        if bypass:
+            return bypass
     return ""
 
 
