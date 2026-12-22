@@ -2462,8 +2462,15 @@ async def test_thread_metadata_names_a_new_thread(tmp_path):
 
 @pytest.mark.django_db
 def test_max_turns_comes_from_bot_yaml(tmp_path):
+    from django_ergo.bots.definition import BotDefinition
+    from django_ergo.conversation.chat_reply import chat_reply_spec
+
+    assert BotDefinition(name="x").max_turns == 100
+    assert BotDefinition.from_dict({"name": "x"}).max_turns == 100
+    assert chat_reply_spec().max_turns == 100
+
     bot, _ = make_bot(tmp_path)
-    assert bot.reply_spec([]).max_turns == 50
+    assert bot.reply_spec([]).max_turns == 100
     bot, _ = make_bot(
         tmp_path / "x",
         yaml_text="name: kitchen\nmax_turns: 80\ntools: [tools/pantry.py]\n",

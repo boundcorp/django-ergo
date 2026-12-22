@@ -2883,6 +2883,116 @@ async def test_bash_waits_for_approval(tmp_path):
     assert marker.exists()
 
 
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "expected"),
+    [
+        (b"partial out\n", None, "Timed out after 120s.\npartial out"),
+        (None, b"partial err\n", "Timed out after 120s.\npartial err"),
+        (b"out\n", b"err\n", "Timed out after 120s.\nout\nerr"),
+        ("str out\n", None, "Timed out after 120s.\nstr out"),
+        (None, None, "Timed out after 120s."),
+    ],
+)
+def test_bash_timeout_expired_decodes_mixed_stdout_stderr_without_typeerror(
+    tmp_path, monkeypatch, stdout, stderr, expected
+):
+    from django_ergo.plugins import bash as bash_mod
+
+    _, _, plugin = bash_bot(tmp_path, config=f"cwd: {tmp_path}")
+
+    def raise_timeout(*_args, **_kwargs):
+        raise subprocess.TimeoutExpired(
+            cmd=["bash", "-lc", "sleep 200"],
+            timeout=120,
+            output=stdout,
+            stderr=stderr,
+        )
+
+    monkeypatch.setattr(bash_mod.subprocess, "run", raise_timeout)
+    assert plugin.run("sleep 200") == expected
+
+
+@pytest.mark.django_db
+def test_bash_timeout_seconds_default_and_bounded_up_to_300(tmp_path, monkeypatch):
+    from django_ergo.plugins import bash as bash_mod
+
+    seen_timeouts = []
+    _, _, plugin = bash_bot(tmp_path, config=f"cwd: {tmp_path}")
+    assert plugin.timeout == 120
+    assert plugin.max_timeout == 300
+
+    def fake_run(*_args, **kwargs):
+        seen_timeouts.append(kwargs["timeout"])
+        if kwargs["timeout"] == 300:
+            raise subprocess.TimeoutExpired(
+                cmd=["bash", "-lc", "long"],
+                timeout=300,
+                output=b"still working",
+                stderr=None,
+            )
+        return subprocess.CompletedProcess(
+            args=["bash", "-lc", "ok"], returncode=0, stdout="ok\n", stderr=""
+        )
+
+    monkeypatch.setattr(bash_mod.subprocess, "run", fake_run)
+    assert plugin.run("echo ok") == "Exit 0\nok"
+    assert plugin.run("sleep 10", timeout_seconds=45) == "Exit 0\nok"
+    assert plugin.run("long", timeout_seconds=300) == (
+        "Timed out after 300s.\nstill working"
+    )
+    assert seen_timeouts == [120, 45, 300]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "bad_args",
+    [
+        {"command": "pwd", "timeout_seconds": 0},
+        {"command": "pwd", "timeout_seconds": -5},
+        {"command": "pwd", "timeout_seconds": 301},
+        {"command": "pwd", "timeout_seconds": True},
+        {"command": "pwd", "timeout_seconds": False},
+        {"command": "pwd", "timeout_seconds": "60"},
+        {"command": "pwd", "timeout_seconds": 12.5},
+        {"command": None},
+        {"command": 123},
+        {"command": "pwd", "cwd": 123},
+    ],
+)
+def test_bash_rejects_invalid_arguments_with_clear_validation_error(tmp_path, bad_args):
+    from django_ergo.bots.tools import ToolContext
+    from django_ergo.conversation.tool_dispatch import dispatch_tool
+
+    _, _, plugin = bash_bot(
+        tmp_path, config=f"cwd: {tmp_path}, approve: false, root_only: false"
+    )
+    ctx = ToolContext(bot=plugin.bot, session=None, user=None)
+    toolkits = plugin.toolkits(ctx)
+
+    result, is_error = dispatch_tool("ergo_bash_run", bad_args, toolkits)
+    assert is_error is True
+    payload = json.loads(result)
+    assert payload["category"] == "invalid_argument"
+    assert "internal" not in payload["category"]
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "bad_config",
+    [
+        "timeout: 0",
+        "timeout: true",
+        "max_timeout: 0",
+        "max_timeout: 301",
+        "max_timeout: true",
+    ],
+)
+def test_bash_plugin_validates_timeout_config(tmp_path, bad_config):
+    with pytest.raises(ValueError, match="bash:"):
+        bash_bot(tmp_path, config=f"cwd: {tmp_path}, {bad_config}")
+
+
 # ---------------------------------------------------------------------------
 # browser
 # ---------------------------------------------------------------------------

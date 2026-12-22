@@ -43,7 +43,7 @@ bot.yaml::
     timezone: America/Los_Angeles      # for the current time in context
     current_time: true                 # current time in context, send time on user messages
     todos: true                        # the built-in todo list tools in every chat (bots.todos)
-    max_turns: 50                      # model calls one reply may use, tool calls included
+    max_turns: 100                     # model calls one reply may use, tool calls included
     tool_results_in_context: 6         # large tool results each model call keeps in full
     tool_results_tokens: 40000         # optional budget for older ones; default 20% of window
     permanent_chats: []                # session UUIDs to protect on bot load
@@ -265,7 +265,7 @@ class BotDefinition:
     chats: dict[str, ChatDefinition] = field(default_factory=dict)  # main + named
     thread_skills: list[str] = field(default_factory=list)
     unload_after_turns: int = 30
-    max_turns: int = 50  # model calls one reply may use (tool calls and all)
+    max_turns: int = 100  # model calls one reply may use (tool calls and all)
     # Large tool results each model call carries in full (None: the
     # DJANGO_ERGO["TOOL_RESULTS_IN_CONTEXT"] setting); see conversation.tool_results.
     tool_results_in_context: int | None = None
@@ -380,7 +380,7 @@ class BotDefinition:
             skill_excludes=[str(s) for s in skills_config.get("exclude") or []],
             use_default_skills=bool(skills_config.get("defaults", True)),
             schedules=schedules,
-            max_turns=max(1, int(data.get("max_turns", 50) or 50)),
+            max_turns=max(1, int(data.get("max_turns", 100) or 100)),
             tool_results_in_context=_optional_int(data, "tool_results_in_context"),
             tool_results_tokens=_optional_int(data, "tool_results_tokens"),
             delegate=_delegate(data),

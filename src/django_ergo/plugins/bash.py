@@ -10,7 +10,8 @@
           model: auto/small        # providers.yaml model or auto/<tier>
           ssh_hosts: [rigel]       # ssh aliases whose remote reads may be reviewed
           timeout: 45              # seconds; a slower review waits for the user
-        timeout: 120               # seconds per command
+        timeout: 120               # default seconds per command
+        max_timeout: 300           # upper bound for per-call timeout_seconds (ceiling 300)
         root_only: true            # only the root session gets the tool
 
 ``ergo_bash_run`` runs one command with ``bash -lc`` as the user Ergonaut
@@ -53,6 +54,32 @@ from django_ergo.plugins._common import trim
 from django_ergo.plugins.bash_review import ReviewerConfig
 from django_ergo.plugins.bash_review import review
 
+DEFAULT_TIMEOUT = 120
+MAX_TIMEOUT = 300
+
+
+def _decode_output(value: str | bytes | None) -> str:
+    """Safely decode subprocess output (str, bytes, or None) to str."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode(errors="replace")
+    return str(value)
+
+
+def _parse_config_timeout(
+    raw, *, key: str, default: int, maximum: int | None = None
+) -> int:
+    if raw is None:
+        return default
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        msg = f"bash: {key} must be a positive integer"
+        raise ValueError(msg)
+    if maximum is not None and raw > maximum:
+        msg = f"bash: {key} must be between 1 and {maximum}"
+        raise ValueError(msg)
+    return raw
+
 
 class _ReviewedBashToolkit(FunctionToolkit):
     """The bash tool with ``approve: review``: each call is reviewed on its own."""
@@ -94,12 +121,52 @@ class BashPlugin(BotPlugin):
         if self.reviewer is None and self.config.get("reviewer") is not None:
             msg = "bash: reviewer needs approve: review"
             raise ValueError(msg)
-        self.timeout = int(self.config.get("timeout", 120))
+        self.timeout = _parse_config_timeout(
+            self.config.get("timeout", DEFAULT_TIMEOUT),
+            key="timeout",
+            default=DEFAULT_TIMEOUT,
+        )
+        self.max_timeout = _parse_config_timeout(
+            self.config.get("max_timeout", MAX_TIMEOUT),
+            key="max_timeout",
+            default=MAX_TIMEOUT,
+            maximum=MAX_TIMEOUT,
+        )
         self.root_only = bool(self.config.get("root_only", True))
 
-    def run(self, command: str, cwd: str = "") -> str:
+    def _resolve_timeout(self, timeout_seconds: int | None) -> int:
+        from django_ergo.bots.tools import ToolError
+
+        ceiling = getattr(self, "max_timeout", MAX_TIMEOUT)
+        if timeout_seconds is None:
+            return min(self.timeout, ceiling)
+        if isinstance(timeout_seconds, bool) or not isinstance(timeout_seconds, int):
+            msg = f"timeout_seconds must be an integer between 1 and {ceiling}."
+            raise ToolError(msg, category="invalid_argument")
+        if timeout_seconds < 1 or timeout_seconds > ceiling:
+            msg = (
+                f"timeout_seconds must be between 1 and {ceiling} "
+                f"(got {timeout_seconds})."
+            )
+            raise ToolError(msg, category="invalid_argument")
+        return timeout_seconds
+
+    def run(
+        self, command: str, cwd: str = "", timeout_seconds: int | None = None
+    ) -> str:
+        from django_ergo.bots.tools import ToolError
+
+        if not isinstance(command, str):
+            msg = "command must be a string."
+            raise ToolError(msg, category="invalid_argument")
         if not command.strip():
             return "Give a command to run."
+        if cwd is None:
+            cwd = ""
+        if not isinstance(cwd, str):
+            msg = "cwd must be a string."
+            raise ToolError(msg, category="invalid_argument")
+        effective_timeout = self._resolve_timeout(timeout_seconds)
         folder = Path(cwd).expanduser() if cwd else self.cwd
         if not folder.is_dir():
             return f"No such directory: {folder}"
@@ -109,17 +176,17 @@ class BashPlugin(BotPlugin):
                 cwd=folder,
                 capture_output=True,
                 text=True,
-                timeout=self.timeout,
+                timeout=effective_timeout,
                 stdin=subprocess.DEVNULL,
                 env=scrubbed_env(),
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            partial = (exc.stdout or "") + (exc.stderr or "")
-            if isinstance(partial, bytes):
-                partial = partial.decode(errors="replace")
-            return trim(f"Timed out after {self.timeout}s.\n{partial}".strip())
-        output = (proc.stdout + proc.stderr).strip() or "(no output)"
+            partial = (_decode_output(exc.stdout) + _decode_output(exc.stderr)).strip()
+            return trim(f"Timed out after {effective_timeout}s.\n{partial}".strip())
+        output = (
+            _decode_output(proc.stdout) + _decode_output(proc.stderr)
+        ).strip() or "(no output)"
         return trim(f"Exit {proc.returncode}\n{output}")
 
     def toolkits(self, ctx: ToolContext) -> list[Toolkit]:
@@ -161,12 +228,16 @@ class BashPlugin(BotPlugin):
 
         plugin = self
 
+        max_timeout = getattr(self, "max_timeout", MAX_TIMEOUT)
+        default_timeout = min(self.timeout, max_timeout)
+
         @bot_tool(
             name="ergo_bash_run",
             takes_context=True,
             description=(
                 "Run a bash command on the host and return its exit code and output. "
-                "Optionally give a working directory."
+                f"Optionally give a working directory or timeout_seconds (1 to "
+                f"{max_timeout}, default {default_timeout})."
             ),
             parameters={
                 "command": {"type": "string", "description": "The bash command"},
@@ -174,14 +245,26 @@ class BashPlugin(BotPlugin):
                     "type": "string",
                     "description": "Working directory (default: the configured one)",
                 },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": (
+                        f"Timeout in seconds (1 to {max_timeout}, "
+                        f"default {default_timeout})"
+                    ),
+                },
             },
             required=["command"],
             requires_approval=self.approve,
         )
-        def run(ctx: ToolContext, command: str, cwd: str = "") -> str:
+        def run(
+            ctx: ToolContext,
+            command: str,
+            cwd: str = "",
+            timeout_seconds: int | None = None,
+        ) -> str:
             if is_restricted_actor(ctx):
                 msg = "Restricted actor turns cannot run host bash commands."
                 raise ToolError(msg)
-            return plugin.run(command, cwd)
+            return plugin.run(command, cwd, timeout_seconds=timeout_seconds)
 
         return [run.__bot_tool__]
