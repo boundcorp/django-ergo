@@ -333,9 +333,10 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
             return await guard.call(
                 kwargs, self.spend_adapter, lambda: self._send_completion(kwargs)
             )
-        from django_ergo.conversation.spend_guard import check_unguarded_dispatch
+        if getattr(self, "transport_type", "api") == "api":
+            from django_ergo.conversation.spend_guard import check_unguarded_dispatch
 
-        await check_unguarded_dispatch()
+            await check_unguarded_dispatch()
         return await self._send_completion(kwargs)
 
     async def _send_completion(self, kwargs: dict):

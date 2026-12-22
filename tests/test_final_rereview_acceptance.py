@@ -89,6 +89,49 @@ def test_legacy_unactivated_dispatch_remains_permitted():
 
 
 @pytest.mark.django_db(transaction=True)
+def test_subscription_cli_engines_are_not_blocked_by_paid_pool_activation(monkeypatch):
+    """Activating metered pools must block unguarded paid API engines, never CLI subscriptions."""
+    from django.utils import timezone
+
+    from django_ergo.conversation.engines.claude_api import ClaudeAPIEngine
+    from django_ergo.conversation.engines.claude_code import ClaudeCodeEngine
+    from django_ergo.conversation.engines.codex_cli import CodexCLIEngine
+    from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
+
+    PaidDispatchState.objects.create(pk=1, activated_at=timezone.now())
+
+    # Unguarded paid API engines still fail closed once pools are activated.
+    with pytest.raises(spend_guard.SpendDenied, match="activated"):
+        async_to_sync(ClaudeAPIEngine.__new__(ClaudeAPIEngine)._create_message)()
+    with pytest.raises(spend_guard.SpendDenied, match="activated"):
+        async_to_sync(OpenAIAPIEngine.__new__(OpenAIAPIEngine)._create_completion)({})
+
+    # CLI subscription subclasses (transport_type="cli") bypass the paid-API latch.
+    sent = []
+
+    async def fake_send_claude(self, **kwargs):
+        sent.append("claude_cli")
+        return "ok-claude"
+
+    async def fake_send_codex(self, kwargs):
+        sent.append("codex_cli")
+        return "ok-codex"
+
+    monkeypatch.setattr(ClaudeCodeEngine, "_send_message", fake_send_claude)
+    monkeypatch.setattr(CodexCLIEngine, "_send_completion", fake_send_codex)
+
+    assert (
+        async_to_sync(ClaudeCodeEngine.__new__(ClaudeCodeEngine)._create_message)()
+        == "ok-claude"
+    )
+    assert (
+        async_to_sync(CodexCLIEngine.__new__(CodexCLIEngine)._create_completion)({})
+        == "ok-codex"
+    )
+    assert sent == ["claude_cli", "codex_cli"]
+
+
+@pytest.mark.django_db(transaction=True)
 def test_video_legacy_and_pause_boundaries(monkeypatch):
     from django_ergo.conversation import video
 
