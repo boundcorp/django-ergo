@@ -119,8 +119,11 @@ refusals) and all session/private-export authorization checks:
   items, and cover images with archive path, chapter, paragraph, character
   offset, caption (`<figcaption>`, `<title>`, `title`), and `alt`/`<desc>`.
 - **Spine text**: chapter text in spine reading order with inline image/diagram
-  markers and `<script>`, `<style>`, `<noscript>`, `<iframe>`, `<object>`, and
-  `<head>` omitted.
+  markers and `<script>`, `<style>`, `<noscript>`, `<template>`, `<iframe>`,
+  `<object>`, `<embed>`, and `<head>` omitted. Named HTML entities in element
+  content (such as `&nbsp;` or `&mdash;`) are resolved safely; because internal
+  DTD subsets are forbidden, Expat silently drops undeclared named HTML entities
+  inside XML attribute values.
 
 Security limits (`EpubLimits` defaults, enforced deterministically with `EpubError`):
 

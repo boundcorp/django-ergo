@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import mimetypes
 
 import pytest
 from asgiref.sync import sync_to_async
@@ -68,11 +69,14 @@ def _large_epub_bytes() -> bytes:
 
 
 @pytest.mark.django_db
-def test_epub_media_type_and_existing_model_placeholder_contract(epub_world):
+def test_epub_media_type_and_existing_model_placeholder_contract(
+    epub_world, monkeypatch
+):
     raw = _build_zip(_sample_epub3_entries())
     epub_path = epub_world["tmp_path"] / "guide.epub"
     epub_path.write_bytes(raw)
 
+    monkeypatch.setattr(mimetypes, "guess_type", lambda *_args, **_kwargs: (None, None))
     attachment = Attachment.from_path(epub_path)
     assert attachment.media_type == "application/epub+zip"
     assert attachment.kind == "document"
@@ -192,8 +196,10 @@ def test_epub_authorization_and_private_exports_enforced(epub_world):
 
 @pytest.mark.django_db
 def test_epub_rejects_malicious_upload_and_import_and_preserves_text_reads(
-    epub_world, tmp_path
+    epub_world, tmp_path, monkeypatch
 ):
+    from django_ergo.plugins.attachments import _artifact_media_type
+
     plugin, ctx = epub_world["plugin"], epub_world["ctx"]
     bad = save_session_file(
         epub_world["mine"],
@@ -236,6 +242,21 @@ def test_epub_rejects_malicious_upload_and_import_and_preserves_text_reads(
     )
     with pytest.raises(EpubError):
         importer.import_file(imp_ctx, "local", str(bad_epub))
+
+    # Render-stage limit violations are rejected on import via render_epub_bytes.
+    def _fail_render(_data):
+        msg = "Rendered EPUB output exceeds limit"
+        raise EpubError(msg)
+
+    monkeypatch.setattr(
+        "django_ergo.plugins.attachments.render_epub_bytes", _fail_render
+    )
+    with pytest.raises(EpubError, match="Rendered EPUB"):
+        _artifact_media_type("book.epub", good_epub.read_bytes())
+    with pytest.raises(EpubError, match="Rendered EPUB"):
+        importer.import_file(imp_ctx, "local", str(good_epub))
+    monkeypatch.undo()
+
     imported = importer.import_file(imp_ctx, "local", str(good_epub))
     assert imported["media_type"] == "application/epub+zip"
     assert (

@@ -87,7 +87,6 @@ from django_ergo.conversation.context import TextContextSource
 from django_ergo.conversation.epub import DEFAULT_EPUB_LIMITS
 from django_ergo.conversation.epub import EPUB_MEDIA_TYPE
 from django_ergo.conversation.epub import is_epub
-from django_ergo.conversation.epub import parse_epub_bytes
 from django_ergo.conversation.epub import read_bounded_bytes
 from django_ergo.conversation.epub import render_epub_bytes
 from django_ergo.conversation.text_window import DEFAULT_MAX_CHARS
@@ -201,7 +200,7 @@ def _artifact_media_type(filename: str, data: bytes) -> str:
             raise ValueError(msg)
         return "application/pdf"
     if suffix == ".epub":
-        parse_epub_bytes(data)
+        render_epub_bytes(data)
         return EPUB_MEDIA_TYPE
     return "application/octet-stream"
 

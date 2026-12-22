@@ -61,11 +61,31 @@ _ALLOWED_FONT_OBFUSCATION_ALGORITHMS = frozenset(
 _ALLOWED_PUBLIC_DOCTYPES = (
     "-//W3C//DTD XHTML",
     "-//W3C//DTD HTML",
+    "-//W3C//DTD SVG",
     "-//NISO//DTD ncx",
 )
 _ALLOWED_DOCTYPE_HOSTS = frozenset(
     {"www.w3.org", "w3.org", "www.daisy.org", "daisy.org"}
 )
+_FONT_MEDIA_TYPES = frozenset(
+    {
+        "application/font-woff",
+        "application/font-woff2",
+        "application/font-sfnt",
+        "application/vnd.ms-fontobject",
+        "application/vnd.ms-opentype",
+        "application/x-font-ttf",
+        "application/x-font-truetype",
+        "application/x-font-opentype",
+        "application/x-font-woff",
+    }
+)
+_FONT_EXTENSIONS = frozenset({".ttf", ".otf", ".woff", ".woff2", ".eot"})
+_MAX_ERR_VALUE_CHARS = 200
+_ZIP_EOCD_SIG = b"PK\x05\x06"
+_ZIP_EOCD_MIN_BYTES = 22
+_ZIP_EOCD_MAX_SEARCH = 65_535 + _ZIP_EOCD_MIN_BYTES
+_ZIP_STRONG_ENCRYPT_MASK = 0x41
 
 _SKIP_HTML_TAGS = frozenset(
     {"script", "style", "noscript", "template", "iframe", "object", "embed", "head"}
@@ -137,6 +157,7 @@ class EpubLimits:
     max_decompression_ratio: float = 100.0
     ratio_exempt_bytes: int = 4_096
     max_xml_bytes: int = 2 * 1024 * 1024
+    max_total_xml_bytes: int = 50 * 1024 * 1024
     max_xml_depth: int = 128
     max_xml_nodes: int = 100_000
     max_total_xml_nodes: int = 1_000_000
@@ -147,6 +168,7 @@ class EpubLimits:
     max_toc_entries: int = 5_000
     max_images: int = 5_000
     max_rendered_bytes: int = 10 * 1024 * 1024
+    max_label_chars: int = 512
 
 
 DEFAULT_EPUB_LIMITS = EpubLimits()
@@ -252,30 +274,108 @@ def read_bounded_bytes(file_obj, max_bytes: int) -> tuple[bytes, str]:
     return buf.getvalue(), digest.hexdigest()
 
 
+def _err_repr(value: str) -> str:
+    """Truncate untrusted archive strings echoed into EpubError messages."""
+    if len(value) > _MAX_ERR_VALUE_CHARS:
+        return repr(value[:_MAX_ERR_VALUE_CHARS] + "...")
+    return repr(value)
+
+
+def _cap_label(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars]
+
+
+class _ByteBudget:
+    """Incremental UTF-8 byte budget enforced before retaining rendered text."""
+
+    def __init__(self, limit: int, label: str):
+        self.limit = limit
+        self.label = label
+        self.used = 0
+
+    def consume(self, text: str) -> None:
+        self.used += len(text.encode("utf-8"))
+        if self.used > self.limit:
+            msg = f"{self.label} exceeds {self.limit:,}-byte limit"
+            raise EpubError(msg)
+
+
+class _ExtractState:
+    """Shared mutable image-count and text-byte budget across spine chapters."""
+
+    def __init__(self, max_rendered_bytes: int):
+        self.image_count = 0
+        self.text_budget = _ByteBudget(max_rendered_bytes, "EPUB extracted text")
+
+
+class _LineAccumulator:
+    """Incremental line builder bounded by ``max_rendered_bytes``."""
+
+    def __init__(self, limit: int):
+        self.budget = _ByteBudget(limit, "Rendered EPUB output")
+        self.lines: list[str] = []
+
+    def append(self, line: str) -> None:
+        if self.lines:
+            self.budget.consume("\n")
+        self.budget.consume(line)
+        self.lines.append(line)
+
+    def render(self) -> str:
+        return "\n".join(self.lines)
+
+
 # -- archive security ---------------------------------------------------------
+
+
+def _precheck_eocd_entries(data: bytes, max_entries: int) -> None:
+    """Reject ZIP32 archives claiming > ``max_entries`` before building infolist."""
+    search_start = max(0, len(data) - _ZIP_EOCD_MAX_SEARCH)
+    end = len(data)
+    while end > search_start:
+        pos = data.rfind(_ZIP_EOCD_SIG, search_start, end)
+        if pos == -1:
+            return
+        if pos + _ZIP_EOCD_MIN_BYTES <= len(data):
+            _, _, _, total_entries, _, _, comment_len = struct.unpack_from(
+                "<HHHHIIH", data, pos + 4
+            )
+            if pos + _ZIP_EOCD_MIN_BYTES + comment_len == len(data):
+                # 0xFFFF is the ZIP64 sentinel; let zipfile inspect ZIP64 EOCD.
+                if total_entries != 0xFFFF and total_entries > max_entries:  # noqa: PLR2004
+                    msg = f"EPUB has {total_entries} entries, exceeding limit of {max_entries}"
+                    raise EpubError(msg)
+                return
+        end = pos
+
+
+def _has_control_char(text: str) -> bool:
+    return "\x00" in text or any(ord(ch) < 32 or ord(ch) == 127 for ch in text)  # noqa: PLR2004
 
 
 def _validate_member_name(raw_name: str) -> tuple[str, bool]:
     if not raw_name:
         msg = "EPUB archive contains an empty entry name"
         raise EpubError(msg)
-    if "\x00" in raw_name or any(ord(ch) < 32 for ch in raw_name):  # noqa: PLR2004
-        msg = f"EPUB entry contains control characters: {raw_name!r}"
+    if _has_control_char(raw_name):
+        msg = f"EPUB entry contains control characters: {_err_repr(raw_name)}"
         raise EpubError(msg)
     if "\\" in raw_name:
-        msg = f"EPUB entry uses backslash separator: {raw_name!r}"
+        msg = f"EPUB entry uses backslash separator: {_err_repr(raw_name)}"
         raise EpubError(msg)
     if raw_name.startswith("/") or (len(raw_name) >= 2 and raw_name[1] == ":"):  # noqa: PLR2004
-        msg = f"EPUB entry uses an absolute path: {raw_name!r}"
+        msg = f"EPUB entry uses an absolute path: {_err_repr(raw_name)}"
         raise EpubError(msg)
     is_dir = raw_name.endswith("/")
     trimmed = raw_name[:-1] if is_dir else raw_name
     if not trimmed:
-        msg = f"EPUB entry has invalid path: {raw_name!r}"
+        msg = f"EPUB entry has invalid path: {_err_repr(raw_name)}"
         raise EpubError(msg)
     parts = trimmed.split("/")
     if any(part in ("", ".", "..") for part in parts):
-        msg = f"EPUB entry has traversal or ambiguous path: {raw_name!r}"
+        msg = f"EPUB entry has traversal or ambiguous path: {_err_repr(raw_name)}"
         raise EpubError(msg)
     return trimmed, is_dir
 
@@ -284,18 +384,24 @@ def _check_entry_flags_and_type(info: zipfile.ZipInfo) -> int:
     mode = (info.external_attr >> 16) & 0xFFFF
     file_type = stat.S_IFMT(mode)
     if mode and stat.S_ISLNK(mode):
-        msg = f"Symbolic link in EPUB archive is not allowed: {info.filename!r}"
+        msg = (
+            f"Symbolic link in EPUB archive is not allowed: {_err_repr(info.filename)}"
+        )
         raise EpubError(msg)
     if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
-        msg = f"Unsupported special file type in EPUB archive: {info.filename!r}"
+        msg = (
+            f"Unsupported special file type in EPUB archive: {_err_repr(info.filename)}"
+        )
         raise EpubError(msg)
-    if info.flag_bits & 0x1:
-        msg = f"Encrypted EPUB archive member is not allowed: {info.filename!r}"
+    if info.flag_bits & _ZIP_STRONG_ENCRYPT_MASK:
+        msg = (
+            f"Encrypted EPUB archive member is not allowed: {_err_repr(info.filename)}"
+        )
         raise EpubError(msg)
     if info.compress_type not in _ALLOWED_COMPRESS_TYPES:
         msg = (
             f"Unsupported ZIP compression method ({info.compress_type}) "
-            f"for {info.filename!r}"
+            f"for {_err_repr(info.filename)}"
         )
         raise EpubError(msg)
     return file_type
@@ -307,22 +413,34 @@ def _check_entry_sizes(
     limits: EpubLimits,
 ) -> None:
     if info.file_size < 0 or info.compress_size < 0:
-        msg = f"Invalid negative size metadata in EPUB entry: {info.filename!r}"
+        msg = (
+            f"Invalid negative size metadata in EPUB entry: {_err_repr(info.filename)}"
+        )
+        raise EpubError(msg)
+    if (
+        info.compress_type == zipfile.ZIP_STORED
+        and info.file_size != info.compress_size
+    ):
+        msg = (
+            f"EPUB stored entry {_err_repr(info.filename)} has mismatched sizes "
+            f"({info.file_size} vs {info.compress_size})"
+        )
         raise EpubError(msg)
     if info.compress_size > compressed_size:
-        msg = f"EPUB entry compressed size exceeds archive size: {info.filename!r}"
+        msg = f"EPUB entry compressed size exceeds archive size: {_err_repr(info.filename)}"
         raise EpubError(msg)
     if info.file_size > limits.max_entry_uncompressed_bytes:
         msg = (
-            f"EPUB entry {info.filename!r} uncompressed size ({info.file_size:,} bytes) "
-            f"exceeds limit ({limits.max_entry_uncompressed_bytes:,})"
+            f"EPUB entry {_err_repr(info.filename)} uncompressed size "
+            f"({info.file_size:,} bytes) exceeds limit "
+            f"({limits.max_entry_uncompressed_bytes:,})"
         )
         raise EpubError(msg)
     if info.file_size > limits.ratio_exempt_bytes and (
         info.compress_size <= 0
         or (info.file_size / info.compress_size) > limits.max_decompression_ratio
     ):
-        msg = f"EPUB entry {info.filename!r} exceeds decompression ratio limit"
+        msg = f"EPUB entry {_err_repr(info.filename)} exceeds decompression ratio limit"
         raise EpubError(msg)
 
 
@@ -343,7 +461,7 @@ def _validate_zip_entries(
 
     for info in infos:
         if info.filename in seen_raw:
-            msg = f"Duplicate EPUB archive member: {info.filename!r}"
+            msg = f"Duplicate EPUB archive member: {_err_repr(info.filename)}"
             raise EpubError(msg)
         seen_raw.add(info.filename)
 
@@ -353,17 +471,25 @@ def _validate_zip_entries(
 
         if is_dir:
             if file_type == stat.S_IFREG or info.file_size > 0:
-                msg = f"Invalid directory entry in EPUB archive: {info.filename!r}"
+                msg = f"Invalid directory entry in EPUB archive: {_err_repr(info.filename)}"
                 raise EpubError(msg)
             if canonical in members or lowered in seen_lower:
-                msg = f"Ambiguous duplicate EPUB archive path: {info.filename!r}"
+                msg = (
+                    f"Ambiguous duplicate EPUB archive path: {_err_repr(info.filename)}"
+                )
                 raise EpubError(msg)
             dir_paths.add(canonical)
             seen_lower.add(lowered)
             continue
 
+        if file_type == stat.S_IFDIR:
+            msg = (
+                "Invalid directory entry without trailing slash in EPUB archive: "
+                f"{_err_repr(info.filename)}"
+            )
+            raise EpubError(msg)
         if canonical in dir_paths or lowered in seen_lower:
-            msg = f"Ambiguous or duplicate EPUB archive member: {info.filename!r}"
+            msg = f"Ambiguous or duplicate EPUB archive member: {_err_repr(info.filename)}"
             raise EpubError(msg)
 
         _check_entry_sizes(info, compressed_size, limits)
@@ -397,7 +523,15 @@ class _ArchiveReader:
         self.limits = limits
         self.total_streamed = 0
         self.total_xml_nodes = 0
+        self.total_xml_bytes = 0
         self._cache: dict[str, bytes] = {}
+
+    def find_member_ci(self, target: str) -> str | None:
+        lowered = target.lower()
+        for name in self.members:
+            if name.lower() == lowered:
+                return name
+        return None
 
     def _check_stream_bounds(
         self,
@@ -495,7 +629,7 @@ class _ArchiveReader:
 
 
 def _contains_control_or_backslash(text: str) -> bool:
-    return "\x00" in text or "\\" in text or any(ord(c) < 32 for c in text)  # noqa: PLR2004
+    return "\\" in text or _has_control_char(text)
 
 
 def _resolve_segments(
@@ -506,7 +640,7 @@ def _resolve_segments(
 ) -> str:
     raw_segments = decoded_path.split("/")
     if any(seg == "" for seg in raw_segments):
-        msg = f"Ambiguous EPUB {context} path: {raw_href!r}"
+        msg = f"Ambiguous EPUB {context} path: {_err_repr(raw_href)}"
         raise EpubError(msg)
 
     stack = [seg for seg in base_dir.split("/") if seg] if base_dir else []
@@ -515,14 +649,14 @@ def _resolve_segments(
             continue
         if seg == "..":
             if not stack:
-                msg = f"Path traversal escapes EPUB archive in {context}: {raw_href!r}"
+                msg = f"Path traversal escapes EPUB archive in {context}: {_err_repr(raw_href)}"
                 raise EpubError(msg)
             stack.pop()
         else:
             stack.append(seg)
 
     if not stack:
-        msg = f"EPUB {context} resolves to archive root: {raw_href!r}"
+        msg = f"EPUB {context} resolves to archive root: {_err_repr(raw_href)}"
         raise EpubError(msg)
     return "/".join(stack)
 
@@ -537,12 +671,12 @@ def _resolve_internal_href(
 ) -> tuple[str, str]:
     cleaned = (raw_href or "").strip()
     if not cleaned or _contains_control_or_backslash(cleaned):
-        msg = f"Empty or unsafe EPUB {context} path: {raw_href!r}"
+        msg = f"Empty or unsafe EPUB {context} path: {_err_repr(raw_href)}"
         raise EpubError(msg)
 
     path_part, has_frag, fragment = cleaned.partition("#")
     if has_frag and not allow_fragment:
-        msg = f"Unexpected URL fragment in EPUB {context}: {raw_href!r}"
+        msg = f"Unexpected URL fragment in EPUB {context}: {_err_repr(raw_href)}"
         raise EpubError(msg)
 
     parsed = urllib.parse.urlsplit(path_part)
@@ -552,12 +686,12 @@ def _resolve_internal_href(
         or parsed.query
         or path_part.startswith(("/", "//"))
     ):
-        msg = f"Unsafe or external URL in EPUB {context}: {raw_href!r}"
+        msg = f"Unsafe or external URL in EPUB {context}: {_err_repr(raw_href)}"
         raise EpubError(msg)
 
     decoded_frag = urllib.parse.unquote(fragment) if has_frag else ""
     if _contains_control_or_backslash(decoded_frag):
-        msg = f"Unsafe characters in EPUB {context} fragment: {raw_href!r}"
+        msg = f"Unsafe characters in EPUB {context} fragment: {_err_repr(raw_href)}"
         raise EpubError(msg)
 
     if path_part == "" and has_frag and current_path:
@@ -570,7 +704,7 @@ def _resolve_internal_href(
         or decoded_path.startswith("/")
         or (len(decoded_path) >= 2 and decoded_path[1] == ":")  # noqa: PLR2004
     ):
-        msg = f"Unsafe EPUB {context} path: {raw_href!r}"
+        msg = f"Unsafe EPUB {context} path: {_err_repr(raw_href)}"
         raise EpubError(msg)
 
     return _resolve_segments(base_dir, decoded_path, raw_href, context), decoded_frag
@@ -578,19 +712,23 @@ def _resolve_internal_href(
 
 def _validate_chapter_link(base_dir: str, raw_href: str, current_path: str) -> None:
     cleaned = (raw_href or "").strip()
-    if not cleaned or cleaned.startswith("#"):
+    if not cleaned:
         return
     if _contains_control_or_backslash(cleaned):
-        msg = f"Unsafe characters in chapter link: {raw_href!r}"
+        msg = f"Unsafe characters in chapter link: {_err_repr(raw_href)}"
         raise EpubError(msg)
+    if cleaned.startswith("#"):
+        return
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme:
         if parsed.scheme.lower() in _SAFE_PROSE_SCHEMES:
             return
-        msg = f"Unsafe URL scheme in EPUB chapter link: {raw_href!r}"
+        msg = f"Unsafe URL scheme in EPUB chapter link: {_err_repr(raw_href)}"
         raise EpubError(msg)
     if cleaned.startswith("//"):
-        msg = f"Unsafe protocol-relative URL in EPUB chapter link: {raw_href!r}"
+        msg = (
+            f"Unsafe protocol-relative URL in EPUB chapter link: {_err_repr(raw_href)}"
+        )
         raise EpubError(msg)
     _resolve_internal_href(
         base_dir, cleaned, current_path=current_path, context="chapter link"
@@ -605,7 +743,7 @@ def _is_allowed_doctype(
     sysid: str | None,
     pubid: str | None,
 ) -> bool:
-    if name.lower() not in {"html", "ncx"}:
+    if name.lower() not in {"html", "ncx", "svg"}:
         return False
     if pubid is None and sysid is None:
         return True
@@ -757,6 +895,11 @@ def _parse_xml_bytes(  # noqa: PLR0913
     parser = xml.parsers.expat.ParserCreate(namespace_separator=_NS_SEP)
     parser.SetParamEntityParsing(xml.parsers.expat.XML_PARAM_ENTITY_PARSING_NEVER)
     if allow_html_entities:
+        # Expat invokes SkippedEntityHandler for undeclared named HTML entities
+        # in element text (e.g. <p>&mdash;</p>), but silently drops undeclared
+        # entities inside attribute values (e.g. alt="&mdash;") without calling
+        # SkippedEntityHandler. We intentionally avoid regex pre-rewriting or
+        # internal DTD subsets so CDATA/comments and XXE guards stay intact.
         parser.UseForeignDTD(True)  # noqa: FBT003 — Expat C API takes positional bool
     if hasattr(parser, "SetBillionLaughsAttackProtectionMaximumAmplification"):
         parser.SetBillionLaughsAttackProtectionMaximumAmplification(2.0)
@@ -802,7 +945,11 @@ def _iter_elements(root: _XmlNode):
         )
 
 
-def _node_text(root: _XmlNode) -> str:
+def _node_text(
+    root: _XmlNode,
+    *,
+    skip_tags: frozenset[str] = frozenset(),
+) -> str:
     """Iterative text extraction from an XML subtree."""
     parts: list[str] = []
     stack: list[_XmlNode | str] = [root]
@@ -810,9 +957,14 @@ def _node_text(root: _XmlNode) -> str:
         item = stack.pop()
         if isinstance(item, str):
             parts.append(item)
-        else:
+        elif item is root or item.local not in skip_tags:
             stack.extend(reversed(item.children))
     return " ".join("".join(parts).split())
+
+
+def _html_node_text(root: _XmlNode) -> str:
+    """Extract normalized text while omitting ``_SKIP_HTML_TAGS`` descendants."""
+    return _node_text(root, skip_tags=_SKIP_HTML_TAGS)
 
 
 def _child_elements(node: _XmlNode, local: str | None = None) -> list[_XmlNode]:
@@ -833,6 +985,13 @@ def _parse_xml_member(
     allow_html_entities: bool = False,
 ) -> _XmlNode:
     data = reader.read_member(path, max_bytes=reader.limits.max_xml_bytes)
+    reader.total_xml_bytes += len(data)
+    if reader.total_xml_bytes > reader.limits.max_total_xml_bytes:
+        msg = (
+            "EPUB aggregate XML size exceeds "
+            f"{reader.limits.max_total_xml_bytes:,}-byte limit"
+        )
+        raise EpubError(msg)
     remaining = max(0, reader.limits.max_total_xml_nodes - reader.total_xml_nodes)
     root, nodes = _parse_xml_bytes(
         data,
@@ -856,23 +1015,93 @@ def _validate_mimetype(reader: _ArchiveReader) -> None:
         msg = "Invalid EPUB mimetype entry"
         raise EpubError(msg) from exc
     if value != EPUB_MEDIA_TYPE:
-        msg = f"Invalid EPUB mimetype {value!r} (expected {EPUB_MEDIA_TYPE!r})"
+        msg = f"Invalid EPUB mimetype {_err_repr(value)} (expected {EPUB_MEDIA_TYPE!r})"
         raise EpubError(msg)
 
 
-def _check_encryption(reader: _ArchiveReader) -> None:
-    if "META-INF/encryption.xml" not in reader.members:
-        return
-    root = _parse_xml_member(reader, "META-INF/encryption.xml")
+def _validate_encryption_method(elem: _XmlNode) -> None:
+    alg = (elem.attrs.get("Algorithm") or "").strip()
+    if alg not in _ALLOWED_FONT_OBFUSCATION_ALGORITHMS:
+        msg = (
+            "Encrypted or DRM-protected EPUB content is not supported "
+            f"({_err_repr(alg) if alg else 'unknown'})"
+        )
+        raise EpubError(msg)
+
+
+def _validate_encrypted_data(elem: _XmlNode) -> list[str]:
+    methods = _child_elements(elem, "EncryptionMethod")
+    if not methods:
+        msg = "EncryptedData missing EncryptionMethod in META-INF/encryption.xml"
+        raise EpubError(msg)
+    for method in methods:
+        _validate_encryption_method(method)
+    refs = [
+        ref
+        for cipher_data in _child_elements(elem, "CipherData")
+        for ref in _child_elements(cipher_data, "CipherReference")
+    ]
+    if not refs:
+        msg = "EncryptedData missing CipherReference in META-INF/encryption.xml"
+        raise EpubError(msg)
+    paths: list[str] = []
+    for ref in refs:
+        uri = (ref.attrs.get("URI") or "").strip()
+        if not uri:
+            msg = "EncryptedData CipherReference missing URI in META-INF/encryption.xml"
+            raise EpubError(msg)
+        resolved, _ = _resolve_internal_href(
+            "",
+            uri,
+            allow_fragment=False,
+            context="encryption CipherReference",
+        )
+        paths.append(resolved)
+    return paths
+
+
+def _check_encryption(reader: _ArchiveReader) -> list[str]:
+    if reader.find_member_ci("meta-inf/rights.xml") is not None:
+        msg = "DRM-protected EPUB content (META-INF/rights.xml) is not supported"
+        raise EpubError(msg)
+    enc_path = reader.find_member_ci("meta-inf/encryption.xml")
+    if enc_path is None:
+        return []
+    root = _parse_xml_member(reader, enc_path)
+    obfuscated_paths: list[str] = []
     for elem in _iter_elements(root):
         if elem.local == "EncryptionMethod":
-            alg = (elem.attrs.get("Algorithm") or "").strip()
-            if alg not in _ALLOWED_FONT_OBFUSCATION_ALGORITHMS:
-                msg = (
-                    "Encrypted or DRM-protected EPUB content is not supported "
-                    f"({alg or 'unknown'})"
-                )
-                raise EpubError(msg)
+            _validate_encryption_method(elem)
+        elif elem.local == "EncryptedData":
+            obfuscated_paths.extend(_validate_encrypted_data(elem))
+    return obfuscated_paths
+
+
+def _is_font_resource(path: str, manifest_by_path: dict[str, _ManifestItem]) -> bool:
+    item = manifest_by_path.get(path)
+    suffix = PurePosixPath(path).suffix.lower()
+    if item is not None and item.media_type:
+        if item.media_type.startswith("font/") or item.media_type in _FONT_MEDIA_TYPES:
+            return True
+        if item.media_type not in {"application/octet-stream", "binary/octet-stream"}:
+            return False
+    return suffix in _FONT_EXTENSIONS
+
+
+def _verify_font_obfuscation_targets(
+    obfuscated_paths: list[str],
+    manifest: dict[str, _ManifestItem],
+) -> None:
+    if not obfuscated_paths:
+        return
+    manifest_by_path = {item.path: item for item in manifest.values()}
+    for path in obfuscated_paths:
+        if not _is_font_resource(path, manifest_by_path):
+            msg = (
+                "Encrypted or obfuscated non-font EPUB resource is not supported: "
+                f"{_err_repr(path)}"
+            )
+            raise EpubError(msg)
 
 
 def _find_opf_path(reader: _ArchiveReader) -> str:
@@ -904,17 +1133,22 @@ def _extract_opf_metadata(
     creators: list[str] = []
     subjects: list[str] = []
     cover_id = ""
-    for meta in _iter_elements(meta_node):
-        text = _node_text(meta)
+    stack = list(reversed(_child_elements(meta_node)))
+    while stack:
+        meta = stack.pop()
         if meta.ns == _DC_NS or meta.local in _DC_FIELDS:
-            if meta.local == "creator" and text:
-                creators.append(text)
-            elif meta.local == "subject" and text:
-                subjects.append(text)
-            elif meta.local in _DC_FIELDS and text and meta.local not in values:
-                values[meta.local] = text
-        elif meta.local == "meta" and meta.attrs.get("name") == "cover":
+            if meta.local in _DC_FIELDS and (text := _node_text(meta)):
+                if meta.local == "creator":
+                    creators.append(text)
+                elif meta.local == "subject":
+                    subjects.append(text)
+                elif meta.local not in values:
+                    values[meta.local] = text
+            continue
+        if meta.local == "meta" and meta.attrs.get("name") == "cover":
             cover_id = (meta.attrs.get("content") or "").strip()
+            continue
+        stack.extend(c for c in reversed(meta.children) if isinstance(c, _XmlNode))
 
     return (
         EpubMetadata(
@@ -947,10 +1181,10 @@ def _extract_opf_manifest(
             p.lower() for p in (item.attrs.get("properties") or "").split() if p
         )
         if not item_id or not href:
-            msg = f"Manifest item missing id or href in {opf_path!r}"
+            msg = f"Manifest item missing id or href in {_err_repr(opf_path)}"
             raise EpubError(msg)
         if item_id in manifest:
-            msg = f"Duplicate manifest item id {item_id!r} in {opf_path!r}"
+            msg = f"Duplicate manifest item id {_err_repr(item_id)} in {_err_repr(opf_path)}"
             raise EpubError(msg)
         resolved, _ = _resolve_internal_href(
             opf_dir, href, allow_fragment=False, context="manifest item"
@@ -971,14 +1205,19 @@ def _extract_opf_spine(
 ) -> tuple[list[str], str]:
     toc_id = (spine_node.attrs.get("toc") or "").strip()
     spine_ids: list[str] = []
+    seen_idrefs: set[str] = set()
     for itemref in _child_elements(spine_node, "itemref"):
         if len(spine_ids) >= max_spine_items:
             msg = f"EPUB spine exceeds {max_spine_items} items"
             raise EpubError(msg)
         if idref := (itemref.attrs.get("idref") or "").strip():
+            if idref in seen_idrefs:
+                msg = f"Duplicate spine itemref {_err_repr(idref)} in {_err_repr(opf_path)}"
+                raise EpubError(msg)
+            seen_idrefs.add(idref)
             spine_ids.append(idref)
     if not spine_ids:
-        msg = f"EPUB package {opf_path!r} has an empty spine"
+        msg = f"EPUB package {_err_repr(opf_path)} has an empty spine"
         raise EpubError(msg)
     return spine_ids, toc_id
 
@@ -1038,11 +1277,16 @@ def _parse_opf(
         raise EpubError(msg)
 
     spine_items: list[_ManifestItem] = []
+    seen_spine_paths: set[str] = set()
     for idref in spine_ids:
         item = manifest.get(idref)
         if item is None:
-            msg = f"EPUB spine references unknown manifest item {idref!r}"
+            msg = f"EPUB spine references unknown manifest item {_err_repr(idref)}"
             raise EpubError(msg)
+        if item.path in seen_spine_paths:
+            msg = f"Duplicate spine resource path {_err_repr(item.path)} in {_err_repr(opf_path)}"
+            raise EpubError(msg)
+        seen_spine_paths.add(item.path)
         spine_items.append(item)
 
     cover_path, nav_path, ncx_path = _resolve_special_items(manifest, cover_id, toc_id)
@@ -1066,6 +1310,7 @@ def _extract_ncx_point(
     node: _XmlNode,
     ncx_dir: str,
     depth: int,
+    max_label_chars: int,
 ) -> EpubTocEntry | None:
     label = ""
     for child in _child_elements(node, "navLabel"):
@@ -1083,7 +1328,8 @@ def _extract_ncx_point(
             href, frag = _resolve_internal_href(ncx_dir, raw_src, context="NCX TOC")
     if not label and not href:
         return None
-    return EpubTocEntry(title=label or href, href=href, fragment=frag, depth=depth)
+    title = _cap_label(label or href, max_label_chars)
+    return EpubTocEntry(title=title, href=href, fragment=frag, depth=depth)
 
 
 def _parse_ncx_toc(reader: _ArchiveReader, ncx_path: str) -> list[EpubTocEntry]:
@@ -1099,7 +1345,9 @@ def _parse_ncx_toc(reader: _ArchiveReader, ncx_path: str) -> list[EpubTocEntry]:
     ]
     while stack:
         node, depth = stack.pop()
-        if entry := _extract_ncx_point(node, ncx_dir, depth):
+        if entry := _extract_ncx_point(
+            node, ncx_dir, depth, reader.limits.max_label_chars
+        ):
             if len(entries) >= reader.limits.max_toc_entries:
                 msg = f"EPUB TOC exceeds {reader.limits.max_toc_entries} entries"
                 raise EpubError(msg)
@@ -1125,6 +1373,7 @@ def _extract_nav_item(
     nav_dir: str,
     nav_path: str,
     depth: int,
+    max_label_chars: int,
 ) -> tuple[EpubTocEntry | None, list[_XmlNode]]:
     link_el = None
     label_el = None
@@ -1141,16 +1390,21 @@ def _extract_nav_item(
     frag = ""
     label = ""
     if link_el is not None:
-        label = _node_text(link_el)
+        label = _html_node_text(link_el)
         if raw_href := (link_el.attrs.get("href") or "").strip():
             href, frag = _resolve_internal_href(
                 nav_dir, raw_href, current_path=nav_path, context="EPUB3 nav TOC"
             )
     elif label_el is not None:
-        label = _node_text(label_el)
+        label = _html_node_text(label_el)
 
     entry = (
-        EpubTocEntry(title=label or href, href=href, fragment=frag, depth=depth)
+        EpubTocEntry(
+            title=_cap_label(label or href, max_label_chars),
+            href=href,
+            fragment=frag,
+            depth=depth,
+        )
         if (label or href)
         else None
     )
@@ -1176,7 +1430,9 @@ def _parse_nav_toc(reader: _ArchiveReader, nav_path: str) -> list[EpubTocEntry]:
     ]
     while stack:
         li, depth = stack.pop()
-        entry, child_ols = _extract_nav_item(li, nav_dir, nav_path, depth)
+        entry, child_ols = _extract_nav_item(
+            li, nav_dir, nav_path, depth, reader.limits.max_label_chars
+        )
         if entry is not None:
             if len(entries) >= reader.limits.max_toc_entries:
                 msg = f"EPUB TOC exceeds {reader.limits.max_toc_entries} entries"
@@ -1193,6 +1449,25 @@ def _parse_nav_toc(reader: _ArchiveReader, nav_path: str) -> list[EpubTocEntry]:
 # -- chapter & image/diagram extraction ---------------------------------------
 
 
+def _svg_image_href(
+    el: _XmlNode,
+    chapter_dir: str,
+    chapter_path: str,
+) -> str:
+    raw = (
+        el.attrs.get(f"{_XLINK_NS}{_NS_SEP}href")
+        or el.attrs.get("href")
+        or el.attrs.get("xlink:href")
+        or ""
+    )
+    if not raw.strip():
+        return ""
+    resolved, _ = _resolve_internal_href(
+        chapter_dir, raw, current_path=chapter_path, context="SVG image"
+    )
+    return resolved
+
+
 def _svg_details(
     svg_node: _XmlNode,
     chapter_dir: str,
@@ -1203,25 +1478,25 @@ def _svg_details(
     desc_parts: list[str] = []
     text_parts: list[str] = []
     image_source = ""
-    for el in _iter_elements(svg_node):
-        if el.local == "title" and (t := _node_text(el)):
-            title_parts.append(t)
-        elif el.local == "desc" and (d := _node_text(el)):
-            desc_parts.append(d)
-        elif el.local in {"text", "tspan"} and (t := _node_text(el)):
-            text_parts.append(t)
-        elif el.local == "image":
-            raw = (
-                el.attrs.get(f"{_XLINK_NS}{_NS_SEP}href")
-                or el.attrs.get("href")
-                or el.attrs.get("xlink:href")
-                or ""
-            )
-            if raw.strip():
-                resolved, _ = _resolve_internal_href(
-                    chapter_dir, raw, current_path=chapter_path, context="SVG image"
+    stack: list[_XmlNode] = [svg_node]
+    while stack:
+        el = stack.pop()
+        if el is not svg_node and el.local in _SKIP_HTML_TAGS:
+            continue
+        if el.local in {"title", "desc", "text", "tspan"}:
+            if text := _html_node_text(el):
+                target = (
+                    title_parts
+                    if el.local == "title"
+                    else desc_parts
+                    if el.local == "desc"
+                    else text_parts
                 )
-                image_source = image_source or resolved
+                target.append(text)
+            continue
+        if el.local == "image" and not image_source:
+            image_source = _svg_image_href(el, chapter_dir, chapter_path)
+        stack.extend(c for c in reversed(el.children) if isinstance(c, _XmlNode))
     aria = (svg_node.attrs.get("aria-label") or "").strip()
     title = " ".join(title_parts).strip() or aria
     desc = " ".join(desc_parts).strip()
@@ -1231,9 +1506,9 @@ def _svg_details(
 
 
 def _figcaption_text(figure_node: _XmlNode) -> str:
-    for el in _iter_elements(figure_node):
-        if el.local == "figcaption":
-            return _node_text(el)
+    for el in _child_elements(figure_node, "figcaption"):
+        if text := _html_node_text(el):
+            return text
     return ""
 
 
@@ -1257,14 +1532,14 @@ class _ChapterExtractor:
         item: _ManifestItem,
         chapter_index: int,
         toc_title: str,
-        image_counter: list[int],
+        state: _ExtractState,
     ):
         self.reader = reader
         self.item = item
         self.chapter_dir = posixpath.dirname(item.path)
         self.chapter_index = chapter_index
-        self.toc_title = toc_title
-        self.image_counter = image_counter
+        self.toc_title = _cap_label(toc_title, reader.limits.max_label_chars)
+        self.state = state
         self.doc_title = ""
         self.first_heading = ""
         self.raw_parts: list[str] = []
@@ -1272,27 +1547,31 @@ class _ChapterExtractor:
         self.char_count = 0
         self.paragraph = 0
         self.caption_stack: list[str] = [""]
+        self._heading_depth = 0
 
     def _emit(self, piece: str) -> None:
+        self.state.text_budget.consume(piece)
         self.raw_parts.append(piece)
         self.char_count += len(piece)
 
     def _next_image_index(self) -> int:
-        if self.image_counter[0] >= self.reader.limits.max_images:
+        if self.state.image_count >= self.reader.limits.max_images:
             msg = f"EPUB image count exceeds {self.reader.limits.max_images}"
             raise EpubError(msg)
-        self.image_counter[0] += 1
-        return self.image_counter[0]
+        self.state.image_count += 1
+        return self.state.image_count
 
     def _current_title(self) -> str:
-        return (
+        raw = (
             self.toc_title
             or self.first_heading
             or self.doc_title
             or PurePosixPath(self.item.path).name
         )
+        return _cap_label(raw, self.reader.limits.max_label_chars)
 
     def _record_img(self, node: _XmlNode) -> None:
+        max_chars = self.reader.limits.max_label_chars
         raw_src = (node.attrs.get("src") or "").strip()
         resolved_src = ""
         in_archive = False
@@ -1304,8 +1583,10 @@ class _ChapterExtractor:
                 context="image src",
             )
             in_archive = resolved_src in self.reader.members
-        alt = " ".join((node.attrs.get("alt") or "").split())
-        title_attr = " ".join((node.attrs.get("title") or "").split())
+        alt = _cap_label(" ".join((node.attrs.get("alt") or "").split()), max_chars)
+        title_attr = _cap_label(
+            " ".join((node.attrs.get("title") or "").split()), max_chars
+        )
         img = EpubImage(
             index=self._next_image_index(),
             kind="image",
@@ -1323,6 +1604,7 @@ class _ChapterExtractor:
         self._emit(" " + _image_marker(img) + " ")
 
     def _record_svg(self, node: _XmlNode) -> None:
+        max_chars = self.reader.limits.max_label_chars
         svg_src, svg_title, svg_desc = _svg_details(
             node, self.chapter_dir, self.item.path
         )
@@ -1335,8 +1617,8 @@ class _ChapterExtractor:
             chapter_path=self.item.path,
             paragraph=max(1, self.paragraph),
             char_offset=self.char_count,
-            alt=svg_desc,
-            caption=self.caption_stack[-1] or svg_title,
+            alt=_cap_label(svg_desc, max_chars),
+            caption=self.caption_stack[-1] or _cap_label(svg_title, max_chars),
             in_archive=(svg_src == "inline-svg") or (svg_src in self.reader.members),
         )
         self.images.append(img)
@@ -1355,12 +1637,21 @@ class _ChapterExtractor:
                 context="object data",
             )
 
+    def _extract_head_title(self, head_node: _XmlNode) -> None:
+        if self.doc_title:
+            return
+        max_chars = self.reader.limits.max_label_chars
+        for title_el in _child_elements(head_node, "title"):
+            if title_text := _html_node_text(title_el):
+                self.doc_title = _cap_label(title_text, max_chars)
+                return
+
     def _enter_node(self, node: _XmlNode) -> bool:
         """Process an entering element; returns False to skip its subtree."""
-        if node.local == "title" and not self.doc_title:
-            self.doc_title = _node_text(node)
-        if node.local in _HEADING_TAGS and not self.first_heading:
-            self.first_heading = _node_text(node)
+        max_chars = self.reader.limits.max_label_chars
+        if node.local == "head":
+            self._extract_head_title(node)
+            return False
         self._validate_node_urls(node)
         if node.local in _SKIP_HTML_TAGS:
             return False
@@ -1370,45 +1661,36 @@ class _ChapterExtractor:
         if node.local == "svg":
             self._record_svg(node)
             return False
+        if node.local in _HEADING_TAGS:
+            if self._heading_depth == 0 and not self.first_heading:
+                self.first_heading = _cap_label(_html_node_text(node), max_chars)
+            self._heading_depth += 1
         if node.local in _PARAGRAPH_COUNT_TAGS:
             self.paragraph += 1
         if node.local in _BLOCK_HTML_TAGS:
             self._emit("\n")
         if node.local == "figure":
-            self.caption_stack.append(_figcaption_text(node))
+            self.caption_stack.append(_cap_label(_figcaption_text(node), max_chars))
         return True
 
-    def extract(self, root: _XmlNode) -> tuple[EpubChapter, list[EpubImage]]:
-        stack: list[tuple[str, _XmlNode | str]] = [("enter", root)]
-        while stack:
-            event, payload = stack.pop()
-            if event == "text":
-                self._emit(payload)  # type: ignore[arg-type]
-                continue
+    def _exit_node(self, node: _XmlNode) -> None:
+        if node.local in _HEADING_TAGS and self._heading_depth > 0:
+            self._heading_depth -= 1
+        if node.local == "figure" and len(self.caption_stack) > 1:
+            self.caption_stack.pop()
+        if node.local in _BLOCK_HTML_TAGS:
+            self._emit("\n")
 
-            node = payload  # type: ignore[assignment]
-            if event == "exit":
-                if node.local == "figure" and len(self.caption_stack) > 1:
-                    self.caption_stack.pop()
-                if node.local in _BLOCK_HTML_TAGS:
-                    self._emit("\n")
-                continue
-
-            if not self._enter_node(node):
-                continue
-
-            stack.append(("exit", node))
-            for child in reversed(node.children):
-                if isinstance(child, _XmlNode):
-                    stack.append(("enter", child))
-                else:
-                    stack.append(("text", child))
-
+    def _finalize_chapter(self, start_used: int) -> tuple[EpubChapter, list[EpubImage]]:
         lines = [
             re.sub(r"[ \t]+", " ", line).strip()
             for line in "".join(self.raw_parts).split("\n")
         ]
+        self.raw_parts.clear()
         cleaned_text = "\n".join(line for line in lines if line)
+        self.state.text_budget.used = start_used
+        self.state.text_budget.consume(cleaned_text)
+
         chapter_title = self._current_title()
         if self.images and not self.toc_title:
             self.images = [
@@ -1437,59 +1719,93 @@ class _ChapterExtractor:
             self.images,
         )
 
+    def extract(self, root: _XmlNode) -> tuple[EpubChapter, list[EpubImage]]:
+        start_used = self.state.text_budget.used
+        stack: list[tuple[str, _XmlNode | str]] = [("enter", root)]
+        while stack:
+            event, payload = stack.pop()
+            if event == "text":
+                self._emit(payload)  # type: ignore[arg-type]
+                continue
+            node = payload  # type: ignore[assignment]
+            if event == "exit":
+                self._exit_node(node)
+                continue
+            if not self._enter_node(node):
+                continue
+            stack.append(("exit", node))
+            for child in reversed(node.children):
+                kind = "enter" if isinstance(child, _XmlNode) else "text"
+                stack.append((kind, child))
+        return self._finalize_chapter(start_used)
+
 
 def _extract_chapter(
     reader: _ArchiveReader,
     item: _ManifestItem,
     chapter_index: int,
     toc_title: str,
-    image_counter: list[int],
+    state: _ExtractState,
 ) -> tuple[EpubChapter, list[EpubImage]]:
+    max_chars = reader.limits.max_label_chars
     if item.media_type == "image/svg+xml":
         svg_root = _parse_xml_member(reader, item.path, allow_doctype=True)
         src, title, desc = _svg_details(
             svg_root, posixpath.dirname(item.path), item.path
         )
-        if image_counter[0] >= reader.limits.max_images:
+        if state.image_count >= reader.limits.max_images:
             msg = f"EPUB image count exceeds {reader.limits.max_images}"
             raise EpubError(msg)
-        image_counter[0] += 1
-        chapter_title = toc_title or title or PurePosixPath(item.path).name
+        state.image_count += 1
+        source = item.path if src == "inline-svg" else src
+        chapter_title = _cap_label(
+            toc_title or title or PurePosixPath(item.path).name,
+            max_chars,
+        )
         img = EpubImage(
-            index=image_counter[0],
+            index=state.image_count,
             kind="diagram",
-            source=item.path if src == "inline-svg" else src,
+            source=source,
             chapter_index=chapter_index,
             chapter_title=chapter_title,
             chapter_path=item.path,
             paragraph=1,
             char_offset=0,
-            alt=desc,
-            caption=title,
-            in_archive=item.path in reader.members,
+            alt=_cap_label(desc, max_chars),
+            caption=_cap_label(title, max_chars),
+            in_archive=source in reader.members,
         )
+        marker = _image_marker(img)
+        state.text_budget.consume(marker)
         return EpubChapter(
             index=chapter_index,
             title=chapter_title,
             path=item.path,
-            text=_image_marker(img),
+            text=marker,
         ), [img]
 
     if item.media_type not in _HTML_TEXT_TYPES:
-        chapter_title = toc_title or PurePosixPath(item.path).name
+        chapter_title = _cap_label(
+            toc_title or PurePosixPath(item.path).name,
+            max_chars,
+        )
+        text = (
+            f"[Non-text spine resource: {item.path} ({item.media_type or 'unknown'})]"
+        )
+        state.text_budget.consume(text)
         return EpubChapter(
             index=chapter_index,
             title=chapter_title,
             path=item.path,
-            text=f"[Non-text spine resource: {item.path} ({item.media_type or 'unknown'})]",
+            text=text,
         ), []
 
     root = _parse_xml_member(
         reader, item.path, allow_doctype=True, allow_html_entities=True
     )
-    return _ChapterExtractor(
-        reader, item, chapter_index, toc_title, image_counter
-    ).extract(root)
+    return _ChapterExtractor(reader, item, chapter_index, toc_title, state).extract(
+        root
+    )
 
 
 # -- public parser & canonical text renderer ----------------------------------
@@ -1519,6 +1835,7 @@ def parse_epub_bytes(
     if len(data) > limits.max_compressed_bytes:
         msg = f"EPUB exceeds {limits.max_compressed_bytes:,}-byte compressed size limit"
         raise EpubError(msg)
+    _precheck_eocd_entries(data, limits.max_entries)
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(data), "r")
@@ -1530,11 +1847,12 @@ def parse_epub_bytes(
         members = _validate_zip_entries(zf.infolist(), len(data), limits)
         reader = _ArchiveReader(zf, members, len(data), limits)
         _validate_mimetype(reader)
-        _check_encryption(reader)
+        obfuscated_paths = _check_encryption(reader)
         opf_path = _find_opf_path(reader)
-        metadata, _manifest, spine_items, nav_path, ncx_path = _parse_opf(
+        metadata, manifest, spine_items, nav_path, ncx_path = _parse_opf(
             reader, opf_path
         )
+        _verify_font_obfuscation_targets(obfuscated_paths, manifest)
 
         toc: list[EpubTocEntry] = []
         toc_source = "none"
@@ -1548,8 +1866,7 @@ def parse_epub_bytes(
         toc_titles = _toc_title_map(toc)
         chapters: list[EpubChapter] = []
         images: list[EpubImage] = []
-        image_counter = [0]
-        total_text_bytes = 0
+        state = _ExtractState(limits.max_rendered_bytes)
 
         for idx, item in enumerate(spine_items, start=1):
             chapter, chapter_images = _extract_chapter(
@@ -1557,25 +1874,21 @@ def parse_epub_bytes(
                 item,
                 idx,
                 toc_titles.get(item.path, ""),
-                image_counter,
+                state,
             )
-            total_text_bytes += len(chapter.text.encode("utf-8"))
-            if total_text_bytes > limits.max_rendered_bytes:
-                msg = f"EPUB extracted text exceeds {limits.max_rendered_bytes:,}-byte limit"
-                raise EpubError(msg)
             chapters.append(chapter)
             images.extend(chapter_images)
 
         if metadata.cover_path and not any(
             img.source == metadata.cover_path for img in images
         ):
-            if image_counter[0] >= limits.max_images:
+            if state.image_count >= limits.max_images:
                 msg = f"EPUB image count exceeds {limits.max_images}"
                 raise EpubError(msg)
-            image_counter[0] += 1
+            state.image_count += 1
             images.append(
                 EpubImage(
-                    index=image_counter[0],
+                    index=state.image_count,
                     kind="image",
                     source=metadata.cover_path,
                     chapter_index=0,
@@ -1598,8 +1911,8 @@ def parse_epub_bytes(
     )
 
 
-def _format_metadata(meta: EpubMetadata) -> list[str]:
-    lines = ["## Metadata"]
+def _format_metadata(meta: EpubMetadata, acc: _LineAccumulator) -> None:
+    acc.append("## Metadata")
     fields = (
         ("Title", meta.title),
         ("Authors", ", ".join(meta.creators)),
@@ -1613,36 +1926,36 @@ def _format_metadata(meta: EpubMetadata) -> list[str]:
         ("EPUB Version", meta.epub_version),
         ("Cover Image", meta.cover_path),
     )
+    wrote = False
     for label, value in fields:
         if value:
-            lines.append(f"{label}: {value}")
-    if len(lines) == 1:
-        lines.append("(no metadata)")
-    return lines
+            acc.append(f"{label}: {value}")
+            wrote = True
+    if not wrote:
+        acc.append("(no metadata)")
 
 
-def _format_toc(doc: EpubDocument) -> list[str]:
+def _format_toc(doc: EpubDocument, acc: _LineAccumulator) -> None:
     toc_label = {
         "epub3_nav": "EPUB 3 nav",
         "epub2_ncx": "EPUB 2 NCX",
     }.get(doc.toc_source, "none")
-    lines = [f"## Table of Contents ({toc_label})"]
+    acc.append(f"## Table of Contents ({toc_label})")
     if not doc.toc:
-        lines.append("(no table of contents)")
-        return lines
+        acc.append("(no table of contents)")
+        return
     for entry in doc.toc:
         indent = "  " * max(0, entry.depth - 1)
         target = f"{entry.href}#{entry.fragment}" if entry.fragment else entry.href
         loc = f" ({target})" if target else ""
-        lines.append(f"{indent}- {entry.title}{loc}")
-    return lines
+        acc.append(f"{indent}- {entry.title}{loc}")
 
 
-def _format_images(doc: EpubDocument) -> list[str]:
-    lines = [f"## Images and Diagrams ({len(doc.images)})"]
+def _format_images(doc: EpubDocument, acc: _LineAccumulator) -> None:
+    acc.append(f"## Images and Diagrams ({len(doc.images)})")
     if not doc.images:
-        lines.append("(no images or diagrams)")
-        return lines
+        acc.append("(no images or diagrams)")
+        return
     for img in doc.images:
         kind_label = "Diagram" if img.kind == "diagram" else "Image"
         pos = (
@@ -1660,8 +1973,7 @@ def _format_images(doc: EpubDocument) -> list[str]:
             parts.append(f"alt: {img.alt}")
         if not img.in_archive:
             parts.append("missing from archive")
-        lines.append("- " + " | ".join(parts))
-    return lines
+        acc.append("- " + " | ".join(parts))
 
 
 def format_epub_document(
@@ -1670,24 +1982,19 @@ def format_epub_document(
     limits: EpubLimits = DEFAULT_EPUB_LIMITS,
 ) -> str:
     """Format a parsed :class:`EpubDocument` into canonical readable text."""
-    lines: list[str] = [
-        *_format_metadata(doc.metadata),
-        "",
-        *_format_toc(doc),
-        "",
-        *_format_images(doc),
-        "",
-        "## Spine Content",
-    ]
+    acc = _LineAccumulator(limits.max_rendered_bytes)
+    _format_metadata(doc.metadata, acc)
+    acc.append("")
+    _format_toc(doc, acc)
+    acc.append("")
+    _format_images(doc, acc)
+    acc.append("")
+    acc.append("## Spine Content")
     for ch in doc.chapters:
-        lines.extend(["", f"### Chapter {ch.index}: {ch.title} ({ch.path})"])
-        lines.append(ch.text or "(empty chapter)")
-
-    rendered = "\n".join(lines)
-    if len(rendered.encode("utf-8")) > limits.max_rendered_bytes:
-        msg = f"Rendered EPUB output exceeds {limits.max_rendered_bytes:,}-byte limit"
-        raise EpubError(msg)
-    return rendered
+        acc.append("")
+        acc.append(f"### Chapter {ch.index}: {ch.title} ({ch.path})")
+        acc.append(ch.text or "(empty chapter)")
+    return acc.render()
 
 
 def render_epub_bytes(

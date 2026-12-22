@@ -94,9 +94,9 @@ class Attachment:
     @classmethod
     def from_path(cls, path: str | Path, media_type: str | None = None, **kwargs):
         path = Path(path)
-        guessed = media_type or mimetypes.guess_type(path.name)[0]
+        resolved_type = media_type or guess_media_type(path.name)
         return cls(
-            media_type=guessed or "application/octet-stream",
+            media_type=resolved_type,
             data=path.read_bytes(),
             filename=path.name,
             **kwargs,
