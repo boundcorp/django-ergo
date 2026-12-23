@@ -322,7 +322,132 @@ def _record_dispatched(message_id: str) -> None:
 # -- sending -----------------------------------------------------------------
 
 
-def send(  # noqa: C901, PLR0912, PLR0913 - provenance and inherited execution restrictions
+def _is_unrestricted_room_send(
+    sender: ConversationSession,
+    recipient: ConversationSession | None,
+    in_reply_to: ThreadMessage | None,
+    *,
+    sender_bot=None,
+    registry: BotRegistry | None = None,
+) -> bool:
+    """Whether a ``telegram_room`` sender without an envelope is unrestricted.
+
+    True only for a verified ``owner_turn`` on ``sender`` (signed-in active
+    superuser in Ergonaut, with no ``in_reply_to``) or an ``in_reply_to`` reply
+    directed back to the exact verified internal non-room, non-private bot
+    ``orig_sender`` whose message and full ancestry carry no external/untrusted
+    or forwarded provenance.
+    """
+    from django_ergo.bots.policy_review import AUTHENTICATED_BY
+    from django_ergo.bots.policy_review import ENVELOPE_KEYS
+    from django_ergo.bots.policy_review import current_envelope
+    from django_ergo.bots.policy_review import is_verified_internal_bot_message_row
+    from django_ergo.conversation.structured import current_call
+
+    env = current_envelope.get()
+    if isinstance(env, dict) and any(k in env for k in ENVELOPE_KEYS):
+        return False
+    if (
+        recipient is None
+        or getattr(recipient, "pk", None) is None
+        or getattr(sender, "user_id", None) is None
+        or recipient.user_id != sender.user_id
+    ):
+        return False
+    call = current_call.get()
+    if (
+        in_reply_to is None
+        and call is not None
+        and getattr(call, "pk", None) is not None
+        and call.session_id == getattr(sender, "pk", None)
+        and call.status == StructuredCallStatus.IN_PROGRESS
+    ):
+        call_meta = call.metadata if isinstance(call.metadata, dict) else None
+        author = call_meta.get("message_author") if call_meta is not None else None
+        user = getattr(sender, "user", None)
+        if (
+            call_meta is not None
+            and "thread_message" not in call_meta
+            and "message_provenance" not in call_meta
+            and not any(k in call_meta for k in ENVELOPE_KEYS)
+            and isinstance(author, dict)
+            and author.get("kind") == "django_user"
+            and author.get("ref") == str(sender.user_id)
+            and author.get("authenticated_by") == AUTHENTICATED_BY
+            and user is not None
+            and getattr(user, "is_active", False)
+            and getattr(user, "is_superuser", False)
+        ):
+            return True
+    if in_reply_to is not None and in_reply_to.recipient_session_id == sender.pk:
+        orig_sender = getattr(in_reply_to, "sender_session", None)
+        if orig_sender is None or recipient.pk != orig_sender.pk:
+            return False
+        ok, _kind = is_verified_internal_bot_message_row(
+            in_reply_to,
+            sender,
+            bot=sender_bot,
+            registry=registry,
+            allow_terminal_status=True,
+        )
+        return ok
+    return False
+
+
+def _attach_turn_envelope(  # noqa: PLR0913
+    sender: ConversationSession | None,
+    recipient: ConversationSession,
+    metadata: dict,
+    cause: ThreadMessage | None,
+    in_reply_to: ThreadMessage | None,
+    registry: BotRegistry | None,
+    trusted_envelope: object,
+) -> None:
+    """Strip caller-supplied envelopes and attach runtime-verified provenance."""
+    from django_ergo.bots import webhooks
+    from django_ergo.bots.policy_review import ENVELOPE_KEYS
+    from django_ergo.bots.policy_review import TrustedEnvelope
+    from django_ergo.bots.policy_review import active_turn_envelope
+    from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import policy_for_bot
+    from django_ergo.bots.policy_review import untrusted_envelope
+
+    for env_key in ENVELOPE_KEYS:
+        metadata.pop(env_key, None)
+    trusted_env: dict = {}
+    if trusted_envelope is not None:
+        if not isinstance(trusted_envelope, TrustedEnvelope):
+            msg = "_trusted_envelope must be a verified TrustedEnvelope instance"
+            raise TypeError(msg)
+        trusted_env = trusted_envelope.verified_dict(recipient)
+    cause_env = envelope_from_metadata(cause.metadata if cause else None)
+    active_env = active_turn_envelope(sender) if sender is not None else {}
+    combined_env = {**trusted_env, **cause_env, **active_env}
+    if (
+        not combined_env
+        and sender is not None
+        and (sender.metadata or {}).get("telegram_room")
+    ):
+        resolved_registry = registry or webhooks.get_registry()
+        sender_bot = _bot_named(sender.bot_name, resolved_registry)
+        if sender_bot is None:
+            combined_env = untrusted_envelope(
+                "unloaded_room_sender", session_id=str(sender.pk)
+            )
+        elif policy_for_bot(sender_bot) is not None and not _is_unrestricted_room_send(
+            sender,
+            recipient,
+            in_reply_to,
+            sender_bot=sender_bot,
+            registry=resolved_registry,
+        ):
+            combined_env = untrusted_envelope(
+                "restricted_room_sender", session_id=str(sender.pk)
+            )
+    metadata.update(combined_env)
+
+
+def send(  # noqa: C901, PLR0913 - provenance and inherited execution restrictions
     sender: ConversationSession | None,
     recipient: ConversationSession,
     text: str,
@@ -369,25 +494,15 @@ def send(  # noqa: C901, PLR0912, PLR0913 - provenance and inherited execution r
             # Restrictions follow requests and replies; this is not a recurring
             # occurrence and must not acquire quiet output or scheduler hooks.
             metadata["recurring_origin"] = origin
-    from django_ergo.bots.policy_review import ENVELOPE_KEYS
-    from django_ergo.bots.policy_review import TrustedEnvelope
-    from django_ergo.bots.policy_review import active_turn_envelope
-    from django_ergo.bots.policy_review import envelope_from_metadata
-
-    # Unconditionally strip caller-supplied envelope keys before attaching
-    # runtime-verified provenance so callers/tools can never forge an actor.
-    for env_key in ENVELOPE_KEYS:
-        metadata.pop(env_key, None)
-    trusted_env: dict = {}
-    if _trusted_envelope is not None:
-        if not isinstance(_trusted_envelope, TrustedEnvelope):
-            msg = "_trusted_envelope must be a verified TrustedEnvelope instance"
-            raise TypeError(msg)
-        trusted_env = _trusted_envelope.verified_dict(recipient)
-    cause_env = envelope_from_metadata(cause.metadata if cause else None)
-    active_env = active_turn_envelope(sender) if sender is not None else {}
-    for env_key, env_val in {**trusted_env, **cause_env, **active_env}.items():
-        metadata[env_key] = env_val
+    _attach_turn_envelope(
+        sender,
+        recipient,
+        metadata,
+        cause,
+        in_reply_to,
+        registry,
+        _trusted_envelope,
+    )
     if (
         cause
         and (cause.metadata or {}).get("voice_execution_mode") == "normal_thread"

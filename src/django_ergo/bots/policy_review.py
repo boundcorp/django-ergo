@@ -28,6 +28,7 @@ import math
 import os
 import re
 import time
+import uuid
 from collections import Counter
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -65,6 +66,8 @@ REDACTED = "[REDACTED]"
 POLICY_AUDIT_KEY = "policy_reviews"
 DEFAULT_NON_SUPER_ADMIN_SKILLS = ("attachments", "telegram")
 DEFAULT_REVIEW_EXEMPT_TOOLS = ("ergo_telegram_message",)
+INTERNAL_BOT_THREAD_PROVENANCE_KINDS = frozenset({"message", "report", "reply"})
+MAX_THREAD_MESSAGE_ANCESTOR_DEPTH = 8
 ANONYMOUS_TELEGRAM_IDS = frozenset({"1087968824", "777000", "136817688"})
 # Set (instead of an actor) when persisted provenance failed its integrity
 # check: the turn is restricted and has no verified actor. Never "no envelope".
@@ -1890,6 +1893,314 @@ async def review_tool_call(
     return AutoApproveDecision(decision=entry["decision"], reason=reason_text)
 
 
+def _resolve_internal_bot(bot_name: str, *, bot=None, registry=None):
+    """Resolve ``bot_name`` from the live registry (fail closed if unloaded)."""
+    from django_ergo.bots import messaging
+    from django_ergo.bots import webhooks
+
+    if bot is not None and bot_name == getattr(bot, "name", ""):
+        return bot
+    resolved_registry = registry or _live_registry(bot) or webhooks.get_registry()
+    if resolved_registry is not None:
+        return (
+            resolved_registry.get(bot_name) if bot_name in resolved_registry else None
+        )
+    return messaging.KNOWN_BOTS.get(bot_name)
+
+
+def _valid_internal_bot_sender(
+    sender, recipient_session, *, bot=None, registry=None
+) -> bool:
+    """Whether ``sender`` is a verified non-private internal bot session."""
+    from django_ergo.bots import messaging
+    from django_ergo.bots import pools
+    from django_ergo.bots import webhooks
+    from django_ergo.bots.registry import closed_to
+
+    sender_bot_name = str(getattr(sender, "bot_name", "") or "").strip()
+    sender_meta = (
+        sender.metadata
+        if sender is not None and isinstance(sender.metadata, dict)
+        else None
+    )
+    if (
+        sender is None
+        or sender.pk is None
+        or sender.pk == recipient_session.pk
+        or not sender_bot_name
+        or sender.user_id is None
+        or sender.user_id != recipient_session.user_id
+        or sender_meta is None
+        or sender_meta.get("telegram_room")
+        or sender_meta.get("service_request")
+        or any(key in sender_meta for key in ENVELOPE_KEYS)
+    ):
+        return False
+    resolved_registry = registry or _live_registry(bot) or webhooks.get_registry()
+    sender_bot = _resolve_internal_bot(
+        sender_bot_name, bot=bot, registry=resolved_registry
+    )
+    if (
+        sender_bot is None
+        or getattr(getattr(sender_bot, "definition", None), "private", False)
+        or messaging.private_source(sender, resolved_registry)
+    ):
+        return False
+    if bot is not None:
+        return not closed_to(bot, sender)
+    return (
+        getattr(sender_bot, "private_pool", None) is None
+        and not pools.bot_policy_names(sender_bot)
+        and not pools.session_origin(sender)
+    )
+
+
+def _valid_internal_bot_message_identity(
+    tm, tm_meta: dict, sender
+) -> tuple[bool, str | None]:
+    """Verify a DB ``ThreadMessage`` row's metadata, author, and provenance."""
+    from django_ergo.conversation.identity import thread_message_identity
+
+    if (
+        any(key in tm_meta for key in ENVELOPE_KEYS)
+        or tm_meta.get("forwarded")
+        or tm_meta.get("reply_mode") == "record"
+        or (
+            "message_provenance" in tm_meta
+            and not isinstance(tm_meta.get("message_provenance"), dict)
+        )
+        or (
+            "message_author" in tm_meta
+            and not isinstance(tm_meta.get("message_author"), dict)
+        )
+    ):
+        return False, None
+    author, provenance = thread_message_identity(tm)
+    kind = provenance.get("kind") if isinstance(provenance, dict) else None
+    origin = provenance.get("origin") if isinstance(provenance, dict) else None
+    origin_ok = "origin" not in (provenance or {}) or (
+        isinstance(origin, dict)
+        and (
+            "session_id" not in origin
+            or str(origin["session_id"]) == str(tm.sender_session_id)
+        )
+    )
+    if (
+        not isinstance(provenance, dict)
+        or not isinstance(author, dict)
+        or kind not in INTERNAL_BOT_THREAD_PROVENANCE_KINDS
+        or provenance.get("delivery_mode") == "record"
+        or "forwarded_by" in provenance
+        or not origin_ok
+        or author.get("kind") != "bot"
+        or str(author.get("ref") or "") != sender.bot_name
+    ):
+        return False, None
+    return True, kind
+
+
+def _valid_thread_message_ancestry(
+    tm, recipient_session, *, bot=None, registry=None
+) -> bool:
+    """Walk ``in_reply_to`` ancestry with cycle and depth protection (fail closed)."""
+    from django_ergo.conversation.models import ThreadMessage
+
+    seen = {tm.pk}
+    parent_id = tm.in_reply_to_id
+    depth = 0
+    while parent_id is not None:
+        depth += 1
+        if parent_id in seen or depth > MAX_THREAD_MESSAGE_ANCESTOR_DEPTH:
+            return False
+        seen.add(parent_id)
+        parent = (
+            ThreadMessage.objects.select_related("sender_session", "recipient_session")
+            .filter(pk=parent_id)
+            .first()
+        )
+        parent_meta = (
+            parent.metadata
+            if parent is not None and isinstance(parent.metadata, dict)
+            else None
+        )
+        if (
+            parent is None
+            or parent.recipient_session is None
+            or parent.recipient_session.user_id != recipient_session.user_id
+            or parent_meta is None
+            or not _valid_internal_bot_sender(
+                parent.sender_session, recipient_session, bot=bot, registry=registry
+            )
+            or not _valid_internal_bot_message_identity(
+                parent, parent_meta, parent.sender_session
+            )[0]
+        ):
+            return False
+        parent_id = parent.in_reply_to_id
+    return True
+
+
+def is_verified_internal_bot_message_row(
+    tm,
+    recipient_session,
+    *,
+    bot=None,
+    registry=None,
+    allow_terminal_status: bool = False,
+) -> tuple[bool, str | None]:
+    """Verify a DB ``ThreadMessage`` row and its full ``in_reply_to`` ancestry."""
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    tm_meta = tm.metadata if tm is not None and isinstance(tm.metadata, dict) else None
+    status_ok = allow_terminal_status or (
+        tm is not None
+        and tm.status
+        in (
+            ThreadMessageStatus.QUEUED,
+            ThreadMessageStatus.DELIVERED,
+            ThreadMessageStatus.WAITING,
+        )
+    )
+    if (
+        tm is None
+        or getattr(tm, "pk", None) is None
+        or recipient_session is None
+        or getattr(recipient_session, "pk", None) is None
+        or tm.recipient_session_id != recipient_session.pk
+        or getattr(tm, "recipient_session", None) is None
+        or not status_ok
+        or tm_meta is None
+        or not _valid_internal_bot_sender(
+            tm.sender_session, recipient_session, bot=bot, registry=registry
+        )
+    ):
+        return False, None
+    identity_ok, kind = _valid_internal_bot_message_identity(
+        tm, tm_meta, tm.sender_session
+    )
+    if (
+        not identity_ok
+        or kind is None
+        or not _valid_thread_message_ancestry(
+            tm, recipient_session, bot=bot, registry=registry
+        )
+    ):
+        return False, None
+    return True, kind
+
+
+def _valid_turn_provenance(turn: dict, kind: str, sender) -> bool:
+    """Check ``ctx.turn`` provenance/author (when present) match the verified DB row."""
+    if turn.get("reply_mode") == "record" or turn.get("forwarded"):
+        return False
+    turn_prov = turn.get("message_provenance") if "message_provenance" in turn else None
+    if "message_provenance" in turn and (
+        not isinstance(turn_prov, dict)
+        or turn_prov.get("kind") != kind
+        or turn_prov.get("delivery_mode") == "record"
+        or "forwarded_by" in turn_prov
+    ):
+        return False
+    turn_author = turn.get("message_author") if "message_author" in turn else None
+    return not (
+        "message_author" in turn
+        and (
+            not isinstance(turn_author, dict)
+            or turn_author.get("kind") != "bot"
+            or str(turn_author.get("ref") or "") != sender.bot_name
+        )
+    )
+
+
+def _valid_bot_turn_context(
+    ctx: ToolContext | None,
+) -> tuple[Any, dict, uuid.UUID] | None:
+    """Validate persisted session, active thread call, absence of envelopes, and UUID."""
+    from django_ergo.conversation.models import StructuredCallStatus
+    from django_ergo.conversation.structured import current_call
+
+    session = getattr(ctx, "session", None) if ctx is not None else None
+    turn = getattr(ctx, "turn", None) if ctx is not None else None
+    env = current_envelope.get()
+    if (
+        session is None
+        or getattr(session, "id", None) is None
+        or getattr(getattr(session, "_state", None), "adding", False)
+        or getattr(session, "user_id", None) is None
+        or not isinstance(turn, dict)
+        or any(key in turn for key in ENVELOPE_KEYS)
+        or (isinstance(env, dict) and any(key in env for key in ENVELOPE_KEYS))
+    ):
+        return None
+    raw_tm_id = turn.get("thread_message")
+    try:
+        tm_uuid = uuid.UUID(str(raw_tm_id).strip()) if raw_tm_id else None
+    except (ValueError, TypeError, AttributeError):
+        tm_uuid = None
+    if tm_uuid is None:
+        return None
+    call = current_call.get()
+    if (
+        call is None
+        or getattr(call, "pk", None) is None
+        or call.session_id != session.id
+        or call.status != StructuredCallStatus.IN_PROGRESS
+    ):
+        return None
+    call_meta = call.metadata if isinstance(call.metadata, dict) else None
+    if call_meta is None or any(key in call_meta for key in ENVELOPE_KEYS):
+        return None
+    raw_call_tm = call_meta.get("thread_message")
+    try:
+        call_tm_uuid = uuid.UUID(str(raw_call_tm).strip()) if raw_call_tm else None
+    except (ValueError, TypeError, AttributeError):
+        call_tm_uuid = None
+    if call_tm_uuid != tm_uuid:
+        return None
+    return (session, turn, tm_uuid)
+
+
+def verified_internal_bot_thread_message(ctx: ToolContext | None):
+    """Fail-closed DB verification for ``ergo_telegram_file`` on internal bot turns.
+
+    Returns the verified ``ThreadMessage`` row ONLY when ``ctx`` represents an
+    active turn (bound ``IN_PROGRESS`` ``StructuredCall``) on a persisted session
+    answering an active, non-record, genuine internal non-private bot-originated
+    ``ThreadMessage`` with no external/untrusted/forwarded envelope anywhere on
+    ``ctx.turn``, ``current_envelope``, the active call, the DB row, or its full
+    ``in_reply_to`` ancestry. Used strictly to exempt ``ergo_telegram_file`` from
+    policy review and resolve its explicitly shared attachments without weakening
+    ``is_restricted_actor(ctx)`` or human Telegram policy review.
+    """
+    from django_ergo.conversation.models import ThreadMessage
+
+    parsed = _valid_bot_turn_context(ctx)
+    if parsed is None:
+        return None
+    session, turn, tm_uuid = parsed
+    tm = (
+        ThreadMessage.objects.select_related("sender_session", "recipient_session")
+        .filter(pk=tm_uuid)
+        .first()
+    )
+    ok, kind = is_verified_internal_bot_message_row(
+        tm,
+        session,
+        bot=getattr(ctx, "bot", None),
+        allow_terminal_status=False,
+    )
+    if not ok or kind is None:
+        return None
+    if not _valid_turn_provenance(turn, kind, tm.sender_session):
+        return None
+    return tm
+
+
+def is_verified_internal_bot_thread_turn(ctx: ToolContext | None) -> bool:
+    """Whether ``ctx`` is a verified internal bot-originated ``ThreadMessage`` turn."""
+    return verified_internal_bot_thread_message(ctx) is not None
+
+
 @on_one_protected_snapshot()
 async def _decide_policy(  # noqa: C901, PLR0911, PLR0912, PLR0915
     ctx: ToolContext, tool_name: str, arguments: dict, out: _PolicyOutcome
@@ -1900,6 +2211,26 @@ async def _decide_policy(  # noqa: C901, PLR0911, PLR0912, PLR0915
         return
     out.policy_version = policy.version
     out.policy_sha256 = policy.sha256
+    if tool_name == "ergo_telegram_file":
+        verified_tm = await sync_to_async(
+            verified_internal_bot_thread_message, thread_sensitive=True
+        )(ctx)
+        if verified_tm is not None:
+            sender = verified_tm.sender_session
+            out.actor_id = f"bot:{sender.bot_name}:{sender.id}"
+            out.actor_role = "internal_bot"
+            out.room_id = str(
+                (getattr(getattr(ctx, "session", None), "metadata", None) or {}).get(
+                    "telegram_room"
+                )
+                or ""
+            )
+            out.decision = "allow"
+            out.reason = "verified_internal_bot_thread_message"
+            out.detail = (
+                "Exempted ergo_telegram_file for verified internal bot ThreadMessage."
+            )
+            return
     actor = verified_actor(ctx)
     if actor is None:
         out.decision, out.reason = "deny", "unverified_actor"

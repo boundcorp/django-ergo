@@ -2287,12 +2287,17 @@ class Bot:
                 )(self, call, resume_turn, refusal)
             await self._settle_service_call(call, resume_turn)
             return TurnResult(session=session, call=call if refused else None)
-        if resume_turn:
+        call_meta = call.metadata if isinstance(call.metadata, dict) else {}
+        if resume_turn or call_meta.get("thread_message"):
             resume_turn["resumed"] = True
             # A delegated turn stays delegated when resumed (policy authorization
-            # reads its delegated request messages).
-            if thread_message := (call.metadata or {}).get("thread_message"):
+            # reads its delegated request messages, and verified internal bot
+            # thread turns retain their thread_message/provenance across resume).
+            if thread_message := call_meta.get("thread_message"):
                 resume_turn["thread_message"] = thread_message
+                for key in ("message_author", "message_provenance"):
+                    if key in call_meta:
+                        resume_turn[key] = call_meta[key]
         carried_origin = await _carried_origin_for_call(call)
         with pools.origin_scope(
             [
