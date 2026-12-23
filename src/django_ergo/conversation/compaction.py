@@ -109,11 +109,13 @@ def compaction_config(
     )
     config = {**defaults, **(session.compaction_config or {})}
     if normalize_compaction_mode(session.compaction_mode) == "context_size":
-        config.setdefault(
-            "compact_at_tokens",
-            config.get("max_context_tokens", int(context_window * 0.75)),
-        )
-        config.setdefault("keep_tokens", int(context_window * 0.25))
+        if config.get("compact_at_tokens") is None:
+            max_ctx = config.get("max_context_tokens")
+            config["compact_at_tokens"] = (
+                max_ctx if max_ctx is not None else int(context_window * 0.75)
+            )
+        if config.get("keep_tokens") is None:
+            config["keep_tokens"] = int(context_window * 0.25)
     return config
 
 
@@ -269,7 +271,8 @@ def _decide_context_size(
 
     raw_config = session.compaction_config or {}
     explicit_token_limit = (
-        "compact_at_tokens" in raw_config or "max_context_tokens" in raw_config
+        raw_config.get("compact_at_tokens") is not None
+        or raw_config.get("max_context_tokens") is not None
     )
     effective_window = (
         min(context_window, DELEGATE_COMPACTION_WINDOW_TOKENS)
@@ -293,11 +296,16 @@ def _decide_context_size(
         )
     if delegated and not explicit_token_limit:
         default_msg_limit = max(int(history_messages or 40) * 2, 80)
-        msg_limit = int(config.get("compact_at_messages") or default_msg_limit)
+        raw_msg_limit = config.get("compact_at_messages")
+        msg_limit = (
+            int(raw_msg_limit) if raw_msg_limit is not None else default_msg_limit
+        )
         if msg_limit > 0 and row_count >= msg_limit:
-            keep_recent = int(
-                config.get("keep_recent")
-                or min(max(int(history_messages or 40) // 2, 10), 20)
+            raw_keep_recent = config.get("keep_recent")
+            keep_recent = (
+                int(raw_keep_recent)
+                if raw_keep_recent is not None
+                else min(max(int(history_messages or 40) // 2, 10), 20)
             )
             return CompactionDecision(
                 reason=f"delegated history reached {row_count} messages",

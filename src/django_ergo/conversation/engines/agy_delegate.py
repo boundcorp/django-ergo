@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import secrets
 import shlex
@@ -350,7 +351,17 @@ class AgyDelegateEngine(ClaudeAPIEngine):
             raw_ratio = getattr(
                 api_settings, "AGY_DELEGATE_WALL_CLOCK_WARNING_RATIO", 0.8
             )
-        self.wall_clock_warning_ratio = float(raw_ratio)
+        if raw_ratio is None or raw_ratio == "":
+            ratio = 0.0
+        else:
+            if isinstance(raw_ratio, bool):
+                msg = "wall_clock_warning_ratio must be a finite number in [0, 1)"
+                raise ValueError(msg)
+            ratio = float(raw_ratio)
+            if not math.isfinite(ratio) or not (0.0 <= ratio < 1.0):
+                msg = "wall_clock_warning_ratio must be in [0, 1)"
+                raise ValueError(msg)
+        self.wall_clock_warning_ratio = ratio
         self.instructions_via = str(config.get("instructions_via") or "prompt")
         self.history_messages = int(config.get("history_messages") or 40)
         self.command = str(config.get("command") or "")
@@ -545,7 +556,11 @@ class AgyDelegateEngine(ClaudeAPIEngine):
             code = await asyncio.wait_for(proc.wait(), left)
         except TimeoutError:
             await _kill(proc)
-            code = proc.returncode
+            stderr_task.cancel()
+            result.duration = time.monotonic() - started
+            result.status = "timeout"
+            result.error = f"agy did not finish within {self.timeout:.0f} seconds"
+            return result
         stderr = (await stderr_task).decode(errors="replace")
         if result.status == "ok" and code != 0:
             result.status = "error"

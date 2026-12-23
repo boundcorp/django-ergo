@@ -10,7 +10,6 @@ Lives in the core ``conversation`` layer and reads only core models.
 
 from __future__ import annotations
 
-import json
 import logging
 from collections import Counter
 from typing import Any
@@ -38,14 +37,19 @@ MAX_TODO_CHARS = 140
 MAX_TIMEOUT_SUMMARY_CHARS = 600
 MAX_TIMEOUT_TOOL_COUNTS = 8
 MAX_TIMEOUT_RECENT_TOOLS = 10
+_MAX_DICT_SUMMARY_KEYS = 6
 
 _TODO_MARKS = {"pending": "[ ]", "in_progress": "[~]", "completed": "[x]"}
 _TRUNCATION_MARKER = "\n... [thread state truncated]"
 _OPEN_PR_STATES = ("open", "draft", "")
 
 
+def _escape_xml_delimiters(text: str) -> str:
+    return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _clip(value: Any, limit: int) -> str:
-    text = " ".join(str(value or "").split())
+    text = _escape_xml_delimiters(" ".join(str(value or "").split()))
     if limit <= 0:
         return ""
     if len(text) <= limit:
@@ -56,7 +60,10 @@ def _clip(value: Any, limit: int) -> str:
 
 
 def _clip_multiline(value: Any, limit: int) -> str:
-    lines = [" ".join(line.split()) for line in str(value or "").splitlines()]
+    lines = [
+        _escape_xml_delimiters(" ".join(line.split()))
+        for line in str(value or "").splitlines()
+    ]
     text = "\n".join(line for line in lines if line).strip()
     if limit <= 0:
         return ""
@@ -65,6 +72,15 @@ def _clip_multiline(value: Any, limit: int) -> str:
     if limit == 1:
         return "…"
     return text[: limit - 1].rstrip() + "…"
+
+
+def _log_section_error(session, message: str) -> None:
+    from django_ergo.conversation.models import ConversationSession
+
+    if isinstance(session, ConversationSession):
+        log.warning(message, exc_info=True)
+    else:
+        log.debug(message, exc_info=True)
 
 
 def _iso(when) -> str:
@@ -118,9 +134,15 @@ def build_timeout_summary(  # noqa: PLR0913
     top_tools = sorted(counts.items(), key=lambda item: (-item[1], item[0]))[
         :MAX_TIMEOUT_TOOL_COUNTS
     ]
+    if timeout > 0:
+        timeout_part = f" ({elapsed:.0f}s / {timeout:.0f}s)"
+    elif elapsed > 0:
+        timeout_part = f" ({elapsed:.0f}s)"
+    else:
+        timeout_part = ""
     note = (
-        f"Previous delegated turn hit the hard wall-clock timeout "
-        f"({elapsed:.0f}s / {timeout:.0f}s) after {int(total_calls)} tool calls "
+        f"Previous delegated turn hit the hard wall-clock timeout"
+        f"{timeout_part} after {int(total_calls)} tool calls "
         "before sending a final reply. Avoid repeating exploratory reads; "
         "check active workers/state above and proceed directly."
     )
@@ -145,7 +167,7 @@ def _timeout_metrics_line(summary: dict) -> str:
     total_calls = summary.get("tool_calls_total")
     error_calls = summary.get("error_tool_calls", 0)
     metrics = []
-    if elapsed is not None and timeout is not None:
+    if elapsed is not None and timeout is not None and float(timeout) > 0:
         metrics.append(f"elapsed={elapsed}s/{timeout}s")
     elif elapsed is not None:
         metrics.append(f"elapsed={elapsed}s")
@@ -163,7 +185,11 @@ def _timeout_recent_line(recent: Any) -> str:
     names = []
     for entry in recent[-MAX_TIMEOUT_RECENT_TOOLS:]:
         if isinstance(entry, dict) and entry.get("tool"):
-            tag = "err" if entry.get("is_error") else entry.get("outcome") or "ok"
+            tag = (
+                "err"
+                if entry.get("is_error")
+                else _clip(entry.get("outcome") or "ok", 40)
+            )
             names.append(f"{_clip(entry['tool'], 50)}({tag})")
         elif isinstance(entry, str) and entry.strip():
             names.append(_clip(entry, 50))
@@ -215,13 +241,16 @@ def _format_dict_result(result: dict) -> str:
         parts.append(f"commit={_clip(commit, 16)}")
     if parts:
         return _clip("; ".join(parts), MAX_WORKER_FIELD_CHARS)
-    try:
-        return _clip(
-            json.dumps(result, ensure_ascii=False, default=str),
-            MAX_WORKER_FIELD_CHARS,
-        )
-    except (TypeError, ValueError):
-        return _clip(result, MAX_WORKER_FIELD_CHARS)
+    keys = sorted(_clip(k, 32) for k in result if k is not None)
+    if not keys:
+        return ""
+    shown = ", ".join(keys[:_MAX_DICT_SUMMARY_KEYS])
+    suffix = (
+        f", +{len(keys) - _MAX_DICT_SUMMARY_KEYS} more"
+        if len(keys) > _MAX_DICT_SUMMARY_KEYS
+        else ""
+    )
+    return _clip(f"keys: {shown}{suffix}", MAX_WORKER_FIELD_CHARS)
 
 
 def _worker_result_summary(worker) -> str:
@@ -234,7 +263,9 @@ def _worker_result_summary(worker) -> str:
         return _clip(result, MAX_WORKER_FIELD_CHARS)
     if isinstance(result, dict):
         return _format_dict_result(result)
-    return _clip(result, MAX_WORKER_FIELD_CHARS)
+    if isinstance(result, list | tuple):
+        return f"({len(result)} items)"
+    return f"{type(result).__name__} result"
 
 
 def _worker_launch_dicts(worker) -> tuple[dict, dict]:
@@ -279,7 +310,8 @@ def _worker_line(worker, *, active: bool) -> str:
         args.get("branch"),
         launch_request.get("branch"),
     )
-    parts = [f"- `{worker.pk}` [{worker.status}]"]
+    status = _clip(getattr(worker, "status", ""), 32)
+    parts = [f"- `{worker.pk}` [{status}]"]
     if title := _clip(getattr(worker, "title", ""), MAX_WORKER_TITLE_CHARS):
         parts.append(title)
     meta = [
@@ -306,6 +338,7 @@ def _workers_sections(session) -> tuple[str, str]:
     from django_ergo.conversation.models import Worker
     from django_ergo.conversation.models import WorkerStatus
 
+    active_lines: list[str] = []
     try:
         active_qs = (
             Worker.objects.filter(
@@ -321,7 +354,12 @@ def _workers_sections(session) -> tuple[str, str]:
         ]
         if active_more:
             active_lines.append("- ... (more active workers; use ergo_worker_list)")
+    except Exception:  # noqa: BLE001 — degrade gracefully when optional/mocked
+        _log_section_error(session, "Could not load active workers for thread state")
+        active_lines = []
 
+    recent_lines: list[str] = []
+    try:
         recent_qs = (
             Worker.objects.filter(
                 session=session,
@@ -342,8 +380,9 @@ def _workers_sections(session) -> tuple[str, str]:
         if recent_more:
             recent_lines.append("- ... (older workers omitted; use ergo_worker_list)")
     except Exception:  # noqa: BLE001 — degrade gracefully when optional/mocked
-        log.debug("Could not load workers for thread state", exc_info=True)
-        return "", ""
+        _log_section_error(session, "Could not load recent workers for thread state")
+        recent_lines = []
+
     return "\n".join(active_lines), "\n".join(recent_lines)
 
 
@@ -364,7 +403,7 @@ def _wakes_section(session) -> str:
                 f"(chain {wake.chain}): {note}"
             )
     except Exception:  # noqa: BLE001
-        log.debug("Could not load one-shot wakes for thread state", exc_info=True)
+        _log_section_error(session, "Could not load one-shot wakes for thread state")
 
     try:
         live = [
@@ -392,7 +431,7 @@ def _wakes_section(session) -> str:
                 f"runs {cap}{blocked}: {note}"
             )
     except Exception:  # noqa: BLE001
-        log.debug("Could not load recurring wakes for thread state", exc_info=True)
+        _log_section_error(session, "Could not load recurring wakes for thread state")
 
     return "\n".join(lines)
 
@@ -405,21 +444,24 @@ def _open_prs_section(session) -> str:
     try:
         rows = ConversationAttachment.objects.filter(
             session=session,
+            archived_at__isnull=True,
             metadata__link=GITHUB_PR,
             metadata__state__in=list(_OPEN_PR_STATES),
         ).order_by("-created_at")[: MAX_OPEN_PRS * 2]
         for row in rows:
-            url = str(row.url or "")
-            if not url or url in seen:
+            raw_url = str(row.url or "")
+            if not raw_url or raw_url in seen:
                 continue
-            seen.add(url)
+            seen.add(raw_url)
+            url = _clip(raw_url, 200)
             meta = row.metadata or {}
             repo = _clip(meta.get("repo") or "", 80)
-            number = meta.get("number")
+            raw_number = meta.get("number")
+            number = _clip(raw_number, 20) if raw_number is not None else ""
             ref = (
                 f"{repo}#{number}"
-                if repo and number is not None
-                else _clip(row.filename or url, 80)
+                if repo and number
+                else _clip(row.filename or raw_url, 80)
             )
             state = _clip(meta.get("state") or "open", 20)
             checks = _clip(meta.get("checks") or "", 20)
@@ -430,13 +472,35 @@ def _open_prs_section(session) -> str:
             if len(lines) >= MAX_OPEN_PRS:
                 break
     except Exception:  # noqa: BLE001
-        log.debug("Could not load open PRs for thread state", exc_info=True)
+        _log_section_error(session, "Could not load open PRs for thread state")
     return "\n".join(lines)
 
 
+def _session_todos_raw(session) -> list | None:
+    from django_ergo.conversation.models import ConversationSession
+
+    metadata = getattr(session, "metadata", None) or {}
+    if (
+        isinstance(session, ConversationSession)
+        and getattr(session, "pk", None) is not None
+    ):
+        try:
+            fresh = (
+                ConversationSession.objects.filter(pk=session.pk)
+                .values_list("metadata", flat=True)
+                .first()
+            )
+            if isinstance(fresh, dict):
+                metadata = fresh
+        except Exception:  # noqa: BLE001
+            _log_section_error(session, "Could not refresh todos for thread state")
+    raw = metadata.get("todos")
+    return raw if isinstance(raw, list) and raw else None
+
+
 def _todos_section(session) -> str:
-    raw = (getattr(session, "metadata", None) or {}).get("todos")
-    if not isinstance(raw, list) or not raw:
+    raw = _session_todos_raw(session)
+    if not raw:
         return ""
     active: list[tuple[int, dict]] = []
     completed = 0
@@ -472,7 +536,7 @@ def _summary_section(session) -> str:
         body = _clip_multiline(compaction.summary, MAX_SUMMARY_CHARS)
         return f"{header}\n{body}"
     except Exception:  # noqa: BLE001
-        log.debug("Could not load latest compaction for thread state", exc_info=True)
+        _log_section_error(session, "Could not load latest compaction for thread state")
         return ""
 
 
@@ -487,7 +551,11 @@ def _timeout_section(session, *, exclude_call_id=None) -> str:
         if exclude_call_id is not None:
             qs = qs.exclude(pk=exclude_call_id)
         last_call = qs.order_by("-created_at", "-id").first()
-        if last_call is None:
+        if (
+            last_call is None
+            or last_call.status != StructuredCallStatus.FAILED
+            or last_call.error_category != "timeout"
+        ):
             return ""
         meta = last_call.metadata or {}
         summary = meta.get("delegate_timeout_summary")
@@ -495,28 +563,20 @@ def _timeout_section(session, *, exclude_call_id=None) -> str:
             summary = meta["delegate"].get("timeout_summary")
         if isinstance(summary, dict) and summary:
             return format_timeout_summary(summary)
-        if (
-            last_call.status == StructuredCallStatus.FAILED
-            and last_call.error_category == "timeout"
-        ):
-            fallback = build_timeout_summary(
-                elapsed_seconds=float(
-                    ((meta.get("delegate") or {}).get("seconds")) or 0.0
-                ),
-                timeout_seconds=0.0,
-                total_calls=int(meta.get("delegate_tool_call_count") or 0),
-                segment_calls=int(meta.get("delegate_tool_call_count") or 0),
-                steps=list((meta.get("delegate") or {}).get("tool_calls") or []),
-                wall_clock_warning_sent=bool(
-                    meta.get("delegate_wall_clock_warning_sent", False)
-                ),
-                budget_warning_sent=bool(
-                    meta.get("delegate_budget_warning_sent", False)
-                ),
-            )
-            return format_timeout_summary(fallback)
+        fallback = build_timeout_summary(
+            elapsed_seconds=float(((meta.get("delegate") or {}).get("seconds")) or 0.0),
+            timeout_seconds=0.0,
+            total_calls=int(meta.get("delegate_tool_call_count") or 0),
+            segment_calls=int(meta.get("delegate_tool_call_count") or 0),
+            steps=list((meta.get("delegate") or {}).get("tool_calls") or []),
+            wall_clock_warning_sent=bool(
+                meta.get("delegate_wall_clock_warning_sent", False)
+            ),
+            budget_warning_sent=bool(meta.get("delegate_budget_warning_sent", False)),
+        )
+        return format_timeout_summary(fallback)
     except Exception:  # noqa: BLE001
-        log.debug("Could not load previous timeout summary", exc_info=True)
+        _log_section_error(session, "Could not load previous timeout summary")
     return ""
 
 
@@ -527,7 +587,7 @@ def _bound_block(sections: list[tuple[str, str]], max_chars: int) -> str:
     close_tag = "\n</thread-state>"
     overhead = len(open_tag) + len(close_tag)
     if max_chars <= overhead:
-        return (open_tag + close_tag)[:max_chars]
+        return ""
 
     body_budget = max_chars - overhead
     assembled = ""

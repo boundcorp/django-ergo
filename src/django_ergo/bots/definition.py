@@ -98,6 +98,7 @@ The older spellings still work: ``sessions:`` for ``threads:``, and
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from dataclasses import field
@@ -421,6 +422,23 @@ DELEGATE_AGENTS = ("antigravity",)
 _DELEGATE_MODEL = re.compile(r"[a-z0-9][a-z0-9.-]*")
 
 
+def _parse_wall_clock_warning_ratio(raw_ratio: Any) -> float | None:
+    if raw_ratio is None or raw_ratio == "":
+        return None
+    if isinstance(raw_ratio, bool):
+        msg = "delegate: wall_clock_warning_ratio must be a number in [0, 1)"
+        raise BotDefinitionError(msg)
+    try:
+        ratio = float(raw_ratio)
+    except (TypeError, ValueError):
+        msg = "delegate: wall_clock_warning_ratio must be a number in [0, 1)"
+        raise BotDefinitionError(msg) from None
+    if not math.isfinite(ratio) or not (0.0 <= ratio < 1.0):
+        msg = "delegate: wall_clock_warning_ratio must be in [0, 1)"
+        raise BotDefinitionError(msg)
+    return ratio
+
+
 def _delegate(data: dict) -> dict:
     """``delegate:``: agy runs whole turns of this bot (docs/agy-delegate-engine.md).
 
@@ -448,17 +466,9 @@ def _delegate(data: dict) -> dict:
     if fallback not in ("none", "engine"):
         msg = "delegate: fallback is none or engine"
         raise BotDefinitionError(msg)
-    raw_ratio = raw.get("wall_clock_warning_ratio")
-    wall_clock_warning_ratio = None
-    if raw_ratio is not None and raw_ratio != "":
-        try:
-            wall_clock_warning_ratio = float(raw_ratio)
-        except (TypeError, ValueError):
-            msg = "delegate: wall_clock_warning_ratio must be a number in [0, 1)"
-            raise BotDefinitionError(msg) from None
-        if not (0.0 <= wall_clock_warning_ratio < 1.0):
-            msg = "delegate: wall_clock_warning_ratio must be in [0, 1)"
-            raise BotDefinitionError(msg)
+    wall_clock_warning_ratio = _parse_wall_clock_warning_ratio(
+        raw.get("wall_clock_warning_ratio")
+    )
     return {
         "agent": agent,
         "enabled": raw.get("enabled") is True,

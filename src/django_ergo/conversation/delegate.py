@@ -27,6 +27,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import secrets
 import time
 import uuid
@@ -66,11 +67,23 @@ def wall_clock_warning_threshold(
     ratio: float = DEFAULT_WALL_CLOCK_WARNING_RATIO,
 ) -> float | None:
     """Return the elapsed-seconds threshold for the wall-clock wrap-up warning."""
-    if timeout_seconds is None or timeout_seconds <= 0:
+    if (
+        timeout_seconds is None
+        or ratio is None
+        or isinstance(timeout_seconds, bool)
+        or isinstance(ratio, bool)
+    ):
         return None
-    if not (0.0 < ratio < 1.0):
+    try:
+        timeout_f = float(timeout_seconds)
+        ratio_f = float(ratio)
+    except (TypeError, ValueError):
         return None
-    return float(timeout_seconds) * float(ratio)
+    if not (math.isfinite(timeout_f) and math.isfinite(ratio_f)):
+        return None
+    if timeout_f <= 0.0 or not (0.0 < ratio_f < 1.0):
+        return None
+    return timeout_f * ratio_f
 
 
 def wall_clock_warning(elapsed_seconds: float, timeout_seconds: float) -> str:
@@ -311,6 +324,27 @@ def _is_summary_message(message: dict) -> bool:
     return False
 
 
+def _truncate_history(lines: list[str], *, leading_summary_rendered: bool) -> str:
+    history = "\n\n".join(lines)
+    if len(history) <= HISTORY_MAX_CHARS:
+        return history
+    min_summary_and_tail = 2
+    if leading_summary_rendered and len(lines) >= min_summary_and_tail:
+        summary_block = lines[0]
+        tail_text = "\n\n".join(lines[1:])
+        sep_marker = "\n\n[Earlier conversation truncated]\n\n"
+        tail_budget = HISTORY_MAX_CHARS - len(summary_block) - len(sep_marker)
+        if tail_budget > 0:
+            return summary_block + sep_marker + tail_text[-tail_budget:]
+        if len(sep_marker) + 20 < HISTORY_MAX_CHARS:
+            summary_budget = max(20, (HISTORY_MAX_CHARS - len(sep_marker)) // 2)
+            clipped_summary = summary_block[:summary_budget].rstrip()
+            rem = HISTORY_MAX_CHARS - len(clipped_summary) - len(sep_marker)
+            return clipped_summary + sep_marker + tail_text[-rem:]
+    marker = "[Earlier conversation truncated]\n\n"
+    return marker + history[-(HISTORY_MAX_CHARS - len(marker)) :]
+
+
 def render_history(
     messages: list[dict], keep: int, *, include_results: bool = False
 ) -> str:
@@ -319,16 +353,20 @@ def render_history(
     Preserves a leading ``<conversation-summary>`` message so long
     post-compaction tool chains never slice the compacted summary off.
     """
-    if not keep or not messages:
+    if keep <= 0 or not messages:
         return ""
     if len(messages) > keep and _is_summary_message(messages[0]):
         selected = (
-            [messages[0], *messages[-(keep - 1) :]] if keep > 1 else [messages[0]]
+            [messages[0], *messages[-(keep - 1) :]]
+            if keep > 1
+            else ([messages[0], messages[-1]] if len(messages) > 1 else [messages[0]])
         )
     else:
         selected = messages[-keep:]
+    has_leading_summary = bool(selected) and _is_summary_message(selected[0])
     lines = []
-    for message in selected:
+    leading_summary_rendered = False
+    for idx, message in enumerate(selected):
         content = message.get("content")
         blocks = content if isinstance(content, list) else [content]
         text = "\n".join(
@@ -337,12 +375,10 @@ def render_history(
             if (t := _block_text(block, include_results=include_results))
         ).strip()
         if text:
+            if idx == 0 and has_leading_summary:
+                leading_summary_rendered = True
             lines.append(f"{message.get('role', 'user')}: {text}")
-    history = "\n\n".join(lines)
-    if len(history) > HISTORY_MAX_CHARS:
-        marker = "[Earlier conversation truncated]\n\n"
-        return marker + history[-(HISTORY_MAX_CHARS - len(marker)) :]
-    return history
+    return _truncate_history(lines, leading_summary_rendered=leading_summary_rendered)
 
 
 def build_prompt(history: str, tool_name: str | None, *, thread_state: str = "") -> str:
@@ -778,9 +814,6 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     warning_sent = bool(
         (call.metadata or {}).get("delegate_budget_warning_sent", False)
     )
-    wall_clock_warning_sent = bool(
-        (call.metadata or {}).get("delegate_wall_clock_warning_sent", False)
-    )
     bridge = DelegateToolBridge(
         run,
         max_calls=max(spec.max_turns - previous_calls, 0),
@@ -790,7 +823,7 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
         wall_clock_warning_ratio=getattr(
             engine, "wall_clock_warning_ratio", DEFAULT_WALL_CLOCK_WARNING_RATIO
         ),
-        wall_clock_warning_sent=wall_clock_warning_sent,
+        wall_clock_warning_sent=False,
     )
 
     async def should_stop() -> bool:
@@ -862,6 +895,19 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
             fallback_spec=dict(engine.fallback_spec),
         )
 
+    if bridge.pending is not None and run.control is not None:
+        check_pending = getattr(run.control, "pending", None)
+        if not callable(check_pending) or await sync_to_async(check_pending)():
+            signal = await run.control.check()
+            for message in signal.messages:
+                await transcript.append_user(
+                    message.text, message.attachments, author=message.author
+                )
+            if signal.stop or signal.messages:
+                bridge.pending = None
+                outcome.status = "stopped"
+                bridge.steered = bool(signal.messages) and not signal.stop
+
     transport = "ssh" if engine.resolved_ssh_command() else "local"
     reported_model = outcome.reported_model
     resolved_model = reported_model or engine.agy_model
@@ -869,6 +915,9 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     prior_segments = list((call.metadata or {}).get("delegate_previous_segments") or [])
     if continuation is not None and previous_delegate:
         prior_segments.append(previous_delegate)
+    terminates_as_timeout = (
+        outcome.status == "timeout" and not bridge.steered and bridge.pending is None
+    )
     timeout_summary = (
         build_timeout_summary(
             elapsed_seconds=outcome.duration,
@@ -879,11 +928,13 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
             wall_clock_warning_sent=bridge.wall_clock_warning_sent,
             budget_warning_sent=bridge.warning_sent,
         )
-        if outcome.status == "timeout"
+        if terminates_as_timeout
         else None
     )
+    updated_meta = dict(call.metadata or {})
+    updated_meta.pop("delegate_timeout_summary", None)
     call.metadata = {
-        **(call.metadata or {}),
+        **updated_meta,
         "delegate_tool_call_count": previous_calls + bridge.calls,
         "delegate_budget_warning_sent": bridge.warning_sent,
         "delegate_wall_clock_warning_sent": bridge.wall_clock_warning_sent,
@@ -924,19 +975,6 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     call.turns_used += outcome.num_turns
     # cost_usd stays unset: the turn is on the agy subscription, not metered.
     call.model_name = resolved_model or "agy"
-
-    if bridge.pending is not None and run.control is not None:
-        check_pending = getattr(run.control, "pending", None)
-        if not callable(check_pending) or await sync_to_async(check_pending)():
-            signal = await run.control.check()
-            for message in signal.messages:
-                await transcript.append_user(
-                    message.text, message.attachments, author=message.author
-                )
-            if signal.stop or signal.messages:
-                bridge.pending = None
-                outcome.status = "stopped"
-                bridge.steered = bool(signal.messages) and not signal.stop
 
     if bridge.steered:
         if run.submit is not None:
