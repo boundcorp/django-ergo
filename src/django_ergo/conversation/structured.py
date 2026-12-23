@@ -1648,7 +1648,13 @@ async def run_structured_call(  # noqa: PLR0913
     run = _Run(active, transcript, call, spec, user, workflow, allow_approvals, control)
     await _record_tools(call, spec)
 
+    seeded_once = False
+
     async def _seed_initial_turn() -> None:
+        nonlocal seeded_once
+        if seeded_once:
+            return
+        seeded_once = True
         await _seed_initial_call(
             session=session,
             call=call,
@@ -1678,6 +1684,13 @@ async def _seed_initial_call(  # noqa: PLR0913
     pre_seeds: list,
 ) -> None:
     if session is not None:
+        if (
+            call.first_sequence is not None
+            and await session.messages.filter(
+                sequence__gte=call.first_sequence, role="user"
+            ).aexists()
+        ):
+            return
         if call.first_sequence is None:
             call.first_sequence = await anext_sequence(session)
             update_fields = ["first_sequence"]

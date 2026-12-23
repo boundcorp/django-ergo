@@ -579,10 +579,28 @@ def _issuing_telegram_plugin(bot: Bot | None, bot_name: str):
     plugin_fn = getattr(issuer, "plugin", None)
     plugin = plugin_fn("telegram") if callable(plugin_fn) else None
     refresh = getattr(plugin, "refresh_protected_config", None)
-    if callable(refresh):
+    pinned = getattr(plugin, "snapshot_pinned", None)
+    if callable(refresh) and not (callable(pinned) and pinned()):
         # The long-running bots process verifies against bot.yaml as it is now.
         refresh()
     return plugin
+
+
+def telegram_reply_target_matches_actor(target: Any, actor: VerifiedActor) -> bool:
+    """Whether ``target`` is a valid reply target strictly bound to ``actor``."""
+    if not isinstance(target, dict) or actor.chat_id is None:
+        return False
+    if target.get("bot_name") not in (None, "", actor.bot_name):
+        return False
+    chat_id = target.get("chat_id")
+    if isinstance(chat_id, bool) or not isinstance(chat_id, int):
+        return False
+    return (
+        str(chat_id) == str(actor.chat_id)
+        and (target.get("room_id") or None) == (actor.room_id or None)
+        and (target.get("is_topic_message") is True) == actor.is_topic_message
+        and target.get("message_thread_id") == actor.message_thread_id
+    )
 
 
 def _verified_telegram_actor(raw: Any, bot: Bot | None) -> VerifiedActor | None:

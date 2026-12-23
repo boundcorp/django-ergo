@@ -200,7 +200,9 @@ session, and whole-context boundaries:
     when `fallback: engine`, preserving active sessions without sending their
     history to Google): unattributed non-`tool_result` user content or
     attachments, privacy-origin sessions, historical Telegram messages,
-    verified owner-`super_admin` cross-bot Telegram handovers, or messages
+    verified owner-`super_admin` cross-bot Telegram handovers (requiring
+    non-empty `entry.username` positively bound to `delegate.owner` and strict
+    `telegram_reply_target` field binding to the verified actor), or messages
     from unknown, private, or non-owner-only bots (such as `personal`,
     `boundcorp`, `storytime`, or `kitchen`).
 - **Whole-context isolation on delegated turns:**
