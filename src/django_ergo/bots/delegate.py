@@ -24,9 +24,9 @@ assistant) fail the first two rules.
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING
 
-from django_ergo.conversation.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
 from django_ergo.conversation.inference_policy import PolicyError
 from django_ergo.conversation.runtime import EngineSpec
 
@@ -288,45 +288,154 @@ def delegate_refusal(bot: Bot) -> str:
     return ""
 
 
-def _author_delegate_refusal(
+def _author_delegate_decision(
     bot: Bot | None, session: ConversationSession | None, owner: str, author: dict
-) -> str:
+) -> tuple[str, bool]:
+    """Return ``(refusal_reason, fallback_allowed)`` for ``message_author``."""
     kind = author.get("kind")
     if kind == "system":
-        return ""
+        return "", False
     if kind == "django_user":
         same_user = session is not None and str(author.get("ref")) == str(
             session.user_id
         )
-        return "" if same_user else "this turn was written by another user"
+        return (
+            ("", False)
+            if same_user
+            else ("this turn was written by another user", False)
+        )
     if kind == "bot":
         name = str(author.get("ref") or "")
         registry = getattr(bot, "registry", None)
         if bot is not None and name == bot.name and delegate_bot_owner_only(bot, owner):
-            return ""
+            return "", False
         if not name or registry is None or name not in registry:
-            return "this turn came from an unverified bot"
+            return "this turn came from an unverified bot", True
         return (
-            ""
+            ("", False)
             if delegate_bot_owner_only(registry.get(name), owner)
-            else "this turn came from a private or non-owner-only bot"
+            else ("this turn came from a private or non-owner-only bot", True)
         )
-    return f"this turn has another participant ({kind or 'unknown'})"
+    return f"this turn has another participant ({kind or 'unknown'})", False
+
+
+def _author_delegate_refusal(
+    bot: Bot | None, session: ConversationSession | None, owner: str, author: dict
+) -> str:
+    reason, _ = _author_delegate_decision(bot, session, owner, author)
+    return reason
+
+
+def turn_delegate_decision(
+    bot: Bot | None, session: ConversationSession | None, owner: str, turn: dict | None
+) -> tuple[str, bool]:
+    """Return ``(refusal_reason, fallback_allowed)`` for a turn's metadata/envelope."""
+    if not isinstance(turn, dict) or not turn:
+        return "", False
+    for key in ("untrusted_envelope", "service_actor"):
+        if key in turn:
+            return f"delegated turns do not accept {key} envelopes", False
+    for key in ("telegram_actor", "telegram_reply_target"):
+        if key in turn:
+            return (
+                f"delegated turns do not accept {key} envelopes",
+                _telegram_turn_allows_fallback(bot, session, owner, turn),
+            )
+    author = turn.get("message_author")
+    if isinstance(author, dict) and author:
+        return _author_delegate_decision(bot, session, owner, author)
+    return "", False
 
 
 def turn_delegate_refusal(
     bot: Bot | None, session: ConversationSession | None, owner: str, turn: dict | None
 ) -> str:
     """Why this turn's metadata/envelope prevents running on consumer agy."""
-    if not isinstance(turn, dict) or not turn:
-        return ""
-    for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS:
-        if key in turn:
-            return f"delegated turns do not accept {key} envelopes"
+    reason, _ = turn_delegate_decision(bot, session, owner, turn)
+    return reason
+
+
+def _telegram_actor_matches_owner(
+    bot: Bot | None,
+    session: ConversationSession | None,
+    actor,
+    owner: str,
+    *,
+    plugin=None,
+) -> bool:
+    """Whether a verified super_admin Telegram actor belongs to ``owner``."""
+    from django.contrib.auth import get_user_model
+
+    from django_ergo.bots.policy_review import _issuing_telegram_plugin
+    from django_ergo.conversation.delegate import owner_matches
+
+    owner = str(owner or "").strip()
+    plugin = (
+        plugin if plugin is not None else _issuing_telegram_plugin(bot, actor.bot_name)
+    )
+    user_entry_for = getattr(plugin, "user_entry_for", None)
+    entry = user_entry_for(actor.actor_id) if callable(user_entry_for) else None
+    entry_username = str(getattr(entry, "username", "") or "").strip()
+    if not owner or plugin is None or not entry_username:
+        return False
+    users = get_user_model().objects.filter(is_active=True)
+    entry_user = (
+        users.filter(username=entry_username).first()
+        or users.filter(email=entry_username).first()
+    )
+    if not owner_matches(entry_user, owner):
+        return False
+    if session is not None:
+        session_user = getattr(session, "user", None)
+        if not owner_matches(session_user, owner) or entry_user.pk != session_user.pk:
+            return False
+    plugin_owner = str(
+        (getattr(plugin, "config", None) or {}).get("owner") or ""
+    ).strip()
+    return not (plugin_owner and not owner_matches(entry_user, plugin_owner))
+
+
+def _telegram_turn_allows_fallback(  # noqa: PLR0911
+    bot: Bot | None,
+    session: ConversationSession | None,
+    owner: str,
+    turn: dict,
+) -> bool:
+    raw_actor = turn.get("telegram_actor")
+    if not isinstance(raw_actor, dict):
+        return False
+    has_target = "telegram_reply_target" in turn
+    if has_target and not isinstance(turn.get("telegram_reply_target"), dict):
+        return False
+    from django_ergo.bots.policy_review import _issuing_telegram_plugin
+    from django_ergo.bots.policy_review import one_protected_snapshot
+    from django_ergo.bots.policy_review import telegram_actor_check
+    from django_ergo.bots.policy_review import telegram_reply_target_matches_actor
+
+    issuer = str(raw_actor.get("bot_name") or "")
+    plugin = _issuing_telegram_plugin(bot, issuer) if issuer else None
+    with contextlib.ExitStack() as pins:
+        if plugin is not None and callable(getattr(plugin, "one_snapshot", None)):
+            pins.enter_context(plugin.one_snapshot())
+        pins.enter_context(one_protected_snapshot(bot))
+        actor, _why = telegram_actor_check(raw_actor, bot)
+        if actor is None or not actor.is_super_admin:
+            return False
+        if not _telegram_actor_matches_owner(bot, session, actor, owner, plugin=plugin):
+            return False
+    if has_target and not telegram_reply_target_matches_actor(
+        turn["telegram_reply_target"], actor
+    ):
+        return False
     author = turn.get("message_author")
     if isinstance(author, dict) and author:
-        return _author_delegate_refusal(bot, session, owner, author)
-    return ""
+        if author.get("kind") == "telegram_user":
+            return str(author.get("ref") or "") == actor.actor_id
+        author_refusal, author_fallback = _author_delegate_decision(
+            bot, session, owner, author
+        )
+        return not author_refusal or author_fallback
+    return True
 
 
 def session_delegate_decision(
@@ -342,17 +451,19 @@ def session_delegate_decision(
     ``fallback_allowed=False`` so the turn fails closed with
     ``error_category="policy"`` rather than silently falling back via
     ``privacy_origin``, legacy history, or quota checks. Legacy unattributed
-    history, private/non-owner-only bot handoffs, privacy-origin chats, and
-    historical Telegram messages on an owner's session return
-    ``fallback_allowed=True`` so ``fallback: engine`` preserves those sessions
-    on their existing engine without sending their content to Google.
+    history, private/non-owner-only bot handoffs, verified owner-``super_admin``
+    cross-bot Telegram handoffs, privacy-origin chats, and historical Telegram
+    messages on an owner's session return ``fallback_allowed=True`` so
+    ``fallback: engine`` preserves those sessions on their existing engine
+    without sending their content to Google.
     """
     from django_ergo.bots import pools
     from django_ergo.conversation.delegate import owner_only_decision
 
     turn_fallback_reason = ""
-    if refusal := turn_delegate_refusal(bot, session, owner, turn):
-        if "bot" not in refusal:
+    refusal, turn_fallback_safe = turn_delegate_decision(bot, session, owner, turn)
+    if refusal:
+        if not turn_fallback_safe:
             return refusal, False
         turn_fallback_reason = refusal
     reason, fallback_safe = owner_only_decision(
@@ -439,8 +550,9 @@ def select_delegate(  # noqa: C901, PLR0911
                 ),
                 None,
             )
-    elif turn_refusal := turn_delegate_refusal(bot, None, owner, turn):
-        if can_fallback and "bot" in turn_refusal:
+    elif (turn_decision := turn_delegate_decision(bot, None, owner, turn))[0]:
+        turn_refusal, turn_fallback_safe = turn_decision
+        if can_fallback and turn_fallback_safe:
             return None, {"reason": turn_refusal, "stage": "provenance"}
         config["hard_refusal"] = turn_refusal
         config["usage_targets"] = targets_for(bot.providers, AGY_ACCOUNT)

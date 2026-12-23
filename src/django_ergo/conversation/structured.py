@@ -1610,7 +1610,9 @@ async def run_structured_call(  # noqa: PLR0913
         seed = bool(pre_seeds) and (
             spec.pre_seed_each_turn or not await seeded.aexists()
         )
-        metadata = {**(metadata or {}), **({"seeded": True} if seed else {})}
+        metadata = dict(metadata or {})
+        if not delegated and seed:
+            metadata["seeded"] = True
         call = await StructuredCall.objects.acreate(
             kind=spec.kind,
             user_id=session.user_id,
@@ -1618,8 +1620,8 @@ async def run_structured_call(  # noqa: PLR0913
             parent=parent,
             request=message,
             engine_type=session.engine_type,
-            first_sequence=await anext_sequence(session),
-            metadata=metadata or {},
+            first_sequence=None if delegated else await anext_sequence(session),
+            metadata=metadata,
         )
         if spec.toolkits:
             await record_kb_usage(session, spec.toolkits)
@@ -1645,7 +1647,57 @@ async def run_structured_call(  # noqa: PLR0913
 
     run = _Run(active, transcript, call, spec, user, workflow, allow_approvals, control)
     await _record_tools(call, spec)
+
+    seeded_once = False
+
+    async def _seed_initial_turn() -> None:
+        nonlocal seeded_once
+        if seeded_once:
+            return
+        seeded_once = True
+        await _seed_initial_call(
+            session=session,
+            call=call,
+            transcript=transcript,
+            message=message,
+            attachments=attachments,
+            seed=seed,
+            pre_seeds=pre_seeds,
+        )
+
+    if getattr(active, "delegates_turn", False):
+        return await _delegated_or_fallback(
+            run, session=session, initial_seed=_seed_initial_turn
+        )
+    await _seed_initial_turn()
+    return await _loop(run)
+
+
+async def _seed_initial_call(  # noqa: PLR0913
+    *,
+    session: ConversationSession | None,
+    call: StructuredCall,
+    transcript,
+    message: str,
+    attachments: list[Attachment] | None,
+    seed: bool,
+    pre_seeds: list,
+) -> None:
     if session is not None:
+        if (
+            call.first_sequence is not None
+            and await session.messages.filter(
+                sequence__gte=call.first_sequence, role="user"
+            ).aexists()
+        ):
+            return
+        if call.first_sequence is None:
+            call.first_sequence = await anext_sequence(session)
+            update_fields = ["first_sequence"]
+            if seed:
+                call.metadata = {**(call.metadata or {}), "seeded": True}
+                update_fields.append("metadata")
+            await call.asave(update_fields=update_fields)
         await transcript.append_initial_user(message, attachments)
         if (call.metadata or {}).get("thread_message"):
             await sync_to_async(_lifecycle_thread_turn, thread_sensitive=True)(
@@ -1655,16 +1707,15 @@ async def run_structured_call(  # noqa: PLR0913
         await transcript.append_user(message, attachments)
     if seed and pre_seeds:
         await transcript.append_tool_exchange(await _run_pre_seeds(pre_seeds))
-    if getattr(active, "delegates_turn", False):
-        return await _delegated_or_fallback(run, session=session)
-    return await _loop(run)
 
 
-async def _delegated_or_fallback(run: _Run, *, session) -> StructuredCallResult:
+async def _delegated_or_fallback(
+    run: _Run, *, session, initial_seed=None
+) -> StructuredCallResult:
     from django_ergo.conversation.delegate import DelegatePreStartFallback
 
     try:
-        return await _delegated(run)
+        return await _delegated(run, initial_seed=initial_seed)
     except DelegatePreStartFallback as fb:
         fb_spec = EngineSpec(**fb.fallback_spec)
         fb_engine = _engine(run.spec, fb_spec)
@@ -1684,6 +1735,8 @@ async def _delegated_or_fallback(run: _Run, *, session) -> StructuredCallResult:
         }
         await call.asave(update_fields=["engine_type", "metadata"])
         run.transcript.engine = fb_engine
+        if initial_seed is not None:
+            await initial_seed()
         fb_run = _Run(
             fb_engine,
             run.transcript,
@@ -1697,7 +1750,9 @@ async def _delegated_or_fallback(run: _Run, *, session) -> StructuredCallResult:
         return await _loop(fb_run)
 
 
-async def _delegated(run: _Run, *, continuation=None) -> StructuredCallResult:
+async def _delegated(
+    run: _Run, *, continuation=None, initial_seed=None
+) -> StructuredCallResult:
     """An external agent runs the whole turn (conversation.delegate)."""
     from django_ergo.conversation.delegate import DelegatePreStartFallback
     from django_ergo.conversation.delegate import run_delegated
@@ -1706,7 +1761,9 @@ async def _delegated(run: _Run, *, continuation=None) -> StructuredCallResult:
     token = current_call.set(call)
     try:
         with _observed(call):
-            return await run_delegated(run, continuation=continuation)
+            return await run_delegated(
+                run, continuation=continuation, initial_seed=initial_seed
+            )
     except DelegatePreStartFallback:
         raise
     except BaseException as e:

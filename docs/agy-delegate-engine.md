@@ -191,14 +191,19 @@ session, and whole-context boundaries:
   human participant:
   - Hard policy refusals (always fail closed, never fall back): wrong session
     user, another `django_user` participant, or an active turn carrying a
-    Telegram/service/untrusted actor envelope (`telegram_actor`,
-    `service_actor`, `untrusted_envelope`, `telegram_reply_target`).
+    service/untrusted envelope (`service_actor`, `untrusted_envelope`), bare
+    `telegram_reply_target`, or an unverified or non-`super_admin`
+    `telegram_actor`. Pre-start policy refusals write no session messages and
+    never wedge subsequent clean turns on the session.
   - Legacy/mixed provenance skips (fail closed when `fallback: none`, or fall
     back safely before agy starts to the bot's existing subscription engine
     when `fallback: engine`, preserving active sessions without sending their
     history to Google): unattributed non-`tool_result` user content or
-    attachments, privacy-origin sessions, historical Telegram messages, or
-    messages from unknown, private, or non-owner-only bots (such as `personal`,
+    attachments, privacy-origin sessions, historical Telegram messages,
+    verified owner-`super_admin` cross-bot Telegram handovers (requiring
+    non-empty `entry.username` positively bound to `delegate.owner` and strict
+    `telegram_reply_target` field binding to the verified actor), or messages
+    from unknown, private, or non-owner-only bots (such as `personal`,
     `boundcorp`, `storytime`, or `kitchen`).
 - **Whole-context isolation on delegated turns:**
   - **Hindsight memory:** `HindsightMemoryPlugin` skips `always_context_sources`

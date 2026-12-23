@@ -881,11 +881,58 @@ def _run_turn(message: ThreadMessage, registry: BotRegistry | None) -> None:
         )
     except Exception as exc:
         logger.exception("Delivering thread message %s failed", message.id)
-        fail(message, str(exc))
+        _handle_turn_exception(bot, message, exc)
     finally:
         automatic_request_retries.reset(retry_token)
         if callable(getattr(control, "finish", None)):
             control.finish()
+
+
+def _handle_turn_exception(bot: Bot, message: ThreadMessage, exc: Exception) -> None:
+    from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+    from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import redact
+
+    if isinstance(exc, PolicyError):
+        _fail_refused_thread_message(bot, message, redact(str(exc)), pre_start=True)
+        return
+    envelope = envelope_from_metadata(message.metadata)
+    if envelope:
+        meta = message.metadata or {}
+        notify_sender = (
+            UNTRUSTED_ENVELOPE_KEY not in envelope
+            and not meta.get("report")
+            and not meta.get("notification")
+        )
+        fail(message, str(exc), notify_sender=notify_sender)
+    else:
+        fail(message, str(exc))
+
+
+def _fail_refused_thread_message(
+    bot: Bot, message: ThreadMessage, refusal: str, *, pre_start: bool = True
+) -> None:
+    """Fail a refused delegated ``ThreadMessage`` and notify its origin/sender cleanly."""
+    from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.bots.policy_review import envelope_from_metadata
+    from django_ergo.bots.policy_review import redact
+
+    envelope = envelope_from_metadata(message.metadata)
+    is_report = bool((message.metadata or {}).get("report"))
+    is_notification = bool((message.metadata or {}).get("notification"))
+    # Never echo an envelope back via a sender reply turn; notify_sender is
+    # reserved for ordinary non-enveloped two-way requests.
+    notify_sender = not envelope and not is_report and not is_notification
+    fail(message, refusal, notify_sender=notify_sender)
+    if envelope:
+        announce_refusal(
+            bot,
+            envelope,
+            f"Delegated request: {redact(refusal)}",
+            key=f"thread_message:{message.pk}",
+        )
+    if not notify_sender:
+        note_refusal_for_sender(message, refusal, pre_start=pre_start)
 
 
 def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
@@ -898,7 +945,6 @@ def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
     call (not even the sender's: no reply is sent back to it). Messages with
     no envelope (Lee in Ergonaut, other bots, schedules) are unaffected.
     """
-    from django_ergo.bots.policy_review import announce_refusal
     from django_ergo.bots.policy_review import envelope_from_metadata
     from django_ergo.bots.policy_review import envelope_refusal
 
@@ -906,21 +952,24 @@ def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
     refusal = envelope_refusal(envelope, bot)
     if not refusal:
         return False
-    fail(message, refusal, notify_sender=False)
-    announce_refusal(
-        bot,
-        envelope,
-        f"Delegated request: {refusal}",
-        key=f"thread_message:{message.pk}",
-    )
-    note_refusal_for_sender(message, refusal)
+    _fail_refused_thread_message(bot, message, refusal)
     return True
 
 
 SENDER_REFUSAL_PENDING = "sender_refusal_note_pending"
+SENDER_REFUSAL_MID_TURN = "sender_refusal_mid_turn"
 
 
-def _sender_refusal_text(message: ThreadMessage, refusal: str) -> str:
+def _sender_refusal_text(
+    message: ThreadMessage, refusal: str, *, pre_start: bool = True
+) -> str:
+    if not pre_start:
+        return (
+            f"(Ergo: your message to {label(message.recipient_session)} stopped due to policy: "
+            f"{refusal} The refusal was recorded for the "
+            "requester (a group room is not posted to). Do not say "
+            "it completed.)"
+        )
     return (
         f"(Ergo: your message to {label(message.recipient_session)} did not run: "
         f"{refusal} Nothing was started; the refusal was recorded for the "
@@ -943,7 +992,9 @@ def _write_sender_note(session: ConversationSession, text: str) -> None:
     )
 
 
-def note_refusal_for_sender(message: ThreadMessage, refusal: str) -> None:
+def note_refusal_for_sender(
+    message: ThreadMessage, refusal: str, *, pre_start: bool = True
+) -> None:
     """Tell the sending chat that its message was refused before it ran.
 
     A refused message fails without a reply (no sender turn, no loop), so without
@@ -965,11 +1016,17 @@ def note_refusal_for_sender(message: ThreadMessage, refusal: str) -> None:
     if busy(sender):
         metadata = dict(message.metadata or {})
         metadata[SENDER_REFUSAL_PENDING] = True
+        if not pre_start:
+            metadata[SENDER_REFUSAL_MID_TURN] = True
+        else:
+            metadata.pop(SENDER_REFUSAL_MID_TURN, None)
         ThreadMessage.objects.filter(pk=message.pk).update(metadata=metadata)
         message.metadata = metadata
         return
     try:
-        _write_sender_note(sender, _sender_refusal_text(message, refusal))
+        _write_sender_note(
+            sender, _sender_refusal_text(message, refusal, pre_start=pre_start)
+        )
     except Exception:
         logger.exception("Could not note refused message %s for its sender", message.pk)
 
@@ -989,15 +1046,20 @@ def flush_sender_refusal_notes(session: ConversationSession) -> int:
             )
             .order_by("created_at", "id")
         )
+        mid_turn_flags: list[bool] = []
         for message in pending:
             metadata = dict(message.metadata or {})
             metadata.pop(SENDER_REFUSAL_PENDING, None)
+            mid_turn_flags.append(bool(metadata.pop(SENDER_REFUSAL_MID_TURN, False)))
             message.metadata = metadata
             message.save(update_fields=["metadata"])
     written = 0
-    for message in pending:
+    for message, mid_turn in zip(pending, mid_turn_flags, strict=True):
         try:
-            _write_sender_note(session, _sender_refusal_text(message, message.error))
+            _write_sender_note(
+                session,
+                _sender_refusal_text(message, message.error, pre_start=not mid_turn),
+            )
             written += 1
         except Exception:
             logger.exception(
@@ -1182,6 +1244,38 @@ def finish_turn(bot: Bot, session: ConversationSession, result: TurnResult) -> N
             redispatch_waiting(session, registry=bot.registry)
 
 
+def _handle_unanswered_reply(
+    bot: Bot, message: ThreadMessage, call, result: TurnResult
+) -> bool:
+    """Handle failed/empty turn outcomes in ``_route_reply``; True if already settled."""
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+
+    scoped_failure = (call.metadata or {}).get(
+        "voice_execution_mode"
+    ) == "normal_thread" and call.status != "completed"
+    if result.reply is None and call.error_category in (
+        "policy",
+        POLICY_REFUSED_CATEGORY,
+    ):
+        _fail_refused_thread_message(
+            bot,
+            message,
+            call.error or "Refused by policy.",
+            pre_start=call.first_sequence is None,
+        )
+        from django_ergo.bots.recurring_wakes import delivery_finished
+
+        delivery_finished(message)
+        return True
+    if result.reply is None and (
+        call.error_category == BUDGET_ERROR_CATEGORY or scoped_failure
+    ):
+        # A scoped failure is not an answered result, including a normal voice task.
+        fail(message, call.error)
+        return True
+    return False
+
+
 def _route_reply(bot: Bot, session: ConversationSession, result: TurnResult) -> None:
     call = result.call
     message_id = (call.metadata or {}).get("thread_message") if call else None
@@ -1192,7 +1286,10 @@ def _route_reply(bot: Bot, session: ConversationSession, result: TurnResult) -> 
         .filter(id=message_id)
         .first()
     )
-    if message is None or message.status == ThreadMessageStatus.ANSWERED:
+    if message is None or message.status in (
+        ThreadMessageStatus.ANSWERED,
+        ThreadMessageStatus.FAILED,
+    ):
         return
     if result.needs_approval:
         message.status = ThreadMessageStatus.WAITING
@@ -1201,14 +1298,7 @@ def _route_reply(bot: Bot, session: ConversationSession, result: TurnResult) -> 
 
         delivery_finished(message)
         return
-    scoped_failure = (call.metadata or {}).get(
-        "voice_execution_mode"
-    ) == "normal_thread" and call.status != "completed"
-    if result.reply is None and (
-        call.error_category == BUDGET_ERROR_CATEGORY or scoped_failure
-    ):
-        # A scoped failure is not an answered result, including a normal voice task.
-        fail(message, call.error)
+    if _handle_unanswered_reply(bot, message, call, result):
         return
     if result.reply is not None:
         text = result.reply.as_message()
@@ -1453,6 +1543,7 @@ def _delegated_reply_target(env: dict, bot: Bot, message: ThreadMessage) -> dict
     room, DM or topic.
     """
     from django_ergo.bots.policy_review import telegram_actor_check
+    from django_ergo.bots.policy_review import telegram_reply_target_matches_actor
 
     target = env.get("telegram_reply_target")
     if set(env) != {"telegram_actor", "telegram_reply_target"} or not isinstance(
@@ -1467,17 +1558,7 @@ def _delegated_reply_target(env: dict, bot: Bot, message: ThreadMessage) -> dict
     if (
         actor.bot_name != issuer
         or (issuer == bot.name and not _same_bot_room_handoff(message, actor))
-        or target.get("bot_name") not in (None, "", issuer)
-    ):
-        return None
-    chat_id = target.get("chat_id")
-    if (
-        isinstance(chat_id, bool)
-        or not isinstance(chat_id, int)
-        or str(chat_id) != str(actor.chat_id)
-        or (target.get("room_id") or None) != (actor.room_id or None)
-        or (target.get("is_topic_message") is True) != actor.is_topic_message
-        or target.get("message_thread_id") != actor.message_thread_id
+        or not telegram_reply_target_matches_actor(target, actor)
     ):
         return None
     return target
