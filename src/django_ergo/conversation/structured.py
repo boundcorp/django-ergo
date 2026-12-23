@@ -1536,6 +1536,24 @@ async def _session_people(session: ConversationSession):
     return await sync_to_async(load, thread_sensitive=True)()
 
 
+def _should_skip_delegated_compaction(
+    session: ConversationSession, active: Engine, metadata: dict | None
+) -> bool:
+    from django_ergo.conversation.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
+    from django_ergo.conversation.delegate import owner_only_decision
+
+    if getattr(active, "hard_refusal", ""):
+        return True
+    if any(key in (metadata or {}) for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS):
+        return True
+    reason, _ = owner_only_decision(
+        session,
+        str(getattr(active, "owner", "") or ""),
+        bot_owner_only=getattr(active, "bot_owner_only", None),
+    )
+    return bool(reason)
+
+
 @budgeted
 async def run_structured_call(  # noqa: PLR0913
     spec: StructuredCallSpec,
@@ -1569,9 +1587,17 @@ async def run_structured_call(  # noqa: PLR0913
     pre_seeds = await sync_to_async(spec.all_pre_seeds, thread_sensitive=True)()
     if session is not None:
         active = await _session_engine(spec, session, engine)
-        # A summary is a model request outside the budget; a delegate engine
-        # makes none (agy keeps its own context).
-        if spec.budget is None and not getattr(active, "delegates_turn", False):
+        # A summary is a model request outside the budget. Delegated turns
+        # launch a fresh headless subprocess each turn and still need rolling
+        # compaction (via a non-delegated ancillary engine), except when the
+        # turn is already refused or carries private/forbidden envelopes.
+        delegated = bool(getattr(active, "delegates_turn", False))
+        skip_delegated_compaction = False
+        if delegated and spec.budget is None:
+            skip_delegated_compaction = await sync_to_async(
+                _should_skip_delegated_compaction, thread_sensitive=True
+            )(session, active, metadata)
+        if spec.budget is None and not skip_delegated_compaction:
             await maybe_compact(
                 session, active, engine_factory=compaction_engine_factory
             )
@@ -1630,15 +1656,11 @@ async def run_structured_call(  # noqa: PLR0913
     if seed and pre_seeds:
         await transcript.append_tool_exchange(await _run_pre_seeds(pre_seeds))
     if getattr(active, "delegates_turn", False):
-        return await _delegated_or_fallback(
-            run, session=session, compaction_engine_factory=compaction_engine_factory
-        )
+        return await _delegated_or_fallback(run, session=session)
     return await _loop(run)
 
 
-async def _delegated_or_fallback(
-    run: _Run, *, session, compaction_engine_factory
-) -> StructuredCallResult:
+async def _delegated_or_fallback(run: _Run, *, session) -> StructuredCallResult:
     from django_ergo.conversation.delegate import DelegatePreStartFallback
 
     try:
@@ -1649,9 +1671,7 @@ async def _delegated_or_fallback(
         if session is not None:
             fb_engine = await _session_engine(run.spec, session, fb_engine)
             if run.spec.budget is None:
-                await maybe_compact(
-                    session, fb_engine, engine_factory=compaction_engine_factory
-                )
+                await maybe_compact(session, fb_engine, engine_factory=None)
         call = run.call
         call.engine_type = getattr(fb_engine, "engine_type", "") or call.engine_type
         call.metadata = {

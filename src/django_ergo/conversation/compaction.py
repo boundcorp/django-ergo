@@ -46,6 +46,10 @@ DEFAULT_CONFIG = {
     "time": {"idle_seconds": 3600, "keep_recent": 0},
     "context_size": {},
 }
+# Delegated turns cap rendered prompt history to 120,000 chars (~30k tokens),
+# so default delegated compaction scales to that prompt window unless the
+# session explicitly sets compact_at_tokens / max_context_tokens.
+DELEGATE_COMPACTION_WINDOW_TOKENS = 30_000
 
 
 def estimate_message_tokens(message: dict) -> int:
@@ -105,11 +109,13 @@ def compaction_config(
     )
     config = {**defaults, **(session.compaction_config or {})}
     if normalize_compaction_mode(session.compaction_mode) == "context_size":
-        config.setdefault(
-            "compact_at_tokens",
-            config.get("max_context_tokens", int(context_window * 0.75)),
-        )
-        config.setdefault("keep_tokens", int(context_window * 0.25))
+        if config.get("compact_at_tokens") is None:
+            max_ctx = config.get("max_context_tokens")
+            config["compact_at_tokens"] = (
+                max_ctx if max_ctx is not None else int(context_window * 0.75)
+            )
+        if config.get("keep_tokens") is None:
+            config["keep_tokens"] = int(context_window * 0.25)
     return config
 
 
@@ -253,11 +259,68 @@ def _prompt_tokens(row) -> int:
     )
 
 
+def _decide_context_size(
+    session: ConversationSession,
+    rows,
+    *,
+    context_window: int,
+    delegated: bool,
+    history_messages: int | None,
+) -> CompactionDecision | None:
+    from django_ergo.conversation.engines.claude_api import claude_message_dict
+
+    raw_config = session.compaction_config or {}
+    explicit_token_limit = (
+        raw_config.get("compact_at_tokens") is not None
+        or raw_config.get("max_context_tokens") is not None
+    )
+    effective_window = (
+        min(context_window, DELEGATE_COMPACTION_WINDOW_TOKENS)
+        if delegated and not explicit_token_limit
+        else context_window
+    )
+    config = compaction_config(session, effective_window)
+    last = rows.filter(role="assistant").order_by("-sequence").first()
+
+    total_tokens = 0
+    row_count = 0
+    for row in rows.prefetch_related("content_blocks").iterator(chunk_size=500):
+        total_tokens += estimate_message_tokens(claude_message_dict(row))
+        row_count += 1
+
+    size = max(_prompt_tokens(last) if last else 0, total_tokens)
+    if size >= config["compact_at_tokens"]:
+        return CompactionDecision(
+            reason=f"context reached {size} tokens",
+            keep_tokens=config["keep_tokens"],
+        )
+    if delegated and not explicit_token_limit:
+        default_msg_limit = max(int(history_messages or 40) * 2, 80)
+        raw_msg_limit = config.get("compact_at_messages")
+        msg_limit = (
+            int(raw_msg_limit) if raw_msg_limit is not None else default_msg_limit
+        )
+        if msg_limit > 0 and row_count >= msg_limit:
+            raw_keep_recent = config.get("keep_recent")
+            keep_recent = (
+                int(raw_keep_recent)
+                if raw_keep_recent is not None
+                else min(max(int(history_messages or 40) // 2, 10), 20)
+            )
+            return CompactionDecision(
+                reason=f"delegated history reached {row_count} messages",
+                keep_recent=keep_recent,
+            )
+    return None
+
+
 async def decide_compaction(
     session: ConversationSession,
     *,
     now: datetime | None = None,
     context_window: int = 200_000,
+    delegated: bool = False,
+    history_messages: int | None = None,
 ) -> CompactionDecision | None:
     """Decide whether the session should be compacted before its next message."""
     from django_ergo.conversation.models import CompactionMode
@@ -285,29 +348,67 @@ async def decide_compaction(
         return None
 
     if mode == CompactionMode.CONTEXT_SIZE:
-        from django_ergo.conversation.engines.claude_api import claude_message_dict
-
-        last = await rows.filter(role="assistant").order_by("-sequence").afirst()
-
-        def estimate_history():
-            return sum(
-                estimate_message_tokens(claude_message_dict(row))
-                for row in rows.prefetch_related("content_blocks").iterator(
-                    chunk_size=500
-                )
-            )
-
-        estimated = await sync_to_async(estimate_history)()
-        size = max(_prompt_tokens(last) if last else 0, estimated)
-        if size >= config["compact_at_tokens"]:
-            return CompactionDecision(
-                reason=f"context reached {size} tokens",
-                keep_tokens=config["keep_tokens"],
-            )
-        return None
+        return await sync_to_async(_decide_context_size)(
+            session,
+            rows,
+            context_window=context_window,
+            delegated=delegated,
+            history_messages=history_messages,
+        )
 
     msg = f"Unknown compaction mode: {mode}"
     raise ValueError(msg)
+
+
+async def _resolve_compaction_engine(
+    engine: Engine, session: ConversationSession, engine_factory=None
+) -> Engine:
+    from django_ergo.conversation.inference_policy import FIREWORKS
+    from django_ergo.conversation.inference_policy import PolicyError
+    from django_ergo.conversation.inference_policy import check_grant
+    from django_ergo.conversation.runtime import EngineSpec
+    from django_ergo.conversation.runtime import build_engine
+
+    if getattr(engine, "delegates_turn", False):
+        if engine_factory is not None:
+            active = await sync_to_async(engine_factory, thread_sensitive=True)()
+        elif fallback := getattr(engine, "fallback_spec", None):
+            active = build_engine(EngineSpec(**fallback))
+        else:
+            msg = "Delegated compaction requires a non-delegated compaction engine"
+            raise PolicyError(msg)
+        if getattr(active, "delegates_turn", False):
+            msg = "Compaction requires a non-delegated engine"
+            raise PolicyError(msg)
+        if getattr(active, "engine_type", "") == FIREWORKS:
+            msg = "Delegated compaction cannot use a private engine"
+            raise PolicyError(msg)
+        return active
+
+    active = (
+        await sync_to_async(engine_factory, thread_sensitive=True)()
+        if engine_factory
+        else engine
+    )
+    private = getattr(active, "engine_type", "") == FIREWORKS
+    if engine_factory is not None:
+        if not private:
+            msg = "Private compaction requires a private engine"
+            raise PolicyError(msg)
+        grant = check_grant(getattr(active, "grant", None), model_id=active.model)
+        if (
+            grant.bot != session.bot_name
+            or grant.selector != grant.pool.name
+            or grant.purpose != "compaction"
+            or str(grant.session_id) != str(session.pk)
+            or str(grant.user_id) != str(session.user_id)
+        ):
+            msg = "Private compaction requires its own session-bound grant"
+            raise PolicyError(msg)
+    elif private:
+        msg = "Private compaction needs the bot runtime's private engine factory"
+        raise PolicyError(msg)
+    return active
 
 
 def structured_summarizer(
@@ -315,38 +416,21 @@ def structured_summarizer(
 ) -> Summarizer:
     """Summarize on the turn engine, or on ``engine_factory``'s engine.
 
-    The bot runtime passes a factory only for a bot in a private pool; that
-    engine must then be private and hold a compaction grant for this very
-    session. Without a factory the summary runs on a public engine only.
+    For non-delegated turns, the bot runtime passes a factory only for a bot in
+    a private pool; that engine must then be private and hold a compaction
+    grant for this very session. Without a factory the summary runs on a public
+    engine only.
+
+    For delegated turns (``engine.delegates_turn``), the delegate engine itself
+    cannot serve model requests, so ``engine_factory`` (or ``engine.fallback_spec``)
+    supplies a public, non-delegated ancillary engine for compaction.
     """
 
     async def summarize(previous_summary: str, transcript: str):
-        from django_ergo.conversation.inference_policy import FIREWORKS
-        from django_ergo.conversation.inference_policy import PolicyError
-        from django_ergo.conversation.inference_policy import check_grant
         from django_ergo.conversation.structured import StructuredCallSpec
         from django_ergo.conversation.structured import run_structured_call
 
-        active = engine_factory() if engine_factory else engine
-        private = getattr(active, "engine_type", "") == FIREWORKS
-        if engine_factory is not None:
-            if not private:
-                msg = "Private compaction requires a private engine"
-                raise PolicyError(msg)
-            grant = check_grant(getattr(active, "grant", None), model_id=active.model)
-            if (
-                grant.bot != session.bot_name
-                or grant.selector != grant.pool.name
-                or grant.purpose != "compaction"
-                or str(grant.session_id) != str(session.pk)
-                or str(grant.user_id) != str(session.user_id)
-            ):
-                msg = "Private compaction requires its own session-bound grant"
-                raise PolicyError(msg)
-        elif private:
-            msg = "Private compaction needs the bot runtime's private engine factory"
-            raise PolicyError(msg)
-
+        active = await _resolve_compaction_engine(engine, session, engine_factory)
         spec = StructuredCallSpec(
             kind="compaction",
             system_prompt=SUMMARY_SYSTEM,
@@ -463,8 +547,16 @@ async def maybe_compact(
     if not isinstance(session, ConversationSession):
         return None
     try:
+        delegated = bool(getattr(engine, "delegates_turn", False))
+        history_messages = (
+            int(getattr(engine, "history_messages", 40) or 40) if delegated else None
+        )
         decision = await decide_compaction(
-            session, now=now, context_window=engine.context_window
+            session,
+            now=now,
+            context_window=engine.context_window,
+            delegated=delegated,
+            history_messages=history_messages,
         )
         if decision is None:
             return None
