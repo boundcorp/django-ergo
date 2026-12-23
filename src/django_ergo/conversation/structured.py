@@ -1569,9 +1569,25 @@ async def run_structured_call(  # noqa: PLR0913
     pre_seeds = await sync_to_async(spec.all_pre_seeds, thread_sensitive=True)()
     if session is not None:
         active = await _session_engine(spec, session, engine)
-        # A summary is a model request outside the budget; a delegate engine
-        # makes none (agy keeps its own context).
-        if spec.budget is None and not getattr(active, "delegates_turn", False):
+        # A summary is a model request outside the budget. Delegated turns
+        # launch a fresh headless subprocess each turn and still need rolling
+        # compaction (via a non-delegated ancillary engine), except when the
+        # turn is already refused or carries private/forbidden envelopes.
+        delegated = bool(getattr(active, "delegates_turn", False))
+        skip_delegated_compaction = delegated and (
+            bool(getattr(active, "hard_refusal", ""))
+            or bool((session.metadata or {}).get("privacy_origin"))
+            or any(
+                key in (metadata or {})
+                for key in (
+                    "telegram_actor",
+                    "telegram_reply_target",
+                    "service_actor",
+                    "untrusted_envelope",
+                )
+            )
+        )
+        if spec.budget is None and not skip_delegated_compaction:
             await maybe_compact(
                 session, active, engine_factory=compaction_engine_factory
             )

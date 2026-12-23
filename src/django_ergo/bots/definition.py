@@ -411,6 +411,7 @@ DELEGATE_KEYS = (
     "owner",
     "model",
     "timeout_seconds",
+    "wall_clock_warning_ratio",
     "instructions_via",
     "history_messages",
     "fallback",
@@ -447,12 +448,28 @@ def _delegate(data: dict) -> dict:
     if fallback not in ("none", "engine"):
         msg = "delegate: fallback is none or engine"
         raise BotDefinitionError(msg)
+    raw_ratio = raw.get("wall_clock_warning_ratio")
+    wall_clock_warning_ratio = None
+    if raw_ratio is not None and raw_ratio != "":
+        try:
+            wall_clock_warning_ratio = float(raw_ratio)
+        except (TypeError, ValueError):
+            msg = "delegate: wall_clock_warning_ratio must be a number in [0, 1)"
+            raise BotDefinitionError(msg) from None
+        if not (0.0 <= wall_clock_warning_ratio < 1.0):
+            msg = "delegate: wall_clock_warning_ratio must be in [0, 1)"
+            raise BotDefinitionError(msg)
     return {
         "agent": agent,
         "enabled": raw.get("enabled") is True,
         "owner": str(raw.get("owner") or ""),
         "model": model,
         "timeout_seconds": float(raw.get("timeout_seconds") or 600),
+        **(
+            {"wall_clock_warning_ratio": wall_clock_warning_ratio}
+            if wall_clock_warning_ratio is not None
+            else {}
+        ),
         "instructions_via": via,
         "history_messages": int(raw.get("history_messages") or 40),
         "fallback": fallback,

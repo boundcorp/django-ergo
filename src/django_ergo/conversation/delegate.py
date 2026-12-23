@@ -38,9 +38,13 @@ from asgiref.sync import sync_to_async
 from django_ergo.conversation.engine import session_system_prompt
 from django_ergo.conversation.structured import soft_budget_threshold
 from django_ergo.conversation.structured import soft_budget_warning
+from django_ergo.conversation.thread_state import build_timeout_summary
+from django_ergo.conversation.thread_state import render_thread_state
 from django_ergo.conversation.tool_dispatch import collect_toolkit_schemas
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from django_ergo.conversation.models import ConversationSession
 
 log = logging.getLogger(__name__)
@@ -54,6 +58,35 @@ APPROVAL_REFUSED = (
 TOOL_LIMIT = "Not run: this turn reached its limit of {limit} tool calls."
 HISTORY_MAX_CHARS = 120_000
 RULES_MAX_CHARS = 160_000
+DEFAULT_WALL_CLOCK_WARNING_RATIO = 0.8
+
+
+def wall_clock_warning_threshold(
+    timeout_seconds: float | None,
+    ratio: float = DEFAULT_WALL_CLOCK_WARNING_RATIO,
+) -> float | None:
+    """Return the elapsed-seconds threshold for the wall-clock wrap-up warning."""
+    if timeout_seconds is None or timeout_seconds <= 0:
+        return None
+    if not (0.0 < ratio < 1.0):
+        return None
+    return float(timeout_seconds) * float(ratio)
+
+
+def wall_clock_warning(elapsed_seconds: float, timeout_seconds: float) -> str:
+    """One-time wrap-up notice injected when elapsed turn time hits the warning threshold."""
+    elapsed_i = max(0, round(elapsed_seconds))
+    total_i = max(1, round(timeout_seconds))
+    remaining_i = max(0, total_i - elapsed_i)
+    return (
+        f"Wall-clock time warning: {elapsed_i}s / {total_i}s elapsed "
+        f"({remaining_i}s remaining before hard timeout). "
+        "Stop exploratory reads now, launch or confirm workers or arm a wake "
+        "if needed, save a concise status summary, and end your turn cleanly "
+        "before the hard kill."
+    )
+
+
 # Turn/call metadata keys that carry external or untrusted actor envelopes.
 DELEGATE_FORBIDDEN_ENVELOPE_KEYS = (
     "telegram_actor",
@@ -262,12 +295,40 @@ def _block_text(block: Any, *, include_results: bool = False) -> str:  # noqa: P
     return ""  # other block types have no textual representation
 
 
+def _is_summary_message(message: dict) -> bool:
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.lstrip().startswith("<conversation-summary>")
+    if isinstance(content, list):
+        return any(
+            isinstance(block, dict)
+            and block.get("type") == "text"
+            and str(block.get("text") or "")
+            .lstrip()
+            .startswith("<conversation-summary>")
+            for block in content
+        )
+    return False
+
+
 def render_history(
     messages: list[dict], keep: int, *, include_results: bool = False
 ) -> str:
-    """The newest messages, capped by both count and rendered character size."""
+    """The newest messages, capped by both count and rendered character size.
+
+    Preserves a leading ``<conversation-summary>`` message so long
+    post-compaction tool chains never slice the compacted summary off.
+    """
+    if not keep or not messages:
+        return ""
+    if len(messages) > keep and _is_summary_message(messages[0]):
+        selected = (
+            [messages[0], *messages[-(keep - 1) :]] if keep > 1 else [messages[0]]
+        )
+    else:
+        selected = messages[-keep:]
     lines = []
-    for message in messages[-keep:] if keep else []:
+    for message in selected:
         content = message.get("content")
         blocks = content if isinstance(content, list) else [content]
         text = "\n".join(
@@ -284,17 +345,18 @@ def render_history(
     return history
 
 
-def build_prompt(history: str, tool_name: str | None) -> str:
+def build_prompt(history: str, tool_name: str | None, *, thread_state: str = "") -> str:
     finish = (
         f"Finish by calling the {tool_name} tool from the ergo MCP server "
         "exactly once with your reply."
         if tool_name
         else "Finish with your reply as plain text."
     )
+    state_block = f"\n\n{thread_state}" if thread_state else ""
     return (
         "You are answering the latest message of this chat as the bot the "
         "workspace rules describe. Use only the tools of the ergo MCP server.\n"
-        f"{finish}\n\n<conversation>\n{history}\n</conversation>"
+        f"{finish}{state_block}\n\n<conversation>\n{history}\n</conversation>"
     )
 
 
@@ -306,19 +368,31 @@ def build_prompt(history: str, tool_name: str | None) -> str:
 class DelegateToolBridge:
     """Answers the relay's ``tools/list`` and ``tools/call`` for one turn."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         run,
         *,
         max_calls: int,
         previous_calls: int = 0,
         warning_sent: bool = False,
+        timeout_seconds: float | None = None,
+        wall_clock_warning_ratio: float = DEFAULT_WALL_CLOCK_WARNING_RATIO,
+        wall_clock_warning_sent: bool = False,
+        started_monotonic: float | None = None,
+        clock: Callable[[], float] | None = None,
     ):
         self.run = run
         self.max_calls = max_calls
         self.previous_calls = previous_calls
         self.total_budget = previous_calls + max_calls
         self.warning_sent = warning_sent
+        self.timeout_seconds = timeout_seconds
+        self.wall_clock_warning_ratio = wall_clock_warning_ratio
+        self.wall_clock_warning_sent = wall_clock_warning_sent
+        self._clock = clock
+        self.started_monotonic = (
+            self._now() if started_monotonic is None else float(started_monotonic)
+        )
         self.calls = 0
         self.steps: list[dict] = []
         self.token = secrets.token_urlsafe(32)
@@ -328,6 +402,9 @@ class DelegateToolBridge:
         self.steered = False
         self.lock = asyncio.Lock()
         self.active_connections: set[asyncio.Task] = set()
+
+    def _now(self) -> float:
+        return self._clock() if self._clock is not None else time.monotonic()
 
     def _maybe_budget_warning(self, name: str, outcome: str) -> str:
         output_tool = getattr(getattr(self.run, "spec", None), "output_tool_name", None)
@@ -345,6 +422,25 @@ class DelegateToolBridge:
         if total_calls >= threshold and remaining > 0:
             self.warning_sent = True
             return soft_budget_warning(remaining)
+        return ""
+
+    def _maybe_wall_clock_warning(self, name: str, outcome: str) -> str:
+        output_tool = getattr(getattr(self.run, "spec", None), "output_tool_name", None)
+        if (
+            self.wall_clock_warning_sent
+            or name == output_tool
+            or outcome in {"limit", "approval_pending", "revoked"}
+        ):
+            return ""
+        threshold = wall_clock_warning_threshold(
+            self.timeout_seconds, self.wall_clock_warning_ratio
+        )
+        if threshold is None:
+            return ""
+        elapsed = max(0.0, self._now() - self.started_monotonic)
+        if elapsed >= threshold:
+            self.wall_clock_warning_sent = True
+            return wall_clock_warning(elapsed, float(self.timeout_seconds))
         return ""
 
     def list_tools(self) -> dict:
@@ -417,8 +513,15 @@ class DelegateToolBridge:
                 "seconds": round(time.monotonic() - started, 3),
             }
         )
-        notice = self._maybe_budget_warning(name, outcome)
-        return _tool_result(result, is_error=is_error, notice=notice)
+        notices = [
+            n
+            for n in (
+                self._maybe_budget_warning(name, outcome),
+                self._maybe_wall_clock_warning(name, outcome),
+            )
+            if n
+        ]
+        return _tool_result(result, is_error=is_error, notices=notices)
 
     async def _dispatch(self, name: str, args: dict, tool_id: str):  # noqa: C901, PLR0911
         from django_ergo.conversation.structured import _REVOKED
@@ -541,11 +644,19 @@ class DelegateToolBridge:
             await asyncio.gather(*self.active_connections, return_exceptions=True)
 
 
-def _tool_result(result: Any, *, is_error: bool, notice: str = "") -> dict:
+def _tool_result(
+    result: Any,
+    *,
+    is_error: bool,
+    notice: str = "",
+    notices: list[str] | None = None,
+) -> dict:
     text = result if isinstance(result, str) else json.dumps(result, default=str)
     content = [{"type": "text", "text": text}]
-    if notice:
-        content.append({"type": "text", "text": notice})
+    extra = [
+        item for item in ([notice] if notice else []) + list(notices or []) if item
+    ]
+    content.extend({"type": "text", "text": item} for item in extra)
     return {"isError": bool(is_error), "content": content}
 
 
@@ -625,6 +736,9 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     messages = await sync_to_async(engine.reconstruct_messages, thread_sensitive=True)(
         session
     )
+    thread_state = await sync_to_async(render_thread_state, thread_sensitive=True)(
+        session, exclude_call_id=call.pk
+    )
     prompt = build_prompt(
         render_history(
             messages,
@@ -634,6 +748,7 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
             include_results=continuation is not None,
         ),
         spec.output_tool_name if run.submit is not None else None,
+        thread_state=thread_state,
     )
     if continuation is not None:
         transition = (
@@ -663,11 +778,19 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     warning_sent = bool(
         (call.metadata or {}).get("delegate_budget_warning_sent", False)
     )
+    wall_clock_warning_sent = bool(
+        (call.metadata or {}).get("delegate_wall_clock_warning_sent", False)
+    )
     bridge = DelegateToolBridge(
         run,
         max_calls=max(spec.max_turns - previous_calls, 0),
         previous_calls=previous_calls,
         warning_sent=warning_sent,
+        timeout_seconds=getattr(engine, "timeout", None),
+        wall_clock_warning_ratio=getattr(
+            engine, "wall_clock_warning_ratio", DEFAULT_WALL_CLOCK_WARNING_RATIO
+        ),
+        wall_clock_warning_sent=wall_clock_warning_sent,
     )
 
     async def should_stop() -> bool:
@@ -707,6 +830,7 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
         socket_path = f"{workdir.name}/ergo.sock"
         server = await bridge.serve(socket_path)
         try:
+            bridge.started_monotonic = bridge._now()  # noqa: SLF001
             outcome = await engine.run_turn(
                 prompt=prompt,
                 rules=rules,
@@ -745,11 +869,30 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
     prior_segments = list((call.metadata or {}).get("delegate_previous_segments") or [])
     if continuation is not None and previous_delegate:
         prior_segments.append(previous_delegate)
+    timeout_summary = (
+        build_timeout_summary(
+            elapsed_seconds=outcome.duration,
+            timeout_seconds=float(getattr(engine, "timeout", 0.0) or 0.0),
+            total_calls=previous_calls + bridge.calls,
+            segment_calls=bridge.calls,
+            steps=bridge.steps,
+            wall_clock_warning_sent=bridge.wall_clock_warning_sent,
+            budget_warning_sent=bridge.warning_sent,
+        )
+        if outcome.status == "timeout"
+        else None
+    )
     call.metadata = {
         **(call.metadata or {}),
         "delegate_tool_call_count": previous_calls + bridge.calls,
         "delegate_budget_warning_sent": bridge.warning_sent,
+        "delegate_wall_clock_warning_sent": bridge.wall_clock_warning_sent,
         "delegate_previous_segments": prior_segments,
+        **(
+            {"delegate_timeout_summary": timeout_summary}
+            if timeout_summary is not None
+            else {}
+        ),
         "delegate": {
             "agent": "antigravity",
             "transport": transport,
@@ -765,6 +908,11 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
             "usage": outcome.usage,
             "tool_calls": bridge.steps,
             "steps": outcome.steps,
+            **(
+                {"timeout_summary": timeout_summary}
+                if timeout_summary is not None
+                else {}
+            ),
         },
     }
     usage = outcome.usage

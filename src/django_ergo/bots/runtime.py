@@ -1105,6 +1105,19 @@ class Bot:
             privacy_session=session,
         )
 
+    def _delegate_compaction_engine_factory(
+        self, session: ConversationSession
+    ) -> Callable[[], Engine]:
+        """Build a non-delegated ancillary engine for compacting a delegated session."""
+
+        def build() -> Engine:
+            decision = self.ancillary_decision(session, pools.COMPACTION)
+            return self.make_ancillary_engine(
+                session, purpose="compaction", decision=decision
+            )
+
+        return build
+
     def _try_delegate_spec(  # noqa: PLR0913
         self,
         session: ConversationSession | None,
@@ -2149,16 +2162,19 @@ class Bot:
         spec = apply_notification_policy(
             self.reply_spec(toolkits, session, budget), metadata
         )
+        compaction_factory = None
+        if self.private_pool:
+            compaction_factory = lambda: self.make_ancillary_engine(  # noqa: E731
+                session, purpose="compaction"
+            )
+        elif getattr(turn_engine, "delegates_turn", False):
+            compaction_factory = self._delegate_compaction_engine_factory(session)
         outcome = await run_structured_call(
             spec,
             message,
             session=session,
             engine=turn_engine,
-            compaction_engine_factory=(
-                lambda: self.make_ancillary_engine(session, purpose="compaction")
-            )
-            if self.private_pool
-            else None,
+            compaction_engine_factory=compaction_factory,
             attachments=attachments,
             context_builder=builder,
             allow_approvals=budget is None,

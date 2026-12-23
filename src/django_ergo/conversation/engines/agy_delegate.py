@@ -339,10 +339,18 @@ class AgyDelegateEngine(ClaudeAPIEngine):
     spend_adapter = None
 
     def __init__(self, config: dict):
+        from django_ergo.settings import api_settings
+
         super().__init__({**config, "model": config.get("model") or "agy"})
         self.agy_model = str(config.get("model") or "")
         self.owner = str(config.get("owner") or "")
         self.timeout = float(config.get("timeout_seconds") or 600)
+        raw_ratio = config.get("wall_clock_warning_ratio")
+        if raw_ratio is None:
+            raw_ratio = getattr(
+                api_settings, "AGY_DELEGATE_WALL_CLOCK_WARNING_RATIO", 0.8
+            )
+        self.wall_clock_warning_ratio = float(raw_ratio)
         self.instructions_via = str(config.get("instructions_via") or "prompt")
         self.history_messages = int(config.get("history_messages") or 40)
         self.command = str(config.get("command") or "")
