@@ -323,29 +323,51 @@ def _record_dispatched(message_id: str) -> None:
 
 
 def _is_unrestricted_room_send(
-    sender: ConversationSession, in_reply_to: ThreadMessage | None
+    sender: ConversationSession,
+    recipient: ConversationSession | None,
+    in_reply_to: ThreadMessage | None,
+    *,
+    sender_bot=None,
+    registry: BotRegistry | None = None,
 ) -> bool:
     """Whether a ``telegram_room`` sender without an envelope is unrestricted.
 
     True only for a verified ``owner_turn`` on ``sender`` (signed-in active
-    superuser in Ergonaut) or an ``in_reply_to`` answer back to a verified
-    internal non-room bot ``ThreadMessage`` that itself carried no envelope.
+    superuser in Ergonaut, with no ``in_reply_to``) or an ``in_reply_to`` reply
+    directed back to the exact verified internal non-room, non-private bot
+    ``orig_sender`` whose message and full ancestry carry no external/untrusted
+    or forwarded provenance.
     """
     from django_ergo.bots.policy_review import AUTHENTICATED_BY
     from django_ergo.bots.policy_review import ENVELOPE_KEYS
+    from django_ergo.bots.policy_review import current_envelope
+    from django_ergo.bots.policy_review import is_verified_internal_bot_message_row
     from django_ergo.conversation.structured import current_call
 
+    env = current_envelope.get()
+    if isinstance(env, dict) and any(k in env for k in ENVELOPE_KEYS):
+        return False
+    if (
+        recipient is None
+        or getattr(recipient, "pk", None) is None
+        or getattr(sender, "user_id", None) is None
+        or recipient.user_id != sender.user_id
+    ):
+        return False
     call = current_call.get()
     if (
-        call is not None
+        in_reply_to is None
+        and call is not None
+        and getattr(call, "pk", None) is not None
         and call.session_id == getattr(sender, "pk", None)
-        and getattr(sender, "user_id", None) is not None
+        and call.status == StructuredCallStatus.IN_PROGRESS
     ):
-        call_meta = call.metadata if isinstance(call.metadata, dict) else {}
-        author = call_meta.get("message_author")
+        call_meta = call.metadata if isinstance(call.metadata, dict) else None
+        author = call_meta.get("message_author") if call_meta is not None else None
         user = getattr(sender, "user", None)
         if (
-            "thread_message" not in call_meta
+            call_meta is not None
+            and "thread_message" not in call_meta
             and "message_provenance" not in call_meta
             and not any(k in call_meta for k in ENVELOPE_KEYS)
             and isinstance(author, dict)
@@ -359,18 +381,16 @@ def _is_unrestricted_room_send(
             return True
     if in_reply_to is not None and in_reply_to.recipient_session_id == sender.pk:
         orig_sender = getattr(in_reply_to, "sender_session", None)
-        orig_meta = (
-            in_reply_to.metadata if isinstance(in_reply_to.metadata, dict) else {}
+        if orig_sender is None or recipient.pk != orig_sender.pk:
+            return False
+        ok, _kind = is_verified_internal_bot_message_row(
+            in_reply_to,
+            sender,
+            bot=sender_bot,
+            registry=registry,
+            allow_terminal_status=True,
         )
-        if (
-            orig_sender is not None
-            and orig_sender.pk != sender.pk
-            and bool(str(orig_sender.bot_name or "").strip())
-            and not (orig_sender.metadata or {}).get("telegram_room")
-            and not any(k in orig_meta for k in ENVELOPE_KEYS)
-            and not orig_meta.get("forwarded")
-        ):
-            return True
+        return ok
     return False
 
 
@@ -408,9 +428,18 @@ def _attach_turn_envelope(  # noqa: PLR0913
         and sender is not None
         and (sender.metadata or {}).get("telegram_room")
     ):
-        sender_bot = _bot_named(sender.bot_name, registry or webhooks.get_registry())
-        if policy_for_bot(sender_bot) is not None and not _is_unrestricted_room_send(
-            sender, in_reply_to
+        resolved_registry = registry or webhooks.get_registry()
+        sender_bot = _bot_named(sender.bot_name, resolved_registry)
+        if sender_bot is None:
+            combined_env = untrusted_envelope(
+                "unloaded_room_sender", session_id=str(sender.pk)
+            )
+        elif policy_for_bot(sender_bot) is not None and not _is_unrestricted_room_send(
+            sender,
+            recipient,
+            in_reply_to,
+            sender_bot=sender_bot,
+            registry=resolved_registry,
         ):
             combined_env = untrusted_envelope(
                 "restricted_room_sender", session_id=str(sender.pk)

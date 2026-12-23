@@ -1218,8 +1218,13 @@ def test_internal_bot_thread_message_allows_ergo_telegram_file_for_shared_and_lo
     )
 
     if kind == "reply":
+        storytime_main = ConversationSession.objects.create(
+            user=lee, bot_name=storytime.name, metadata={"chat": "main"}
+        )
         origin = ThreadMessage.objects.create(
-            sender_session=qa, recipient_session=devbox_sess, text="send me the render"
+            sender_session=storytime_main,
+            recipient_session=devbox_sess,
+            text="send me the render",
         )
         tm = messaging.send(
             devbox_sess,
@@ -1621,32 +1626,51 @@ def test_bot_originated_shared_attachment_enforces_snapshot_privacy_and_plugin_g
     )
     tg_tk = FunctionToolkit(tg._tools(), ctx)
 
-    dummy_call = StructuredCall.objects.create(
-        session=qa, user=lee, kind="chat_reply", request="x"
+    active_call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="x",
+        metadata={"thread_message": sent["message_id"]},
     )
     export = PrivateExport.objects.create(
         source=devbox_sess,
         destination=qa,
-        call=dummy_call,
+        call=active_call,
         authorization_id="auth-1",
     )
     shared_row.private_export = export
     shared_row.save(update_fields=["private_export"])
-    with pytest.raises(ValueError, match="Private export snapshots"):
-        tg_tk.execute_tool(
-            "ergo_telegram_file",
-            {"attachment_id": str(shared_row.id), "session_id": str(devbox_sess.id)},
-        )
+    tok = current_call.set(active_call)
+    try:
+        with pytest.raises(ValueError, match="Private export snapshots"):
+            tg_tk.execute_tool(
+                "ergo_telegram_file",
+                {
+                    "attachment_id": str(shared_row.id),
+                    "session_id": str(devbox_sess.id),
+                },
+            )
+    finally:
+        current_call.reset(tok)
     shared_row.private_export = None
     shared_row.save(update_fields=["private_export"])
 
     att_plugin = storytime.plugin("attachments")
     att_plugin.other_sessions = False
-    with pytest.raises(ValueError, match="current room session"):
-        tg_tk.execute_tool(
-            "ergo_telegram_file",
-            {"attachment_id": str(shared_row.id), "session_id": str(devbox_sess.id)},
-        )
+    tok = current_call.set(active_call)
+    try:
+        with pytest.raises(ValueError, match="current room session"):
+            tg_tk.execute_tool(
+                "ergo_telegram_file",
+                {
+                    "attachment_id": str(shared_row.id),
+                    "session_id": str(devbox_sess.id),
+                },
+            )
+    finally:
+        current_call.reset(tok)
     att_plugin.other_sessions = True
 
     (
@@ -1669,17 +1693,33 @@ def test_bot_originated_shared_attachment_enforces_snapshot_privacy_and_plugin_g
         text="priv",
         metadata={"attachments": [messaging.shared_file(priv_row)]},
     )
+    priv_call = StructuredCall.objects.create(
+        session=priv_qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="priv",
+        metadata={"thread_message": str(priv_tm.id)},
+    )
     priv_ctx = ToolContext(
         bot=priv_storytime,
         session=priv_qa,
         user=lee,
         turn={"thread_message": str(priv_tm.id)},
     )
-    with pytest.raises(ValueError, match="current room session"):
-        FunctionToolkit(priv_tg._tools(), priv_ctx).execute_tool(
-            "ergo_telegram_file",
-            {"attachment_id": str(priv_row.id), "session_id": str(priv_dev_sess.id)},
-        )
+    tok = current_call.set(priv_call)
+    try:
+        assert policy_review.verified_internal_bot_thread_message(priv_ctx) is None
+        with pytest.raises(ValueError, match="current room session"):
+            FunctionToolkit(priv_tg._tools(), priv_ctx).execute_tool(
+                "ergo_telegram_file",
+                {
+                    "attachment_id": str(priv_row.id),
+                    "session_id": str(priv_dev_sess.id),
+                },
+            )
+    finally:
+        current_call.reset(tok)
 
     human_ctx = ToolContext(
         bot=storytime, session=qa, user=lee, turn=_env(storytime, GABE_ID)
@@ -1690,3 +1730,698 @@ def test_bot_originated_shared_attachment_enforces_snapshot_privacy_and_plugin_g
             {"attachment_id": str(shared_row.id), "session_id": str(devbox_sess.id)},
         )
     assert uploads == []
+
+
+@pytest.mark.django_db
+def test_p1_1_messaging_attach_envelope_and_unrestricted_room_send_fail_closed(
+    tmp_path, lee
+):
+    from django_ergo.bots.policy_review import AUTHENTICATED_BY
+
+    registry, storytime, _devbox, _tg, qa, devbox_sess, _dev_orch, _uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    other_sess = ConversationSession.objects.create(
+        user=lee, bot_name="devbox", metadata={"chat": "other"}
+    )
+
+    # 1. Unloaded sender_bot on a telegram_room session must fail closed.
+    unloaded_room = ConversationSession.objects.create(
+        user=lee,
+        bot_name="unloaded_policy_bot",
+        metadata={"telegram_room": "qa"},
+    )
+    unloaded_tm = messaging.send(unloaded_room, devbox_sess, "from unloaded room")
+    assert UNTRUSTED_ENVELOPE_KEY in unloaded_tm.metadata
+    assert (
+        unloaded_tm.metadata[UNTRUSTED_ENVELOPE_KEY]["reason"] == "unloaded_room_sender"
+    )
+
+    # 2. Clean internal bot ThreadMessage -> reply back to exact orig_sender is allowed,
+    #    but replying with in_reply_to directed to a DIFFERENT recipient fails closed.
+    clean_from_devbox = messaging.send(
+        devbox_sess, qa, "clean request", registry=registry
+    )
+    ok_reply = messaging.send(
+        qa, devbox_sess, "reply back", in_reply_to=clean_from_devbox, registry=registry
+    )
+    assert UNTRUSTED_ENVELOPE_KEY not in ok_reply.metadata
+
+    wrong_recipient = messaging.send(
+        qa,
+        other_sess,
+        "misdirected reply",
+        in_reply_to=clean_from_devbox,
+        registry=registry,
+    )
+    assert UNTRUSTED_ENVELOPE_KEY in wrong_recipient.metadata
+
+    # 3. orig_sender / provenance / 2-hop ancestry / record / forwarded / private checks
+    (
+        priv_reg,
+        priv_storytime,
+        _priv_devbox,
+        _priv_tg,
+        priv_qa,
+        priv_dev_sess,
+        _priv_orch,
+        _priv_uploads,
+    ) = _policy_media_world(tmp_path / "priv_p1_1", lee, devbox_private=True)
+    priv_in = ThreadMessage.objects.create(
+        sender_session=priv_dev_sess, recipient_session=priv_qa, text="from private"
+    )
+    priv_reply = messaging.send(
+        priv_qa,
+        priv_dev_sess,
+        "reply to private",
+        in_reply_to=priv_in,
+        registry=priv_reg,
+    )
+    assert UNTRUSTED_ENVELOPE_KEY in priv_reply.metadata
+
+    svc_sender = ConversationSession.objects.create(
+        user=lee, bot_name="devbox", metadata={"service_request": "req-1"}
+    )
+    svc_in = ThreadMessage.objects.create(
+        sender_session=svc_sender, recipient_session=qa, text="from service sess"
+    )
+    svc_reply = messaging.send(
+        qa, svc_sender, "reply", in_reply_to=svc_in, registry=registry
+    )
+    assert UNTRUSTED_ENVELOPE_KEY in svc_reply.metadata
+
+    fwd_prov_in = ThreadMessage.objects.create(
+        sender_session=devbox_sess,
+        recipient_session=qa,
+        text="fwd prov",
+        metadata={
+            "message_provenance": {"kind": "forwarded"},
+            "message_author": {"kind": "telegram_user", "ref": GABE_ID},
+        },
+    )
+    fwd_reply = messaging.send(
+        qa, devbox_sess, "reply", in_reply_to=fwd_prov_in, registry=registry
+    )
+    assert UNTRUSTED_ENVELOPE_KEY in fwd_reply.metadata
+
+    record_in = ThreadMessage.objects.create(
+        sender_session=devbox_sess,
+        recipient_session=qa,
+        text="record only",
+        metadata={"reply_mode": "record", "report": True},
+    )
+    rec_reply = messaging.send(
+        qa, devbox_sess, "reply", in_reply_to=record_in, registry=registry
+    )
+    assert UNTRUSTED_ENVELOPE_KEY in rec_reply.metadata
+
+    # 2-hop tainted grandparent on in_reply_to must fail closed
+    tainted_gp = ThreadMessage.objects.create(
+        sender_session=qa,
+        recipient_session=other_sess,
+        text="gabe origin",
+        metadata=_env(storytime, GABE_ID),
+    )
+    mid_parent = ThreadMessage.objects.create(
+        sender_session=devbox_sess,
+        recipient_session=qa,
+        in_reply_to=tainted_gp,
+        text="clean middle",
+    )
+    two_hop_reply = messaging.send(
+        qa, devbox_sess, "reply", in_reply_to=mid_parent, registry=registry
+    )
+    assert UNTRUSTED_ENVELOPE_KEY in two_hop_reply.metadata
+
+    # 4. Verified owner_turn (in_reply_to=None) is allowed; passing in_reply_to does not bypass
+    owner_call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="owner ask",
+        metadata={
+            "message_author": {
+                "kind": "django_user",
+                "ref": str(lee.pk),
+                "authenticated_by": AUTHENTICATED_BY,
+            }
+        },
+    )
+    tok = current_call.set(owner_call)
+    try:
+        owner_tm = messaging.send(qa, devbox_sess, "owner send", registry=registry)
+        assert UNTRUSTED_ENVELOPE_KEY not in owner_tm.metadata
+        owner_bad_reply = messaging.send(
+            qa,
+            other_sess,
+            "owner with bad reply",
+            in_reply_to=fwd_prov_in,
+            registry=registry,
+        )
+        assert UNTRUSTED_ENVELOPE_KEY in owner_bad_reply.metadata
+    finally:
+        current_call.reset(tok)
+
+
+@pytest.mark.django_db
+def test_p1_2_verified_internal_bot_thread_message_record_status_and_call_gates(
+    settings, tmp_path, lee
+):
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    settings.MEDIA_ROOT = tmp_path / "media"
+    registry, storytime, _devbox, _tg, qa, devbox_sess, _dev_orch, _uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    local_row = save_session_file(qa, "local.png", b"\x89PNG", media_type="image/png")
+
+    def _check_denied(tm_obj, call_obj=None):
+        ctx = ToolContext(
+            bot=storytime,
+            session=qa,
+            user=lee,
+            turn={"thread_message": str(tm_obj.id)},
+        )
+        tok = current_call.set(call_obj) if call_obj is not None else None
+        try:
+            assert policy_review.verified_internal_bot_thread_message(ctx) is None
+            verdict = async_to_sync(policy_review.review_tool_call)(
+                ctx, "ergo_telegram_file", {"attachment_id": str(local_row.id)}, "tu"
+            )
+            assert verdict.decision == "deny"
+        finally:
+            if tok is not None:
+                current_call.reset(tok)
+
+    def _active_call_for(
+        tm_obj, *, meta=None, session=qa, status=StructuredCallStatus.IN_PROGRESS
+    ):
+        return StructuredCall.objects.create(
+            session=session,
+            user=lee,
+            kind="chat_reply",
+            status=status,
+            request="x",
+            metadata={"thread_message": str(tm_obj.id)} if meta is None else meta,
+        )
+
+    # Baseline: genuine DELIVERED message with bound active call verifies.
+    good_tm = messaging.send(devbox_sess, qa, "clean", registry=registry)
+    good_tm.status = ThreadMessageStatus.DELIVERED
+    good_tm.save(update_fields=["status"])
+    tok = current_call.set(_active_call_for(good_tm))
+    try:
+        ctx_ok = ToolContext(
+            bot=storytime,
+            session=qa,
+            user=lee,
+            turn={"thread_message": str(good_tm.id)},
+        )
+        assert policy_review.verified_internal_bot_thread_message(ctx_ok) == good_tm
+    finally:
+        current_call.reset(tok)
+
+    # (a) reply_mode="record" (even if status forced to DELIVERED) fails closed.
+    record_tm = ThreadMessage.objects.create(
+        sender_session=devbox_sess,
+        recipient_session=qa,
+        text="recorded note",
+        status=ThreadMessageStatus.DELIVERED,
+        metadata={"reply_mode": "record", "report": True},
+    )
+    _check_denied(record_tm, _active_call_for(record_tm))
+
+    # (b) ANSWERED and FAILED ThreadMessage rows fail closed (WAITING still allowed).
+    for bad_status in (ThreadMessageStatus.ANSWERED, ThreadMessageStatus.FAILED):
+        stale_tm = messaging.send(
+            devbox_sess, qa, f"status {bad_status}", registry=registry
+        )
+        stale_tm.status = bad_status
+        stale_tm.save(update_fields=["status"])
+        _check_denied(stale_tm, _active_call_for(stale_tm))
+
+    waiting_tm = messaging.send(devbox_sess, qa, "waiting", registry=registry)
+    waiting_tm.status = ThreadMessageStatus.WAITING
+    waiting_tm.save(update_fields=["status"])
+    tok = current_call.set(_active_call_for(waiting_tm))
+    try:
+        assert (
+            policy_review.verified_internal_bot_thread_message(
+                ToolContext(
+                    bot=storytime,
+                    session=qa,
+                    user=lee,
+                    turn={"thread_message": str(waiting_tm.id)},
+                )
+            )
+            == waiting_tm
+        )
+    finally:
+        current_call.reset(tok)
+
+    # (c) Non-thread current_call, missing current_call, wrong session, or COMPLETED call fail closed.
+    _check_denied(good_tm, None)
+    _check_denied(good_tm, _active_call_for(good_tm, meta={}))
+    _check_denied(
+        good_tm, _active_call_for(good_tm, meta={"thread_message": str(waiting_tm.id)})
+    )
+    _check_denied(good_tm, _active_call_for(good_tm, session=devbox_sess))
+    _check_denied(
+        good_tm, _active_call_for(good_tm, status=StructuredCallStatus.COMPLETED)
+    )
+
+
+@pytest.mark.django_db
+def test_p1_2_verified_internal_bot_thread_message_rejects_private_and_unloaded_senders(
+    settings, tmp_path, lee
+):
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, _tg, qa, _devbox_sess, _dev_orch, _uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    local_row = save_session_file(qa, "local.png", b"\x89PNG", media_type="image/png")
+
+    # (e) Unloaded bot sender fails closed even for local room files.
+    unloaded_bot_sess = ConversationSession.objects.create(
+        user=lee, bot_name="ghost_unloaded_bot"
+    )
+    ghost_tm = ThreadMessage.objects.create(
+        sender_session=unloaded_bot_sess,
+        recipient_session=qa,
+        text="from ghost",
+        status=ThreadMessageStatus.DELIVERED,
+    )
+    ghost_call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="x",
+        metadata={"thread_message": str(ghost_tm.id)},
+    )
+    tok = current_call.set(ghost_call)
+    try:
+        ghost_ctx = ToolContext(
+            bot=storytime,
+            session=qa,
+            user=lee,
+            turn={"thread_message": str(ghost_tm.id)},
+        )
+        assert policy_review.verified_internal_bot_thread_message(ghost_ctx) is None
+        verdict = async_to_sync(policy_review.review_tool_call)(
+            ghost_ctx, "ergo_telegram_file", {"attachment_id": str(local_row.id)}, "tu"
+        )
+        assert verdict.decision == "deny"
+    finally:
+        current_call.reset(tok)
+
+    # (e) Private bot sender fails closed even for local room files.
+    (
+        _priv_reg,
+        priv_storytime,
+        _priv_devbox,
+        _priv_tg,
+        priv_qa,
+        priv_dev_sess,
+        _priv_orch,
+        _priv_uploads,
+    ) = _policy_media_world(tmp_path / "priv_p1_2", lee, devbox_private=True)
+    priv_local = save_session_file(
+        priv_qa, "local.png", b"\x89PNG", media_type="image/png"
+    )
+    priv_tm = ThreadMessage.objects.create(
+        sender_session=priv_dev_sess,
+        recipient_session=priv_qa,
+        text="from private bot",
+        status=ThreadMessageStatus.DELIVERED,
+    )
+    priv_call = StructuredCall.objects.create(
+        session=priv_qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="x",
+        metadata={"thread_message": str(priv_tm.id)},
+    )
+    tok = current_call.set(priv_call)
+    try:
+        priv_ctx = ToolContext(
+            bot=priv_storytime,
+            session=priv_qa,
+            user=lee,
+            turn={"thread_message": str(priv_tm.id)},
+        )
+        assert policy_review.verified_internal_bot_thread_message(priv_ctx) is None
+        verdict = async_to_sync(policy_review.review_tool_call)(
+            priv_ctx, "ergo_telegram_file", {"attachment_id": str(priv_local.id)}, "tu"
+        )
+        assert verdict.decision == "deny"
+    finally:
+        current_call.reset(tok)
+
+
+@pytest.mark.django_db
+def test_p1_2_verified_internal_bot_thread_message_ancestry_cycle_and_depth_gates(
+    settings, tmp_path, lee
+):
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, _tg, qa, devbox_sess, _dev_orch, _uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    local_row = save_session_file(qa, "local.png", b"\x89PNG", media_type="image/png")
+    storytime_main = ConversationSession.objects.create(
+        user=lee, bot_name=storytime.name, metadata={"chat": "main"}
+    )
+
+    def _check_denied(tm_obj):
+        call_obj = StructuredCall.objects.create(
+            session=qa,
+            user=lee,
+            kind="chat_reply",
+            status=StructuredCallStatus.IN_PROGRESS,
+            request="x",
+            metadata={"thread_message": str(tm_obj.id)},
+        )
+        ctx = ToolContext(
+            bot=storytime,
+            session=qa,
+            user=lee,
+            turn={"thread_message": str(tm_obj.id)},
+        )
+        tok = current_call.set(call_obj)
+        try:
+            assert policy_review.verified_internal_bot_thread_message(ctx) is None
+            verdict = async_to_sync(policy_review.review_tool_call)(
+                ctx, "ergo_telegram_file", {"attachment_id": str(local_row.id)}, "tu"
+            )
+            assert verdict.decision == "deny"
+        finally:
+            current_call.reset(tok)
+
+    # (d) 2-hop tainted grandparent carrying any ENVELOPE_KEY fails closed.
+    for env_payload in (
+        _env(storytime, GABE_ID),
+        {"telegram_reply_target": _env(storytime, GABE_ID)["telegram_reply_target"]},
+        {"service_actor": {"verified": True}},
+        {UNTRUSTED_ENVELOPE_KEY: {"reason": "bad"}},
+    ):
+        gp = ThreadMessage.objects.create(
+            sender_session=storytime_main,
+            recipient_session=devbox_sess,
+            text="gp tainted",
+            metadata=env_payload,
+        )
+        parent = ThreadMessage.objects.create(
+            sender_session=storytime_main,
+            recipient_session=devbox_sess,
+            in_reply_to=gp,
+            text="clean parent",
+        )
+        leaf = ThreadMessage.objects.create(
+            sender_session=devbox_sess,
+            recipient_session=qa,
+            in_reply_to=parent,
+            text="clean leaf",
+            status=ThreadMessageStatus.DELIVERED,
+        )
+        _check_denied(leaf)
+
+    # Forwarded parent, restricted room parent, and system/human parent fail closed.
+    for bad_parent in (
+        ThreadMessage.objects.create(
+            sender_session=storytime_main,
+            recipient_session=devbox_sess,
+            text="fwd parent",
+            metadata={
+                "forwarded": True,
+                "message_provenance": {"kind": "forwarded"},
+                "message_author": {"kind": "telegram_user", "ref": GABE_ID},
+            },
+        ),
+        ThreadMessage.objects.create(
+            sender_session=qa,
+            recipient_session=devbox_sess,
+            text="from room",
+        ),
+        ThreadMessage.objects.create(
+            sender_session=None,
+            recipient_session=devbox_sess,
+            text="system event",
+        ),
+    ):
+        leaf = ThreadMessage.objects.create(
+            sender_session=devbox_sess,
+            recipient_session=qa,
+            in_reply_to=bad_parent,
+            text="reply to bad parent",
+            status=ThreadMessageStatus.DELIVERED,
+        )
+        _check_denied(leaf)
+
+    # Cycle protection (p1 -> p2 -> p1)
+    cyc1 = ThreadMessage.objects.create(
+        sender_session=storytime_main, recipient_session=devbox_sess, text="c1"
+    )
+    cyc2 = ThreadMessage.objects.create(
+        sender_session=storytime_main,
+        recipient_session=devbox_sess,
+        in_reply_to=cyc1,
+        text="c2",
+    )
+    cyc1.in_reply_to = cyc2
+    cyc1.save(update_fields=["in_reply_to"])
+    leaf_cyc = ThreadMessage.objects.create(
+        sender_session=devbox_sess,
+        recipient_session=qa,
+        in_reply_to=cyc2,
+        text="leaf cyc",
+        status=ThreadMessageStatus.DELIVERED,
+    )
+    _check_denied(leaf_cyc)
+
+    # Depth limit exceeded
+    chain = None
+    for idx in range(policy_review.MAX_THREAD_MESSAGE_ANCESTOR_DEPTH + 2):
+        chain = ThreadMessage.objects.create(
+            sender_session=storytime_main,
+            recipient_session=devbox_sess,
+            in_reply_to=chain,
+            text=f"hop {idx}",
+        )
+    leaf_deep = ThreadMessage.objects.create(
+        sender_session=devbox_sess,
+        recipient_session=qa,
+        in_reply_to=chain,
+        text="too deep",
+        status=ThreadMessageStatus.DELIVERED,
+    )
+    _check_denied(leaf_deep)
+
+
+@pytest.mark.django_db
+def test_p1_3_link_for_context_fails_closed_when_rooms_empty(settings, tmp_path, lee):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, tg, qa, _devbox_sess, _dev_orch, uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    qa.metadata = {
+        "telegram_room": "qa",
+        "telegram": {"chat_id": ADMIN_CHAT_ID, "title": "Stale Admin"},
+    }
+    qa.save(update_fields=["metadata"])
+    local_row = save_session_file(qa, "local.png", b"\x89PNG", media_type="image/png")
+
+    # De-configuring ALL rooms (empty self.rooms) must NOT fall back to stale chat_link.
+    tg.rooms = {}
+    ctx = ToolContext(bot=storytime, session=qa, user=lee, turn={})
+    assert tg.link_for_context(ctx) == {}
+    res = FunctionToolkit(tg._tools(), ctx).execute_tool(
+        "ergo_telegram_file", {"attachment_id": str(local_row.id)}
+    )
+    assert "No Telegram chat" in res
+    assert uploads == []
+
+    # Non-room sessions still resolve chat_link normally when self.rooms is empty.
+    dm = ConversationSession.objects.create(
+        user=lee,
+        bot_name=storytime.name,
+        metadata={"telegram": {"chat_id": 12345, "title": "DM"}},
+    )
+    assert tg.link_for_context(ToolContext(bot=storytime, session=dm, user=lee)) == {
+        "chat_id": 12345,
+        "title": "DM",
+    }
+
+
+@pytest.mark.django_db
+def test_p2_shared_source_checks_uuid_normalization_and_resume_thread_binding(
+    settings, tmp_path, lee
+):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    registry, storytime, _devbox, tg, qa, devbox_sess, dev_orch, uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    local_row = save_session_file(qa, "local.png", b"\x89PNG", media_type="image/png")
+    shared_row = save_session_file(
+        devbox_sess, "clip.mp4", b"\x00\x00\x00\x18ftypmp42", media_type="video/mp4"
+    )
+
+    # P2-1: source session carrying service_request or unloaded bot fails closed.
+    svc_source = ConversationSession.objects.create(
+        user=lee, bot_name="devbox", metadata={"service_request": "req-99"}
+    )
+    svc_file = save_session_file(svc_source, "svc.mp4", b"v", media_type="video/mp4")
+    tm_svc_share = ThreadMessage.objects.create(
+        sender_session=devbox_sess,
+        recipient_session=qa,
+        text="share svc",
+        metadata={"attachments": [messaging.shared_file(svc_file)]},
+    )
+    call_svc = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="x",
+        metadata={"thread_message": str(tm_svc_share.id)},
+    )
+    tok = current_call.set(call_svc)
+    try:
+        with pytest.raises(ValueError, match="current room session"):
+            FunctionToolkit(
+                tg._tools(),
+                ToolContext(
+                    bot=storytime,
+                    session=qa,
+                    user=lee,
+                    turn={"thread_message": str(tm_svc_share.id)},
+                ),
+            ).execute_tool(
+                "ergo_telegram_file",
+                {"attachment_id": str(svc_file.id), "session_id": str(svc_source.id)},
+            )
+    finally:
+        current_call.reset(tok)
+
+    # P2-2: uppercase/hex session_id matching ctx.session.id resolves locally; None session fails closed.
+    clean_tm = messaging.send(devbox_sess, qa, "local upload", registry=registry)
+    clean_call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        request="x",
+        metadata={"thread_message": str(clean_tm.id)},
+    )
+    tok = current_call.set(clean_call)
+    try:
+        ctx_local = ToolContext(
+            bot=storytime,
+            session=qa,
+            user=lee,
+            turn={"thread_message": str(clean_tm.id)},
+        )
+        res = FunctionToolkit(tg._tools(), ctx_local).execute_tool(
+            "ergo_telegram_file",
+            {"attachment_id": str(local_row.id), "session_id": str(qa.id).upper()},
+        )
+        assert "Sent to Telegram" in res
+        assert len(uploads) == 1
+    finally:
+        current_call.reset(tok)
+
+    dm_link = {"chat_id": 555, "title": "DM"}
+    with pytest.raises(ValueError, match="No active conversation session"):
+        FunctionToolkit(
+            tg._tools(),
+            ToolContext(
+                bot=storytime,
+                session=None,
+                user=lee,
+                turn={"telegram_reply_target": dm_link},
+            ),
+        ).execute_tool("ergo_telegram_file", {"attachment_id": str(local_row.id)})
+
+    # P2-3: Bot.resume preserves thread_message binding on non-envelope internal bot turns.
+    uploads.clear()
+    sent = json.loads(
+        dev_orch.execute_tool(
+            "ergo_thread_send",
+            {
+                "bot": storytime.name,
+                "thread": str(qa.id),
+                "message": "Run approval then upload clip.mp4",
+                "attachments": [str(shared_row.id)],
+            },
+        )
+    )
+    tm_resume = ThreadMessage.objects.get(id=sent["message_id"])
+    from django_ergo.conversation.models import MessageBlock
+    from django_ergo.conversation.models import SessionMessage
+    from django_ergo.conversation.models import ThreadMessageStatus
+
+    tm_resume.status = ThreadMessageStatus.WAITING
+    tm_resume.save(update_fields=["status"])
+    u_msg = SessionMessage.objects.create(session=qa, role="user", sequence=1)
+    MessageBlock.objects.create(
+        message=u_msg, sequence=0, block_type="text", text=tm_resume.text
+    )
+    a_msg = SessionMessage.objects.create(session=qa, role="assistant", sequence=2)
+    MessageBlock.objects.create(
+        message=a_msg,
+        sequence=0,
+        block_type="tool_use",
+        tool_use_id="t_wait",
+        tool_name="sensitive_action",
+        tool_input={"item": "prep"},
+    )
+    paused_call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.AWAITING_APPROVAL,
+        first_sequence=1,
+        last_sequence=2,
+        request=tm_resume.text,
+        metadata={
+            "thread_message": str(tm_resume.id),
+            "message_author": {
+                "kind": "bot",
+                "ref": "devbox",
+                "display_name": "devbox",
+            },
+            "message_provenance": {"kind": "message"},
+            "pending_approvals": [
+                {
+                    "id": "t_wait",
+                    "name": "sensitive_action",
+                    "input": {"item": "prep"},
+                }
+            ],
+        },
+    )
+    storytime.make_engine = lambda _s: claude_engine(
+        claude_tool(
+            "ergo_telegram_file",
+            {
+                "attachment_id": str(shared_row.id),
+                "session_id": str(devbox_sess.id),
+                "caption": "After resume",
+            },
+            tool_id="f_after_resume",
+        ),
+        say("Uploaded after resume."),
+    )
+    storytime.route = lambda _s: None
+    resumed = async_to_sync(storytime.resume)(
+        qa, {"t_wait": True}, call_id=str(paused_call.id)
+    )
+    assert resumed.call is not None
+    assert resumed.error == ""
+    assert len(uploads) == 1
+    assert uploads[0][2] == "clip.mp4"
