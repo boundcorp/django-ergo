@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import tempfile
 import uuid
 from pathlib import Path
@@ -32,9 +33,12 @@ from django_ergo.bots.policy_review import verify_envelope_signature
 from django_ergo.bots.registry import BotRegistry
 from django_ergo.bots.runtime import Bot
 from django_ergo.bots.runtime import TurnResult
+from django_ergo.bots.tools import FunctionToolkit
 from django_ergo.bots.tools import ToolContext
+from django_ergo.conversation.attachments import save_session_file
 from django_ergo.conversation.messages import add_message
 from django_ergo.conversation.models import ConversationSession
+from django_ergo.conversation.models import PrivateExport
 from django_ergo.conversation.models import StructuredCall
 from django_ergo.conversation.models import StructuredCallStatus
 from django_ergo.conversation.models import ThreadMessage
@@ -45,6 +49,8 @@ from django_ergo.plugins.telegram import TelegramPlugin
 from django_ergo.plugins.telegram import approvals_stamp
 from tests.test_bots import say
 from tests.test_conversation_structured import claude_engine
+from tests.test_conversation_structured import claude_tool
+from tests.test_policy_review import FakeReviewerEngine
 
 User = get_user_model()
 
@@ -1064,3 +1070,623 @@ def test_refusal_note_never_breaks_a_partner_turn_authorization(tmp_path, lee):
         current_call.reset(tok)
     assert reason == ""
     assert auth.user_messages == ("Gabe request",)
+
+
+# -- Bot-originated ThreadMessage exemption for ergo_telegram_file ------------
+
+
+def _policy_media_world(
+    tmp_path: Path,
+    lee,
+    *,
+    devbox_private: bool = False,
+    other_sessions: bool = True,
+):
+    from django_ergo.bots.orchestrator import orchestrator_toolkit
+
+    registry = BotRegistry()
+    storytime_dir = tmp_path / "storytime"
+    (storytime_dir / "tools").mkdir(parents=True, exist_ok=True)
+    (storytime_dir / "tools" / "dummy_task.py").write_text(
+        """
+from django_ergo.bots.tools import bot_tool
+
+@bot_tool(takes_context=True, requires_approval=True)
+def sensitive_action(ctx, item: str) -> str:
+    return f"executed:{item}"
+""",
+        encoding="utf-8",
+    )
+    (storytime_dir / "bot.yaml").write_text(
+        f"""
+name: storytime
+description: Storytime policy media test bot
+tools:
+  - tools/dummy_task.py
+plugins:
+  - name: attachments
+    other_sessions: {"true" if other_sessions else "false"}
+  - name: telegram
+    token_env: STORYTIME_TEST_TG_TOKEN
+    owner: lee
+    mode: polling
+    replies: tool
+    notify_delegations: false
+    users:
+{STORYTIME_USERS}
+    rooms:
+      admin:
+        chat_id: {ADMIN_CHAT_ID}
+        title: Telegram
+        respond_to:
+          roles: [super_admin, owner, writer]
+          messages: tags
+        non_super_admin_skills: [attachments, telegram, dummy_task]
+      qa:
+        chat_id: {QA_CHAT_ID}
+        title: "Telegram: SlopDrama QA"
+        respond_to:
+          roles: [super_admin, owner, writer]
+          messages: tags
+        non_super_admin_skills: [attachments, telegram, dummy_task]
+    policy:
+      version: "2026-12-23.1"
+      super_admin_roles: [super_admin]
+      non_super_admin_skills: [attachments, telegram, dummy_task]
+      non_super_admin_call_bots: []
+      review_exempt_tools: [ergo_telegram_message]
+      roles:
+        super_admin: Full studio and system admin.
+        owner: Broad Storytime studio administration.
+        writer: Zero-cost drafting and QA notes.
+""",
+        encoding="utf-8",
+    )
+    (storytime_dir / "agents.md").write_text("Storytime.\n", encoding="utf-8")
+    storytime = Bot.load(storytime_dir)
+    registry.add(storytime)
+
+    devbox_dir = tmp_path / "devbox"
+    devbox_dir.mkdir(parents=True, exist_ok=True)
+    private_block = "private: true\n" if devbox_private else ""
+    (devbox_dir / "bot.yaml").write_text(
+        f"""
+name: devbox
+description: Internal devbox bot
+{private_block}permissions:
+  call_bots: [storytime]
+plugins:
+  - name: attachments
+    other_sessions: true
+""",
+        encoding="utf-8",
+    )
+    (devbox_dir / "agents.md").write_text("Devbox.\n", encoding="utf-8")
+    devbox = Bot.load(devbox_dir)
+    registry.add(devbox)
+
+    uploads: list[tuple] = []
+
+    class FakeMediaAPI:
+        async def upload(self, method, field, filename, media_type, data, **params):
+            uploads.append((method, field, filename, media_type, data, params))
+            return {"message_id": 900 + len(uploads)}
+
+        async def call(self, method, **params):
+            return {"message_id": 950}
+
+    tg: TelegramPlugin = storytime.plugin("telegram")
+    tg.api = FakeMediaAPI()
+
+    qa = ConversationSession.objects.create(
+        user=lee,
+        bot_name=storytime.name,
+        metadata={"telegram_room": "qa", "telegram_chat_id": QA_CHAT_ID},
+    )
+    devbox_sess = ConversationSession.objects.create(
+        user=lee, bot_name=devbox.name, metadata={"chat": "main"}
+    )
+    dev_orch = orchestrator_toolkit(
+        ToolContext(bot=devbox, session=devbox_sess, user=lee)
+    )
+    return registry, storytime, devbox, tg, qa, devbox_sess, dev_orch, uploads
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("kind", ["message", "report", "reply"])
+def test_internal_bot_thread_message_allows_ergo_telegram_file_for_shared_and_local_files(
+    settings, tmp_path, lee, kind
+):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    (
+        _registry,
+        storytime,
+        _devbox,
+        _tg,
+        qa,
+        devbox_sess,
+        dev_orch,
+        uploads,
+    ) = _policy_media_world(tmp_path, lee)
+    assert "ergo_telegram_file" not in policy_review.DEFAULT_REVIEW_EXEMPT_TOOLS
+
+    shared_row = save_session_file(
+        devbox_sess, "render.mp4", b"\x00\x00\x00\x18ftypmp42", media_type="video/mp4"
+    )
+    local_row = save_session_file(
+        qa, "local.png", b"\x89PNG\r\n\x1a\n", media_type="image/png"
+    )
+
+    if kind == "reply":
+        origin = ThreadMessage.objects.create(
+            sender_session=qa, recipient_session=devbox_sess, text="send me the render"
+        )
+        tm = messaging.send(
+            devbox_sess,
+            qa,
+            "Here is the reply render",
+            in_reply_to=origin,
+            metadata={"attachments": [messaging.shared_file(shared_row)]},
+        )
+    else:
+        sent = json.loads(
+            dev_orch.execute_tool(
+                "ergo_thread_send",
+                {
+                    "bot": storytime.name,
+                    "thread": str(qa.id),
+                    "message": f"Bot {kind} with video",
+                    "attachments": [str(shared_row.id)],
+                    "reply_mode": "notification" if kind == "report" else "auto",
+                },
+            )
+        )
+        tm = ThreadMessage.objects.get(id=sent["message_id"])
+        if kind == "report":
+            tm.metadata = {
+                **tm.metadata,
+                "report": True,
+                "message_provenance": {
+                    **tm.metadata["message_provenance"],
+                    "kind": "report",
+                },
+            }
+            tm.save(update_fields=["metadata"])
+
+    storytime.make_engine = lambda _s: claude_engine(
+        claude_tool(
+            "ergo_telegram_file",
+            {
+                "attachment_id": str(shared_row.id),
+                "session_id": str(devbox_sess.id),
+                "caption": f"Shared ({kind})",
+            },
+            tool_id="f_shared",
+        ),
+        claude_tool(
+            "ergo_telegram_file",
+            {"attachment_id": str(local_row.id), "caption": f"Local ({kind})"},
+            tool_id="f_local",
+        ),
+        say("Delivered both."),
+    )
+    storytime.route = lambda _s: None
+    result = async_to_sync(storytime.ask)(qa, tm.text, thread_message=tm)
+    assert result.error == ""
+    assert len(uploads) == 2
+    assert uploads[0][0] == "sendVideo"
+    assert uploads[0][2] == "render.mp4"
+    assert uploads[0][5]["chat_id"] == QA_CHAT_ID
+    assert uploads[0][5]["supports_streaming"] is True
+    assert uploads[1][0] == "sendPhoto"
+    assert uploads[1][2] == "local.png"
+    assert uploads[1][5]["chat_id"] == QA_CHAT_ID
+    audits = result.call.metadata["policy_reviews"]
+    assert len(audits) == 2
+    assert all(
+        a["decision"] == "allow"
+        and a["reason"] == "verified_internal_bot_thread_message"
+        and a["room_id"] == "qa"
+        for a in audits
+    )
+
+
+@pytest.mark.django_db
+def test_human_telegram_turn_still_requires_policy_review_for_ergo_telegram_file(
+    settings, tmp_path, lee, monkeypatch
+):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, _tg, qa, _devbox_sess, _dev_orch, uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    row = save_session_file(qa, "cut.mp4", b"video", media_type="video/mp4")
+    reviewer = FakeReviewerEngine(
+        json.dumps({"decision": "deny", "reason": "Writers cannot upload unreviewed."})
+    )
+    monkeypatch.setattr(
+        policy_review,
+        "reviewer_engine",
+        lambda _b, _m: (reviewer, "claude/test-small"),
+    )
+    gabe_env = _env(storytime, GABE_ID)
+    storytime.make_engine = lambda _s: claude_engine(
+        claude_tool("ergo_telegram_file", {"attachment_id": str(row.id)}, tool_id="f1"),
+        say("Denied."),
+    )
+    storytime.route = lambda _s: None
+    result = async_to_sync(storytime.ask)(
+        qa,
+        "@storytime send cut",
+        author={"kind": "telegram_user", "ref": GABE_ID},
+        turn_metadata=gabe_env,
+    )
+    assert len(reviewer.calls) == 1
+    assert uploads == []
+    assert result.call.metadata["policy_reviews"][0]["decision"] == "deny"
+
+
+@pytest.mark.django_db
+def test_thread_message_with_external_or_untrusted_envelope_is_not_bot_exempt(
+    settings, tmp_path, lee, monkeypatch
+):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, _tg, qa, devbox_sess, _dev_orch, uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    row = save_session_file(devbox_sess, "clip.mp4", b"video", media_type="video/mp4")
+    local_row = save_session_file(qa, "local.mp4", b"video", media_type="video/mp4")
+    gabe_env = _env(storytime, GABE_ID)
+
+    # 1. Propagated telegram_actor stays reviewed as a human actor (never bot-exempt)
+    tm_tg = ThreadMessage.objects.create(
+        sender_session=devbox_sess,
+        recipient_session=qa,
+        text="Propagated Gabe message",
+        metadata={**gabe_env, "attachments": [messaging.shared_file(row)]},
+    )
+    reviewer = FakeReviewerEngine(
+        json.dumps({"decision": "deny", "reason": "Must review Gabe turns."})
+    )
+    monkeypatch.setattr(
+        policy_review,
+        "reviewer_engine",
+        lambda _b, _m: (reviewer, "claude/test-small"),
+    )
+    ctx_tg = ToolContext(
+        bot=storytime,
+        session=qa,
+        user=lee,
+        turn={"thread_message": str(tm_tg.id), **gabe_env},
+    )
+    assert policy_review.verified_internal_bot_thread_message(ctx_tg) is None
+    with pytest.raises(ValueError, match="current room session"):
+        FunctionToolkit(_tg._tools(), ctx_tg).execute_tool(
+            "ergo_telegram_file",
+            {"attachment_id": str(row.id), "session_id": str(devbox_sess.id)},
+        )
+
+    # 2. service_actor, bare telegram_reply_target, or untrusted_envelope on turn/DB
+    for extra_env in (
+        {"telegram_reply_target": gabe_env["telegram_reply_target"]},
+        {"service_actor": {"verified": True, "issuer": {"kind": "service"}}},
+        {UNTRUSTED_ENVELOPE_KEY: {"reason": "tampered"}},
+    ):
+        tm_bad = ThreadMessage.objects.create(
+            sender_session=devbox_sess,
+            recipient_session=qa,
+            text="Tainted",
+            metadata={**extra_env, "attachments": [messaging.shared_file(row)]},
+        )
+        ctx_bad = ToolContext(
+            bot=storytime,
+            session=qa,
+            user=lee,
+            turn={"thread_message": str(tm_bad.id), **extra_env},
+        )
+        assert policy_review.verified_internal_bot_thread_message(ctx_bad) is None
+        verdict = async_to_sync(policy_review.review_tool_call)(
+            ctx_bad, "ergo_telegram_file", {"attachment_id": str(local_row.id)}, "tu1"
+        )
+        assert verdict.decision != "allow"
+
+    # 3. Restricted telegram_room session calling messaging.send without an envelope
+    #    propagates untrusted_envelope fail-closed (never clean bot-originated).
+    tainted_tm = messaging.send(qa, devbox_sess, "Room attempt without envelope")
+    assert UNTRUSTED_ENVELOPE_KEY in tainted_tm.metadata
+    assert uploads == []
+
+
+@pytest.mark.django_db
+def test_forged_or_malformed_thread_message_fails_closed(settings, tmp_path, lee):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, _tg, qa, devbox_sess, _dev_orch, _uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    other_room = ConversationSession.objects.create(
+        user=lee, bot_name=storytime.name, metadata={"telegram_room": "admin"}
+    )
+    other_user = User.objects.create_user(username="other-user")
+    other_user_sess = ConversationSession.objects.create(
+        user=other_user, bot_name="devbox"
+    )
+    non_bot_sess = ConversationSession.objects.create(user=lee, bot_name="")
+    local_row = save_session_file(qa, "local.mp4", b"video", media_type="video/mp4")
+
+    # Wrong recipient, no sender, self-send, room sender, cross-user sender, non-bot sender
+    bad_messages = [
+        ThreadMessage.objects.create(
+            sender_session=devbox_sess, recipient_session=other_room, text="wrong rcpt"
+        ),
+        ThreadMessage.objects.create(
+            sender_session=None, recipient_session=qa, text="system event"
+        ),
+        ThreadMessage.objects.create(
+            sender_session=qa, recipient_session=qa, text="self send"
+        ),
+        ThreadMessage.objects.create(
+            sender_session=other_room, recipient_session=qa, text="room send"
+        ),
+        ThreadMessage.objects.create(
+            sender_session=other_user_sess, recipient_session=qa, text="other user"
+        ),
+        ThreadMessage.objects.create(
+            sender_session=non_bot_sess, recipient_session=qa, text="non bot"
+        ),
+        ThreadMessage.objects.create(
+            sender_session=devbox_sess,
+            recipient_session=qa,
+            text="fwd",
+            metadata={
+                "forwarded": True,
+                "message_provenance": {"kind": "forwarded"},
+                "message_author": {"kind": "telegram_user", "ref": GABE_ID},
+            },
+        ),
+        ThreadMessage.objects.create(
+            sender_session=devbox_sess,
+            recipient_session=qa,
+            text="evt",
+            metadata={"message_provenance": {"kind": "event"}},
+        ),
+    ]
+    tainted_parent = ThreadMessage.objects.create(
+        sender_session=qa,
+        recipient_session=devbox_sess,
+        text="orig",
+        metadata=_env(storytime, GABE_ID),
+    )
+    bad_messages.append(
+        ThreadMessage.objects.create(
+            sender_session=devbox_sess,
+            recipient_session=qa,
+            in_reply_to=tainted_parent,
+            text="reply to tainted",
+        )
+    )
+
+    for turn in (
+        {"thread_message": str(uuid.uuid4())},
+        {"thread_message": "not-a-uuid"},
+        {},
+        *({"thread_message": str(m.id)} for m in bad_messages),
+    ):
+        ctx = ToolContext(bot=storytime, session=qa, user=lee, turn=turn)
+        assert policy_review.verified_internal_bot_thread_message(ctx) is None
+        verdict = async_to_sync(policy_review.review_tool_call)(
+            ctx, "ergo_telegram_file", {"attachment_id": str(local_row.id)}, "tu_bad"
+        )
+        assert verdict.decision == "deny"
+        assert "unverified actor" in verdict.reason.lower()
+
+    unsaved = ConversationSession(user=lee, bot_name=storytime.name)
+    good_tm = ThreadMessage.objects.create(
+        sender_session=devbox_sess, recipient_session=qa, text="hi"
+    )
+    assert (
+        policy_review.verified_internal_bot_thread_message(
+            ToolContext(
+                bot=storytime,
+                session=unsaved,
+                user=lee,
+                turn={"thread_message": str(good_tm.id)},
+            )
+        )
+        is None
+    )
+
+
+@pytest.mark.django_db
+def test_bot_originated_turn_preserves_restricted_isolation_and_room_binding(
+    settings, tmp_path, lee
+):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, tg, qa, devbox_sess, dev_orch, uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    shared_row = save_session_file(
+        devbox_sess, "shared.mp4", b"shared-vid", media_type="video/mp4"
+    )
+    unshared_same_sess = save_session_file(
+        devbox_sess, "secret.txt", b"secret", media_type="text/plain"
+    )
+    third_sess = ConversationSession.objects.create(user=lee, bot_name="devbox")
+    third_row = save_session_file(
+        third_sess, "third.mp4", b"third", media_type="video/mp4"
+    )
+    admin_room = ConversationSession.objects.create(
+        user=lee,
+        bot_name=storytime.name,
+        metadata={"telegram_room": "admin", "telegram_chat_id": ADMIN_CHAT_ID},
+    )
+    admin_row = save_session_file(
+        admin_room, "admin.mp4", b"admin", media_type="video/mp4"
+    )
+    sent = json.loads(
+        dev_orch.execute_tool(
+            "ergo_thread_send",
+            {
+                "bot": storytime.name,
+                "thread": str(qa.id),
+                "message": "Upload shared.mp4",
+                "attachments": [str(shared_row.id)],
+            },
+        )
+    )
+    ctx = ToolContext(
+        bot=storytime, session=qa, user=lee, turn={"thread_message": sent["message_id"]}
+    )
+
+    assert is_restricted_actor(ctx) is True
+    assert policy_review.allowed_skills_for_actor(ctx) == {
+        "attachments",
+        "telegram",
+        "dummy_task",
+    }
+    skills = storytime.skillset(qa, turn=ctx.turn)
+    other_verdict = async_to_sync(skills.auto_approve)(
+        "sensitive_action", {"item": "x"}, "tu_other"
+    )
+    assert other_verdict.decision == "deny"
+    assert "unverified" in other_verdict.reason.lower()
+
+    att_plugin = storytime.plugin("attachments")
+    with pytest.raises(ValueError, match="current room session"):
+        att_plugin.session_for(ctx, str(devbox_sess.id))
+    with pytest.raises(ValueError, match="No file"):
+        att_plugin.file_for(ctx, str(shared_row.id), str(devbox_sess.id))
+    att_tk = FunctionToolkit(att_plugin._tools(), ctx)
+    with pytest.raises(ValueError, match="No file"):
+        att_tk.execute_tool(
+            "ergo_attachments_read",
+            {"attachment_id": str(shared_row.id), "session_id": str(devbox_sess.id)},
+        )
+    with pytest.raises(ValueError, match="current room session"):
+        att_tk.execute_tool(
+            "ergo_attachments_list", {"session_id": str(devbox_sess.id)}
+        )
+
+    tg_tk = FunctionToolkit(tg._tools(), ctx)
+    for bad_args in (
+        {
+            "attachment_id": str(unshared_same_sess.id),
+            "session_id": str(devbox_sess.id),
+        },
+        {"attachment_id": str(third_row.id), "session_id": str(third_sess.id)},
+        {"attachment_id": str(admin_row.id), "session_id": str(admin_room.id)},
+        {"attachment_id": "shared.mp4", "session_id": str(devbox_sess.id)},
+    ):
+        with pytest.raises(ValueError, match="current room session"):
+            tg_tk.execute_tool("ergo_telegram_file", bad_args)
+    with pytest.raises(ValueError, match="No file"):
+        tg_tk.execute_tool("ergo_telegram_file", {"attachment_id": "/etc/passwd"})
+
+    qa.metadata = {
+        "telegram_room": "qa",
+        "telegram": {"chat_id": ADMIN_CHAT_ID, "title": "Admin"},
+    }
+    qa.save(update_fields=["metadata"])
+    assert tg.link_for_context(ctx)["chat_id"] == QA_CHAT_ID
+    qa.metadata = {
+        "telegram_room": "removed_room",
+        "telegram": {"chat_id": ADMIN_CHAT_ID},
+    }
+    assert tg.link_for_context(ctx) == {}
+    assert uploads == []
+
+
+@pytest.mark.django_db
+def test_bot_originated_shared_attachment_enforces_snapshot_privacy_and_plugin_gates(
+    settings, tmp_path, lee
+):
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, tg, qa, devbox_sess, dev_orch, uploads = (
+        _policy_media_world(tmp_path, lee)
+    )
+    shared_row = save_session_file(
+        devbox_sess, "shared.mp4", b"shared-vid", media_type="video/mp4"
+    )
+    sent = json.loads(
+        dev_orch.execute_tool(
+            "ergo_thread_send",
+            {
+                "bot": storytime.name,
+                "thread": str(qa.id),
+                "message": "Upload shared.mp4",
+                "attachments": [str(shared_row.id)],
+            },
+        )
+    )
+    ctx = ToolContext(
+        bot=storytime, session=qa, user=lee, turn={"thread_message": sent["message_id"]}
+    )
+    tg_tk = FunctionToolkit(tg._tools(), ctx)
+
+    dummy_call = StructuredCall.objects.create(
+        session=qa, user=lee, kind="chat_reply", request="x"
+    )
+    export = PrivateExport.objects.create(
+        source=devbox_sess,
+        destination=qa,
+        call=dummy_call,
+        authorization_id="auth-1",
+    )
+    shared_row.private_export = export
+    shared_row.save(update_fields=["private_export"])
+    with pytest.raises(ValueError, match="Private export snapshots"):
+        tg_tk.execute_tool(
+            "ergo_telegram_file",
+            {"attachment_id": str(shared_row.id), "session_id": str(devbox_sess.id)},
+        )
+    shared_row.private_export = None
+    shared_row.save(update_fields=["private_export"])
+
+    att_plugin = storytime.plugin("attachments")
+    att_plugin.other_sessions = False
+    with pytest.raises(ValueError, match="current room session"):
+        tg_tk.execute_tool(
+            "ergo_telegram_file",
+            {"attachment_id": str(shared_row.id), "session_id": str(devbox_sess.id)},
+        )
+    att_plugin.other_sessions = True
+
+    (
+        _priv_reg,
+        priv_storytime,
+        priv_devbox,
+        priv_tg,
+        priv_qa,
+        priv_dev_sess,
+        _priv_orch,
+        _priv_uploads,
+    ) = _policy_media_world(tmp_path / "priv", lee, devbox_private=True)
+    assert priv_devbox.definition.private is True
+    priv_row = save_session_file(
+        priv_dev_sess, "priv.mp4", b"p", media_type="video/mp4"
+    )
+    priv_tm = ThreadMessage.objects.create(
+        sender_session=priv_dev_sess,
+        recipient_session=priv_qa,
+        text="priv",
+        metadata={"attachments": [messaging.shared_file(priv_row)]},
+    )
+    priv_ctx = ToolContext(
+        bot=priv_storytime,
+        session=priv_qa,
+        user=lee,
+        turn={"thread_message": str(priv_tm.id)},
+    )
+    with pytest.raises(ValueError, match="current room session"):
+        FunctionToolkit(priv_tg._tools(), priv_ctx).execute_tool(
+            "ergo_telegram_file",
+            {"attachment_id": str(priv_row.id), "session_id": str(priv_dev_sess.id)},
+        )
+
+    human_ctx = ToolContext(
+        bot=storytime, session=qa, user=lee, turn=_env(storytime, GABE_ID)
+    )
+    with pytest.raises(ValueError, match="current room session"):
+        FunctionToolkit(tg._tools(), human_ctx).execute_tool(
+            "ergo_telegram_file",
+            {"attachment_id": str(shared_row.id), "session_id": str(devbox_sess.id)},
+        )
+    assert uploads == []

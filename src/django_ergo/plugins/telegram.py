@@ -139,6 +139,72 @@ _PINNED_SNAPSHOTS: contextvars.ContextVar[MappingProxyType] = contextvars.Contex
 )
 
 
+def _thread_message_shares_attachment(
+    thread_message, attachment_uuid: uuid.UUID, session_uuid: uuid.UUID
+) -> bool:
+    """Whether ``thread_message.metadata['attachments']`` explicitly pairs these UUIDs."""
+    shared = (getattr(thread_message, "metadata", None) or {}).get("attachments")
+    if not isinstance(shared, list):
+        return False
+    for item in shared:
+        if not isinstance(item, dict):
+            continue
+        try:
+            item_att = uuid.UUID(str(item.get("id") or "").strip())
+            item_sess = uuid.UUID(str(item.get("session") or "").strip())
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if item_att == attachment_uuid and item_sess == session_uuid:
+            return True
+    return False
+
+
+def _resolve_restricted_shared_thread_attachment(
+    ctx: ToolContext, attachment_ref: str, session_id: str
+):
+    """Fail-closed cross-session lookup for ``ergo_telegram_file`` on internal bot turns."""
+    from django_ergo.bots.messaging import private_source
+    from django_ergo.bots.policy_review import verified_internal_bot_thread_message
+    from django_ergo.bots.registry import closed_to
+    from django_ergo.conversation.models import ConversationAttachment
+    from django_ergo.conversation.models import ConversationSession
+
+    denied_msg = "This turn can only send files from its current room session."
+    try:
+        attachment_uuid = uuid.UUID(attachment_ref)
+        session_uuid = uuid.UUID(session_id)
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ValueError(denied_msg) from exc
+    verified_tm = verified_internal_bot_thread_message(ctx)
+    if verified_tm is None or not _thread_message_shares_attachment(
+        verified_tm, attachment_uuid, session_uuid
+    ):
+        raise ValueError(denied_msg)
+    attachments = ctx.bot.plugin("attachments") if ctx.bot else None
+    if attachments is None or not attachments.other_sessions:
+        raise ValueError(denied_msg)
+    source = ConversationSession.objects.filter(
+        id=session_uuid, user_id=ctx.session.user_id
+    ).first()
+    if (
+        source is None
+        or (source.metadata or {}).get("telegram_room")
+        or closed_to(ctx.bot, source)
+        or not attachments._delegate_session_allowed(ctx, source)  # noqa: SLF001
+        or (
+            source.bot_name != ctx.session.bot_name
+            and private_source(source, getattr(ctx.bot, "registry", None))
+        )
+    ):
+        raise ValueError(denied_msg)
+    row = ConversationAttachment.objects.filter(
+        pk=attachment_uuid, session=source
+    ).first()
+    if row is None:
+        raise ValueError(denied_msg)
+    return row
+
+
 def _pinned_snapshot(obj: Any) -> MappingProxyType | None:
     entry = _PINNED_SNAPSHOTS.get().get(id(obj))
     return entry[1] if entry is not None and entry[0] is obj else None
@@ -3036,7 +3102,9 @@ class TelegramPlugin(BotPlugin):
         session = getattr(ctx, "session", None)
         if session is not None and self.rooms:
             room_key = (session.metadata or {}).get("telegram_room")
-            if room_key and room_key in self.rooms:
+            if room_key:
+                if room_key not in self.rooms:
+                    return {}
                 room = self.rooms[room_key]
                 active_chat_id = self.room_active_chat_id(room)
                 stored = self.chat_link(session)
@@ -3133,17 +3201,24 @@ class TelegramPlugin(BotPlugin):
             link = plugin.link_for_context(ctx)
             if not link.get("chat_id"):
                 return "No Telegram chat has written to this conversation yet."
-            source = ctx.session
-            if session_id and session_id != str(ctx.session.id):
+            session_id = str(session_id or "").strip()
+            attachment_ref = str(attachment_id or "").strip()
+            if session_id and (
+                ctx.session is None or session_id != str(ctx.session.id)
+            ):
                 if is_restricted_actor(ctx):
-                    msg = "This turn can only send files from its current room session."
-                    raise ValueError(msg)
-                attachments = ctx.bot.plugin("attachments") if ctx.bot else None
-                if attachments is None:
-                    msg = "Reading another session requires the attachments plugin."
-                    raise ValueError(msg)
-                source = attachments.session_for(ctx, session_id)
-            row = find_session_file(source, attachment_id)
+                    row = _resolve_restricted_shared_thread_attachment(
+                        ctx, attachment_ref, session_id
+                    )
+                else:
+                    attachments = ctx.bot.plugin("attachments") if ctx.bot else None
+                    if attachments is None:
+                        msg = "Reading another session requires the attachments plugin."
+                        raise ValueError(msg)
+                    source = attachments.session_for(ctx, session_id)
+                    row = find_session_file(source, attachment_ref)
+            else:
+                row = find_session_file(ctx.session, attachment_ref)
             check_snapshot_access(row, ctx.session, transfer=True)
             if not row.file:
                 msg = "This attachment has no saved file to send."
