@@ -881,11 +881,45 @@ def _run_turn(message: ThreadMessage, registry: BotRegistry | None) -> None:
         )
     except Exception as exc:
         logger.exception("Delivering thread message %s failed", message.id)
-        fail(message, str(exc))
+        _handle_turn_exception(bot, message, exc)
     finally:
         automatic_request_retries.reset(retry_token)
         if callable(getattr(control, "finish", None)):
             control.finish()
+
+
+def _handle_turn_exception(bot: Bot, message: ThreadMessage, exc: Exception) -> None:
+    from django_ergo.bots.policy_review import envelope_from_metadata
+
+    if isinstance(exc, PolicyError) or envelope_from_metadata(message.metadata):
+        _fail_refused_thread_message(bot, message, str(exc))
+    else:
+        fail(message, str(exc))
+
+
+def _fail_refused_thread_message(
+    bot: Bot, message: ThreadMessage, refusal: str
+) -> None:
+    """Fail a refused delegated ``ThreadMessage`` and notify its origin/sender cleanly."""
+    from django_ergo.bots.policy_review import announce_refusal
+    from django_ergo.bots.policy_review import envelope_from_metadata
+
+    envelope = envelope_from_metadata(message.metadata)
+    is_report = bool((message.metadata or {}).get("report"))
+    is_notification = bool((message.metadata or {}).get("notification"))
+    # Never echo an envelope back via a sender reply turn; notify_sender is
+    # reserved for ordinary non-enveloped two-way requests.
+    notify_sender = not envelope and not is_report and not is_notification
+    fail(message, refusal, notify_sender=notify_sender)
+    if envelope:
+        announce_refusal(
+            bot,
+            envelope,
+            f"Delegated request: {refusal}",
+            key=f"thread_message:{message.pk}",
+        )
+    if not notify_sender:
+        note_refusal_for_sender(message, refusal)
 
 
 def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
@@ -898,7 +932,6 @@ def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
     call (not even the sender's: no reply is sent back to it). Messages with
     no envelope (Lee in Ergonaut, other bots, schedules) are unaffected.
     """
-    from django_ergo.bots.policy_review import announce_refusal
     from django_ergo.bots.policy_review import envelope_from_metadata
     from django_ergo.bots.policy_review import envelope_refusal
 
@@ -906,14 +939,7 @@ def _refused_provenance(message: ThreadMessage, bot: Bot) -> bool:
     refusal = envelope_refusal(envelope, bot)
     if not refusal:
         return False
-    fail(message, refusal, notify_sender=False)
-    announce_refusal(
-        bot,
-        envelope,
-        f"Delegated request: {refusal}",
-        key=f"thread_message:{message.pk}",
-    )
-    note_refusal_for_sender(message, refusal)
+    _fail_refused_thread_message(bot, message, refusal)
     return True
 
 
@@ -1182,6 +1208,28 @@ def finish_turn(bot: Bot, session: ConversationSession, result: TurnResult) -> N
             redispatch_waiting(session, registry=bot.registry)
 
 
+def _handle_unanswered_reply(
+    bot: Bot, message: ThreadMessage, call, result: TurnResult
+) -> bool:
+    """Handle failed/empty turn outcomes in ``_route_reply``; True if already settled."""
+    scoped_failure = (call.metadata or {}).get(
+        "voice_execution_mode"
+    ) == "normal_thread" and call.status != "completed"
+    if result.reply is None and call.error_category == "policy":
+        _fail_refused_thread_message(bot, message, call.error or "Refused by policy.")
+        from django_ergo.bots.recurring_wakes import delivery_finished
+
+        delivery_finished(message)
+        return True
+    if result.reply is None and (
+        call.error_category == BUDGET_ERROR_CATEGORY or scoped_failure
+    ):
+        # A scoped failure is not an answered result, including a normal voice task.
+        fail(message, call.error)
+        return True
+    return False
+
+
 def _route_reply(bot: Bot, session: ConversationSession, result: TurnResult) -> None:
     call = result.call
     message_id = (call.metadata or {}).get("thread_message") if call else None
@@ -1201,14 +1249,7 @@ def _route_reply(bot: Bot, session: ConversationSession, result: TurnResult) -> 
 
         delivery_finished(message)
         return
-    scoped_failure = (call.metadata or {}).get(
-        "voice_execution_mode"
-    ) == "normal_thread" and call.status != "completed"
-    if result.reply is None and (
-        call.error_category == BUDGET_ERROR_CATEGORY or scoped_failure
-    ):
-        # A scoped failure is not an answered result, including a normal voice task.
-        fail(message, call.error)
+    if _handle_unanswered_reply(bot, message, call, result):
         return
     if result.reply is not None:
         text = result.reply.as_message()

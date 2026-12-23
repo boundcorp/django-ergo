@@ -210,10 +210,20 @@ def owner_only_decision(  # noqa: C901, PLR0911, PLR0912
     if session.attachments.filter(private_export__isnull=False).exists():
         return "this chat has a private origin", True
 
+    from django_ergo.conversation.models import StructuredCallStatus
+
     envelope_q = Q()
     for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS:
         envelope_q |= Q(metadata__has_key=key)
-    if session.structured_calls.filter(envelope_q).exists():
+    # Pre-start policy refusals never ran a model or wrote session messages, so
+    # they must not permanently wedge subsequent clean turns on the session.
+    never_ran_refused = Q(
+        status=StructuredCallStatus.FAILED,
+        error_category__in=("policy", "policy_refused"),
+        first_sequence__isnull=True,
+        last_sequence__isnull=True,
+    )
+    if session.structured_calls.filter(envelope_q).exclude(never_ran_refused).exists():
         return "this chat contains a Telegram or external-service turn", True
 
     if legacy_fallback_reason:
@@ -701,7 +711,7 @@ def _tool_result(
 # ---------------------------------------------------------------------------
 
 
-async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0915
+async def run_delegated(run, *, continuation=None, initial_seed=None):  # noqa: C901, PLR0912, PLR0915
     """Run ``run``'s turn on its delegate engine; returns a StructuredCallResult."""
     from django_ergo.conversation.models import StructuredCallStatus
     from django_ergo.conversation.structured import MAX_ERROR_CHARS
@@ -763,11 +773,29 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
             )
     if refusal:
         _fail(call, f"Refused to run this turn on agy: {refusal}.", "policy")
-        await transcript.finish()
+        if initial_seed is None:
+            await transcript.finish()
         await call.asave(
             update_fields=["status", "error", "error_category", "updated_at"]
         )
         return StructuredCallResult(call=call, parsed=None)
+
+    own = await sync_to_async(session_system_prompt, thread_sensitive=True)(session)
+    extra = getattr(transcript, "extra_system", "") or spec.system_prompt
+    rules = "\n\n".join(p for p in (own, extra) if p)
+    if len(rules) > RULES_MAX_CHARS:
+        _fail(
+            call, "Delegate instructions and context exceed their size limit.", "policy"
+        )
+        if initial_seed is None:
+            await transcript.finish()
+        await call.asave(
+            update_fields=["status", "error", "error_category", "updated_at"]
+        )
+        return StructuredCallResult(call=call, parsed=None)
+
+    if initial_seed is not None:
+        await initial_seed()
 
     messages = await sync_to_async(engine.reconstruct_messages, thread_sensitive=True)(
         session
@@ -798,18 +826,6 @@ async def run_delegated(run, *, continuation=None):  # noqa: C901, PLR0912, PLR0
             + "\n\nOriginal request (possibly truncated):\n"
             + str(call.request or "")[:20000]
         )
-    own = await sync_to_async(session_system_prompt, thread_sensitive=True)(session)
-    extra = getattr(transcript, "extra_system", "") or spec.system_prompt
-    rules = "\n\n".join(p for p in (own, extra) if p)
-    if len(rules) > RULES_MAX_CHARS:
-        _fail(
-            call, "Delegate instructions and context exceed their size limit.", "policy"
-        )
-        await transcript.finish()
-        await call.asave(
-            update_fields=["status", "error", "error_category", "updated_at"]
-        )
-        return StructuredCallResult(call=call, parsed=None)
     previous_calls = int((call.metadata or {}).get("delegate_tool_call_count", 0))
     warning_sent = bool(
         (call.metadata or {}).get("delegate_budget_warning_sent", False)
