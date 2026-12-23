@@ -2169,24 +2169,6 @@ def _fail_delegated_in_progress(call, error: str, category: str) -> bool:
     return bool(updated)
 
 
-def _should_skip_delegated_compaction(
-    session: ConversationSession, active: Engine, metadata: dict | None
-) -> bool:
-    from django_ergo.conversation.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
-    from django_ergo.conversation.delegate import owner_only_decision
-
-    if getattr(active, "hard_refusal", ""):
-        return True
-    if any(key in (metadata or {}) for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS):
-        return True
-    reason, _ = owner_only_decision(
-        session,
-        str(getattr(active, "owner", "") or ""),
-        bot_owner_only=getattr(active, "bot_owner_only", None),
-    )
-    return bool(reason)
-
-
 @budgeted
 async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
     spec: StructuredCallSpec,
@@ -2335,24 +2317,6 @@ async def recover_delegated_approval(  # noqa: C901, PLR0912, PLR0913, PLR0915
         run,
         continuation=[{"name": item["name"], "result": result, "is_error": is_error}],
     )
-
-
-def _should_skip_delegated_compaction(
-    session: ConversationSession, active: Engine, metadata: dict | None
-) -> bool:
-    from django_ergo.conversation.delegate import DELEGATE_FORBIDDEN_ENVELOPE_KEYS
-    from django_ergo.conversation.delegate import owner_only_decision
-
-    if getattr(active, "hard_refusal", ""):
-        return True
-    if any(key in (metadata or {}) for key in DELEGATE_FORBIDDEN_ENVELOPE_KEYS):
-        return True
-    reason, _ = owner_only_decision(
-        session,
-        str(getattr(active, "owner", "") or ""),
-        bot_owner_only=getattr(active, "bot_owner_only", None),
-    )
-    return bool(reason)
 
 
 @budgeted
