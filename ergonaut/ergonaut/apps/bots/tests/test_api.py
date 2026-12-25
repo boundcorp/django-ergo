@@ -616,7 +616,7 @@ def test_only_interactive_messages_receive_authenticated_author(client, cook, us
     assert first.author.get("ref") == str(cook.pk)
     assert second.author.get("kind") == "django_user"
     assert second.author.get("ref") == str(cook.pk)
-    assert "authenticated_by" not in second.author
+    assert second.author.get("authenticated_by") == "ergonaut_api_key"
 
     # StructuredCall.metadata persists authenticated message_author for both direct web
     # and API-key/CNC turns, while only direct interactive web gets ergonaut_session.
@@ -626,7 +626,7 @@ def test_only_interactive_messages_receive_authenticated_author(client, cook, us
     assert calls[0].metadata["message_author"]["ref"] == str(cook.pk)
     assert calls[1].metadata["message_author"]["kind"] == "django_user"
     assert calls[1].metadata["message_author"]["ref"] == str(cook.pk)
-    assert "authenticated_by" not in calls[1].metadata["message_author"]
+    assert calls[1].metadata["message_author"]["authenticated_by"] == "ergonaut_api_key"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -746,6 +746,61 @@ def test_evidence_author_provenance_across_web_api_forwarded_bot_system_and_lega
     queue_message(other_session.id, "Unattributed legacy")
     legacy_call = other_session.structured_calls.filter(kind="chat_reply").latest("created_at")
     assert "message_author" not in legacy_call.metadata
+
+
+@pytest.mark.django_db(transaction=True)
+def test_send_message_stale_authorization_header_keeps_ergonaut_session_identity(client, cook, use_bots):
+    from django.test import Client
+    from django_ergo.conversation.models import ConversationSession
+
+    from ergonaut.apps.users.models import ApiKey
+
+    use_bots(say("Stale bearer."), say("Basic auth."), say("Valid key."))
+    session_id = post(client, "/api/bots/kitchen/root").json()["id"]
+    url = f"/api/sessions/{session_id}/messages"
+
+    stale_bearer = client.post(
+        url,
+        json.dumps({"text": "Browser with stale bearer"}),
+        content_type="application/json",
+        HTTP_AUTHORIZATION="Bearer not-a-valid-key",
+    )
+    assert stale_bearer.status_code == 200
+
+    basic_header = client.post(
+        url,
+        json.dumps({"text": "Browser with basic header"}),
+        content_type="application/json",
+        HTTP_AUTHORIZATION="Basic dXNlcjpwYXNz",
+    )
+    assert basic_header.status_code == 200
+
+    _, key = ApiKey.issue(cook, "valid-automation")
+    api = Client()
+    valid_key = api.post(
+        url,
+        json.dumps({"text": "Automation with valid key"}),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {key}",
+    )
+    assert valid_key.status_code == 200
+
+    session = ConversationSession.objects.get(id=session_id)
+    user_rows = list(session.messages.filter(role="user", content_blocks__block_type="text").order_by("sequence"))
+    calls = list(session.structured_calls.filter(kind="chat_reply").order_by("created_at"))
+    assert len(user_rows) == 3
+    assert len(calls) == 3
+
+    for idx in (0, 1):
+        assert user_rows[idx].author.get("authenticated_by") == "ergonaut_session"
+        assert user_rows[idx].author.get("ref") == str(cook.pk)
+        assert calls[idx].metadata["message_author"].get("authenticated_by") == "ergonaut_session"
+        assert calls[idx].metadata["message_author"].get("ref") == str(cook.pk)
+
+    assert user_rows[2].author.get("authenticated_by") == "ergonaut_api_key"
+    assert user_rows[2].author.get("ref") == str(cook.pk)
+    assert calls[2].metadata["message_author"].get("authenticated_by") == "ergonaut_api_key"
+    assert calls[2].metadata["message_author"].get("ref") == str(cook.pk)
 
 
 @pytest.mark.django_db(transaction=True)

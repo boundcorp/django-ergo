@@ -332,14 +332,16 @@ def _is_unrestricted_room_send(
 ) -> bool:
     """Whether a ``telegram_room`` sender without an envelope is unrestricted.
 
-    True only for a verified ``owner_turn`` on ``sender`` (signed-in active
-    superuser in Ergonaut, with no ``in_reply_to``) or an ``in_reply_to`` reply
+    True only for a verified authenticated owner turn on ``sender`` (an active
+    ``IN_PROGRESS`` ``StructuredCall`` carrying ``OWNER_AUTHENTICATED_BY`` — an
+    authenticated owner web-session or API-key turn — for the active superuser
+    session owner, with no ``in_reply_to``) or an ``in_reply_to`` reply
     directed back to the exact verified internal non-room, non-private bot
     ``orig_sender`` whose message and full ancestry carry no external/untrusted
     or forwarded provenance.
     """
-    from django_ergo.bots.policy_review import AUTHENTICATED_BY
     from django_ergo.bots.policy_review import ENVELOPE_KEYS
+    from django_ergo.bots.policy_review import OWNER_AUTHENTICATED_BY
     from django_ergo.bots.policy_review import current_envelope
     from django_ergo.bots.policy_review import is_verified_internal_bot_message_row
     from django_ergo.conversation.structured import current_call
@@ -373,7 +375,7 @@ def _is_unrestricted_room_send(
             and isinstance(author, dict)
             and author.get("kind") == "django_user"
             and author.get("ref") == str(sender.user_id)
-            and author.get("authenticated_by") == AUTHENTICATED_BY
+            and author.get("authenticated_by") in OWNER_AUTHENTICATED_BY
             and user is not None
             and getattr(user, "is_active", False)
             and getattr(user, "is_superuser", False)

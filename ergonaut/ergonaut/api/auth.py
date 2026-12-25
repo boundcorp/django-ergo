@@ -22,6 +22,7 @@ class ApiKeyAuth(HttpBearer):
         user = ApiKey.user_for(token)
         if user is not None:
             request.user = user
+            request._ergonaut_auth_method = "api_key"
         return user
 
 
