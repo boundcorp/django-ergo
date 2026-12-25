@@ -1516,7 +1516,7 @@ async def send_message(request, session_id: str, data: MessageIn):
         author_id = (
             str(auth_user.pk) if auth_user is not None and getattr(auth_user, "is_authenticated", False) else None
         )
-        if request.headers.get("Authorization"):
+        if getattr(request, "_ergonaut_auth_method", None) == "api_key":
             return None, author_id, author_id
         user = request.user
         interactive_id = (

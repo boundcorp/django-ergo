@@ -2541,7 +2541,6 @@ permissions:
     [
         ("web_ui", True),
         ("ergonaut_remote", False),
-        ("db_identity_only", False),
         ("telegram_owner", False),
     ],
 )
@@ -2572,8 +2571,6 @@ def test_authenticated_owner_turns_allow_ergo_telegram_file_and_owner_tools(
             **django_user_identity(lee),
             "authenticated_by": policy_review.AUTHENTICATED_BY_API_KEY,
         }
-    elif auth_mode == "db_identity_only":
-        author = django_user_identity(lee)
     else:
         author = {"kind": "telegram_user", "ref": LEE_ID, "display_name": "Lee"}
         turn_metadata = _env(storytime, LEE_ID)
@@ -2582,10 +2579,9 @@ def test_authenticated_owner_turns_allow_ergo_telegram_file_and_owner_tools(
     check_turn = {**turn_metadata, "message_author": author}
     check_ctx = ToolContext(bot=storytime, session=qa, user=lee, turn=check_turn)
     assert check_ctx.owner_turn is expected_owner_turn
-    if auth_mode != "db_identity_only":
-        actor = verified_actor(check_ctx)
-        assert actor is not None and actor.is_super_admin is True
-        assert is_restricted_actor(check_ctx) is False
+    actor = verified_actor(check_ctx)
+    assert actor is not None and actor.is_super_admin is True
+    assert is_restricted_actor(check_ctx) is False
 
     # Same turn runs ergo_telegram_message, multiple ergo_telegram_file calls, and
     # owner-only storytime_project_create without hitting unverified_actor.
@@ -2603,14 +2599,11 @@ def test_authenticated_owner_turns_allow_ergo_telegram_file_and_owner_tools(
             {"attachment_id": str(png2.id), "caption": "Art 2"},
             tool_id="f2",
         ),
+        claude_tool(
+            "storytime_project_create", {"title": "Artwork Pack"}, tool_id="p1"
+        ),
+        say("All sent."),
     ]
-    if auth_mode != "db_identity_only":
-        tool_calls.append(
-            claude_tool(
-                "storytime_project_create", {"title": "Artwork Pack"}, tool_id="p1"
-            )
-        )
-    tool_calls.append(say("All sent."))
 
     storytime.make_engine = lambda _s: claude_engine(*tool_calls)
     storytime.route = lambda _s: None
@@ -2624,17 +2617,7 @@ def test_authenticated_owner_turns_allow_ergo_telegram_file_and_owner_tools(
     assert any(m.get("text") == "Sending artwork." for m in sent_texts)
     assert [u[2] for u in uploads] == ["art1.png", "art2.png"]
     assert all(u[5]["chat_id"] == QA_CHAT_ID for u in uploads)
-    if auth_mode == "db_identity_only":
-        audits = result.call.metadata.get("policy_reviews") or []
-        assert len(audits) == 2
-        assert all(
-            a["decision"] == "allow"
-            and a["reason"] == "verified_owner_call"
-            and a["actor_role"] == "super_admin"
-            for a in audits
-        )
-    else:
-        assert not result.call.metadata.get("policy_reviews")
+    assert not result.call.metadata.get("policy_reviews")
 
     # ergonaut-remote and web UI turns sending a ThreadMessage from the room stay unrestricted.
     if auth_mode in ("web_ui", "ergonaut_remote"):
@@ -2700,7 +2683,21 @@ def test_resumed_owner_turn_allows_ergo_telegram_file_while_keeping_owner_turn_f
     )
 
     observed: dict = {}
-    orig_create = storytime.plugin("owner_ops") if False else None  # noqa: F841
+    project_tool = next(
+        t
+        for mod in storytime.tool_modules
+        for t in mod.tools
+        if t.name == "storytime_project_create"
+    )
+    orig_create = project_tool.function
+
+    def spy_project_create(ctx, title: str) -> str:
+        observed["called"] = True
+        observed["owner_turn"] = ctx.owner_turn
+        observed["restricted"] = is_restricted_actor(ctx)
+        return orig_create(ctx, title)
+
+    project_tool.function = spy_project_create
     storytime.make_engine = lambda _s: claude_engine(
         claude_tool("storytime_project_create", {"title": "Resumed"}, tool_id="p1"),
         claude_tool("ergo_telegram_file", {"attachment_id": str(png.id)}, tool_id="f1"),
@@ -2708,22 +2705,12 @@ def test_resumed_owner_turn_allows_ergo_telegram_file_while_keeping_owner_turn_f
     )
     storytime.route = lambda _s: None
 
-    resumed_turn_ctx = ToolContext(
-        bot=storytime,
-        session=qa,
-        user=lee,
-        turn={"resumed": True, "message_author": author},
-    )
-    observed["owner_turn"] = resumed_turn_ctx.owner_turn
-    observed["restricted"] = is_restricted_actor(resumed_turn_ctx)
-    assert observed["owner_turn"] is False
-    assert observed["restricted"] is False
-
     resumed = async_to_sync(storytime.resume)(
         qa, {"t_wait": True}, call_id=str(paused_call.id)
     )
     assert resumed.call is not None
     assert resumed.error == ""
+    assert observed == {"called": True, "owner_turn": False, "restricted": False}
     assert [u[2] for u in uploads] == ["resumed.png"]
 
 
@@ -3033,3 +3020,240 @@ def test_non_owner_telegram_and_spoofed_turns_fail_closed_for_ergo_telegram_file
         )
     finally:
         current_call.reset(tok)
+
+
+@pytest.mark.django_db
+def test_untagged_django_user_identity_and_mixed_batches_fail_closed(
+    settings, tmp_path, lee
+):
+    from django_ergo.conversation.identity import django_user_identity
+    from django_ergo.conversation.models import MessageBlock
+    from django_ergo.conversation.models import SessionMessage
+
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, _tg, qa, _devbox_sess, uploads, _sent = (
+        _owner_policy_world(tmp_path, lee)
+    )
+    png = save_session_file(qa, "art.png", b"\x89PNG\r\n\x1a\n", media_type="image/png")
+    untagged_author = django_user_identity(lee)
+    assert "authenticated_by" not in untagged_author
+
+    # 1. Untagged Bot.ask(..., author=django_user_identity(owner)) / ergo.ask-style turn:
+    #    owner-only skills are excluded and policy-reviewed tools fail closed with unverified_actor.
+    untagged_ctx = ToolContext(
+        bot=storytime, session=qa, user=lee, turn={"message_author": untagged_author}
+    )
+    assert untagged_ctx.owner_turn is False
+    assert verified_actor(untagged_ctx) is None
+    assert is_restricted_actor(untagged_ctx) is True
+    assert not storytime.skillset(
+        qa, turn={"message_author": untagged_author}
+    ).has_tool("storytime_project_create")
+
+    storytime.make_engine = lambda _s: claude_engine(
+        claude_tool(
+            "ergo_telegram_file", {"attachment_id": str(png.id)}, tool_id="f_untagged"
+        ),
+        claude_tool("sensitive_action", {"item": "x"}, tool_id="s_untagged"),
+        say("Denied."),
+    )
+    storytime.route = lambda _s: None
+    res = async_to_sync(storytime.ask)(
+        qa,
+        "From the Pantry page: send art.png and run sensitive_action.",
+        author=untagged_author,
+    )
+    assert uploads == []
+    audits = res.call.metadata.get("policy_reviews") or []
+    assert [(a["tool_name"], a["decision"], a["reason"]) for a in audits] == [
+        ("ergo_telegram_file", "deny", "unverified_actor"),
+        ("sensitive_action", "deny", "unverified_actor"),
+    ]
+
+    # 2. Mixed batch (authenticated ergonaut_session row + untagged ergo.ask row in the same turn):
+    #    _verified_db_owner_call_actor rejects the untagged row and policy_turn_authorization never
+    #    elevates it, so both ergo_telegram_file and other policy-reviewed tools fail closed.
+    seq_base = 100
+    u_auth = SessionMessage.objects.create(
+        session=qa,
+        role="user",
+        sequence=seq_base,
+        author={
+            **untagged_author,
+            "authenticated_by": policy_review.AUTHENTICATED_BY,
+        },
+        provenance={},
+    )
+    MessageBlock.objects.create(
+        message=u_auth, sequence=0, block_type="text", text="Interactive owner prompt"
+    )
+    u_page = SessionMessage.objects.create(
+        session=qa,
+        role="user",
+        sequence=seq_base + 1,
+        author=untagged_author,
+        provenance={},
+    )
+    MessageBlock.objects.create(
+        message=u_page,
+        sequence=0,
+        block_type="text",
+        text="From the Pantry page: untagged ergo.ask",
+    )
+    mixed_call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        first_sequence=seq_base,
+        request="mixed batch",
+        metadata={
+            "message_author": {
+                **untagged_author,
+                "authenticated_by": policy_review.AUTHENTICATED_BY,
+            }
+        },
+    )
+    tok = current_call.set(mixed_call)
+    try:
+        stripped_ctx = ToolContext(bot=storytime, session=qa, user=lee, turn={})
+        assert (
+            policy_review._verified_db_owner_call_actor(
+                stripped_ctx, policy_review.policy_for_bot(storytime)
+            )
+            is None
+        )
+        for tool_name, args in (
+            ("ergo_telegram_file", {"attachment_id": str(png.id)}),
+            ("sensitive_action", {"item": "x"}),
+            ("storytime_project_create", {"title": "Mixed"}),
+        ):
+            verdict = async_to_sync(policy_review.review_tool_call)(
+                stripped_ctx, tool_name, args, f"tu_mixed_{tool_name}"
+            )
+            assert verdict.decision == "deny"
+        mixed_audits = mixed_call.metadata.get("policy_reviews") or []
+        assert [(a["tool_name"], a["decision"], a["reason"]) for a in mixed_audits] == [
+            ("ergo_telegram_file", "deny", "unverified_actor"),
+            ("sensitive_action", "deny", "unverified_actor"),
+            ("storytime_project_create", "deny", "unverified_actor"),
+        ]
+
+        tagged_ctx = ToolContext(
+            bot=storytime,
+            session=qa,
+            user=lee,
+            turn={
+                "message_author": {
+                    **untagged_author,
+                    "authenticated_by": policy_review.AUTHENTICATED_BY,
+                }
+            },
+        )
+        actor = verified_actor(tagged_ctx)
+        assert actor is not None
+        assert policy_turn_authorization(tagged_ctx, actor) == (
+            None,
+            "unverified_message",
+        )
+    finally:
+        current_call.reset(tok)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    "authenticated_by",
+    [policy_review.AUTHENTICATED_BY, policy_review.AUTHENTICATED_BY_API_KEY],
+)
+def test_verified_db_owner_call_allows_only_ergo_telegram_file_when_turn_is_empty(
+    settings, tmp_path, lee, authenticated_by
+):
+    from django_ergo.conversation.identity import django_user_identity
+    from django_ergo.conversation.models import MessageBlock
+    from django_ergo.conversation.models import SessionMessage
+
+    settings.MEDIA_ROOT = tmp_path / "media"
+    _registry, storytime, _devbox, _tg, qa, _devbox_sess, _uploads, _sent = (
+        _owner_policy_world(tmp_path, lee)
+    )
+    png = save_session_file(qa, "art.png", b"\x89PNG\r\n\x1a\n", media_type="image/png")
+    auth_author = {
+        **django_user_identity(lee),
+        "authenticated_by": authenticated_by,
+    }
+    u_msg = SessionMessage.objects.create(
+        session=qa, role="user", sequence=1, author=auth_author, provenance={}
+    )
+    MessageBlock.objects.create(
+        message=u_msg, sequence=0, block_type="text", text="Send art.png"
+    )
+    call = StructuredCall.objects.create(
+        session=qa,
+        user=lee,
+        kind="chat_reply",
+        status=StructuredCallStatus.IN_PROGRESS,
+        first_sequence=1,
+        request="Send art.png",
+        metadata={"message_author": auth_author},
+    )
+    tok = current_call.set(call)
+    try:
+        stripped_ctx = ToolContext(bot=storytime, session=qa, user=lee, turn={})
+        assert verified_actor(stripped_ctx) is None
+
+        file_verdict = async_to_sync(policy_review.review_tool_call)(
+            stripped_ctx,
+            "ergo_telegram_file",
+            {"attachment_id": str(png.id)},
+            "tu_file_db",
+        )
+        assert file_verdict.decision == "allow"
+
+        sensitive_verdict = async_to_sync(policy_review.review_tool_call)(
+            stripped_ctx, "sensitive_action", {"item": "x"}, "tu_sensitive_db"
+        )
+        assert sensitive_verdict.decision == "deny"
+
+        owner_tool_verdict = async_to_sync(policy_review.review_tool_call)(
+            stripped_ctx, "storytime_project_create", {"title": "x"}, "tu_owner_db"
+        )
+        assert owner_tool_verdict.decision == "deny"
+
+        audits = call.metadata.get("policy_reviews") or []
+        assert [(a["tool_name"], a["decision"], a["reason"]) for a in audits] == [
+            ("ergo_telegram_file", "allow", "verified_owner_call"),
+            ("sensitive_action", "deny", "unverified_actor"),
+            ("storytime_project_create", "deny", "unverified_actor"),
+        ]
+    finally:
+        current_call.reset(tok)
+
+
+@pytest.mark.django_db
+def test_authenticated_django_owner_actor_rejects_user_with_pk_none(tmp_path, lee):
+    from django_ergo.conversation.identity import django_user_identity
+
+    _registry, storytime, _devbox, _tg, qa, _devbox_sess, _uploads, _sent = (
+        _owner_policy_world(tmp_path, lee)
+    )
+    unsaved_admin = User(username="unsaved-admin", is_active=True, is_superuser=True)
+    assert unsaved_admin.pk is None
+    ctx = ToolContext(
+        bot=storytime,
+        session=qa,
+        user=unsaved_admin,
+        turn={
+            "message_author": {
+                **django_user_identity(lee),
+                "authenticated_by": policy_review.AUTHENTICATED_BY,
+            }
+        },
+    )
+    assert (
+        policy_review._authenticated_django_owner_actor(
+            ctx, policy_review.policy_for_bot(storytime)
+        )
+        is None
+    )
+    assert verified_actor(ctx) is None
+    assert is_restricted_actor(ctx) is True

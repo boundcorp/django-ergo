@@ -1422,7 +1422,8 @@ def _authenticated_django_owner_actor(
     user = getattr(ctx, "user", None)
     if (
         user is not None
-        and (getattr(user, "pk", None) is None or str(user.pk) == str(user_id))
+        and getattr(user, "pk", None) is not None
+        and str(user.pk) == str(user_id)
         and getattr(user, "is_active", False)
         and getattr(user, "is_superuser", False)
     ):
@@ -1444,11 +1445,13 @@ def _verified_db_owner_call_actor(  # noqa: C901, PLR0911, PLR0912
 ) -> VerifiedActor | None:
     """Fail-closed DB verification for an active owner ``StructuredCall`` turn.
 
-    Supports authenticated owner turns whose ``turn`` lacked ``authenticated_by``
-    (e.g. ``Bot.resume`` or ``Bot.ask`` with ``django_user_identity``) ONLY when
-    an active ``IN_PROGRESS`` ``StructuredCall`` and its persisted user
-    ``SessionMessage`` rows prove unforwarded, non-Telegram, non-service
-    ownership by the active superuser session owner.
+    Supports ONLY active ``IN_PROGRESS`` ``StructuredCall`` owner turns whose
+    ``call.metadata["message_author"]`` (and ``turn["message_author"]`` when
+    present) plus every non-system, non-``telegram_passive`` user
+    ``SessionMessage`` row in the turn carry ``authenticated_by`` in
+    ``OWNER_AUTHENTICATED_BY`` and prove unforwarded, non-Telegram,
+    non-service ownership by the active superuser session owner (never
+    untagged ``django_user_identity``).
     """
     from django.contrib.auth import get_user_model
 
@@ -1486,7 +1489,7 @@ def _verified_db_owner_call_actor(  # noqa: C901, PLR0911, PLR0912
     if (
         call_author.get("kind") != "django_user"
         or str(call_author.get("ref") or "") != str(session.user_id)
-        or (call_auth_by and call_auth_by not in OWNER_AUTHENTICATED_BY)
+        or call_auth_by not in OWNER_AUTHENTICATED_BY
     ):
         return None
     if isinstance(turn, dict) and "message_author" in turn:
@@ -1500,7 +1503,7 @@ def _verified_db_owner_call_actor(  # noqa: C901, PLR0911, PLR0912
             not isinstance(turn_author, dict)
             or turn_author.get("kind") != "django_user"
             or str(turn_author.get("ref") or "") != str(session.user_id)
-            or (turn_auth_by and turn_auth_by not in OWNER_AUTHENTICATED_BY)
+            or turn_auth_by not in OWNER_AUTHENTICATED_BY
         ):
             return None
     owner = get_user_model().objects.filter(pk=session.user_id).first()
@@ -1537,7 +1540,7 @@ def _verified_db_owner_call_actor(  # noqa: C901, PLR0911, PLR0912
             provenance
             or author.get("kind") != "django_user"
             or str(author.get("ref") or "") != str(owner.pk)
-            or (row_auth_by and row_auth_by not in OWNER_AUTHENTICATED_BY)
+            or row_auth_by not in OWNER_AUTHENTICATED_BY
         ):
             return None
         saw_user_text = True
@@ -1691,16 +1694,12 @@ def _message_text(row) -> str | None:
     return "\n".join(b.text or "" for b in blocks) if blocks else None
 
 
-def _signed_in_django(
-    author: dict | None, owner, *, allow_untagged: bool = False
-) -> bool:
+def _signed_in_django(author: dict | None, owner) -> bool:
     author = author or {}
-    auth_by = author.get("authenticated_by")
-    auth_ok = auth_by in OWNER_AUTHENTICATED_BY or (allow_untagged and not auth_by)
     return (
         author.get("kind") == "django_user"
         and author.get("ref") == str(owner.pk)
-        and auth_ok
+        and author.get("authenticated_by") in OWNER_AUTHENTICATED_BY
     )
 
 
@@ -1732,21 +1731,10 @@ def policy_turn_authorization(  # noqa: C901, PLR0911, PLR0912, PLR0915
     user_texts: list[str] = []
     delegated_texts: list[str] = []
     owner = None
-    allow_untagged_django = False
     if actor.kind == "django_user":
         owner = get_user_model().objects.filter(pk=session.user_id).first()
         if owner is None or not owner.is_active or not owner.is_superuser:
             return None, "owner_not_admin"
-        call_author = (
-            call.metadata.get("message_author")
-            if isinstance(call.metadata, dict)
-            else None
-        )
-        if not (
-            isinstance(call_author, dict)
-            and call_author.get("authenticated_by") in OWNER_AUTHENTICATED_BY
-        ):
-            allow_untagged_django = _verified_db_owner_call_actor(ctx, None) is not None
     is_delegated = bool((ctx.turn or {}).get("thread_message"))
     for row in rows:
         text = _message_text(row)
@@ -1826,9 +1814,7 @@ def policy_turn_authorization(  # noqa: C901, PLR0911, PLR0912, PLR0915
                 continue
             return None, "unverified_message"
         if actor.kind == "django_user":
-            if not provenance and _signed_in_django(
-                author, owner, allow_untagged=allow_untagged_django
-            ):
+            if not provenance and _signed_in_django(author, owner):
                 ids.append(str(row.pk))
                 user_texts.append(text)
                 continue
@@ -2398,13 +2384,13 @@ async def _decide_policy(  # noqa: C901, PLR0911, PLR0912, PLR0915
             )
             return
     actor = verified_actor(ctx)
-    if actor is None:
-        actor = await sync_to_async(
+    if actor is None and tool_name == "ergo_telegram_file":
+        db_owner = await sync_to_async(
             _verified_db_owner_call_actor, thread_sensitive=True
         )(ctx, policy)
-        if actor is not None and tool_name == "ergo_telegram_file":
-            out.actor_id = actor.actor_id
-            out.actor_role = actor.role
+        if db_owner is not None:
+            out.actor_id = db_owner.actor_id
+            out.actor_role = db_owner.role
             out.room_id = str(
                 (getattr(getattr(ctx, "session", None), "metadata", None) or {}).get(
                     "telegram_room"

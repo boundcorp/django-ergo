@@ -332,8 +332,10 @@ def _is_unrestricted_room_send(
 ) -> bool:
     """Whether a ``telegram_room`` sender without an envelope is unrestricted.
 
-    True only for a verified ``owner_turn`` on ``sender`` (signed-in active
-    superuser in Ergonaut, with no ``in_reply_to``) or an ``in_reply_to`` reply
+    True only for a verified authenticated owner turn on ``sender`` (an active
+    ``IN_PROGRESS`` ``StructuredCall`` carrying ``OWNER_AUTHENTICATED_BY`` — an
+    authenticated owner web-session or API-key turn — for the active superuser
+    session owner, with no ``in_reply_to``) or an ``in_reply_to`` reply
     directed back to the exact verified internal non-room, non-private bot
     ``orig_sender`` whose message and full ancestry carry no external/untrusted
     or forwarded provenance.
