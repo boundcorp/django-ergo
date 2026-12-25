@@ -616,7 +616,7 @@ def test_only_interactive_messages_receive_authenticated_author(client, cook, us
     assert first.author.get("ref") == str(cook.pk)
     assert second.author.get("kind") == "django_user"
     assert second.author.get("ref") == str(cook.pk)
-    assert "authenticated_by" not in second.author
+    assert second.author.get("authenticated_by") == "ergonaut_api_key"
 
     # StructuredCall.metadata persists authenticated message_author for both direct web
     # and API-key/CNC turns, while only direct interactive web gets ergonaut_session.
@@ -626,7 +626,7 @@ def test_only_interactive_messages_receive_authenticated_author(client, cook, us
     assert calls[0].metadata["message_author"]["ref"] == str(cook.pk)
     assert calls[1].metadata["message_author"]["kind"] == "django_user"
     assert calls[1].metadata["message_author"]["ref"] == str(cook.pk)
-    assert "authenticated_by" not in calls[1].metadata["message_author"]
+    assert calls[1].metadata["message_author"]["authenticated_by"] == "ergonaut_api_key"
 
 
 @pytest.mark.django_db(transaction=True)

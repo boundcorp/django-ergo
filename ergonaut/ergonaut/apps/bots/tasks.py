@@ -281,6 +281,7 @@ def push_message(
     *,
     authenticated_user_id=None,
     author_user_id=None,
+    api_key_user_id=None,
 ) -> str:
     """Queue a message for the session's turn. Returns its id (to unsend it)."""
     item_id = uuid.uuid4().hex
@@ -291,6 +292,7 @@ def push_message(
             "attachment_ids": [str(a) for a in attachment_ids or []],
             "authenticated_user_id": authenticated_user_id,
             "author_user_id": author_user_id,
+            "api_key_user_id": api_key_user_id,
             "queued_at": time.time(),
         }
     )
@@ -427,15 +429,18 @@ def authenticated_author(items, session):
 
     Only an interactive session batch from the session's owner carries
     ``authenticated_by: "ergonaut_session"`` (for host review and ``owner_turn``).
-    API-key, page-action, and non-owner turns from one authenticated user carry
-    ``django_user_identity`` without ``authenticated_by``; mixed or unattributed
-    batches return ``None``.
+    API-key owner batches carry ``authenticated_by: "ergonaut_api_key"`` (verified
+    for policy review without elevating to ``owner_turn``); page-action and
+    non-owner turns from one authenticated user carry ``django_user_identity``
+    without ``authenticated_by``; mixed or unattributed batches return ``None``.
     """
     from django.contrib.auth import get_user_model
     from django_ergo.conversation.identity import django_user_identity
 
     interactive_ids = {item.get("authenticated_user_id") for item in items}
-    author_ids = {item.get("author_user_id") or item.get("authenticated_user_id") for item in items}
+    author_ids = {
+        item.get("author_user_id") or item.get("authenticated_user_id") or item.get("api_key_user_id") for item in items
+    }
     if (
         len(interactive_ids) == 1
         and None not in interactive_ids
@@ -443,6 +448,10 @@ def authenticated_author(items, session):
         and author_ids == interactive_ids
     ):
         return {**django_user_identity(session.user), "authenticated_by": "ergonaut_session"}
+    if author_ids == {str(session.user_id)} and all(
+        (item.get("authenticated_user_id") or item.get("api_key_user_id")) == str(session.user_id) for item in items
+    ):
+        return {**django_user_identity(session.user), "authenticated_by": "ergonaut_api_key"}
     if len(author_ids) != 1 or None in author_ids:
         return None
     author_id = next(iter(author_ids))
@@ -842,6 +851,7 @@ def queue_message(
     interrupt: bool = False,
     authenticated_user_id=None,
     author_user_id=None,
+    api_key_user_id=None,
 ) -> bool:
     """Send a message: it steers the running turn, or starts one. ``interrupt`` stops the
     running turn first, so the message starts the next one. Returns as queue_turn does."""
@@ -853,6 +863,7 @@ def queue_message(
         attachment_ids,
         authenticated_user_id=authenticated_user_id,
         author_user_id=author_user_id,
+        api_key_user_id=api_key_user_id,
     )
     return queue_turn(session_id)
 

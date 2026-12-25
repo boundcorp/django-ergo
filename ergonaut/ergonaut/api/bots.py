@@ -1509,27 +1509,29 @@ async def send_message(request, session_id: str, data: MessageIn):
 
     # API keys can be held by automation; only an interactive authenticated
     # Django session supplies an initiating human principal for host review,
-    # while any authenticated request still records its message_author user id.
-    def auth_principals() -> tuple[str | None, str | None]:
+    # while Bearer API-key requests record api_key_user_id (for policy_review
+    # without elevating to owner_turn) and all authenticated requests record author_user_id.
+    def auth_principals() -> tuple[str | None, str | None, str | None]:
         auth_user = getattr(request, "auth", None)
         author_id = (
             str(auth_user.pk) if auth_user is not None and getattr(auth_user, "is_authenticated", False) else None
         )
         if request.headers.get("Authorization"):
-            return None, author_id
+            return None, author_id, author_id
         user = request.user
         interactive_id = (
             str(user.pk) if user.is_authenticated and auth_user is not None and user.pk == auth_user.pk else None
         )
-        return interactive_id, author_id or interactive_id
+        return interactive_id, author_id or interactive_id, None
 
-    principal, author_user_id = await sync_to_async(auth_principals, thread_sensitive=True)()
+    principal, author_user_id, api_key_user_id = await sync_to_async(auth_principals, thread_sensitive=True)()
     queued = await sync_to_async(queue_message)(
         session.id,
         data.text or "(see the attached files)",
         data.attachment_ids,
         authenticated_user_id=principal,
         author_user_id=author_user_id,
+        api_key_user_id=api_key_user_id,
         interrupt=data.mode == "interrupt",
     )
     return await sync_to_async(latest_turn)(session, queued=queued)

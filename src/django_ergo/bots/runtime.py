@@ -23,6 +23,7 @@ written to the session.
 from __future__ import annotations
 
 import asyncio
+import copy
 import inspect
 import logging
 import os
@@ -2287,6 +2288,9 @@ class Bot:
                 )(self, call, resume_turn, refusal)
             await self._settle_service_call(call, resume_turn)
             return TurnResult(session=session, call=call if refused else None)
+        from django_ergo.bots.policy_review import ENVELOPE_KEYS
+        from django_ergo.bots.policy_review import OWNER_AUTHENTICATED_BY
+
         call_meta = call.metadata if isinstance(call.metadata, dict) else {}
         if resume_turn or call_meta.get("thread_message"):
             resume_turn["resumed"] = True
@@ -2298,6 +2302,17 @@ class Bot:
                 for key in ("message_author", "message_provenance"):
                     if key in call_meta:
                         resume_turn[key] = call_meta[key]
+        elif (
+            not any(k in call_meta for k in (*ENVELOPE_KEYS, "message_provenance"))
+            and isinstance((call_author := call_meta.get("message_author")), dict)
+            and call_author.get("kind") == "django_user"
+            and str(call_author.get("ref") or "") == str(session.user_id)
+            and call_author.get("authenticated_by") in OWNER_AUTHENTICATED_BY
+        ):
+            resume_turn = {
+                "resumed": True,
+                "message_author": copy.deepcopy(call_author),
+            }
         carried_origin = await _carried_origin_for_call(call)
         with pools.origin_scope(
             [
