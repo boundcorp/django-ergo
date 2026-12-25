@@ -1,6 +1,6 @@
 """Spending: every structured call's tokens, priced with django_ergo.pricing.
 
-    GET /api/costs?days=30
+    GET /api/costs?days=7&limit=200
 
 Totals by kind, with chat replies (bot turns) split by bot, plus totals by
 model and by day. Tokens and cost are split into uncached input, cache writes,
@@ -21,14 +21,29 @@ per-request ``InferenceRequest`` ledger. It is not a reconciled invoice.
 
 from __future__ import annotations
 
+import heapq
 import uuid
 from collections import defaultdict
 from datetime import UTC, datetime, time, timedelta
-from decimal import localcontext
+from decimal import Decimal, localcontext
 
-from django.db.models import CharField, Q, Sum
-from django.db.models.fields.json import KeyTextTransform
-from django.db.models.functions import Cast, TruncDate
+from django.db.models import (
+    BooleanField,
+    Case,
+    CharField,
+    Count,
+    F,
+    FloatField,
+    JSONField,
+    Max,
+    Min,
+    Q,
+    Sum,
+    Value,
+    When,
+)
+from django.db.models.fields.json import KeyTextTransform, KeyTransform
+from django.db.models.functions import Cast, Coalesce, TruncDate
 from django.utils import timezone
 from django_ergo.bots.registry import may_use
 from django_ergo.conversation.chat_reply import CHAT_REPLY_KIND
@@ -41,7 +56,7 @@ from django_ergo.conversation.models import (
 )
 from django_ergo.costs.coverage import coverage_manifest
 from django_ergo.costs.ledger import summarize_costs
-from django_ergo.pricing import call_cost_parts, price_for
+from django_ergo.pricing import price_for
 from ninja import Router, Schema
 from ninja.errors import HttpError
 
@@ -279,41 +294,54 @@ class CostsOut(Schema):
     estimate: EstimateOut
 
 
+DEFAULT_COST_DAYS = 7
+MAX_COST_DAYS = 366
+DEFAULT_COST_LIMIT = 200
+MAX_COST_LIMIT = 1000
+STREAM_CHUNK_SIZE = 500
+SESSION_LOOKUP_CHUNK = 1000
+
+
 def _private_spend(requests) -> dict:
-    rows: dict[tuple, dict] = {}
-    for req in requests:
-        key = (req.pool, req.provider, req.model, req.bot_name)
-        row = rows.setdefault(
-            key,
-            {
-                "pool": req.pool,
-                "provider": req.provider,
-                "model": req.model,
-                "bot": req.bot_name,
-                "billing_mode": req.billing_mode,
-                "requests": 0,
-                "sent": 0,
-                "prompt_tokens": 0,
-                "cached_tokens": 0,
-                "output_tokens": 0,
-                "reasoning_tokens": 0,
-                "cost": 0.0,
-                "unknown_cost_requests": 0,
-                "unsettled_reserved": 0.0,
-            },
+    sent_q = ~Q(outcome=InferenceOutcome.NOT_SENT)
+    priced_q = sent_q & Q(cost_status="priced", cost_usd__isnull=False)
+    unknown_q = sent_q & ~(Q(cost_status="priced") & Q(cost_usd__isnull=False))
+    grouped = (
+        requests.values("pool", "provider", "model", "bot_name")
+        .annotate(
+            billing_mode=Min("billing_mode"),
+            requests=Count("id"),
+            sent=Count("id", filter=sent_q),
+            prompt_tokens=Coalesce(Sum("prompt_tokens", filter=sent_q), 0),
+            cached_tokens=Coalesce(Sum("cached_tokens", filter=sent_q), 0),
+            output_tokens=Coalesce(Sum("output_tokens", filter=sent_q), 0),
+            reasoning_tokens=Coalesce(Sum("reasoning_tokens", filter=sent_q), 0),
+            cost=Coalesce(Sum("cost_usd", filter=priced_q), Decimal(0)),
+            unknown_cost_requests=Count("id", filter=unknown_q),
+            unsettled_reserved=Coalesce(Sum("reserved_usd", filter=unknown_q), Decimal(0)),
         )
-        row["requests"] += 1
-        if req.outcome == InferenceOutcome.NOT_SENT:
-            continue
-        row["sent"] += 1
-        for field in ("prompt_tokens", "cached_tokens", "output_tokens", "reasoning_tokens"):
-            row[field] += getattr(req, field) or 0
-        if req.cost_status == "priced" and req.cost_usd is not None:
-            row["cost"] += float(req.cost_usd)
-        else:
-            row["unknown_cost_requests"] += 1
-            row["unsettled_reserved"] += float(req.reserved_usd or 0)
-    ordered = sorted(rows.values(), key=lambda r: (-r["cost"], r["pool"], r["model"], r["bot"]))
+        .iterator(chunk_size=STREAM_CHUNK_SIZE)
+    )
+    ordered = [
+        {
+            "pool": row["pool"],
+            "provider": row["provider"],
+            "model": row["model"],
+            "bot": row["bot_name"],
+            "billing_mode": row["billing_mode"] or "api",
+            "requests": row["requests"],
+            "sent": row["sent"],
+            "prompt_tokens": row["prompt_tokens"],
+            "cached_tokens": row["cached_tokens"],
+            "output_tokens": row["output_tokens"],
+            "reasoning_tokens": row["reasoning_tokens"],
+            "cost": float(row["cost"]),
+            "unknown_cost_requests": row["unknown_cost_requests"],
+            "unsettled_reserved": float(row["unsettled_reserved"]),
+        }
+        for row in grouped
+    ]
+    ordered.sort(key=lambda r: (-r["cost"], r["pool"], r["model"], r["bot"]))
     return {
         "cost": sum(r["cost"] for r in ordered),
         "unknown_cost_requests": sum(r["unknown_cost_requests"] for r in ordered),
@@ -345,27 +373,6 @@ def _empty(name: str) -> dict:
     return bucket
 
 
-def call_costs(call: StructuredCall) -> dict[str, float] | None:
-    """The call's cost per part (input, cache_write, cache_read, output), or None if unpriced:
-    what was recorded request by request, else priced from its totals (older calls)."""
-    return call_cost_parts(call)
-
-
-def _add(bucket: dict, call: StructuredCall, costs: dict[str, float] | None) -> None:
-    bucket["calls"] += 1
-    if call.session and call.session.transport_type == "cli" and call.kind != "voice_transcription":
-        bucket["subscription_calls"] += 1
-    for part, field, _ in PARTS:
-        bucket[f"{part}_tokens"] += getattr(call, field) or 0
-    bucket["reasoning_tokens"] += getattr(call, "reasoning_tokens", 0) or 0
-    if costs is None:
-        bucket["unpriced_calls"] += 1
-        return
-    for part, value in costs.items():
-        bucket[f"{part}_cost"] += value
-    bucket["cost"] += sum(costs.values())
-
-
 def _sorted(buckets: dict) -> list[dict]:
     return sorted(buckets.values(), key=lambda b: (-b["cost"], -b["calls"], b["name"]))
 
@@ -390,51 +397,12 @@ def _of_chats(calls, sessions):
     return calls.filter(Q(session__in=sessions) | Q(session__isnull=True, for_chat__in=ids))
 
 
-def _chat_of(calls: list[StructuredCall]) -> dict[str, ConversationSession]:
-    """The chats that calls without a session ran for, by id."""
-    ids = {call.for_chat for call in calls if call.session is None and getattr(call, "for_chat", "")}
-    found = ConversationSession.objects.filter(id__in=[i for i in ids if _is_uuid(i)])
-    return {str(session.id): session for session in found}
-
-
 def _is_uuid(value: str) -> bool:
     try:
         uuid.UUID(str(value))
     except ValueError:
         return False
     return True
-
-
-def _add_session(
-    by_session: dict[str, dict],
-    call: StructuredCall,
-    parts: dict | None,
-    session: ConversationSession | None = None,
-) -> tuple[int, int]:
-    session = call.session or session
-    if session is None:
-        return 0, 0
-    session_id = str(session.id)
-    if session_id not in by_session:
-        meta = session.metadata or {}
-        by_session[session_id] = {
-            "id": session_id,
-            "title": session.user_title or meta.get("title") or f"{session.bot_name or 'Bot'} main",
-            "bot": session.bot_name or "(no bot)",
-            "model": call.model_name or "(unknown)",
-            "role": meta.get("bot_role") or "",
-            "subscription": session.transport_type == "cli",
-            "bucket": _empty(session_id),
-        }
-    row = by_session[session_id]
-    _add(row["bucket"], call, parts)
-    if call.model_name:
-        row["model"] = call.model_name
-    call_tokens = sum((getattr(call, field) or 0) for _, field, _ in PARTS)
-    return (
-        call_tokens if row["role"] != "thread" else 0,
-        call_tokens if row["subscription"] else 0,
-    )
 
 
 def _usage(
@@ -477,116 +445,9 @@ def _usage(
 AGENT_PARTS = ("input", "cache_write", "cache_read", "output")
 
 
-def _agent_cost(usage: AgentUsage) -> float | None:
-    """Estimate agent token cost, or None if token data or model price is missing."""
-    if not any(getattr(usage, f"{part}_tokens") for part in AGENT_PARTS):
-        return None
-    price = price_for(usage.model)
-    if price is None:
-        return None
-    return sum(getattr(usage, f"{part}_tokens") * getattr(price, part) for part in AGENT_PARTS) / 1_000_000
-
-
 def _hit(row: dict) -> float:
     denominator = row["input_tokens"] + row["cache_write_tokens"] + row["cache_read_tokens"]
     return row["cache_read_tokens"] / denominator if denominator else 0.0
-
-
-def _project_of(worker) -> dict:
-    project = ((worker.state or {}).get("project") if worker else None) or {}
-    return project if isinstance(project, dict) else {}
-
-
-def _agents(rows: list[AgentUsage], since=None) -> dict:
-    output = []
-    projects: dict[str, dict] = {}
-    for usage in rows:
-        session = usage.session
-        worker = usage.worker
-        project = _project_of(worker)
-        cost = _agent_cost(usage)
-        row = {
-            "worker_id": str(usage.worker_id or ""),
-            "worker_title": worker.title if worker else "(deleted worker)",
-            "agent": usage.agent,
-            "model": usage.model,
-            "chat_id": str(session.id),
-            "chat_title": session.user_title
-            or (session.metadata or {}).get("title")
-            or f"{session.bot_name or 'Bot'} main",
-            "bot": usage.bot_name,
-            "worker_status": worker.status if worker else "deleted",
-            **{f"{part}_tokens": getattr(usage, f"{part}_tokens") for part in AGENT_PARTS},
-            "reasoning_tokens": usage.reasoning_tokens,
-            "tokens": sum(getattr(usage, f"{part}_tokens") for part in AGENT_PARTS),
-            "requests": usage.requests,
-            "project_key": str(project.get("key") or ""),
-            "project": str(project.get("name") or ""),
-            "project_remote": str(project.get("remote") or ""),
-            "branch": str(project.get("branch") or ""),
-            "cost": cost or 0.0,
-            "priced": cost is not None,
-            "first_at": usage.first_at.isoformat() if usage.first_at else None,
-            "last_at": usage.last_at.isoformat() if usage.last_at else None,
-            "spillover": since is not None and (usage.first_at is None or usage.first_at < since),
-        }
-        row["cache_hit"] = _hit(row)
-        output.append(row)
-        key = row["project_key"]
-        group = projects.setdefault(
-            key,
-            {
-                "key": key,
-                "name": row["project"] or "(no project recorded)",
-                "remote": row["project_remote"],
-                "workers": set(),
-                "agents": set(),
-                "models": set(),
-                **{f"{part}_tokens": 0 for part in AGENT_PARTS},
-                "requests": 0,
-                "cost": 0.0,
-                "unpriced_models": set(),
-                "last_at": None,
-            },
-        )
-        group["workers"].add(row["worker_id"] or f"deleted:{usage.pk}")
-        group["agents"].add(usage.agent)
-        group["models"].add(usage.model)
-        for part in AGENT_PARTS:
-            group[f"{part}_tokens"] += row[f"{part}_tokens"]
-        group["requests"] += usage.requests
-        group["cost"] += row["cost"]
-        if cost is None:
-            group["unpriced_models"].add(usage.model)
-        if usage.last_at and (group["last_at"] is None or usage.last_at > group["last_at"]):
-            group["last_at"] = usage.last_at
-    output.sort(key=lambda row: (-row["tokens"], row["worker_title"], row["model"]))
-    by_project = []
-    for group in projects.values():
-        group["tokens"] = sum(group[f"{part}_tokens"] for part in AGENT_PARTS)
-        group["cache_hit"] = _hit(group)
-        group["workers"] = len(group["workers"])
-        for name in ("agents", "models", "unpriced_models"):
-            group[name] = sorted(group[name])
-        group["last_at"] = group["last_at"].isoformat() if group["last_at"] else None
-        by_project.append(group)
-    # Unattributed work last, whatever its size.
-    by_project.sort(key=lambda g: (not g["key"], -g["tokens"], g["name"]))
-    total = {f"{part}_tokens": sum(row[f"{part}_tokens"] for row in output) for part in AGENT_PARTS}
-    return {
-        "headline": {
-            "sessions": len({row["worker_id"] for row in output}),
-            "tokens": sum(row["tokens"] for row in output),
-            "cache_hit": _hit(total),
-            "projects": sum(1 for group in by_project if group["key"]),
-            "cost": sum(row["cost"] for row in output),
-            "priced_rows": sum(row["priced"] for row in output),
-            "unpriced_rows": sum(not row["priced"] for row in output),
-            "billed_usd": None,
-        },
-        "rows": output,
-        "by_project": by_project,
-    }
 
 
 class EstimateScope(Schema):
@@ -630,22 +491,6 @@ class EstimateOut(Schema):
     bot: EstimateScope
     agents: EstimateScope
     combined: EstimateScope
-
-
-def _list_parts(call: StructuredCall) -> dict[str, float] | None:
-    """Estimate aggregated tokens using model-table rates, never recorded cost provenance."""
-    if call.kind == "voice_transcription":
-        return None  # Its pricing is not token-based.
-    price = price_for(call.model_name)
-    if price is None:
-        return None
-    return price.parts(
-        call.input_tokens,
-        call.output_tokens,
-        call.cache_creation_input_tokens,
-        call.cache_read_input_tokens,
-        one_request=False,
-    )
 
 
 def _scope() -> dict:
@@ -719,33 +564,6 @@ def _merge_scopes(*scopes: dict) -> dict:
             else:
                 merged[key] += value
     return merged
-
-
-def _estimate(calls: list[StructuredCall], usages: list[AgentUsage], since) -> dict:
-    bot = _scope()
-    for call in calls:
-        counts = {part: getattr(call, field) or 0 for part, field, _ in PARTS}
-        _scope_add(bot, counts, _list_parts(call), call.model_name)
-        _scope_stamp(bot, call.created_at, call.created_at)
-    agents = _scope()
-    for usage in usages:
-        counts = {part: getattr(usage, f"{part}_tokens") or 0 for part in AGENT_PARTS}
-        price = price_for(usage.model)
-        parts = (
-            None if price is None else {part: counts[part] * getattr(price, part) / 1_000_000 for part in AGENT_PARTS}
-        )
-        _scope_add(agents, counts, parts, usage.model)
-        _scope_stamp(agents, usage.first_at, usage.last_at)
-        if usage.first_at is None or usage.first_at < since:
-            agents["spillover_rows"] += 1
-            agents["spillover_tokens"] += sum(counts.values())
-    combined = _merge_scopes(bot, agents)
-    return {
-        "basis": "Model-table token estimate; aggregated totals omit per-request surcharges, billed amounts unknown",
-        "bot": _scope_out(bot, True),
-        "agents": _scope_out(agents, False),
-        "combined": _scope_out(combined, agents["rows"] == 0),
-    }
 
 
 LOCAL_SHELL_SOURCE = "local_shell_run_v1"
@@ -905,67 +723,515 @@ def session_usage_history(request, session_id: str):
     }
 
 
+def _add_counts(
+    bucket: dict,
+    *,
+    count: int,
+    subscription_count: int,
+    tokens: dict[str, int],
+    reasoning_tokens: int,
+    costs: dict[str, float] | None,
+) -> None:
+    bucket["calls"] += count
+    bucket["subscription_calls"] += subscription_count
+    for part, _, _ in PARTS:
+        bucket[f"{part}_tokens"] += tokens[part]
+    bucket["reasoning_tokens"] += reasoning_tokens
+    if costs is None:
+        bucket["unpriced_calls"] += count
+        return
+    for part, value in costs.items():
+        bucket[f"{part}_cost"] += value
+    bucket["cost"] += sum(costs.values())
+
+
+def _session_info_map(session_ids: set[str]) -> dict[str, dict]:
+    """Fetch only display metadata for the referenced sessions, never full JSON blobs."""
+    valid = [sid for sid in session_ids if _is_uuid(sid)]
+    found: dict[str, dict] = {}
+    for offset in range(0, len(valid), SESSION_LOOKUP_CHUNK):
+        chunk = valid[offset : offset + SESSION_LOOKUP_CHUNK]
+        for row in (
+            ConversationSession.objects.filter(id__in=chunk)
+            .annotate(
+                meta_title=KeyTextTransform("title", "metadata"),
+                meta_role=KeyTextTransform("bot_role", "metadata"),
+            )
+            .values("id", "bot_name", "user_title", "transport_type", "meta_title", "meta_role")
+        ):
+            sid = str(row["id"])
+            bot_name = row["bot_name"] or ""
+            found[sid] = {
+                "id": sid,
+                "title": row["user_title"] or row["meta_title"] or f"{bot_name or 'Bot'} main",
+                "bot": bot_name or "(no bot)",
+                "role": row["meta_role"] or "",
+                "subscription": row["transport_type"] == "cli",
+            }
+    return found
+
+
+def _grouped_call_rows(calls_qs):
+    """Aggregate StructuredCall rows in PostgreSQL without loading transcripts/prompts/metadata blobs."""
+    voice_recorded = (
+        Q(kind="voice_transcription")
+        & Q(cost_usd__isnull=False)
+        & Q(metadata__has_key="cost_parts")
+        & ~Q(metadata__cost_parts=Value(None, JSONField()))
+    )
+    other_recorded = (
+        ~Q(kind="voice_transcription")
+        & Q(cost_usd__isnull=False)
+        & Q(metadata__has_key="cost_parts")
+        & ~Q(metadata__cost_parts=Value(None, JSONField()))
+        & ~Q(metadata__cost_parts={})
+    )
+    recorded_q = voice_recorded | other_recorded
+    no_usage_q = Q(
+        input_tokens=0,
+        output_tokens=0,
+        cache_creation_input_tokens=0,
+        cache_read_input_tokens=0,
+    )
+    return (
+        calls_qs.annotate(
+            call_date=TruncDate("created_at", tzinfo=UTC),
+            for_chat_id=Case(
+                When(session_id__isnull=True, then=KeyTextTransform("session", "metadata")),
+                default=Value(""),
+                output_field=CharField(),
+            ),
+            has_recorded_cost=Case(
+                When(recorded_q, then=Value(True)),
+                default=Value(False),
+                output_field=BooleanField(),
+            ),
+            session_bot=F("session__bot_name"),
+            session_transport=F("session__transport_type"),
+        )
+        .values(
+            "kind",
+            "model_name",
+            "call_date",
+            "session_id",
+            "for_chat_id",
+            "session_bot",
+            "session_transport",
+            "has_recorded_cost",
+        )
+        .annotate(
+            call_count=Count("id"),
+            no_usage_count=Count("id", filter=no_usage_q),
+            input_tokens=Coalesce(Sum("input_tokens"), 0),
+            cache_write_tokens=Coalesce(Sum("cache_creation_input_tokens"), 0),
+            cache_read_tokens=Coalesce(Sum("cache_read_input_tokens"), 0),
+            output_tokens=Coalesce(Sum("output_tokens"), 0),
+            reasoning_tokens=Coalesce(Sum("reasoning_tokens"), 0),
+            rec_input=Coalesce(
+                Sum(
+                    Cast(KeyTextTransform("input", KeyTransform("cost_parts", "metadata")), FloatField()),
+                    filter=recorded_q,
+                ),
+                0.0,
+            ),
+            rec_cache_write=Coalesce(
+                Sum(
+                    Cast(KeyTextTransform("cache_write", KeyTransform("cost_parts", "metadata")), FloatField()),
+                    filter=recorded_q,
+                ),
+                0.0,
+            ),
+            rec_cache_read=Coalesce(
+                Sum(
+                    Cast(KeyTextTransform("cache_read", KeyTransform("cost_parts", "metadata")), FloatField()),
+                    filter=recorded_q,
+                ),
+                0.0,
+            ),
+            rec_output=Coalesce(
+                Sum(
+                    Cast(KeyTextTransform("output", KeyTransform("cost_parts", "metadata")), FloatField()),
+                    filter=recorded_q,
+                ),
+                0.0,
+            ),
+            first_at=Min("created_at"),
+            last_at=Max("created_at"),
+        )
+        .iterator(chunk_size=STREAM_CHUNK_SIZE)
+    )
+
+
+class _BoundedAgentRow:
+    """Reverse-ordered wrapper so a min-heap retains the top-N rows by (-tokens, worker_title, model)."""
+
+    __slots__ = ("key", "row")
+
+    def __init__(self, row: dict) -> None:
+        self.key = (-row["tokens"], row["worker_title"], row["model"])
+        self.row = row
+
+    def __lt__(self, other: _BoundedAgentRow) -> bool:
+        return self.key > other.key
+
+
+def _stream_agents_and_estimate(agent_qs, since, *, limit: int) -> tuple[dict, dict]:
+    """Stream projected AgentUsage rows once, keeping O(limit) rows while preserving exact totals."""
+    top_heap: list[_BoundedAgentRow] = []
+    projects: dict[str, dict] = {}
+    agents_scope = _scope()
+    seen_workers: set[str] = set()
+    total_parts = {f"{part}_tokens": 0 for part in AGENT_PARTS}
+    total_tokens = 0
+    total_cost = 0.0
+    priced_rows = 0
+    unpriced_rows = 0
+
+    projected = (
+        agent_qs.annotate(
+            worker_project=KeyTransform("project", "worker__state"),
+            session_meta_title=KeyTextTransform("title", "session__metadata"),
+        )
+        .values(
+            "pk",
+            "worker_id",
+            "worker__title",
+            "worker__status",
+            "worker_project",
+            "session_id",
+            "session__user_title",
+            "session__bot_name",
+            "session_meta_title",
+            "bot_name",
+            "agent",
+            "model",
+            "input_tokens",
+            "cache_write_tokens",
+            "cache_read_tokens",
+            "output_tokens",
+            "reasoning_tokens",
+            "requests",
+            "first_at",
+            "last_at",
+        )
+        .iterator(chunk_size=STREAM_CHUNK_SIZE)
+    )
+    for usage in projected:
+        counts = {part: usage[f"{part}_tokens"] or 0 for part in AGENT_PARTS}
+        row_tokens = sum(counts.values())
+        price = price_for(usage["model"])
+        est_parts = (
+            None if price is None else {part: counts[part] * getattr(price, part) / 1_000_000 for part in AGENT_PARTS}
+        )
+        _scope_add(agents_scope, counts, est_parts, usage["model"])
+        _scope_stamp(agents_scope, usage["first_at"], usage["last_at"])
+        if usage["first_at"] is None or usage["first_at"] < since:
+            agents_scope["spillover_rows"] += 1
+            agents_scope["spillover_tokens"] += row_tokens
+
+        cost = None if (not row_tokens or est_parts is None) else sum(est_parts.values())
+        project = usage["worker_project"] if isinstance(usage["worker_project"], dict) else {}
+        worker_id = str(usage["worker_id"] or "")
+        session_bot = usage["session__bot_name"] or ""
+        row = {
+            "worker_id": worker_id,
+            "worker_title": usage["worker__title"] if usage["worker_id"] is not None else "(deleted worker)",
+            "agent": usage["agent"],
+            "model": usage["model"],
+            "chat_id": str(usage["session_id"]),
+            "chat_title": usage["session__user_title"] or usage["session_meta_title"] or f"{session_bot or 'Bot'} main",
+            "bot": usage["bot_name"],
+            "worker_status": usage["worker__status"] if usage["worker_id"] is not None else "deleted",
+            **{f"{part}_tokens": counts[part] for part in AGENT_PARTS},
+            "reasoning_tokens": usage["reasoning_tokens"] or 0,
+            "tokens": row_tokens,
+            "requests": usage["requests"] or 0,
+            "project_key": str(project.get("key") or ""),
+            "project": str(project.get("name") or ""),
+            "project_remote": str(project.get("remote") or ""),
+            "branch": str(project.get("branch") or ""),
+            "cost": cost or 0.0,
+            "priced": cost is not None,
+            "first_at": usage["first_at"].isoformat() if usage["first_at"] else None,
+            "last_at": usage["last_at"].isoformat() if usage["last_at"] else None,
+            "spillover": since is not None and (usage["first_at"] is None or usage["first_at"] < since),
+        }
+        row["cache_hit"] = _hit(row)
+
+        seen_workers.add(worker_id)
+        for part in AGENT_PARTS:
+            total_parts[f"{part}_tokens"] += counts[part]
+        total_tokens += row_tokens
+        total_cost += row["cost"]
+        if row["priced"]:
+            priced_rows += 1
+        else:
+            unpriced_rows += 1
+
+        wrapped = _BoundedAgentRow(row)
+        if len(top_heap) < limit:
+            heapq.heappush(top_heap, wrapped)
+        elif wrapped.key < top_heap[0].key:
+            heapq.heapreplace(top_heap, wrapped)
+
+        key = row["project_key"]
+        group = projects.setdefault(
+            key,
+            {
+                "key": key,
+                "name": row["project"] or "(no project recorded)",
+                "remote": row["project_remote"],
+                "workers": set(),
+                "agents": set(),
+                "models": set(),
+                **{f"{part}_tokens": 0 for part in AGENT_PARTS},
+                "requests": 0,
+                "cost": 0.0,
+                "unpriced_models": set(),
+                "last_at": None,
+            },
+        )
+        group["workers"].add(worker_id or f"deleted:{usage['pk']}")
+        group["agents"].add(usage["agent"])
+        group["models"].add(usage["model"])
+        for part in AGENT_PARTS:
+            group[f"{part}_tokens"] += counts[part]
+        group["requests"] += row["requests"]
+        group["cost"] += row["cost"]
+        if cost is None:
+            group["unpriced_models"].add(usage["model"])
+        if usage["last_at"] and (group["last_at"] is None or usage["last_at"] > group["last_at"]):
+            group["last_at"] = usage["last_at"]
+
+    output = [item.row for item in top_heap]
+    output.sort(key=lambda row: (-row["tokens"], row["worker_title"], row["model"]))
+    by_project = []
+    for group in projects.values():
+        group["tokens"] = sum(group[f"{part}_tokens"] for part in AGENT_PARTS)
+        group["cache_hit"] = _hit(group)
+        group["workers"] = len(group["workers"])
+        for name in ("agents", "models", "unpriced_models"):
+            group[name] = sorted(group[name])
+        group["last_at"] = group["last_at"].isoformat() if group["last_at"] else None
+        by_project.append(group)
+    # Unattributed work last, whatever its size.
+    by_project.sort(key=lambda g: (not g["key"], -g["tokens"], g["name"]))
+    agents_out = {
+        "headline": {
+            "sessions": len(seen_workers),
+            "tokens": total_tokens,
+            "cache_hit": _hit(total_parts),
+            "projects": sum(1 for group in by_project if group["key"]),
+            "cost": total_cost,
+            "priced_rows": priced_rows,
+            "unpriced_rows": unpriced_rows,
+            "billed_usd": None,
+        },
+        "rows": output,
+        "by_project": by_project,
+    }
+    return agents_out, agents_scope
+
+
 @router.get("/costs", response=CostsOut)
-def costs(request, days: int = 30, bot: str = ""):
-    days = max(1, min(days, 366))
+def costs(request, days: int = DEFAULT_COST_DAYS, bot: str = "", limit: int = DEFAULT_COST_LIMIT):
+    days = max(1, min(days, MAX_COST_DAYS))
+    limit = max(1, min(limit, MAX_COST_LIMIT))
     until = timezone.now().astimezone(UTC)
     # Calendar-aligned UTC window: `days` UTC dates ending with today's partial day, so the
     # day series and the totals cover exactly the same instants.
     since = (until - timedelta(days=days - 1)).replace(hour=0, minute=0, second=0, microsecond=0)
-    calls = _for_chat(
-        StructuredCall.objects.filter(created_at__gte=since, created_at__lte=until).select_related("session")
-    )
+    calls_qs = StructuredCall.objects.filter(created_at__gte=since, created_at__lte=until)
     if not request.auth.is_superuser:
-        calls = calls.filter(user=request.auth)
+        calls_qs = calls_qs.filter(user=request.auth)
     if bot:
-        calls = _of_chats(calls, ConversationSession.objects.filter(bot_name=bot))
-    calls = list(calls.order_by("created_at"))
-    chats = _chat_of(calls)
-    agent_rows = AgentUsage.objects.filter(last_at__gte=since, last_at__lte=until).select_related("worker", "session")
-    if not request.auth.is_superuser:
-        agent_rows = agent_rows.filter(session__user=request.auth)
-    if bot:
-        agent_rows = agent_rows.filter(bot_name=bot)
-    private = InferenceRequest.objects.filter(created_at__gte=since, created_at__lte=until)
-    if not request.auth.is_superuser:
-        private = private.filter(user=request.auth)
-    if bot:
-        private = private.filter(bot_name=bot)
+        calls_qs = _of_chats(_for_chat(calls_qs), ConversationSession.objects.filter(bot_name=bot))
+
     total = _empty("total")
     by_kind: dict[str, dict] = {}
     by_bot: dict[str, dict] = {}
     by_model: dict[str, dict] = {}
     by_day: dict[str, dict] = defaultdict(lambda: {"cost": 0.0, "calls": 0})
     unpriced: set[str] = set()
-    by_session: dict[str, dict] = {}
-    main_tokens = subscription_tokens = compaction_tokens = 0
-    for call in calls:
-        parts = call_costs(call)
+    session_buckets: dict[str, dict] = {}
+    compaction_tokens = 0
+    bot_scope = _scope()
+
+    for row in _grouped_call_rows(calls_qs):
+        kind = row["kind"]
+        model_name = row["model_name"] or ""
+        model_label = model_name or "(unknown)"
+        count = row["call_count"]
+        no_usage_count = row["no_usage_count"]
+        tokens = {
+            "input": row["input_tokens"],
+            "cache_write": row["cache_write_tokens"],
+            "cache_read": row["cache_read_tokens"],
+            "output": row["output_tokens"],
+        }
+        group_tokens = sum(tokens.values())
+        reasoning = row["reasoning_tokens"]
+        is_subscription = row["session_transport"] == "cli" and kind != "voice_transcription"
+        sub_count = count if is_subscription else 0
+
+        if is_subscription:
+            parts: dict[str, float] | None = dict.fromkeys(AGENT_PARTS, 0.0)
+        elif row["has_recorded_cost"]:
+            parts = {
+                "input": float(row["rec_input"] or 0.0),
+                "cache_write": float(row["rec_cache_write"] or 0.0),
+                "cache_read": float(row["rec_cache_read"] or 0.0),
+                "output": float(row["rec_output"] or 0.0),
+            }
+        elif kind == "voice_transcription":
+            parts = None
+        else:
+            price = price_for(model_name)
+            parts = (
+                None
+                if price is None
+                else price.parts(
+                    tokens["input"],
+                    tokens["output"],
+                    tokens["cache_write"],
+                    tokens["cache_read"],
+                    one_request=False,
+                )
+            )
+
         cost = None if parts is None else sum(parts.values())
         if parts is None:
-            unpriced.add(call.model_name or "(unknown)")
-        _add(total, call, parts)
-        main_count, subscription_count = _add_session(by_session, call, parts, chats.get(call.for_chat or ""))
-        main_tokens += main_count
-        subscription_tokens += subscription_count
-        if call.kind == "compaction":
-            compaction_tokens += sum((getattr(call, field) or 0) for _, field, _ in PARTS)
-        _add(by_kind.setdefault(call.kind, _empty(call.kind)), call, parts)
-        model = call.model_name or "(unknown)"
-        _add(by_model.setdefault(model, _empty(model)), call, parts)
-        if call.kind == CHAT_REPLY_KIND:
-            chat_bot = (call.session.bot_name if call.session else "") or "(no bot)"
-            _add(by_bot.setdefault(chat_bot, _empty(chat_bot)), call, parts)
-        day = by_day[call.created_at.astimezone(UTC).date().isoformat()]
-        day["calls"] += 1
+            unpriced.add(model_label)
+
+        _add_counts(
+            total,
+            count=count,
+            subscription_count=sub_count,
+            tokens=tokens,
+            reasoning_tokens=reasoning,
+            costs=parts,
+        )
+        _add_counts(
+            by_kind.setdefault(kind, _empty(kind)),
+            count=count,
+            subscription_count=sub_count,
+            tokens=tokens,
+            reasoning_tokens=reasoning,
+            costs=parts,
+        )
+        _add_counts(
+            by_model.setdefault(model_label, _empty(model_label)),
+            count=count,
+            subscription_count=sub_count,
+            tokens=tokens,
+            reasoning_tokens=reasoning,
+            costs=parts,
+        )
+        if kind == CHAT_REPLY_KIND:
+            chat_bot = (row["session_bot"] or "") or "(no bot)"
+            _add_counts(
+                by_bot.setdefault(chat_bot, _empty(chat_bot)),
+                count=count,
+                subscription_count=sub_count,
+                tokens=tokens,
+                reasoning_tokens=reasoning,
+                costs=parts,
+            )
+        if kind == "compaction":
+            compaction_tokens += group_tokens
+
+        day_key = row["call_date"].isoformat()
+        day = by_day[day_key]
+        day["calls"] += count
         day["cost"] += cost or 0.0
+
+        eff_session_id = str(row["session_id"]) if row["session_id"] is not None else (row["for_chat_id"] or "")
+        if eff_session_id and (row["session_id"] is not None or _is_uuid(eff_session_id)):
+            entry = session_buckets.get(eff_session_id)
+            if entry is None:
+                entry = {"bucket": _empty(eff_session_id), "model": "(unknown)", "model_at": None}
+                session_buckets[eff_session_id] = entry
+            _add_counts(
+                entry["bucket"],
+                count=count,
+                subscription_count=sub_count,
+                tokens=tokens,
+                reasoning_tokens=reasoning,
+                costs=parts,
+            )
+            if model_name and (entry["model_at"] is None or row["last_at"] >= entry["model_at"]):
+                entry["model"] = model_name
+                entry["model_at"] = row["last_at"]
+
+        # List-price estimate for bot calls (reuses token sums directly; no second pass).
+        bot_scope["rows"] += count
+        bot_scope["tokens"] += group_tokens
+        for part in AGENT_PARTS:
+            bot_scope[f"{part}_tokens"] += tokens[part]
+        bot_scope["no_usage_rows"] += no_usage_count
+        usage_rows = count - no_usage_count
+        if usage_rows > 0:
+            est_price = None if kind == "voice_transcription" else price_for(model_name)
+            if est_price is None:
+                bot_scope["unpriced_rows"] += usage_rows
+                bot_scope["unpriced_tokens"] += group_tokens
+                bot_scope["unpriced_models"].add(model_label)
+            else:
+                est_parts = est_price.parts(
+                    tokens["input"],
+                    tokens["output"],
+                    tokens["cache_write"],
+                    tokens["cache_read"],
+                    one_request=False,
+                )
+                bot_scope["priced_rows"] += usage_rows
+                bot_scope["priced_tokens"] += group_tokens
+                for part in AGENT_PARTS:
+                    bot_scope[f"{part}_cost"] += est_parts.get(part, 0.0)
+                bot_scope["list_cost"] += sum(est_parts.values())
+        _scope_stamp(bot_scope, row["first_at"], row["last_at"])
+
+    sessions_meta = _session_info_map(set(session_buckets))
+    by_session: dict[str, dict] = {}
+    main_tokens = subscription_tokens = 0
+    for sid, entry in session_buckets.items():
+        meta = sessions_meta.get(sid)
+        if meta is None:
+            continue
+        bucket = entry["bucket"]
+        session_tokens = _tokens(bucket)
+        if meta["role"] != "thread":
+            main_tokens += session_tokens
+        if meta["subscription"]:
+            subscription_tokens += session_tokens
+        by_session[sid] = {
+            **meta,
+            "model": entry["model"],
+            "bucket": bucket,
+        }
+
+    usage_out = _usage(total, by_session, main_tokens, subscription_tokens, compaction_tokens)
+    usage_out["threads"] = usage_out["threads"][:limit]
+
+    agent_rows = AgentUsage.objects.filter(last_at__gte=since, last_at__lte=until)
+    if not request.auth.is_superuser:
+        agent_rows = agent_rows.filter(session__user=request.auth)
+    if bot:
+        agent_rows = agent_rows.filter(bot_name=bot)
+    agents_out, agents_scope = _stream_agents_and_estimate(agent_rows, since, limit=limit)
+
+    private = InferenceRequest.objects.filter(created_at__gte=since, created_at__lte=until)
+    if not request.auth.is_superuser:
+        private = private.filter(user=request.auth)
+    if bot:
+        private = private.filter(bot_name=bot)
 
     first_day = since.date()
     series = [
         {"date": d, **by_day.get(d, {"cost": 0.0, "calls": 0})}
         for d in ((first_day + timedelta(days=n)).isoformat() for n in range(days))
     ]
-    agent_list = list(agent_rows)
+    combined = _merge_scopes(bot_scope, agents_scope)
     return {
         "days": days,
         "since": since.isoformat(),
@@ -977,10 +1243,15 @@ def costs(request, days: int = 30, bot: str = ""):
         "by_model": _sorted(by_model),
         "by_day": series,
         "unpriced_models": sorted(unpriced),
-        "agents": _agents(agent_list, since),
-        "usage": _usage(total, by_session, main_tokens, subscription_tokens, compaction_tokens),
-        "private": _private_spend(private.order_by("created_at")),
-        "estimate": _estimate(calls, agent_list, since),
+        "agents": agents_out,
+        "usage": usage_out,
+        "private": _private_spend(private),
+        "estimate": {
+            "basis": "Model-table token estimate; aggregated totals omit per-request surcharges, billed amounts unknown",
+            "bot": _scope_out(bot_scope, True),
+            "agents": _scope_out(agents_scope, False),
+            "combined": _scope_out(combined, agents_scope["rows"] == 0),
+        },
     }
 
 

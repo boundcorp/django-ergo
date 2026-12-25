@@ -1085,3 +1085,163 @@ def test_ledger_window_excludes_rows_after_supersession_outside_window(client, l
     assert bucket["kind"] == "final"
     assert bucket["known_amount"] == "7"
     assert bucket["operation_count"] == 1
+
+
+@pytest.mark.django_db
+def test_costs_defaults_to_7_days_and_caps_rows_with_exact_headlines(client, lee):
+    now = timezone.now()
+    old_session = ConversationSession.objects.create(user=lee, bot_name="devbox", engine_type="openai")
+    old_call = StructuredCall.objects.create(
+        kind="chat_reply", session=old_session, user=lee, model_name="gpt-6-luna", input_tokens=500
+    )
+    StructuredCall.objects.filter(pk=old_call.pk).update(created_at=now - timedelta(days=10))
+
+    sessions = []
+    for idx in range(5):
+        session = ConversationSession.objects.create(
+            user=lee,
+            bot_name="devbox",
+            engine_type="openai",
+            user_title=f"Thread {idx}",
+            metadata={"bot_role": "thread"},
+        )
+        sessions.append(session)
+        StructuredCall.objects.create(
+            kind="chat_reply",
+            session=session,
+            user=lee,
+            model_name="gpt-6-luna",
+            input_tokens=(idx + 1) * 100,
+        )
+        worker = Worker.objects.create(
+            session=session,
+            bot_name="devbox",
+            title=f"Worker {idx}",
+            function="orca:watch",
+            status="completed",
+            state={"project": {"key": "repo:a", "name": "alpha", "remote": "", "branch": "main"}},
+        )
+        AgentUsage.objects.create(
+            worker=worker,
+            session=session,
+            bot_name="devbox",
+            agent="codex",
+            model="gpt-6-sol",
+            input_tokens=(idx + 1) * 1000,
+            requests=1,
+            first_at=now - timedelta(minutes=5),
+            last_at=now,
+        )
+
+    default_data = client.get("/api/costs?limit=2").json()
+    assert default_data["days"] == 7
+    # 10-day-old call excluded by 7-day default window; 5 recent calls counted.
+    assert default_data["total"]["calls"] == 5
+    assert default_data["total"]["input_tokens"] == 1500
+    assert default_data["usage"]["headline"]["threads"] == 5
+    assert len(default_data["usage"]["threads"]) == 2
+    assert [row["title"] for row in default_data["usage"]["threads"]] == ["Thread 4", "Thread 3"]
+    assert default_data["agents"]["headline"]["sessions"] == 5
+    assert default_data["agents"]["headline"]["tokens"] == 15_000
+    assert len(default_data["agents"]["rows"]) == 2
+    assert [row["worker_title"] for row in default_data["agents"]["rows"]] == ["Worker 4", "Worker 3"]
+    assert default_data["estimate"]["agents"]["rows"] == 5
+    assert default_data["agents"]["by_project"][0]["workers"] == 5
+
+    # Explicit ?days=30 includes the 10-day-old call.
+    thirty = client.get("/api/costs?days=30&limit=2").json()
+    assert thirty["days"] == 30
+    assert thirty["total"]["calls"] == 6
+    assert thirty["total"]["input_tokens"] == 2000
+
+
+@pytest.mark.django_db
+def test_costs_sql_aggregation_avoids_loading_large_blob_columns(client, lee):
+    from decimal import Decimal
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from django_ergo.conversation.models import InferenceRequest
+
+    session = ConversationSession.objects.create(
+        user=lee,
+        bot_name="devbox",
+        engine_type="openai",
+        user_title="Heavy Chat",
+        metadata={"bot_role": "thread", "huge_blob": "X" * 50_000},
+    )
+    StructuredCall.objects.create(
+        kind="chat_reply",
+        session=session,
+        user=lee,
+        model_name="gpt-6-sol",
+        request="R" * 50_000,
+        system_prompt="S" * 50_000,
+        transcript=[{"role": "assistant", "content": "T" * 50_000}],
+        response={"text": "A" * 50_000},
+        error="E" * 10_000,
+        input_tokens=1_000_000,
+        output_tokens=500_000,
+        cost_usd=Decimal("7.0"),
+        metadata={"cost_parts": {"input": 2.0, "output": 5.0}, "extra_blob": "M" * 50_000},
+    )
+    worker = Worker.objects.create(
+        session=session,
+        bot_name="devbox",
+        title="Heavy Worker",
+        function="orca:watch",
+        status="completed",
+        args={"prompt": "P" * 50_000},
+        result={"output": "O" * 50_000},
+        state={"project": {"key": "repo:x", "name": "projx", "remote": "", "branch": "main"}, "log": "L" * 50_000},
+    )
+    AgentUsage.objects.create(
+        worker=worker,
+        session=session,
+        bot_name="devbox",
+        agent="codex",
+        model="gpt-6-sol",
+        input_tokens=200_000,
+        requests=2,
+        last_at=timezone.now(),
+    )
+    InferenceRequest.objects.create(
+        user=lee,
+        bot_name="devbox",
+        selector="personal/heavy",
+        pool="personal",
+        provider="fireworks",
+        model="accounts/fireworks/models/kimi-k3",
+        outcome="ok",
+        cost_status="priced",
+        cost_usd=Decimal("0.125"),
+        prompt_tokens=100,
+        output_tokens=50,
+    )
+
+    with CaptureQueriesContext(connection) as ctx:
+        resp = client.get("/api/costs?days=7")
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["total"]["cost"] == pytest.approx(7.0)
+    assert data["private"]["cost"] == pytest.approx(0.125)
+    assert data["agents"]["rows"][0]["project"] == "projx"
+
+    call_queries = [q["sql"] for q in ctx.captured_queries if "structuredcall" in q["sql"].lower()]
+    assert call_queries
+    for sql in call_queries:
+        lower = sql.lower()
+        assert "group by" in lower
+        for forbidden in ('"transcript"', '"system_prompt"', '"request"', '"response"', '"error"'):
+            assert forbidden not in lower
+
+    inf_queries = [q["sql"] for q in ctx.captured_queries if "inferencerequest" in q["sql"].lower()]
+    assert inf_queries
+    assert any("group by" in q.lower() for q in inf_queries)
+
+    agent_queries = [q["sql"] for q in ctx.captured_queries if "agentusage" in q["sql"].lower()]
+    assert agent_queries
+    for sql in agent_queries:
+        lower = sql.lower()
+        assert '"args"' not in lower
+        assert '"result"' not in lower
