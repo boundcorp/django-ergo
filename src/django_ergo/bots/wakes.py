@@ -86,7 +86,8 @@ self-wake (not the user) with your note and whether the user wrote meanwhile;
 then continue. Write the note for your future self: what you were doing, what to
 retry and what comes next. Tell the user when you'll be back, then end the turn.
 Don't use it to wait for a person's answer (end the turn; they will write), to
-remind anyone, or for a worker you started (its result comes back on its own).
+remind anyone, for a worker you started (its result comes back on its own), or
+to poll a long-running Kubernetes job when ergo_watch_k8s_job is available.
 A chat has one pending wake at most; it fires once and is never retried. A wake
 turn may schedule another, but at most {MAX_CHAIN} run in a row before the user
 writes; past that, tell the user what is blocked."""

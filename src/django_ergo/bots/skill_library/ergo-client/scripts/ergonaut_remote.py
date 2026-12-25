@@ -259,13 +259,16 @@ def print_reply(call: dict, session_id: str) -> None:
             echo(
                 f"  - {item.get('name')} {json.dumps(item.get('input', item.get('arguments', {})))[:300]}"
             )
+            preview = item.get("preview") or item.get("approval_preview")
+            if isinstance(preview, str) and preview.strip():
+                echo(f"    preview: {preview.strip()[:300]}")
         echo("Approval call ID: " + call["id"])
         echo(
             "Approval batch: "
             + json.dumps(call["pending_approvals"], ensure_ascii=True)
         )
         echo(
-            f"Answer with: ergonaut-remote approve {session_id} --shown-call-id <id> --shown-approvals '<batch>'"
+            f"Answer with: ergonaut-remote approve {session_id} --shown-call-id <id> --shown-approvals '<batch>'   (or --deny / --from-show <file>)"
         )
     elif call.get("status") != "completed":
         echo(
@@ -527,6 +530,15 @@ def cmd_show(client, args) -> int:
         )
     for r in detail.get("requests", []):
         echo(f"request {r['direction']} {r['other']}: {r['status']} {r['text'][:80]}")
+        if r.get("approval_call_id") and r.get("approvals"):
+            target = r.get("other_session_id") or r["other"]
+            echo(f"  child session: {target}")
+            for item in r["approvals"]:
+                echo(
+                    f"  - {item.get('name')} {json.dumps(item.get('input', item.get('arguments', {})))[:300]}"
+                )
+            echo("  Approval call ID: " + r["approval_call_id"])
+            echo("  Approval batch: " + json.dumps(r["approvals"], ensure_ascii=True))
     for pr in detail.get("prs", []):
         echo(f"PR {pr.get('url')} {pr.get('state')} {pr.get('checks') or ''}".rstrip())
     calls = chat_calls(detail)
@@ -578,30 +590,203 @@ def cmd_wait(client, args) -> int:
     return 0
 
 
+def _read_text_source(path: str) -> str:
+    if path == "-":
+        return sys.stdin.read()
+    return Path(path).read_text(encoding="utf-8")
+
+
+def _extract_approval_from_show(
+    text: str, expected_call_id: str = ""
+) -> tuple[str, list[dict]]:
+    """Parse reviewed (call_id, pending_approvals) from a locally saved ``show`` output.
+
+    Never queries the server: uses only the snapshot the operator captured when
+    inspecting the pending call, preserving the server's TOCTOU digest check.
+    """
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError(
+            "Empty --from-show input; capture `ergonaut-remote show <session>` first"
+        )
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        candidates: list[tuple[str, list[dict]]] = []
+        if "calls" in payload:
+            candidates.extend(
+                (str(call.get("id") or ""), call["pending_approvals"])
+                for call in chat_calls(payload)
+                if call.get("status") == "awaiting_approval"
+                and isinstance(call.get("pending_approvals"), list)
+            )
+            candidates.extend(
+                (str(req["approval_call_id"]), req["approvals"])
+                for req in payload.get("requests") or []
+                if req.get("approval_call_id")
+                and isinstance(req.get("approvals"), list)
+            )
+        elif payload.get("id") and isinstance(payload.get("pending_approvals"), list):
+            candidates.append((str(payload["id"]), payload["pending_approvals"]))
+        if expected_call_id:
+            for cid, batch in candidates:
+                if cid == expected_call_id:
+                    return cid, batch
+            raise ValueError(
+                f"Call ID {expected_call_id!r} was not found in the --from-show snapshot"
+            )
+        if candidates:
+            return candidates[-1]
+        raise ValueError("No awaiting_approval call found in --from-show JSON")
+
+    pairs: list[tuple[str, list[dict]]] = []
+    current_id = ""
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line.startswith("Approval call ID:"):
+            current_id = line.removeprefix("Approval call ID:").strip()
+        elif line.startswith("Approval batch:") and current_id:
+            raw_batch = line.removeprefix("Approval batch:").strip()
+            batch = json.loads(raw_batch)
+            if isinstance(batch, list):
+                pairs.append((current_id, batch))
+            current_id = ""
+    if expected_call_id:
+        for cid, batch in pairs:
+            if cid == expected_call_id:
+                return cid, batch
+        raise ValueError(
+            f"Call ID {expected_call_id!r} was not found in the --from-show snapshot"
+        )
+    if pairs:
+        return pairs[-1]
+    raise ValueError(
+        "No 'Approval call ID:' and 'Approval batch:' lines found in --from-show input"
+    )
+
+
+def _resolve_reviewed_approval(args) -> tuple[str, list[dict]]:
+    """Return validated (shown_call_id, shown_approvals) from explicit CLI inputs only."""
+    from_show = getattr(args, "from_show", "") or ""
+    shown_call_id = (getattr(args, "shown_call_id", "") or "").strip()
+    shown_approvals_raw = getattr(args, "shown_approvals", "") or ""
+    shown_approvals_file = getattr(args, "shown_approvals_file", "") or ""
+
+    if from_show:
+        if shown_approvals_raw or shown_approvals_file:
+            raise ValueError(
+                "Pass either --from-show or --shown-approvals/--shown-approvals-file, not both"
+            )
+        call_id, approvals = _extract_approval_from_show(
+            _read_text_source(from_show), expected_call_id=shown_call_id
+        )
+    else:
+        if shown_approvals_raw and shown_approvals_file:
+            raise ValueError(
+                "Pass either --shown-approvals or --shown-approvals-file, not both"
+            )
+        if shown_approvals_file:
+            shown_approvals_raw = _read_text_source(shown_approvals_file)
+        if not shown_call_id or not shown_approvals_raw.strip():
+            raise ValueError(
+                "Review the pending batch with `ergonaut-remote show <session>` and supply "
+                "--shown-call-id (or --call-id) and --shown-approvals "
+                "(or --shown-approvals-file / --from-show)"
+            )
+        try:
+            approvals = json.loads(shown_approvals_raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"--shown-approvals must be valid JSON: {exc.msg}"
+            ) from None
+        call_id = shown_call_id
+
+    if not call_id or not isinstance(approvals, list) or not approvals:
+        raise ValueError(
+            "Reviewed approval evidence must include a non-empty call ID and non-empty approval batch list"
+        )
+    if not all(isinstance(item, dict) for item in approvals):
+        raise ValueError("--shown-approvals must be a JSON list of approval objects")
+    return call_id, approvals
+
+
 def cmd_approve(client, args) -> int:
+    call_id, approvals = _resolve_reviewed_approval(args)
     session_id = resolve_session(client, args.session)
     before = snapshot(client, session_id)
-    if not args.shown_call_id or not args.shown_approvals:
-        raise ValueError(
-            "Review the pending batch and supply --shown-call-id and --shown-approvals"
-        )
     body = {
         "approve": not args.deny,
-        "shown_call_id": args.shown_call_id,
-        "shown_approvals": json.loads(args.shown_approvals),
+        "shown_call_id": call_id,
+        "shown_approvals": approvals,
     }
     turn = client.post(f"/sessions/{session_id}/approvals", body)
-    echo(
-        ("Denied." if args.deny else "Approved.")
-        + (" The turn continues." if turn.get("queued") else "")
-    )
+    if not args.wait and args.json:
+        echo(json.dumps(turn, indent=2))
+        return 0
+    if not args.json:
+        echo(
+            ("Denied." if args.deny else "Approved.")
+            + (" The turn continues." if turn.get("queued") else "")
+        )
     if args.wait:
-        call = wait_for_turn(client, session_id, before, args.timeout)
-        end_progress()
+        call = wait_for_turn(client, session_id, before, args.timeout, quiet=args.json)
+        if not args.json:
+            end_progress()
         if call is None:
             echo(f"Still working after {args.timeout:.0f}s.", file=sys.stderr)
             return 3
-        print_reply(call, session_id)
+        if args.json:
+            echo(json.dumps(call, indent=2))
+        else:
+            print_reply(call, session_id)
+    return 0
+
+
+def cmd_close(client, args) -> int:
+    has_evidence_flags = any(
+        getattr(args, attr, "")
+        for attr in (
+            "shown_call_id",
+            "shown_approvals",
+            "shown_approvals_file",
+            "from_show",
+        )
+    )
+    if not args.deny_pending and has_evidence_flags:
+        raise ValueError(
+            "Pass --deny-pending when supplying approval evidence to `close`"
+        )
+    if args.deny_pending:
+        call_id, approvals = _resolve_reviewed_approval(args)
+        session_id = resolve_session(client, args.session)
+        before = snapshot(client, session_id)
+        client.post(
+            f"/sessions/{session_id}/approvals",
+            {
+                "approve": False,
+                "shown_call_id": call_id,
+                "shown_approvals": approvals,
+            },
+        )
+        call = wait_for_turn(client, session_id, before, args.timeout, quiet=args.json)
+        if not args.json:
+            end_progress()
+        if call is None:
+            echo(
+                f"Denied pending approval, but the turn is still settling after {args.timeout:.0f}s; not closed yet.",
+                file=sys.stderr,
+            )
+            return 3
+        if call.get("status") == "awaiting_approval":
+            raise ValueError(
+                "The turn requested another approval after denial; inspect with `ergonaut-remote show` before closing."
+            )
+    else:
+        session_id = resolve_session(client, args.session)
+    out = client.post(f"/sessions/{session_id}/close")
+    echo(json.dumps(out, indent=2) if args.json else "Archived.")
     return 0
 
 
@@ -648,7 +833,12 @@ def cmd_worker_log(client, args) -> int:
 
 
 def cmd_costs(client, args) -> int:
-    echo(json.dumps(client.get("/costs", days=args.days, bot=args.bot), indent=2))
+    echo(
+        json.dumps(
+            client.get("/costs", days=args.days, bot=args.bot, limit=args.limit),
+            indent=2,
+        )
+    )
     return 0
 
 
@@ -750,6 +940,33 @@ def parser() -> argparse.ArgumentParser:
     c = add("wait", cmd_wait, "wait for the running turn to finish and print the reply")
     c.add_argument("session")
     c.add_argument("--timeout", type=float, default=900)
+
+    def add_approval_evidence_flags(cmd):
+        cmd.add_argument(
+            "--shown-call-id",
+            "--call-id",
+            dest="shown_call_id",
+            default="",
+            help="exact Approval call ID displayed by `show`",
+        )
+        cmd.add_argument(
+            "--shown-approvals",
+            default="",
+            help="exact Approval batch JSON displayed by `show`",
+        )
+        cmd.add_argument(
+            "--shown-approvals-file",
+            default="",
+            metavar="FILE",
+            help="file (or '-' for stdin) containing the exact Approval batch JSON",
+        )
+        cmd.add_argument(
+            "--from-show",
+            default="",
+            metavar="FILE",
+            help="saved `ergonaut-remote show` output file (text or --json, or '-' for stdin); never re-fetches from the server",
+        )
+
     c = add(
         "approve",
         cmd_approve,
@@ -757,8 +974,7 @@ def parser() -> argparse.ArgumentParser:
     )
     c.add_argument("session")
     c.add_argument("--deny", action="store_true")
-    c.add_argument("--shown-call-id", default="")
-    c.add_argument("--shown-approvals", default="")
+    add_approval_evidence_flags(c)
     waits(c)
     for name, path, done, text in [
         ("stop", "/sessions/{}/stop", "Stopping.", "stop the running turn"),
@@ -768,10 +984,23 @@ def parser() -> argparse.ArgumentParser:
             "Resumed.",
             "retry a chat whose last turn failed",
         ),
-        ("close", "/sessions/{}/close", "Archived.", "archive (resolve) a thread"),
     ]:
         c = add(name, simple_post(path, done), text)
         c.add_argument("session")
+    c = add("close", cmd_close, "archive (resolve) a thread")
+    c.add_argument("session")
+    c.add_argument(
+        "--deny-pending",
+        action="store_true",
+        help="deny a reviewed pending approval first (requires --shown-call-id/--shown-approvals or --from-show), then archive",
+    )
+    add_approval_evidence_flags(c)
+    c.add_argument(
+        "--timeout",
+        type=float,
+        default=120,
+        help="seconds to wait for a denied approval turn to settle before closing (default 120)",
+    )
     c = add("models", cmd_model, "models a bot's chats can use, or set a chat's model")
     c.add_argument("bot", nargs="?", default="")
     c.add_argument("--session", default="", help="set this chat's model")
@@ -782,6 +1011,12 @@ def parser() -> argparse.ArgumentParser:
     c = add("costs", cmd_costs, "usage and spend")
     c.add_argument("--days", type=int, default=7)
     c.add_argument("--bot", default="")
+    c.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="max rows for usage.threads and agents.rows (server default 200)",
+    )
     c = add(
         "api",
         cmd_api,

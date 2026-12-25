@@ -102,16 +102,21 @@ also applies. Do not upload the same deliverable twice.
 ```bash
 ergonaut-remote show <session>               # inspect the complete pending batch and call ID
 ergonaut-remote approve <session> --shown-call-id '<id>' --shown-approvals '<batch JSON>' --wait
-ergonaut-remote approve <session> --shown-call-id '<id>' --shown-approvals '<batch JSON>' --deny
+ergonaut-remote approve <session> --call-id '<id>' --shown-approvals-file batch.json --deny
+ergonaut-remote approve <session> --from-show reviewed_show.txt --wait
 ergonaut-remote resume <session>             # retry a turn that failed or hit its step limit
 ergonaut-remote stop <session>               # stop the running turn
 ergonaut-remote close <session>              # archive a finished thread
+ergonaut-remote close <session> --deny-pending --from-show reviewed_show.txt
 ergonaut-remote models devbox                # models the bot's chats can use
 ergonaut-remote models --session <session> --set openai/gpt-6-sol
 ```
 
-Copy the displayed call ID and complete batch unchanged. The server rejects a
-different or stale batch; never reconstruct it from a summary. The bot tool
+Copy the displayed call ID and complete batch unchanged (or save `show` output to
+a file and pass `--from-show <file>`, which reads only your saved snapshot and
+never re-fetches from the server). The server rejects a different or stale
+batch; never reconstruct it from a summary. `close --deny-pending` requires the
+same reviewed approval evidence and fails closed without it. The bot tool
 `ergo_client_approve` takes the same values, so its own approval shows exactly
 what will be approved remotely.
 
