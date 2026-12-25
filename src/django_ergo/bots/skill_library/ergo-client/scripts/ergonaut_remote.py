@@ -596,6 +596,42 @@ def _read_text_source(path: str) -> str:
     return Path(path).read_text(encoding="utf-8")
 
 
+def _select_from_candidates(
+    entries: list[tuple[str, list[dict]]],
+    *,
+    expected_call_id: str,
+    empty_error: str,
+) -> tuple[str, list[dict]]:
+    by_id: dict[str, list[dict]] = {}
+    digests: dict[str, str] = {}
+    for cid, batch in entries:
+        if not cid:
+            continue
+        canonical = json.dumps(batch, sort_keys=True, separators=(",", ":"))
+        if cid in by_id and digests[cid] != canonical:
+            raise ValueError(
+                f"Conflicting approval batches found for call ID {cid!r} in --from-show snapshot"
+            )
+        by_id[cid] = batch
+        digests[cid] = canonical
+    if not by_id:
+        raise ValueError(empty_error)
+    if expected_call_id:
+        if expected_call_id in by_id:
+            return expected_call_id, by_id[expected_call_id]
+        raise ValueError(
+            f"Call ID {expected_call_id!r} was not found in the --from-show snapshot"
+        )
+    if len(by_id) > 1:
+        ids = ", ".join(sorted(by_id))
+        raise ValueError(
+            f"Multiple pending approval call IDs found in --from-show snapshot ({ids}); "
+            "pass --call-id <id> to select one explicitly"
+        )
+    cid = next(iter(by_id))
+    return cid, by_id[cid]
+
+
 def _extract_approval_from_show(
     text: str, expected_call_id: str = ""
 ) -> tuple[str, list[dict]]:
@@ -603,6 +639,8 @@ def _extract_approval_from_show(
 
     Never queries the server: uses only the snapshot the operator captured when
     inspecting the pending call, preserving the server's TOCTOU digest check.
+    Fails closed when multiple distinct call IDs are present unless ``expected_call_id``
+    selects one explicitly, or when the same call ID has conflicting batches.
     """
     stripped = text.strip()
     if not stripped:
@@ -630,16 +668,11 @@ def _extract_approval_from_show(
             )
         elif payload.get("id") and isinstance(payload.get("pending_approvals"), list):
             candidates.append((str(payload["id"]), payload["pending_approvals"]))
-        if expected_call_id:
-            for cid, batch in candidates:
-                if cid == expected_call_id:
-                    return cid, batch
-            raise ValueError(
-                f"Call ID {expected_call_id!r} was not found in the --from-show snapshot"
-            )
-        if candidates:
-            return candidates[-1]
-        raise ValueError("No awaiting_approval call found in --from-show JSON")
+        return _select_from_candidates(
+            candidates,
+            expected_call_id=expected_call_id,
+            empty_error="No awaiting_approval call found in --from-show JSON",
+        )
 
     pairs: list[tuple[str, list[dict]]] = []
     current_id = ""
@@ -653,17 +686,10 @@ def _extract_approval_from_show(
             if isinstance(batch, list):
                 pairs.append((current_id, batch))
             current_id = ""
-    if expected_call_id:
-        for cid, batch in pairs:
-            if cid == expected_call_id:
-                return cid, batch
-        raise ValueError(
-            f"Call ID {expected_call_id!r} was not found in the --from-show snapshot"
-        )
-    if pairs:
-        return pairs[-1]
-    raise ValueError(
-        "No 'Approval call ID:' and 'Approval batch:' lines found in --from-show input"
+    return _select_from_candidates(
+        pairs,
+        expected_call_id=expected_call_id,
+        empty_error="No 'Approval call ID:' and 'Approval batch:' lines found in --from-show input",
     )
 
 

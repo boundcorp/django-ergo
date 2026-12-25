@@ -353,3 +353,68 @@ def test_show_displays_child_request_approval_and_costs_passes_limit(ergo, capsy
     assert ergo.cmd_costs(fake, cost_args) == 0
     capsys.readouterr()
     assert fake.calls[-1] == ("/costs", {"days": 14, "bot": "devbox", "limit": 50})
+
+
+@pytest.mark.django_db(transaction=True)
+def test_from_show_fails_closed_on_multiple_or_conflicting_approvals(ergo, capsys):
+    parent_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    child_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    parent_batch = [{"id": "p1", "name": "order", "input": {"item": "eggs"}}]
+    child_batch = [{"id": "c1", "name": "kubectl_run", "input": {"cluster": "octo"}}]
+    detail = {
+        "session": {
+            "id": "11111111-1111-1111-1111-111111111111",
+            "title": "Parent",
+            "bot": "devbox",
+            "role": "root",
+            "status": "active",
+        },
+        "messages": [],
+        "calls": [
+            {
+                "id": parent_id,
+                "kind": "chat_reply",
+                "status": "awaiting_approval",
+                "pending_approvals": parent_batch,
+            }
+        ],
+        "requests": [
+            {
+                "direction": "out",
+                "other": "child-bot",
+                "other_session_id": "22222222-2222-2222-2222-222222222222",
+                "status": "waiting",
+                "text": "Deploy image",
+                "approval_call_id": child_id,
+                "approvals": child_batch,
+            }
+        ],
+    }
+
+    class FakeClient:
+        def get(self, path, **query):
+            return detail
+
+    # Generate both text and JSON `show` snapshots containing both parent and child approvals.
+    args_txt = ergo.parser().parse_args(["show", "11111111-1111-1111-1111-111111111111"])
+    assert ergo.cmd_show(FakeClient(), args_txt) == 0
+    text_snapshot = capsys.readouterr().out
+    json_snapshot = json.dumps(detail)
+
+    for snapshot in (text_snapshot, json_snapshot):
+        # Without --call-id, BOTH text and JSON fail closed instead of guessing.
+        with pytest.raises(ValueError, match="Multiple pending approval call IDs"):
+            ergo._extract_approval_from_show(snapshot)
+        # Explicit --call-id selects the exact matching batch in both formats.
+        assert ergo._extract_approval_from_show(snapshot, expected_call_id=parent_id) == (parent_id, parent_batch)
+        assert ergo._extract_approval_from_show(snapshot, expected_call_id=child_id) == (child_id, child_batch)
+
+    # Conflicting batches for the same call ID fail closed even when --call-id is passed.
+    spoofed_text = (
+        f"Approval call ID: {parent_id}\n"
+        f"Approval batch: {json.dumps(parent_batch)}\n"
+        f"Approval call ID: {parent_id}\n"
+        f"Approval batch: {json.dumps(child_batch)}\n"
+    )
+    with pytest.raises(ValueError, match="Conflicting approval batches"):
+        ergo._extract_approval_from_show(spoofed_text, expected_call_id=parent_id)
