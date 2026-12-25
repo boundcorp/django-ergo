@@ -2885,17 +2885,17 @@ async def test_bash_waits_for_approval(tmp_path):
 
 @pytest.mark.django_db
 @pytest.mark.parametrize(
-    ("stdout", "stderr", "expected"),
+    ("stdout", "stderr", "expected_tail"),
     [
-        (b"partial out\n", None, "Timed out after 120s.\npartial out"),
-        (None, b"partial err\n", "Timed out after 120s.\npartial err"),
-        (b"out\n", b"err\n", "Timed out after 120s.\nout\nerr"),
-        ("str out\n", None, "Timed out after 120s.\nstr out"),
-        (None, None, "Timed out after 120s."),
+        (b"partial out\n", None, "\npartial out"),
+        (None, b"partial err\n", "\npartial err"),
+        (b"out\n", b"err\n", "\nout\nerr"),
+        ("str out\n", None, "\nstr out"),
+        (None, None, ""),
     ],
 )
 def test_bash_timeout_expired_decodes_mixed_stdout_stderr_without_typeerror(
-    tmp_path, monkeypatch, stdout, stderr, expected
+    tmp_path, monkeypatch, stdout, stderr, expected_tail
 ):
     from django_ergo.plugins import bash as bash_mod
 
@@ -2904,13 +2904,17 @@ def test_bash_timeout_expired_decodes_mixed_stdout_stderr_without_typeerror(
     def raise_timeout(*_args, **_kwargs):
         raise subprocess.TimeoutExpired(
             cmd=["bash", "-lc", "sleep 200"],
-            timeout=120,
+            timeout=60,
             output=stdout,
             stderr=stderr,
         )
 
     monkeypatch.setattr(bash_mod.subprocess, "run", raise_timeout)
-    assert plugin.run("sleep 200") == expected
+    out = plugin.run("sleep 200")
+    assert out.startswith("Timed out after 60s. ")
+    assert "timeout_seconds (up to 300)" in out
+    if expected_tail:
+        assert out.endswith(expected_tail)
 
 
 @pytest.mark.django_db
@@ -2919,7 +2923,7 @@ def test_bash_timeout_seconds_default_and_bounded_up_to_300(tmp_path, monkeypatc
 
     seen_timeouts = []
     _, _, plugin = bash_bot(tmp_path, config=f"cwd: {tmp_path}")
-    assert plugin.timeout == 120
+    assert plugin.timeout == 60
     assert plugin.max_timeout == 300
 
     def fake_run(*_args, **kwargs):
@@ -2938,10 +2942,11 @@ def test_bash_timeout_seconds_default_and_bounded_up_to_300(tmp_path, monkeypatc
     monkeypatch.setattr(bash_mod.subprocess, "run", fake_run)
     assert plugin.run("echo ok") == "Exit 0\nok"
     assert plugin.run("sleep 10", timeout_seconds=45) == "Exit 0\nok"
-    assert plugin.run("long", timeout_seconds=300) == (
-        "Timed out after 300s.\nstill working"
-    )
-    assert seen_timeouts == [120, 45, 300]
+    max_out = plugin.run("long", timeout_seconds=300)
+    assert max_out.startswith("Timed out after 300s. ")
+    assert "max timeout_seconds (300s)" in max_out
+    assert max_out.endswith("\nstill working")
+    assert seen_timeouts == [60, 45, 300]
 
 
 @pytest.mark.django_db

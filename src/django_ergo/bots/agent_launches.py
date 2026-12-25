@@ -52,6 +52,23 @@ SETTLED_NO_EFFECT_STATUS = "settled_no_effect"
 PRE_TASK_PHASES = frozenset(
     {"", "worktree_create", "worktree_created", "launch_prepared"}
 )
+# Orca error codes that deterministically prove Orca rejected the request before
+# creating a dispatch or running a worker (mirrors plugins.orca._SAFE_PRE_DISPATCH_ORCA_ERRORS;
+# bots must not import plugins at module level).
+SAFE_PRE_DISPATCH_WORKER_ERROR_CODES = frozenset(
+    {
+        "task_not_startable",
+        "task_not_found",
+        "invalid_argument",
+        "selector_not_found",
+        "stable_pane_required",
+        "terminal_worktree_mismatch",
+        "terminal_not_found",
+        "terminal_handle_stale",
+        "consumer_fenced",
+        "orchestration_migration_required",
+    }
+)
 
 
 class LaunchFencedError(ValueError):
@@ -428,6 +445,19 @@ def record_agy_terminal(handle: str, model: str, effort: str) -> None:
         intent.watch_state = state
         intent.handle = {**(intent.handle or {}), "agy_terminal": handle}
         intent.save(update_fields=["watch_state", "handle", "updated_at"])
+
+
+def record_agy_terminal_stopped(terminal: str, outcome: str) -> None:
+    """Journal a stopped agy terminal on the active launch; drop handle only once stopped."""
+    active = _current.get()
+    if active is None or not terminal:
+        return
+    with transaction.atomic():
+        intent = _lock_owned(active.intent_id, active.attempt_id, forbid_dispatch=True)
+        evidence = dict(intent.evidence or {})
+        _record_agy_outcome(intent, evidence, terminal, outcome)
+        intent.evidence = evidence
+        intent.save(update_fields=["evidence", "handle", "updated_at"])
 
 
 def sync_selected_state(agent: str, model: str, effort: str) -> None:
@@ -1209,6 +1239,37 @@ def _no_effect_admission_failure(other: AgentLaunch) -> bool:
     )
 
 
+def _pre_dispatch_rejected_failure(other: AgentLaunch) -> bool:
+    """True only when Orca deterministically rejected the launch before any
+    worker/dispatch existed and no live agy terminal remains.
+
+    Prevents pre-task or deterministic pre-dispatch ``worker_error`` rows
+    (such as stale ``selector_not_found`` coordinator handles) from leaving a
+    sticky worktree lock blocking retries, while keeping ambiguous/uncertain
+    failures (empty code, ``operation_unknown``, recorded dispatch, or live
+    agy terminal) strictly fail-closed.
+    """
+    if other.status != "recovery_needed" or other.worker_id is not None:
+        return False
+    evidence = other.evidence or {}
+    handle = other.handle or {}
+    if (
+        evidence.get("active_attempt_id")
+        or handle.get("dispatch")
+        or evidence.get("operation_unknown_dispatch")
+        or handle.get("agy_terminal")
+    ):
+        return False
+    phase = evidence.get("phase")
+    if phase == "worker_error":
+        return evidence.get("worker_error_code") in SAFE_PRE_DISPATCH_WORKER_ERROR_CODES
+    if phase in {"mailbox", "task_create"} and not handle.get("task"):
+        return (
+            evidence.get("pre_task_error_code") in SAFE_PRE_DISPATCH_WORKER_ERROR_CODES
+        )
+    return False
+
+
 def _release_verified(other: AgentLaunch) -> bool:
     release = (other.evidence or {}).get("external_release") or {}
     dispatch = (other.handle or {}).get("dispatch")
@@ -1255,7 +1316,11 @@ def _holds_fence(other: AgentLaunch) -> bool:
     dispatch and stopped agent terminal(s). Launches without a watcher
     (launching, uncertain) fence, unless explicitly settled as having had no effect.
     """
-    if _no_effect_admission_failure(other) or _settled_no_effect(other):
+    if (
+        _no_effect_admission_failure(other)
+        or _pre_dispatch_rejected_failure(other)
+        or _settled_no_effect(other)
+    ):
         return False
     worker = other.worker
     if worker is None:

@@ -910,6 +910,7 @@ def test_orca_stale_mailbox_failure_does_not_reissue_launch(
     bot, _, plugin = orca_bot(tmp_path)
     calls = []
     fixed = {
+        ("terminal", "show"): {"terminal": {"connected": True, "paneRuntimeId": 7}},
         ("terminal", "create"): {"terminal": {"handle": "term_new"}},
         ("orchestration", "run-create"): {"run": {"id": "run_new"}},
         ("worktree", "show"): {

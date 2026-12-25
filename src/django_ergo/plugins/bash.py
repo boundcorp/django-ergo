@@ -10,7 +10,7 @@
           model: auto/small        # providers.yaml model or auto/<tier>
           ssh_hosts: [rigel]       # ssh aliases whose remote reads may be reviewed
           timeout: 45              # seconds; a slower review waits for the user
-        timeout: 120               # default seconds per command
+        timeout: 60                # default seconds per command
         max_timeout: 300           # upper bound for per-call timeout_seconds (ceiling 300)
         root_only: true            # only the root session gets the tool
 
@@ -54,7 +54,7 @@ from django_ergo.plugins._common import trim
 from django_ergo.plugins.bash_review import ReviewerConfig
 from django_ergo.plugins.bash_review import review
 
-DEFAULT_TIMEOUT = 120
+DEFAULT_TIMEOUT = 60
 MAX_TIMEOUT = 300
 
 
@@ -183,7 +183,19 @@ class BashPlugin(BotPlugin):
             )
         except subprocess.TimeoutExpired as exc:
             partial = (_decode_output(exc.stdout) + _decode_output(exc.stderr)).strip()
-            return trim(f"Timed out after {effective_timeout}s.\n{partial}".strip())
+            ceiling = getattr(self, "max_timeout", MAX_TIMEOUT)
+            if effective_timeout < ceiling:
+                hint = (
+                    f"Pass timeout_seconds (up to {ceiling}) for legitimately slow "
+                    "commands, or narrow/background the command so it finishes faster."
+                )
+            else:
+                hint = (
+                    f"Already at max timeout_seconds ({ceiling}s); "
+                    "narrow the command or run it in a background worker."
+                )
+            header = f"Timed out after {effective_timeout}s. {hint}"
+            return trim(f"{header}\n{partial}".strip())
         output = (
             _decode_output(proc.stdout) + _decode_output(proc.stderr)
         ).strip() or "(no output)"

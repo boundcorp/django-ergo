@@ -199,6 +199,7 @@ AGY_NOT_READY = re.compile(
 AGY_READY_TIMEOUT_SECONDS = 90
 AGY_READY_POLL_SECONDS = 1.0
 AGY_READY_READS = 2  # consecutive ready screens before Orca may paste
+AGY_COLD_START_MAX_ATTEMPTS = 2  # initial start + at most one clean retry
 MAX_OUTPUT_CHARS = 40_000  # about 10k tokens; a 26-worktree list is ~28k compact
 TARGET_FLAGS = ("--environment", "--pairing-code")
 ARGS_SCHEMA = {
@@ -539,6 +540,17 @@ def _first_path(value):
     return None
 
 
+# Orca error codes / tokens indicating the saved coordinator mailbox terminal
+# or Run is exited/missing and cannot accept new tasks or dispatches.
+_STALE_MAILBOX_ERRORS = frozenset(
+    {
+        "selector_not_found",
+        "stable_pane_required",
+        "terminal_not_found",
+        "terminal_handle_stale",
+    }
+)
+
 # Orca worker-start error codes that deterministically prove Orca rejected the
 # request before creating a dispatch or pasting the task into the terminal.
 _SAFE_PRE_DISPATCH_ORCA_ERRORS = frozenset(
@@ -546,6 +558,8 @@ _SAFE_PRE_DISPATCH_ORCA_ERRORS = frozenset(
         "task_not_startable",
         "task_not_found",
         "invalid_argument",
+        "selector_not_found",
+        "stable_pane_required",
         "terminal_worktree_mismatch",
         "terminal_not_found",
         "terminal_handle_stale",
@@ -562,6 +576,16 @@ class OrcaError(ValueError):
         super().__init__(message)
         self.code = code
         self.dispatch_id = dispatch_id
+
+
+def _is_stale_mailbox_error(exc: Exception) -> bool:
+    """True when Orca rejected a command due to an exited/missing mailbox terminal."""
+    if not isinstance(exc, OrcaError):
+        return False
+    if exc.code in _STALE_MAILBOX_ERRORS:
+        return True
+    lowered = str(exc).lower()
+    return any(token in lowered for token in _STALE_MAILBOX_ERRORS)
 
 
 def _can_safely_stop_agy(exc: Exception) -> bool:
@@ -994,6 +1018,10 @@ class OrcaPlugin(BotPlugin):
                     err_extra["operation_unknown_dispatch"] = unknown_dispatch
                 recorded_dispatch = dispatch_id or unknown_dispatch or ""
                 checkpoint("worker_error", handle=known, **err_extra)
+            elif args[:2] == ["orchestration", "task-create"] and details.get("code"):
+                from django_ergo.bots.agent_launches import checkpoint
+
+                checkpoint("task_create", pre_task_error_code=str(details["code"]))
             error = details.get("message") or (proc.stderr or proc.stdout).strip()[:600]
             msg = f"orca {' '.join(command_of(args))} failed: {error}"
             raise OrcaError(
@@ -1003,18 +1031,32 @@ class OrcaPlugin(BotPlugin):
             )
         return payload.get("result", payload)
 
-    def mailbox(self, ctx: ToolContext, worktree: str) -> tuple[str, str]:
-        """This chat's Orca mailbox terminal and Run, created on first use and kept in
-        the session's metadata. Workers report to the Run; Orca needs a terminal to
-        bind the Run to (a remote run-create otherwise binds whatever is active)."""
+    def _mailbox_terminal_state(self, handle: str) -> str:
+        """Probe a saved coordinator mailbox terminal: 'live' | 'stale' | 'unknown'."""
+        try:
+            terminal = self.cli_json(["terminal", "show", "--terminal", handle])
+        except OrcaError as exc:
+            is_stale = _is_stale_mailbox_error(exc) or "not_found" in str(exc).lower()
+            return "stale" if is_stale else "unknown"
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+        info = terminal.get("terminal", terminal) if isinstance(terminal, dict) else {}
+        if not isinstance(info, dict):
+            return "unknown"
+        exited = (
+            (info.get("connected") is False and info.get("paneRuntimeId") == -1)
+            or info.get("closed") is True
+            or str(info.get("status") or "").lower() in {"exited", "closed", "gone"}
+        )
+        return "stale" if exited else "live"
+
+    def _create_mailbox(self, ctx: ToolContext, worktree: str) -> tuple[str, str]:
+        """Create a fresh coordinator mailbox terminal and Orca Run for this chat."""
         from django_ergo.conversation.models import ConversationSession
 
         session = ctx.session
         meta = dict(session.metadata or {})
         place = self.environment or "local"
-        saved = (meta.get("orca") or {}).get(place) or {}
-        if saved.get("mailbox") and saved.get("run"):
-            return saved["mailbox"], saved["run"]
         title = (session.user_title or meta.get("title") or f"{ctx.bot.name} chat")[:60]
         terminal = self.cli_json(
             [
@@ -1047,6 +1089,60 @@ class OrcaPlugin(BotPlugin):
         ConversationSession.objects.filter(pk=session.pk).update(metadata=meta)
         session.metadata = meta
         return handle, run_id
+
+    def _forget_matching_mailbox(
+        self, ctx: ToolContext | None, mailbox: str, run_id: str
+    ) -> bool:
+        """Drop the chat's saved mailbox only if it still matches the stale pair."""
+        from django_ergo.conversation.models import ConversationSession
+
+        session = getattr(ctx, "session", None)
+        if session is None:
+            return False
+        place = self.environment or "local"
+        fresh_meta = (
+            ConversationSession.objects.filter(pk=session.pk)
+            .values_list("metadata", flat=True)
+            .first()
+        )
+        meta = dict(
+            fresh_meta if isinstance(fresh_meta, dict) else (session.metadata or {})
+        )
+        orca = dict(meta.get("orca") or {})
+        saved = orca.get(place)
+        if not isinstance(saved, dict) or (
+            saved.get("mailbox") != mailbox or saved.get("run") != run_id
+        ):
+            return False
+        orca.pop(place, None)
+        meta["orca"] = orca
+        ConversationSession.objects.filter(pk=session.pk).update(metadata=meta)
+        session.metadata = meta
+        return True
+
+    def mailbox(
+        self, ctx: ToolContext, worktree: str, *, force_new: bool = False
+    ) -> tuple[str, str]:
+        """This chat's Orca mailbox terminal and Run, created on first use and kept in
+        the session's metadata. Workers report to the Run; Orca needs a terminal to
+        bind the Run to (a remote run-create otherwise binds whatever is active).
+        If the saved mailbox terminal has exited or vanished, creates a fresh
+        mailbox terminal and Run (existing workers keep their own Run/mailbox handles)."""
+        session = ctx.session
+        meta = dict(session.metadata or {})
+        place = self.environment or "local"
+        saved = (meta.get("orca") or {}).get(place) or {}
+        if not force_new and saved.get("mailbox") and saved.get("run"):
+            state = self._mailbox_terminal_state(saved["mailbox"])
+            if state != "stale":
+                return saved["mailbox"], saved["run"]
+            log.warning(
+                "Saved Orca mailbox %s for run %s is exited/missing; "
+                "creating a fresh mailbox terminal and Run",
+                saved["mailbox"],
+                saved["run"],
+            )
+        return self._create_mailbox(ctx, worktree)
 
     epoch = staticmethod(_epoch)
 
@@ -1125,6 +1221,79 @@ class OrcaPlugin(BotPlugin):
             *(["--effort", effort] if effort else []),
         ]
 
+    def _create_task_with_mailbox_heal(
+        self, ctx: ToolContext, worktree: str, full_spec: str, title: str
+    ) -> tuple[str, str, str]:
+        """Resolve mailbox/Run and create the Orca task, recreating a stale mailbox once."""
+        from django_ergo.bots.agent_launches import checkpoint
+
+        place = self.environment or "local"
+        session = getattr(ctx, "session", None)
+        prior_saved = (
+            ((session.metadata or {}).get("orca") or {}).get(place) or {}
+            if session is not None
+            else {}
+        )
+        mailbox, run_id = self.mailbox(ctx, worktree)
+        reused_saved = (
+            session is not None
+            and bool(prior_saved.get("mailbox"))
+            and mailbox == prior_saved.get("mailbox")
+            and run_id == prior_saved.get("run")
+        )
+        checkpoint(
+            "task_create",
+            handle={"mailbox": mailbox, "run": run_id},
+            pre_task_error_code="",
+        )
+        try:
+            task = self.cli_json(
+                [
+                    "orchestration",
+                    "task-create",
+                    "--spec",
+                    full_spec,
+                    "--task-title",
+                    title,
+                    "--run",
+                    run_id,
+                    "--from",
+                    mailbox,
+                ]
+            )
+        except OrcaError as exc:
+            if not (reused_saved and _is_stale_mailbox_error(exc)):
+                raise
+            log.warning(
+                "Orca task-create rejected stale mailbox %s (run %s): %s; "
+                "recreating mailbox terminal and Run once",
+                mailbox,
+                run_id,
+                exc,
+            )
+            mailbox, run_id = self._create_mailbox(ctx, worktree)
+            checkpoint(
+                "task_create",
+                handle={"mailbox": mailbox, "run": run_id},
+                pre_task_error_code="",
+            )
+            task = self.cli_json(
+                [
+                    "orchestration",
+                    "task-create",
+                    "--spec",
+                    full_spec,
+                    "--task-title",
+                    title,
+                    "--run",
+                    run_id,
+                    "--from",
+                    mailbox,
+                ]
+            )
+        task_id = _first_key(task, ("taskId", "task_id", "id"))
+        return task_id, run_id, mailbox
+
     def dispatch(  # noqa: PLR0913
         self,
         ctx: ToolContext,
@@ -1155,23 +1324,9 @@ class OrcaPlugin(BotPlugin):
             worktree=worktree,
             external_spec_hash=hashlib.sha256(full_spec.encode("utf-8")).hexdigest(),
         )
-        mailbox, run_id = self.mailbox(ctx, worktree)
-        checkpoint("task_create", handle={"mailbox": mailbox, "run": run_id})
-        task = self.cli_json(
-            [
-                "orchestration",
-                "task-create",
-                "--spec",
-                full_spec,
-                "--task-title",
-                title,
-                "--run",
-                run_id,
-                "--from",
-                mailbox,
-            ]
+        task_id, run_id, mailbox = self._create_task_with_mailbox_heal(
+            ctx, worktree, full_spec, title
         )
-        task_id = _first_key(task, ("taskId", "task_id", "id"))
         checkpoint("task_verification", handle={"task": task_id})
         listing = ["orchestration", "task-list", "--run", run_id, "--from", mailbox]
         try:
@@ -1221,13 +1376,18 @@ class OrcaPlugin(BotPlugin):
             # #475's canonical child argv is what runs agy; worker-start only
             # hands Orca the ready terminal and carries no model or effort.
             launch_argv = agy_child_argv(agy_launch_flags(model, effort))
-        receipt = self._invoke_worker_start(
-            args,
-            agy_terminal=agy_terminal,
-            ws_handle=ws_handle,
-            request_id=request_id,
-            launch_argv=launch_argv,
-        )
+        try:
+            receipt = self._invoke_worker_start(
+                args,
+                agy_terminal=agy_terminal,
+                ws_handle=ws_handle,
+                request_id=request_id,
+                launch_argv=launch_argv,
+            )
+        except OrcaError as exc:
+            if exc.code in _STALE_MAILBOX_ERRORS and not exc.dispatch_id:
+                self._forget_matching_mailbox(ctx, mailbox, run_id)
+            raise
         return task_id, run_id, mailbox, receipt
 
     def _invoke_worker_start(
@@ -1260,7 +1420,12 @@ class OrcaPlugin(BotPlugin):
             receipt = self.cli_json(args)
         except Exception as exc:
             if agy_terminal and _can_safely_stop_agy(exc):
+                from django_ergo.bots.agent_launches import record_agy_terminal_stopped
+
                 self.stop_agy_terminal(agy_terminal)
+                outcome = self.confirm_agy_terminal_stopped(agy_terminal)
+                with suppress(Exception):
+                    record_agy_terminal_stopped(agy_terminal, outcome)
             raise
         if agy_terminal:
             receipt = {**receipt, "ergoAgyTerminal": agy_terminal}
@@ -1294,26 +1459,14 @@ class OrcaPlugin(BotPlugin):
         answered the dialog. agy itself writes this list when trust is accepted."""
         self.seed_folder_trust(worktree, path, "agy")
 
-    def start_agy_terminal(
-        self, worktree: str, title: str, model: str = "", effort: str = ""
-    ) -> str:
-        """Start agy in a new terminal of ``worktree``; its handle once agy is ready.
-
-        ``model`` and ``effort`` become agy's own ``--model``/``--effort`` flags
-        (checked against ``bots.routing.AGY_WORKER_MODELS``/``AGY_EFFORTS`` first,
-        so an unknown id fails here, before agy runs); without them agy runs its
-        own default.
-
-        Ready means agy's signed-in input box ("> Auto mode: ... (shift+tab to
-        cycle)") is the bottom of the screen on ``AGY_READY_READS`` reads in a
-        row, with no sign-in or trust screen under it. On 2026-12-06 Orca's own
-        ``--agent antigravity`` start pasted the preamble while agy still showed
-        "You are currently not signed in. Select login method: > 1. Google
-        OAuth"; the paste's Enter hit that menu and the task never arrived.
-        Raises (and stops agy) if it isn't ready in time."""
+    def _start_agy_terminal_once(
+        self, worktree: str, title: str, model: str, effort: str, flags: list[str]
+    ) -> tuple[str | None, dict]:
+        """Run one agy PTY cold-start attempt; returns (handle, {}) on ready or
+        (None, failure_info) after stopping and checking the dead terminal."""
+        from django_ergo.bots.agent_launches import record_agy_terminal
         from django_ergo.plugins.agy_child_path import agy_child_command
 
-        flags = agy_launch_flags(model, effort)
         created = self.cli_json(
             [
                 "terminal",
@@ -1332,8 +1485,6 @@ class OrcaPlugin(BotPlugin):
         if not handle:
             msg = f"Orca made no agy terminal: {json.dumps(created)[:300]}"
             raise ValueError(msg)
-        from django_ergo.bots.agent_launches import record_agy_terminal
-
         try:
             record_agy_terminal(handle, model, effort)
         except Exception:
@@ -1353,13 +1504,13 @@ class OrcaPlugin(BotPlugin):
                 last = []
             ready = ready + 1 if agy_ready(last) else 0
             if ready >= AGY_READY_READS:
-                return handle
+                return handle, {}
             if time.monotonic() >= deadline:
                 break
             time.sleep(AGY_READY_POLL_SECONDS)
         self.stop_agy_terminal(handle)
         shown = " / ".join(line.strip() for line in last[-3:])[:200]
-        signed_out = AGY_NOT_READY.search("\n".join(last[-6:]))
+        signed_out = bool(AGY_NOT_READY.search("\n".join(last[-6:])))
         reason = (
             "agy isn't signed in or is at a dialog"
             if signed_out
@@ -1369,12 +1520,65 @@ class OrcaPlugin(BotPlugin):
         outcome = self.confirm_agy_terminal_stopped(handle)
         if outcome not in {"exited", "gone"}:
             msg += f"; its terminal {handle} is not confirmed stopped ({outcome})"
-        if not seen:
-            # Orca never showed the screen: not evidence about agy's readiness.
-            raise ValueError(msg)
-        from django_ergo.bots.agent_launches import AgyStartError
+        return None, {
+            "handle": handle,
+            "msg": msg,
+            "outcome": outcome,
+            "seen": seen,
+            "signed_out": signed_out,
+        }
 
-        raise AgyStartError(msg, terminal=handle, outcome=outcome)
+    def start_agy_terminal(
+        self, worktree: str, title: str, model: str = "", effort: str = ""
+    ) -> str:
+        """Start agy in a new terminal of ``worktree``; its handle once agy is ready.
+
+        ``model`` and ``effort`` become agy's own ``--model``/``--effort`` flags
+        (checked against ``bots.routing.AGY_WORKER_MODELS``/``AGY_EFFORTS`` first,
+        so an unknown id fails here, before agy runs); without them agy runs its
+        own default.
+
+        Ready means agy's signed-in input box ("> Auto mode: ... (shift+tab to
+        cycle)") is the bottom of the screen on ``AGY_READY_READS`` reads in a
+        row, with no sign-in or trust screen under it. On 2026-12-06 Orca's own
+        ``--agent antigravity`` start pasted the preamble while agy still showed
+        "You are currently not signed in. Select login method: > 1. Google
+        OAuth"; the paste's Enter hit that menu and the task never arrived.
+        On a transient cold-start timeout where agy never showed its input box,
+        no task was sent, and the dead PTY is confirmed stopped, retries once
+        cleanly before raising."""
+        from django_ergo.bots.agent_launches import AgyStartError
+        from django_ergo.bots.agent_launches import record_agy_terminal_stopped
+
+        flags = agy_launch_flags(model, effort)
+        failure: dict = {}
+        for attempt in range(AGY_COLD_START_MAX_ATTEMPTS):
+            handle, failure = self._start_agy_terminal_once(
+                worktree, title, model, effort, flags
+            )
+            if handle is not None:
+                return handle
+            can_retry = (
+                attempt + 1 < AGY_COLD_START_MAX_ATTEMPTS
+                and failure["seen"]
+                and not failure["signed_out"]
+                and failure["outcome"] in {"exited", "gone"}
+            )
+            if not can_retry:
+                break
+            record_agy_terminal_stopped(failure["handle"], failure["outcome"])
+            log.warning(
+                "agy cold-start timed out on %s (confirmed %s, no task sent); "
+                "retrying once with a fresh PTY",
+                failure["handle"],
+                failure["outcome"],
+            )
+        if not failure["seen"]:
+            # Orca never showed the screen: not evidence about agy's readiness.
+            raise ValueError(failure["msg"])
+        raise AgyStartError(
+            failure["msg"], terminal=failure["handle"], outcome=failure["outcome"]
+        )
 
     def confirm_agy_terminal_stopped(self, handle: str) -> str:
         """What Orca shows of an agy terminal after ``stop_agy_terminal``:
