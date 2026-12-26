@@ -279,8 +279,10 @@ DJANGO_ERGO = {
     # The orchestrator block's open PRs come from the PRs bots and workers reported
     # (django_ergo.conversation.links), not a gh call per repo.
     "OPEN_PRS": "django_ergo.conversation.links.open_pull_requests",
-    # Voice notes and other audio are transcribed with OpenAI when there's a key.
+    # Voice notes and other audio are transcribed with OpenAI when there's a key
+    # or a dedicated Whisper-compatible transcription base URL is configured.
     "VOICE_OPENAI_API_KEY_ENV": os.environ.get("VOICE_OPENAI_API_KEY_ENV", ""),
+    "VOICE_TRANSCRIPTION_BASE_URL": os.environ.get("VOICE_TRANSCRIPTION_BASE_URL", "").strip(),
     "OPENAI_API_KEY_ENV": OPENAI_API_KEY_ENV,
     # Empty keeps agy usage off. Ergonaut's configmap sets this to run on devbox;
     # the library never reads agy's credential files.
@@ -299,7 +301,10 @@ DJANGO_ERGO = {
     "WORKER_CHAT_TOOLS_URL": (f"{ERGONAUT_PUBLIC_URL}/api/worker-chat-tools" if ERGONAUT_PUBLIC_URL else ""),
     "AUDIO_TRANSCRIBER": (
         "django_ergo.conversation.attachments.openai_transcriber"
-        if os.environ.get(os.environ.get("VOICE_OPENAI_API_KEY_ENV") or OPENAI_API_KEY_ENV or "OPENAI_API_KEY")
+        if (
+            os.environ.get(os.environ.get("VOICE_OPENAI_API_KEY_ENV") or OPENAI_API_KEY_ENV or "OPENAI_API_KEY")
+            or os.environ.get("VOICE_TRANSCRIPTION_BASE_URL", "").strip()
+        )
         else None
     ),
 }

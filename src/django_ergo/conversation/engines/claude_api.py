@@ -128,6 +128,41 @@ def claude_message_dict(
     return {"role": msg.role, "content": content}
 
 
+def _text_only_claude_blocks(blocks):
+    if not isinstance(blocks, list):
+        return blocks
+    out = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            out.append(block)
+            continue
+        kind = block.get("type")
+        if kind == "tool_result" and isinstance(block.get("content"), list):
+            out.append({**block, "content": _text_only_claude_blocks(block["content"])})
+        elif kind in AnthropicMessagesAdapter.block_types:
+            out.append(block)
+        else:
+            label = kind or "non-text"
+            out.append(
+                {
+                    "type": "text",
+                    "text": f"[{label} attachment omitted on text-only metered model]",
+                }
+            )
+    return out
+
+
+def _text_only_claude_messages(messages):
+    if not isinstance(messages, list):
+        return messages
+    return [
+        {**msg, "content": _text_only_claude_blocks(msg["content"])}
+        if isinstance(msg, dict) and isinstance(msg.get("content"), list)
+        else msg
+        for msg in messages
+    ]
+
+
 class ClaudeAPIEngine(StoredMessagesMixin, Engine):
     """Engine implementation that uses the Anthropic Claude API directly."""
 
@@ -193,6 +228,10 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
         guard = getattr(self, "spend_guard", None)
         if guard is not None:
             guard.check_transport(self._transport_identity)
+            if "messages" in kwargs:
+                kwargs["messages"] = _text_only_claude_messages(kwargs["messages"])
+            if isinstance(kwargs.get("system"), list):
+                kwargs["system"] = _text_only_claude_blocks(kwargs["system"])
             return await guard.call(
                 kwargs, self.spend_adapter, lambda: self._send_message(**kwargs)
             )

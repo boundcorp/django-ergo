@@ -78,6 +78,7 @@ def test_control_embedding_missing_selector_fails_closed_despite_ambient(
     assert OpenAIEmbeddingProvider({}).api_key == AMBIENT
 
 
+@pytest.mark.django_db(transaction=True)
 def test_control_voice_selector_fails_closed_and_transcription_sends_selected_key(
     monkeypatch,
 ):

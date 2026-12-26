@@ -743,6 +743,9 @@ class Bot:
             session.metadata = meta
             session.save(update_fields=["metadata", "updated_at"])
             raise
+        # select_route may update session.metadata (chat-scoped rollover or auto-return).
+        meta = dict(session.metadata or {})
+        meta.pop("retry_route", None)
         meta.pop(pools.SESSION_REFUSAL_KEY, None)
         meta[pools.SESSION_ROUTE_KEY] = decision.summary()
         session.metadata = meta

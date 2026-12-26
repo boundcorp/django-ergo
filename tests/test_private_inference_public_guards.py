@@ -143,6 +143,7 @@ async def test_transcriber_refuses_private_client():
     client.audio.transcriptions.create.assert_not_awaited()
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_transcriber_public_endpoint_sends():
     client = mock_transcription_client()
     with patch.object(openai, "AsyncOpenAI", return_value=client):
@@ -155,6 +156,7 @@ async def test_transcriber_public_endpoint_sends():
     )
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_gpt_transcribe_sdk_response():
     from django_ergo.conversation.attachments import openai_transcription
 
@@ -181,6 +183,7 @@ async def test_gpt_transcribe_sdk_response():
     assert b'name="response_format"' in body and b"json" in body
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_transcription_json_response_includes_usage():
     from django_ergo.conversation.attachments import openai_transcription
 

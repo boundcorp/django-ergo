@@ -409,21 +409,12 @@ async def test_a_denied_request_sends_nothing(wire, lee):
     grant = await _agrant(lee)
     w = wire(reply())
     engine = guarded(lee, grant)
-    tools = [{"type": "function", "function": {"name": "f", "parameters": {}}}]
     with pytest.raises(spend_guard.SpendDenied, match="can't bound"):
-        await engine.complete(
-            [
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": "data:image/png;base64,AAAA"},
-                        }
-                    ],
-                }
-            ],
-            tools=tools,
+        await engine._create_completion(
+            {
+                "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
+                "generationConfig": {"candidateCount": 2},
+            }
         )
     assert w.requests == []
     assert not await InferenceRequest.objects.filter(billing_mode="metered").aexists()
@@ -553,3 +544,278 @@ def test_gemini_is_never_a_coding_route(monkeypatch):
     )
     with pytest.raises(ProvidersError, match="subscription"):
         parse_providers(bad)
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_metered_google_engine_omits_historical_inline_data(
+    wire, lee, tmp_path, monkeypatch
+):
+    """Bug 2: historical audio/image/PDF inlineData must be replaced with
+    concise text placeholders on metered GoogleAPIEngine so chats don't wedge,
+    while unguarded GoogleAPIEngine still sends raw inlineData."""
+    from django.test import override_settings
+
+    from django_ergo.conversation.attachments import Attachment
+    from django_ergo.conversation.models import ConversationSession
+
+    monkeypatch.setenv("TEST_GEMINI_KEY", "fake-gemini")
+    w = wire(
+        reply("unmetered ok"),
+        reply("handled without inlineData"),
+        reply("handled without inlineData"),
+    )
+
+    # Non-metered (unguarded, pre-activation) GoogleAPIEngine sends raw inlineData.
+    unmetered = GoogleAPIEngine(
+        {"model": MODEL, "api_key_env": "TEST_GEMINI_KEY", "audio_input": True}
+    )
+    await unmetered.complete(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,DDDD"},
+                    }
+                ],
+            }
+        ]
+    )
+    unmetered_parts = json.loads(w.requests[-1].content)["contents"][0]["parts"]
+    assert unmetered_parts == [
+        {"inlineData": {"mimeType": "image/png", "data": "DDDD"}}
+    ]
+
+    grant = await _agrant(lee)
+    engine = guarded(lee, grant)
+
+    resp = await engine.complete(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "hear and see"},
+                    {
+                        "type": "input_audio",
+                        "input_audio": {"data": "AAAA", "format": "ogg"},
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,BBBB"},
+                    },
+                    {
+                        "type": "file",
+                        "file": {
+                            "filename": "note.pdf",
+                            "file_data": "data:application/pdf;base64,CCCC",
+                        },
+                    },
+                ],
+            }
+        ]
+    )
+    assert "".join(e.text or "" for e in resp.events if e.event_type == "text") == (
+        "handled without inlineData"
+    )
+    sent_parts = json.loads(w.requests[-1].content)["contents"][0]["parts"]
+    assert all("inlineData" not in p for p in sent_parts)
+    assert [p["text"] for p in sent_parts] == [
+        "hear and see",
+        "[Audio attachment omitted on text-only route]",
+        "[Image attachment omitted on text-only route]",
+        "[Attachment (application/pdf) omitted on text-only route]",
+    ]
+
+    # Full session send() with persisted attachments also succeeds on metered Gemini.
+    with override_settings(MEDIA_ROOT=str(tmp_path)):
+        session = await ConversationSession.objects.acreate(
+            user=lee, engine_type="google", transport_type="api", status="active"
+        )
+        await engine.append_user_message(
+            session,
+            "please reply",
+            attachments=[
+                Attachment(media_type="image/png", data=b"PNG", filename="img.png"),
+                Attachment(
+                    media_type="application/pdf", data=b"%PDF", filename="doc.pdf"
+                ),
+            ],
+        )
+        events = [e async for e in engine.send(session, "follow up")]
+    assert any(e.text == "handled without inlineData" for e in events)
+    session_contents = json.loads(w.requests[-1].content)["contents"]
+    assert all(
+        "inlineData" not in p for c in session_contents for p in c.get("parts", [])
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_metered_openai_and_claude_engines_omit_non_text_parts(monkeypatch, lee):
+    """Metered OpenAIAPIEngine and ClaudeAPIEngine omit non-text blocks while
+    their spend adapters directly remain fail-closed."""
+    from types import SimpleNamespace
+
+    from django_ergo.conversation.engines.claude_api import ClaudeAPIEngine
+    from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
+    from django_ergo.pricing import ExactPrice
+
+    # Spend adapters directly still fail closed on non-text blocks.
+    with pytest.raises(spend_guard.UnsupportedRequest, match="no exact token bound"):
+        spend_guard.OpenAIChatAdapter().bound(
+            {
+                "model": "gpt-test",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": "data:image/png;base64,AAAA"},
+                            }
+                        ],
+                    }
+                ],
+            },
+            500,
+        )
+    with pytest.raises(spend_guard.UnsupportedRequest, match="no exact token bound"):
+        spend_guard.AnthropicMessagesAdapter().bound(
+            {
+                "model": "claude-test",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [{"type": "document", "source": {"type": "base64"}}],
+                    }
+                ],
+            },
+            500,
+        )
+
+    from django_ergo.conversation.models import SpendGrant
+
+    now = timezone.now()
+    grant = await SpendGrant.objects.acreate(
+        pool="paid",
+        owner=lee,
+        grantee=lee,
+        routes=["openai/gpt-test", "claude/claude-test"],
+        budget_usd=Decimal("10"),
+        max_output_tokens=4096,
+        valid_from=now - dt.timedelta(minutes=1),
+        expires_at=now + dt.timedelta(days=7),
+    )
+    oa_price = ExactPrice(
+        provider="openai",
+        model="gpt-test",
+        input=Decimal("1"),
+        cached=Decimal("0.1"),
+        output=Decimal("2"),
+    )
+    cl_price = ExactPrice(
+        provider="claude",
+        model="claude-test",
+        input=Decimal("1"),
+        cached=Decimal("0.1"),
+        output=Decimal("2"),
+    )
+
+    # Metered OpenAIAPIEngine
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai")
+    oa = OpenAIAPIEngine({"model": "gpt-test"})
+    oa.spend_guard = spend_guard.MeteredGuard(
+        pool="paid",
+        provider="openai",
+        model="gpt-test",
+        grant_id=grant.pk,
+        current=lambda g: spend_guard.Terms.of(g),
+        price=oa_price,
+        user_id=lee.pk,
+    )
+    oa_seen = []
+
+    async def fake_oa_create(**kw):
+        oa_seen.append(kw)
+        return SimpleNamespace(
+            id="oa-1",
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(content="oa-ok", tool_calls=None),
+                    finish_reason="stop",
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=5, completion_tokens=2, total_tokens=7),
+        )
+
+    oa._client = SimpleNamespace(
+        base_url="https://api.openai.com/v1",
+        with_options=lambda **kw: SimpleNamespace(
+            chat=SimpleNamespace(completions=SimpleNamespace(create=fake_oa_create))
+        ),
+    )
+    oa_resp = await oa.complete(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "hi"},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": "data:image/png;base64,AAAA"},
+                    },
+                ],
+            }
+        ]
+    )
+    assert oa_resp.message["content"] == "oa-ok"
+    assert oa_seen[0]["messages"][0]["content"][1]["type"] == "text"
+    assert (
+        "image_url attachment omitted"
+        in oa_seen[0]["messages"][0]["content"][1]["text"]
+    )
+
+    # Metered ClaudeAPIEngine
+    cl = ClaudeAPIEngine({"model": "claude-test", "api_key": "fake-claude"})
+    cl.spend_guard = spend_guard.MeteredGuard(
+        pool="paid",
+        provider="claude",
+        model="claude-test",
+        grant_id=grant.pk,
+        current=lambda g: spend_guard.Terms.of(g),
+        price=cl_price,
+        user_id=lee.pk,
+    )
+    cl_seen = []
+
+    async def fake_cl_create(**kw):
+        cl_seen.append(kw)
+        return SimpleNamespace(
+            id="cl-1",
+            content=[SimpleNamespace(type="text", text="cl-ok")],
+            stop_reason="end_turn",
+            usage=SimpleNamespace(input_tokens=5, output_tokens=2),
+        )
+
+    cl._client = SimpleNamespace(
+        base_url="https://api.anthropic.com",
+        with_options=lambda **kw: SimpleNamespace(
+            messages=SimpleNamespace(create=fake_cl_create)
+        ),
+    )
+    cl_resp = await cl.complete(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "document", "source": {"type": "base64", "data": "AA=="}},
+                    {"type": "text", "text": "hi"},
+                ],
+            }
+        ]
+    )
+    assert cl_resp.message["content"] == [{"type": "text", "text": "cl-ok"}]
+    assert cl_seen[0]["messages"][0]["content"][0]["type"] == "text"
+    assert (
+        "document attachment omitted" in cl_seen[0]["messages"][0]["content"][0]["text"]
+    )

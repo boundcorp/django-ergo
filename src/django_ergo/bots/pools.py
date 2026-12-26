@@ -1775,6 +1775,7 @@ class Snapshot:
     user_version: int = 0
     chat_version: int = 0
     rolled_from: str = ""
+    rolled_from_auto: bool = False
     user_id: object = None
     explicit_order: bool = False
 
@@ -1930,6 +1931,7 @@ def snapshot(providers: Providers, user_id=None, session=None) -> Snapshot:
         elif pref is not None and pref.active_pool:
             active, scope = pref.active_pool, "user"
             rolled = pref.rolled_from
+    rolled_auto = bool(meta.get("pool_rolled_from_auto")) if scope == "chat" else False
     return Snapshot(
         providers=providers,
         pools=views,
@@ -1943,6 +1945,7 @@ def snapshot(providers: Providers, user_id=None, session=None) -> Snapshot:
         user_version=pref.version if pref is not None else 0,
         chat_version=chat_revision(session),
         rolled_from=rolled,
+        rolled_from_auto=rolled_auto,
         user_id=user_id,
         explicit_order=bool(pref and pref.order),
     )
@@ -2627,13 +2630,13 @@ def select_route(  # noqa: PLR0913
             )
         raise refusal
     snap = snapshot(providers, user_id, session)
+    chat_attempt = _chat_attempt(
+        snap, privacy, consumer, ref, current, frozenset(exclude)
+    )
     token = _ROUTING_HOLDER.set(providers.routing)
     try:
-        decision = _walk(
-            snap,
-            privacy,
-            consumer,
-            _chat_attempt(snap, privacy, consumer, ref, current, frozenset(exclude)),
+        decision, returned_from = _select_or_auto_return(
+            snap, privacy, consumer, chat_attempt
         )
     except PoolRefusal as refusal:
         if record:
@@ -2656,8 +2659,9 @@ def select_route(  # noqa: PLR0913
     provider = providers.providers.get(decision.provider)
     if provider is not None and decision.metered:
         decision.transport_identity = transport_identity(provider, decision.model)
-    if record and decision.rollover:
-        _persist_rollover(snap, decision, session, user_id)
+    _finalize_rollover_state(
+        snap, decision, returned_from, session, user_id, record=record
+    )
     if record:
         decision.receipt_id = _record(
             bot=bot,
@@ -2671,11 +2675,161 @@ def select_route(  # noqa: PLR0913
     return decision
 
 
+def _select_or_auto_return(
+    snap: Snapshot, privacy: Privacy, consumer: str, attempt
+) -> tuple[Decision, str]:
+    auto_returned = _try_auto_return(snap, privacy, consumer, attempt)
+    if auto_returned is not None:
+        return auto_returned
+    return _walk(snap, privacy, consumer, attempt), ""
+
+
+def _finalize_rollover_state(  # noqa: PLR0913
+    snap: Snapshot,
+    decision: Decision,
+    returned_from: str,
+    session,
+    user_id,
+    *,
+    record: bool,
+) -> None:
+    if returned_from:
+        _mark_auto_return(decision, returned_from, snap)
+        if record:
+            _persist_rollover_return(snap, decision.pool, session, user_id)
+    elif record and decision.rollover:
+        _persist_rollover(snap, decision, session, user_id)
+
+
+def _try_auto_return(
+    snap: Snapshot, privacy: Privacy, consumer: str, attempt
+) -> tuple[Decision, str] | None:
+    """When ``snap.active_pool`` came from a rollover (``snap.rolled_from``),
+    return to ``snap.rolled_from`` if that origin pool is still visible,
+    enabled, authorized, permitted by privacy, compatible, and has usable
+    capacity again. Manual picks (``rolled_from == ""``) never auto-return."""
+    if (
+        not snap.active_pool
+        or not snap.rolled_from
+        or snap.rolled_from == snap.active_pool
+        or snap.active_scope not in ("user", "chat")
+    ):
+        return None
+    origin = snap.get(snap.rolled_from)
+    if (
+        origin is None
+        or origin.problem() is not None
+        or (privacy.restricted and not _pool_permitted(snap, origin, privacy))
+    ):
+        return None
+    try:
+        decision = attempt(origin)
+    except PoolRefusal:
+        return None
+    decision.mode = "auto"
+    decision.rollover = []
+    decision.pool = origin.name
+    decision.pool_label = origin.title
+    decision.legacy = origin.pool.legacy
+    decision.scope = snap.active_scope
+    decision.revision = snap.revision(origin)
+    if decision.metered and not decision.legacy:
+        grant = origin.grant
+        decision.grant_id = grant.pk if grant is not None else None
+        decision.budget_usd = origin.budget_usd
+        decision.expires_at = origin.expires_at
+        decision.max_output_tokens = origin.max_output_tokens
+        decision.per_launch_usd = origin.per_launch_usd
+    return decision, snap.active_pool
+
+
+def _mark_auto_return(decision: Decision, returned_from: str, snap: Snapshot) -> None:
+    note = f"auto-returned from {returned_from}"
+    decision.reason = f"{decision.reason}; {note}" if decision.reason else note
+    logger.info(
+        "Pool auto-return: %s -> %s (scope=%s, user=%s, consumer=%s)",
+        returned_from,
+        decision.pool,
+        snap.active_scope,
+        snap.user_id,
+        decision.consumer,
+    )
+
+
+def _persist_rollover_return(snap: Snapshot, target: str, session, user_id) -> None:
+    """Switch the active pool back to ``target`` (``rolled_from``) and clear
+    ``rolled_from`` in the same scope that held the rollover."""
+    from django.db import transaction
+
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import ModelPoolPreference
+
+    if snap.active_scope not in ("user", "chat"):
+        return
+    with transaction.atomic():
+        if snap.active_scope == "chat":
+            if not getattr(session, "pk", None):
+                return
+            row = ConversationSession.objects.select_for_update().get(pk=session.pk)
+            meta = dict(row.metadata or {})
+            if chat_revision(row) != snap.chat_version:
+                return
+            if snap.rolled_from_auto:
+                meta.pop(SESSION_POOL_KEY, None)
+            else:
+                meta[SESSION_POOL_KEY] = target
+            meta.pop("pool_rolled_from_auto", None)
+            meta.pop(SESSION_ROLLED_KEY, None)
+            meta[SESSION_VERSION_KEY] = snap.chat_version + 1
+            row.metadata = meta
+            row.save(update_fields=["metadata", "updated_at"])
+            session.metadata = {
+                **(session.metadata or {}),
+                SESSION_POOL_KEY: target,
+                SESSION_VERSION_KEY: snap.chat_version + 1,
+            }
+            if snap.rolled_from_auto:
+                session.metadata.pop(SESSION_POOL_KEY, None)
+            session.metadata.pop("pool_rolled_from_auto", None)
+            session.metadata.pop(SESSION_ROLLED_KEY, None)
+            return
+        pref, _ = ModelPoolPreference.objects.select_for_update().get_or_create(
+            key=preference_key(user_id), defaults={"user_id": user_id, "version": 0}
+        )
+        if pref.version != snap.user_version:
+            return
+        from django_ergo.conversation.models import RouteDecision
+
+        recent_rollovers = [
+            row
+            for row in RouteDecision.objects.filter(
+                user_id=user_id,
+                outcome="selected",
+                pool=pref.active_pool,
+            )
+            .exclude(rollover=[])
+            .order_by("-created_at")[:10]
+            if target in (row.rollover or [])
+        ]
+        latest_rollover = max(
+            recent_rollovers,
+            key=lambda r: (r.created_at, (r.revision or {}).get("preference", -1)),
+            default=None,
+        )
+        rolled_from_auto = (
+            latest_rollover is not None and latest_rollover.mode == "auto"
+        )
+        pref.active_pool = "" if rolled_from_auto else target
+        pref.rolled_from = ""
+        pref.version += 1
+        pref.save()
+
+
 def _persist_rollover(snap: Snapshot, decision: Decision, session, user_id) -> None:
     """Keep work on the pool a rollover reached, in the scope that was in
     effect (this chat's override, else the user's default), with the pool it
-    left recorded: it stays there until the person switches back or picks
-    "use preferred order". Never an invisible return to an earlier pool."""
+    left recorded so it can auto-return once that origin pool has usable
+    capacity again (or until the person switches manually)."""
     from django.db import transaction
 
     from django_ergo.conversation.models import ConversationSession
@@ -2685,13 +2839,16 @@ def _persist_rollover(snap: Snapshot, decision: Decision, session, user_id) -> N
     if snap.active_scope == "job":
         return
     with transaction.atomic():
-        if snap.active_scope == "chat" and getattr(session, "pk", None):
+        if snap.active_scope == "chat":
+            if not getattr(session, "pk", None):
+                return
             row = ConversationSession.objects.select_for_update().get(pk=session.pk)
             meta = dict(row.metadata or {})
             if chat_revision(row) != snap.chat_version:
                 return  # changed since this selection; that choice wins
             meta[SESSION_POOL_KEY] = target
             meta[SESSION_ROLLED_KEY] = left
+            meta["pool_rolled_from_auto"] = not bool(snap.active_pool)
             meta[SESSION_VERSION_KEY] = snap.chat_version + 1
             row.metadata = meta
             row.save(update_fields=["metadata", "updated_at"])
@@ -2699,6 +2856,7 @@ def _persist_rollover(snap: Snapshot, decision: Decision, session, user_id) -> N
                 **(session.metadata or {}),
                 SESSION_POOL_KEY: target,
                 SESSION_ROLLED_KEY: left,
+                "pool_rolled_from_auto": not bool(snap.active_pool),
                 SESSION_VERSION_KEY: snap.chat_version + 1,
             }
             return
@@ -3270,23 +3428,28 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
         fallback.revision = snap.revision(origin)
         return fallback
 
-    try:
-        decision = _walk(snap, privacy, CODING, attempt)
-    except PoolRefusal as refusal:
-        fallback = _fallback_rolled_from(refusal)
-        if fallback is None:
-            if record:
-                _record(
-                    bot=bot,
-                    session=session,
-                    user_id=user_id,
-                    consumer=CODING,
-                    requested=requested,
-                    refusal=refusal,
-                    mode="manual" if snap.active_pool else "auto",
-                )
-            raise
-        decision = fallback
+    returned_from = ""
+    auto_returned = _try_auto_return(snap, privacy, CODING, attempt)
+    if auto_returned is not None:
+        decision, returned_from = auto_returned
+    else:
+        try:
+            decision = _walk(snap, privacy, CODING, attempt)
+        except PoolRefusal as refusal:
+            fallback = _fallback_rolled_from(refusal)
+            if fallback is None:
+                if record:
+                    _record(
+                        bot=bot,
+                        session=session,
+                        user_id=user_id,
+                        consumer=CODING,
+                        requested=requested,
+                        refusal=refusal,
+                        mode="manual" if snap.active_pool else "auto",
+                    )
+                raise
+            decision = fallback
     if decision.metered:
         decision.origin = privacy.names
         decision.privacy = privacy
@@ -3308,6 +3471,10 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
             current=SendAuthority(bot, session=session, decision=decision),
         )
         decision.reserved_usd = decision.per_launch_usd
+    if returned_from:
+        _mark_auto_return(decision, returned_from, snap)
+        if record:
+            _persist_rollover_return(snap, decision.pool, session, user_id)
     if record:
         decision.receipt_id = _record(
             bot=bot,

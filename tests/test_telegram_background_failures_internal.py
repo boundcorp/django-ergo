@@ -98,6 +98,8 @@ def test_delegated_worker_failure_stays_internal(tmp_path, lee):  # noqa: F811
 
 @pytest.mark.django_db
 def test_failed_requested_turn_sends_reply_text_but_not_the_error(tmp_path, lee):  # noqa: F811
+    from django_ergo.plugins.telegram import GROUP_TURN_ERROR_NOTICE
+
     bot = _bot(tmp_path)
     tg: TelegramPlugin = bot.plugin("telegram")
     tg.replies = "auto"
@@ -110,10 +112,13 @@ def test_failed_requested_turn_sends_reply_text_but_not_the_error(tmp_path, lee)
     async_to_sync(tg.send_result)(QA_CHAT_ID, with_text, reply_target=target)
     async_to_sync(tg.send_result)(QA_CHAT_ID, with_text, reply_target=target)
     assert _room_texts(sent) == ["Here is B1."]  # requested reply, exactly once
+    # A foreground requested turn with an error and no text sends a brief, safe
+    # notice once (never leaking the raw internal error) while keeping details internal.
     error_only = _result(qa, lee, error="tool timeout", target=target)
     async_to_sync(tg.deliver)(QA_CHAT_ID, error_only, reply_target=target)
     async_to_sync(tg.deliver)(QA_CHAT_ID, error_only, reply_target=target)
-    assert _room_texts(sent) == ["Here is B1."]
+    assert _room_texts(sent) == ["Here is B1.", GROUP_TURN_ERROR_NOTICE]
+    assert not any("tool timeout" in t for t in _room_texts(sent))
     assert len(_owner_notes(bot, lee)) == 2  # one per failed call, not per rerun
     # A private chat still gets its error.
     dm = _result(qa, lee, error="tool timeout")
@@ -583,3 +588,236 @@ def test_retire_approval_settles_the_queued_notice(tmp_path, lee):  # noqa: F811
     # Already stopped: retiring again settles only what is still queued.
     again = retire_approval(str(call.pk), "again")
     assert (again["result"], again["settled_notices"]) == ("not_awaiting_approval", 0)
+
+
+@pytest.mark.django_db
+def test_foreground_group_turn_error_under_tool_replies_sends_safe_notice_once(
+    tmp_path,
+    lee,  # noqa: F811
+):
+    """Bug 3b: under replies=tool too, a foreground user-triggered turn that
+    errors before calling ergo_telegram_message posts a brief non-leaky notice
+    once; a turn that already sent a tool reply does not double-post."""
+    from django_ergo.conversation.structured import current_call
+    from django_ergo.plugins.telegram import GROUP_TURN_ERROR_NOTICE
+
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    tg.replies = "tool"
+    sent = _capture(tg, dm_closed=False)
+    qa = _qa_session(lee, bot)
+    target = _env(bot, GABE_ID)["telegram_reply_target"]
+
+    # (a) Crashed before calling ergo_telegram_message -> safe notice once.
+    failed = _result(qa, lee, error="SpendDenied: secret token detail", target=target)
+    async_to_sync(tg.deliver)(QA_CHAT_ID, failed, reply_target=target)
+    async_to_sync(tg.deliver)(QA_CHAT_ID, failed, reply_target=target)
+    assert _room_texts(sent) == [GROUP_TURN_ERROR_NOTICE]
+    assert not any("SpendDenied" in t for t in _room_texts(sent))
+    assert len(_owner_notes(bot, lee)) == 1
+
+    # (b) Already sent via ergo_telegram_message during the turn -> no second message.
+    already = _result(qa, lee, error="late tool crash", target=target)
+    tok = current_call.set(already.call)
+    try:
+        tg.sent_note(qa, target, {"message_id": 999}, "text")
+    finally:
+        current_call.reset(tok)
+    async_to_sync(tg.deliver)(QA_CHAT_ID, already, reply_target=target)
+    assert _room_texts(sent) == [GROUP_TURN_ERROR_NOTICE]
+    assert len(_owner_notes(bot, lee)) == 2
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize(
+    ("exc_factory", "secret_text"),
+    [
+        (
+            lambda: __import__(
+                "django_ergo.bots.pools", fromlist=["PoolRefusal"]
+            ).PoolRefusal("exhausted", "secret pool quota detail"),
+            "secret pool quota detail",
+        ),
+        (
+            lambda: __import__(
+                "django_ergo.conversation.inference_policy", fromlist=["PolicyError"]
+            ).PolicyError("secret private policy detail"),
+            "secret private policy detail",
+        ),
+        (
+            lambda: __import__(
+                "django_ergo.conversation.spend_guard", fromlist=["SpendDenied"]
+            ).SpendDenied("secret spend balance detail"),
+            "secret spend balance detail",
+        ),
+    ],
+)
+def test_pre_turn_group_message_failure_sends_safe_notice_once_via_room_gate(
+    tmp_path,
+    lee,  # noqa: F811
+    monkeypatch,
+    exc_factory,
+    secret_text,
+):
+    """P1-4: foreground group messages failing inside Bot._ask before
+    run_structured_call deliver GROUP_TURN_ERROR_NOTICE once through the room
+    reply gate while keeping raw details internal."""
+    from django_ergo.bots.room_replies import room_request
+    from django_ergo.bots.room_replies import slot_state
+    from django_ergo.conversation.models import BotJob
+    from django_ergo.plugins.telegram import GROUP_TURN_ERROR_NOTICE
+
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    tg._username = "storytime"
+    sent = _capture(tg, dm_closed=False)
+    _qa_session(lee, bot)
+    message = _msg(QA_CHAT_ID, GABE_ID, "@storytime check budget")
+    update = {"update_id": 701, "message": message}
+    job = async_to_sync(tg.accept)(update)
+
+    def fail_pre_turn(session):
+        raise exc_factory()
+
+    monkeypatch.setattr(bot, "route", fail_pre_turn)
+    async_to_sync(tg.process)(job)
+    job.refresh_from_db()
+    assert job.status == "failed"
+    assert _room_texts(sent) == [GROUP_TURN_ERROR_NOTICE]
+    assert not any(secret_text in text for text in _room_texts(sent))
+    notes = _owner_notes(bot, lee)
+    assert len(notes) == 1
+    assert secret_text in notes[0]
+
+    # Room reply slot is settled "sent": replay cannot double-post.
+    request = room_request(_env(bot, GABE_ID))
+    assert slot_state(request) == ("sent", 1)
+    BotJob.objects.filter(pk=job.pk).update(status="pending")
+    async_to_sync(tg.process)(job)
+    assert _room_texts(sent) == [GROUP_TURN_ERROR_NOTICE]
+
+
+@pytest.mark.django_db
+def test_pre_turn_group_callback_failure_sends_safe_notice_once(
+    tmp_path,
+    lee,  # noqa: F811
+    monkeypatch,
+):
+    """P1-4: foreground group callbacks failing in Bot.resume before
+    run_structured_call also deliver GROUP_TURN_ERROR_NOTICE once."""
+    from django_ergo.bots.pools import EXHAUSTED
+    from django_ergo.bots.pools import PoolRefusal
+    from django_ergo.plugins.telegram import GROUP_TURN_ERROR_NOTICE
+    from django_ergo.plugins.telegram import approvals_stamp
+
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    tg._username = "storytime"
+    sent = _capture(tg, dm_closed=False)
+    qa = _qa_session(lee, bot)
+    call, _result, _target = _lee_approval(bot, lee, qa)
+    stamp = approvals_stamp(["tu_lee"])
+    callback = {
+        "update_id": 702,
+        "callback_query": {
+            "id": "cb_702",
+            "from": {"id": int(LEE_ID), "is_bot": False, "first_name": "Lee"},
+            "data": f"ok:{call.pk}:{stamp}",
+            "message": _msg(QA_CHAT_ID, LEE_ID, "Approve?"),
+        },
+    }
+    job = async_to_sync(tg.accept)(callback)
+    monkeypatch.setattr(
+        bot,
+        "route",
+        lambda _s: (_ for _ in ()).throw(PoolRefusal(EXHAUSTED, "pool out")),
+    )
+    async_to_sync(tg.process)(job)
+    job.refresh_from_db()
+    assert job.status == "failed"
+    assert _room_texts(sent) == [GROUP_TURN_ERROR_NOTICE]
+    assert not any("pool out" in text for text in _room_texts(sent))
+    assert any("pool out" in note for note in _owner_notes(bot, lee))
+
+
+@pytest.mark.django_db
+def test_pre_turn_suppression_preserves_unwanted_background_service_and_taken_slot(
+    tmp_path,
+    lee,  # noqa: F811
+    monkeypatch,
+):
+    """P1-4: unwanted/unauthorized updates, background thread_message/service_actor
+    callbacks, and updates whose room slot is already taken stay silent in room."""
+    from django_ergo.bots.pools import EXHAUSTED
+    from django_ergo.bots.pools import PoolRefusal
+    from django_ergo.bots.room_replies import claim_room_reply
+    from django_ergo.bots.room_replies import room_request
+    from django_ergo.bots.room_replies import settle_room_reply
+    from django_ergo.plugins.telegram import approvals_stamp
+
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    tg._username = "storytime"
+    sent = _capture(tg, dm_closed=False)
+    qa = _qa_session(lee, bot)
+    monkeypatch.setattr(
+        bot,
+        "route",
+        lambda _s: (_ for _ in ()).throw(PoolRefusal(EXHAUSTED, "pool out")),
+    )
+
+    # 1. Unwanted (untagged) and unauthorized sender updates stay silent.
+    unwanted = {
+        "update_id": 703,
+        "message": _msg(QA_CHAT_ID, GABE_ID, "just chatting"),
+    }
+    unauthorized = {
+        "update_id": 704,
+        "message": _msg(QA_CHAT_ID, "999999999", "@storytime hi"),
+    }
+    for upd in (unwanted, unauthorized):
+        job = async_to_sync(tg.accept)(upd)
+        async_to_sync(tg.process)(job)
+    assert _room_texts(sent) == []
+
+    # 2. Background thread_message and service_actor callbacks stay silent in room.
+    for idx, extra_meta in enumerate(
+        (
+            {"thread_message": "00000000-0000-0000-0000-000000000001"},
+            {"service_actor": {"channel": "service", "name": "svc"}},
+        ),
+        start=705,
+    ):
+        call, _result, _target = _lee_approval(bot, lee, qa, tool_id=f"tu_{idx}")
+        call.metadata = {**call.metadata, **extra_meta}
+        call.save(update_fields=["metadata"])
+        stamp = approvals_stamp([f"tu_{idx}"])
+        cb = {
+            "update_id": idx,
+            "callback_query": {
+                "id": f"cb_{idx}",
+                "from": {"id": int(LEE_ID), "is_bot": False, "first_name": "Lee"},
+                "data": f"ok:{call.pk}:{stamp}",
+                "message": _msg(QA_CHAT_ID, LEE_ID, "Approve?"),
+            },
+        }
+        job = async_to_sync(tg.accept)(cb)
+        async_to_sync(tg.process)(job)
+    assert _room_texts(sent) == []
+
+    # 3. Room reply slot already claimed/sent -> never double-post on pre-turn failure.
+    taken_msg = _msg(QA_CHAT_ID, GABE_ID, "@storytime already replied")
+    taken_msg["message_id"] = 77
+    env = {
+        "telegram_actor": tg.actor_envelope_for(taken_msg, room=tg.rooms["qa"]),
+        "telegram_reply_target": tg.reply_target_for_message(
+            taken_msg, room=tg.rooms["qa"]
+        ),
+    }
+    req = room_request(env)
+    attempt = claim_room_reply(req)
+    settle_room_reply(req, attempt, "sent")
+    job = async_to_sync(tg.accept)({"update_id": 707, "message": taken_msg})
+    async_to_sync(tg.process)(job)
+    assert _room_texts(sent) == []
+    assert any("pool out" in note for note in _owner_notes(bot, lee))
