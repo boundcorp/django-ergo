@@ -98,6 +98,8 @@ def test_delegated_worker_failure_stays_internal(tmp_path, lee):  # noqa: F811
 
 @pytest.mark.django_db
 def test_failed_requested_turn_sends_reply_text_but_not_the_error(tmp_path, lee):  # noqa: F811
+    from django_ergo.plugins.telegram import GROUP_TURN_ERROR_NOTICE
+
     bot = _bot(tmp_path)
     tg: TelegramPlugin = bot.plugin("telegram")
     tg.replies = "auto"
@@ -110,10 +112,13 @@ def test_failed_requested_turn_sends_reply_text_but_not_the_error(tmp_path, lee)
     async_to_sync(tg.send_result)(QA_CHAT_ID, with_text, reply_target=target)
     async_to_sync(tg.send_result)(QA_CHAT_ID, with_text, reply_target=target)
     assert _room_texts(sent) == ["Here is B1."]  # requested reply, exactly once
+    # A foreground requested turn with an error and no text sends a brief, safe
+    # notice once (never leaking the raw internal error) while keeping details internal.
     error_only = _result(qa, lee, error="tool timeout", target=target)
     async_to_sync(tg.deliver)(QA_CHAT_ID, error_only, reply_target=target)
     async_to_sync(tg.deliver)(QA_CHAT_ID, error_only, reply_target=target)
-    assert _room_texts(sent) == ["Here is B1."]
+    assert _room_texts(sent) == ["Here is B1.", GROUP_TURN_ERROR_NOTICE]
+    assert not any("tool timeout" in t for t in _room_texts(sent))
     assert len(_owner_notes(bot, lee)) == 2  # one per failed call, not per rerun
     # A private chat still gets its error.
     dm = _result(qa, lee, error="tool timeout")
@@ -583,3 +588,41 @@ def test_retire_approval_settles_the_queued_notice(tmp_path, lee):  # noqa: F811
     # Already stopped: retiring again settles only what is still queued.
     again = retire_approval(str(call.pk), "again")
     assert (again["result"], again["settled_notices"]) == ("not_awaiting_approval", 0)
+
+
+@pytest.mark.django_db
+def test_foreground_group_turn_error_under_tool_replies_sends_safe_notice_once(
+    tmp_path,
+    lee,  # noqa: F811
+):
+    """Bug 3b: under replies=tool too, a foreground user-triggered turn that
+    errors before calling ergo_telegram_message posts a brief non-leaky notice
+    once; a turn that already sent a tool reply does not double-post."""
+    from django_ergo.conversation.structured import current_call
+    from django_ergo.plugins.telegram import GROUP_TURN_ERROR_NOTICE
+
+    bot = _bot(tmp_path)
+    tg: TelegramPlugin = bot.plugin("telegram")
+    tg.replies = "tool"
+    sent = _capture(tg, dm_closed=False)
+    qa = _qa_session(lee, bot)
+    target = _env(bot, GABE_ID)["telegram_reply_target"]
+
+    # (a) Crashed before calling ergo_telegram_message -> safe notice once.
+    failed = _result(qa, lee, error="SpendDenied: secret token detail", target=target)
+    async_to_sync(tg.deliver)(QA_CHAT_ID, failed, reply_target=target)
+    async_to_sync(tg.deliver)(QA_CHAT_ID, failed, reply_target=target)
+    assert _room_texts(sent) == [GROUP_TURN_ERROR_NOTICE]
+    assert not any("SpendDenied" in t for t in _room_texts(sent))
+    assert len(_owner_notes(bot, lee)) == 1
+
+    # (b) Already sent via ergo_telegram_message during the turn -> no second message.
+    already = _result(qa, lee, error="late tool crash", target=target)
+    tok = current_call.set(already.call)
+    try:
+        tg.sent_note(qa, target, {"message_id": 999}, "text")
+    finally:
+        current_call.reset(tok)
+    async_to_sync(tg.deliver)(QA_CHAT_ID, already, reply_target=target)
+    assert _room_texts(sent) == [GROUP_TURN_ERROR_NOTICE]
+    assert len(_owner_notes(bot, lee)) == 2

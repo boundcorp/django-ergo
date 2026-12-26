@@ -66,6 +66,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from dataclasses import field
+from decimal import Decimal
 from typing import TYPE_CHECKING
 from typing import Protocol
 
@@ -80,7 +81,6 @@ if TYPE_CHECKING:
     import datetime as dt
     from collections.abc import Awaitable
     from collections.abc import Callable
-    from decimal import Decimal
 
     from django_ergo.pricing import ExactPrice
 
@@ -863,6 +863,41 @@ def paid_dispatch_problem(*, legacy: bool = False) -> str:
     return ""
 
 
+# Conservative per-minute transcription tariffs (USD/min) and worst-case
+# compressed audio bitrate assumption (8 kbps = 1,000 B/s = 60,000 B/min).
+TRANSCRIPTION_MINUTE_PRICES = {
+    "gpt-transcribe": Decimal("0.0045"),
+    "gpt-4o-mini-transcribe": Decimal("0.003"),
+    "whisper-1": Decimal("0.006"),
+}
+_DEFAULT_TRANSCRIPTION_MINUTE_PRICE = Decimal("0.01")
+_WORST_CASE_BYTES_PER_MINUTE = Decimal(60_000)
+
+
+def transcription_cost_upper_bound(
+    data_len: int, *, model: str = "gpt-transcribe"
+) -> Decimal:
+    """Worst-case transcription cost (USD) derived from audio payload size."""
+    if data_len <= 0:
+        return Decimal(0)
+    rate = TRANSCRIPTION_MINUTE_PRICES.get(model, _DEFAULT_TRANSCRIPTION_MINUTE_PRICE)
+    return (Decimal(data_len) / _WORST_CASE_BYTES_PER_MINUTE) * rate
+
+
+def _daily_transcription_spent_usd() -> Decimal:
+    from django.db.models import Sum
+
+    from django_ergo.conversation.models import StructuredCall
+
+    start_of_day = timezone.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    total = StructuredCall.objects.filter(
+        kind="voice_transcription",
+        created_at__gte=start_of_day,
+        cost_usd__isnull=False,
+    ).aggregate(total=Sum("cost_usd"))["total"]
+    return total or Decimal(0)
+
+
 async def check_unguarded_dispatch():
     """Legacy SDK sends are permitted only before first pool activation."""
     problem = await sync_to_async(paid_dispatch_problem, thread_sensitive=True)(
@@ -870,6 +905,57 @@ async def check_unguarded_dispatch():
     )
     if problem:
         raise SpendDenied(problem)
+
+
+async def check_transcription_dispatch(
+    *, data_len: int, model: str = "gpt-transcribe"
+) -> Decimal:
+    """Bounded guard for audio transcription calls.
+
+    Honors global paid-dispatch pause (``paid_dispatch_problem(legacy=False)``)
+    without failing once metered pools are activated, and enforces payload size,
+    per-request worst-case cost, and optional daily transcription budget caps.
+    """
+    from django_ergo.settings import api_settings
+
+    problem = await sync_to_async(paid_dispatch_problem, thread_sensitive=True)(
+        legacy=False
+    )
+    if problem:
+        raise SpendDenied(problem)
+    if data_len <= 0:
+        msg = "Audio transcription payload is empty; refusing to send"
+        raise SpendDenied(msg)
+    max_bytes = api_settings.VOICE_TRANSCRIPTION_MAX_BYTES
+    if max_bytes is not None and data_len > int(max_bytes):
+        msg = (
+            f"Audio payload ({data_len} bytes) exceeds transcription limit "
+            f"({int(max_bytes)} bytes); refusing to send"
+        )
+        raise SpendDenied(msg)
+    estimated_cost = transcription_cost_upper_bound(data_len, model=model)
+    max_cost = api_settings.VOICE_TRANSCRIPTION_MAX_COST_USD
+    if max_cost is not None:
+        cap = Decimal(str(max_cost))
+        if estimated_cost > cap:
+            msg = (
+                f"Estimated transcription cost (${estimated_cost:.4f}) exceeds "
+                f"per-request limit (${cap:.4f}); refusing to send"
+            )
+            raise SpendDenied(msg)
+    daily_cap = api_settings.VOICE_TRANSCRIPTION_DAILY_USD
+    if daily_cap is not None:
+        cap = Decimal(str(daily_cap))
+        spent = await sync_to_async(
+            _daily_transcription_spent_usd, thread_sensitive=True
+        )()
+        if spent + estimated_cost > cap:
+            msg = (
+                f"Daily transcription spend (${spent:.4f} + ${estimated_cost:.4f}) "
+                f"would exceed daily limit (${cap:.4f}); refusing to send"
+            )
+            raise SpendDenied(msg)
+    return estimated_cost
 
 
 @dataclass

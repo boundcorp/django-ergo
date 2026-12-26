@@ -32,6 +32,7 @@ import hashlib
 import json
 import logging
 import mimetypes
+import os
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -129,20 +130,37 @@ async def openai_transcription(
     """Return the OpenAI JSON response, including any provider usage."""
     import openai
 
-    from django_ergo.conversation.spend_guard import check_unguarded_dispatch
+    from django_ergo.conversation.spend_guard import check_transcription_dispatch
 
-    await check_unguarded_dispatch()
-    # AsyncOpenAI() falls back to OPENAI_BASE_URL: refuse a private endpoint.
+    await check_transcription_dispatch(data_len=len(data), model=model)
     what = "The audio transcriber"
-    assert_public_endpoint(effective_openai_base_url(), what=what)
-    options = (
+    custom_base_url = str(
+        getattr(api_settings, "VOICE_TRANSCRIPTION_BASE_URL", "") or ""
+    ).strip()
+    if custom_base_url:
+        assert_public_endpoint(custom_base_url, what=what)
+    else:
+        # AsyncOpenAI() falls back to OPENAI_BASE_URL: refuse a private endpoint.
+        assert_public_endpoint(effective_openai_base_url(), what=what)
+    options: dict = (
         {"timeout": request_timeout, "max_retries": 0}
         if request_timeout is not None
         else {}
     )
+    if custom_base_url:
+        options["base_url"] = custom_base_url
+    from django_ergo.openai_credentials import host_openai_key_env
     from django_ergo.openai_credentials import voice_openai_key
 
-    client = openai.AsyncOpenAI(api_key=voice_openai_key(), **options)
+    if custom_base_url and not (
+        api_settings.VOICE_OPENAI_API_KEY_ENV
+        or host_openai_key_env()
+        or os.environ.get("OPENAI_API_KEY")
+    ):
+        api_key = "whisper-local"
+    else:
+        api_key = voice_openai_key()
+    client = openai.AsyncOpenAI(api_key=api_key, **options)
     assert_public_endpoint(getattr(client, "base_url", None), what=what)
     return await client.audio.transcriptions.create(
         model=model,

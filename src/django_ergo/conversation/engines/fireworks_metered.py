@@ -30,6 +30,7 @@ import httpx
 from django_ergo.conversation.budget import enforce_request_limits
 from django_ergo.conversation.budget import with_deadline
 from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
+from django_ergo.conversation.engines.openai_api import _text_only_messages
 from django_ergo.conversation.inference_policy import FIREWORKS_BASE_URL
 from django_ergo.conversation.inference_policy import FIREWORKS_HOST
 from django_ergo.conversation.inference_policy import FIREWORKS_KEY_ENV
@@ -51,34 +52,6 @@ def wire_model_id(model: str) -> str:
     if "/" in model:
         return model
     return f"{WIRE_MODEL_PREFIX}{model}"
-
-
-def _text_only_messages(messages):
-    """Replace non-text content parts (e.g. historical image_url attachments)
-    with a short text note so text-only metered Fireworks models can serve
-    chats with image history without sending unpriced image tokens."""
-    if not isinstance(messages, list):
-        return messages
-    out = []
-    for msg in messages:
-        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
-            out.append(msg)
-            continue
-        parts = []
-        for part in msg["content"]:
-            kind = part.get("type") if isinstance(part, dict) else None
-            if kind in ("text", "refusal"):
-                parts.append(part)
-            else:
-                label = kind or "non-text"
-                parts.append(
-                    {
-                        "type": "text",
-                        "text": f"[{label} attachment omitted on text-only metered model]",
-                    }
-                )
-        out.append({**msg, "content": parts})
-    return out
 
 
 @dataclass

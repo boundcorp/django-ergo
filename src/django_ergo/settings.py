@@ -40,6 +40,12 @@ DEFAULTS = {
     # transcription; engines without native audio input see a placeholder.
     "AUDIO_TRANSCRIBER": None,
     "VOICE_OPENAI_API_KEY_ENV": "",
+    # Optional OpenAI-compatible/local Whisper base URL for audio transcription
+    # (config presence enables it; empty uses the default OpenAI endpoint).
+    "VOICE_TRANSCRIPTION_BASE_URL": "",
+    "VOICE_TRANSCRIPTION_MAX_BYTES": 25 * 1000 * 1000,
+    "VOICE_TRANSCRIPTION_MAX_COST_USD": 2.50,
+    "VOICE_TRANSCRIPTION_DAILY_USD": None,
     # Host-wide OpenAI credential selector: the name of the environment
     # variable every OpenAI consumer without its own selector reads (default
     # engine, embeddings, voice, transcription). When set, a missing or empty

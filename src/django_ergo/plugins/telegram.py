@@ -278,6 +278,27 @@ DELIVERIES_KEY = CALL_DELIVERIES_KEY  # StructuredCall.metadata: per-call send l
 ESCALATION_DELIVERY_KEY = "telegram_approval_delivery"
 AVATAR_SIDE = 160  # pixels: the profile photo size kept for chat avatars
 AVATAR_REFRESH = timedelta(days=1)
+GROUP_TURN_ERROR_NOTICE = (
+    "Sorry, I ran into a problem handling that message. Please try again in a moment."
+)
+
+
+def _is_foreground_user_turn(call) -> bool:
+    """Whether ``call`` is a foreground user-triggered turn (not a thread
+    message, background handoff/schedule/worker, service request, or policy refusal)."""
+    from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
+    from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+
+    if call is None:
+        return True
+    if getattr(call, "error_category", "") == POLICY_REFUSED_CATEGORY:
+        return False
+    meta = getattr(call, "metadata", None) or {}
+    if meta.get("thread_message"):
+        return False
+    return not ("service_actor" in meta or UNTRUSTED_ENVELOPE_KEY in meta)
+
+
 JOB_TARGET = "plugin:telegram"  # BotJob.target for saved updates
 REPLAY_AFTER = timedelta(minutes=2)  # a pending update this old was never started
 REPLAY_EVERY = 60  # seconds between looks for updates to replay
@@ -2330,6 +2351,18 @@ class TelegramPlugin(BotPlugin):
                 requested=True,
             )
         elif result.error:
+            if (
+                is_group_target(chat_id)
+                and await self._call_requested(call)
+                and _is_foreground_user_turn(call)
+            ):
+                await self.send_result(
+                    chat_id,
+                    result,
+                    reply_target=reply_target,
+                    requested=True,
+                )
+                return
             if not await self._claim_delivery(call, "reply"):
                 return
             if is_group_target(chat_id):
@@ -2487,7 +2520,9 @@ class TelegramPlugin(BotPlugin):
         """Returns whether anything was posted to ``chat_id``."""
         target_extra = self._delivery_extra(reply_target, include_reply_threading=True)
         if not result.approvals:
-            text = await self._reply_text(chat_id, result, reply_target)
+            text = await self._reply_text(
+                chat_id, result, reply_target, requested=requested
+            )
             if text is None:
                 return False
             gate = await self._room_reply_gate(chat_id, result, text)
@@ -4594,12 +4629,29 @@ class TelegramPlugin(BotPlugin):
         except Exception:  # noqa: BLE001 — the log line above is the record
             logger.warning("Could not note a Telegram %s for the owner", kind)
 
+    async def _group_error_reply(
+        self, result: TurnResult, *, requested: bool
+    ) -> str | None:
+        if not requested or not _is_foreground_user_turn(result.call):
+            return None
+        if self.replies == "tool":
+            if await self._call_sent_to_telegram(result.session, result.call):
+                return None
+            return GROUP_TURN_ERROR_NOTICE
+        return result.text or GROUP_TURN_ERROR_NOTICE
+
     async def _reply_text(
-        self, chat_id, result: TurnResult, reply_target: dict | None
+        self,
+        chat_id,
+        result: TurnResult,
+        reply_target: dict | None,
+        *,
+        requested: bool = True,
     ) -> str | None:
         """A turn's reply text, with its error appended in a private chat. In a
-        group room the error stays internal (``keep_internal``); ``None`` when
-        nothing is left to send."""
+        group room the raw error stays internal (``keep_internal``); a
+        foreground user-triggered turn with no reply gets a brief, safe notice
+        instead of silence."""
         text = result.text or ""
         if not result.error:
             return text
@@ -4610,7 +4662,7 @@ class TelegramPlugin(BotPlugin):
                 kind="turn error",
                 key=_incident_key("turn-error", result.call),
             )
-            return None if self.replies == "tool" else (text or None)
+            return await self._group_error_reply(result, requested=requested)
         failure = f"Sorry, something went wrong: {result.error}"
         return f"{text}\n\n{failure}" if text else failure
 

@@ -44,6 +44,7 @@ from django_ergo.conversation.engines.google_errors import APIConnectionError
 from django_ergo.conversation.engines.google_errors import APITimeoutError
 from django_ergo.conversation.engines.google_errors import AuthenticationError
 from django_ergo.conversation.engines.google_errors import GoogleAPIError
+from django_ergo.conversation.engines.google_spend import PART_KEYS
 from django_ergo.conversation.engines.google_spend import GoogleAdapter
 from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
 from django_ergo.conversation.inference_policy import assert_public_endpoint
@@ -78,6 +79,59 @@ def _tool_call(call: dict) -> dict:
             else {}
         ),
     }
+
+
+def _omitted_google_part(part: dict) -> dict:
+    if "inlineData" in part:
+        inline = part.get("inlineData") or {}
+        mime = (
+            str(inline.get("mimeType") or "").strip()
+            if isinstance(inline, dict)
+            else ""
+        )
+        if mime.startswith("audio/"):
+            note = "[Audio attachment omitted on text-only route]"
+        elif mime.startswith("image/"):
+            note = "[Image attachment omitted on text-only route]"
+        elif mime:
+            note = f"[Attachment ({mime}) omitted on text-only route]"
+        else:
+            note = "[Attachment omitted on text-only route]"
+        return {"text": note}
+    extra = ", ".join(sorted(set(part) - PART_KEYS)) or "non-text"
+    return {"text": f"[{extra} attachment omitted on text-only route]"}
+
+
+def _text_only_google_parts(parts):
+    if not isinstance(parts, list):
+        return parts
+    return [
+        _omitted_google_part(part)
+        if isinstance(part, dict) and not (set(part) <= PART_KEYS)
+        else part
+        for part in parts
+    ]
+
+
+def _text_only_google_body(body: dict) -> dict:
+    """Replace non-text parts (e.g. inlineData audio/image/PDF) with text
+    placeholders before bounding and sending on a text-only metered route."""
+    out = dict(body)
+    contents = out.get("contents")
+    if isinstance(contents, list):
+        out["contents"] = [
+            {**c, "parts": _text_only_google_parts(c["parts"])}
+            if isinstance(c, dict) and isinstance(c.get("parts"), list)
+            else c
+            for c in contents
+        ]
+    sys_instr = out.get("systemInstruction")
+    if isinstance(sys_instr, dict) and isinstance(sys_instr.get("parts"), list):
+        out["systemInstruction"] = {
+            **sys_instr,
+            "parts": _text_only_google_parts(sys_instr["parts"]),
+        }
+    return out
 
 
 class GoogleAPIEngine(OpenAIAPIEngine):
@@ -213,14 +267,15 @@ class GoogleAPIEngine(OpenAIAPIEngine):
             await check_unguarded_dispatch()
             return await self._send(body, timeout)
         self._check_transport(guard)
-        body.setdefault("generationConfig", {})  # shared with the guard's view
+        sanitized = _text_only_google_body(body)
+        sanitized.setdefault("generationConfig", {})  # shared with the guard's view
 
         async def send():
             self._check_transport(guard)  # again at the HTTP attempt itself
-            return await self._send(body, timeout)
+            return await self._send(sanitized, timeout)
 
         return await guard.call(
-            {"model": self.model, **body},
+            {"model": self.model, **sanitized},
             GoogleAdapter(getattr(guard, "price", None)),
             send,
         )

@@ -254,9 +254,13 @@ that names the next pools; the chat shows it with a button to switch.
 
 After a rollover the reached pool is **persisted** as the active pool in the
 scope that was in effect (the chat's override, else the user's default),
-with `rolled_from` recorded. Work stays there when the earlier pool's quota
-resets; the person returns by switching back or picking "Use preferred
-order". There is no invisible return.
+with `rolled_from` recorded. When a rolled-over preference (`rolled_from`
+non-empty) evaluates a new request and the origin `rolled_from` pool is
+enabled, authorized, compatible, and has usable capacity again, selection
+automatically switches back to `rolled_from`, clears `rolled_from`, and logs
+and records the return on the `RouteDecision`. Manual pool switches leave
+`rolled_from` empty so they stay pinned and never auto-return; the person can
+also switch back or pick "Use preferred order" at any time.
 
 These are **never** rollover triggers; each is its own refusal: a switched
 off provider (`provider_disabled`), a missing key or CLI (`unavailable`), a

@@ -811,12 +811,13 @@ def test_r15_cross_scope_switch_is_one_transaction(monkeypatch):
     assert decision.revision["preference"] == pools.preference(user.pk).version
 
 
-# -- R16: a rollover is persisted, with an explicit way back ----------------------
+# -- R16: a rollover persists while exhausted, and auto-returns on recovery -----
 
 
 @pytest.mark.django_db
-def test_r16_rollover_stays_until_the_person_returns(monkeypatch):
+def test_r16_rollover_auto_returns_when_origin_recovers(monkeypatch, caplog):
     from django_ergo.bots import routing
+    from django_ergo.conversation.models import RouteDecision
 
     _, bots = registry_of()
     bot = bots["devbox"]
@@ -835,10 +836,25 @@ def test_r16_rollover_stays_until_the_person_returns(monkeypatch):
     assert (pref.active_pool, pref.rolled_from) == ("paid", "subs")
     listed = pools.listing(bot, session)
     assert listed["selected"] == "paid" and listed["rolled_from"] == "subs"
-    # Subscription quota recovers: no invisible return.
+
+    # Subscription quota recovers: selection automatically returns to subs,
+    # clears rolled_from, and records/logs the return.
     monkeypatch.setattr(routing, "current_usage", lambda now=None: {})
+    with caplog.at_level("INFO"):
+        assert bot.route(session).startswith(("claude/", "chatgpt/"))
+    pref.refresh_from_db()
+    assert (pref.active_pool, pref.rolled_from) == ("subs", "")
+    latest = RouteDecision.objects.order_by("-created_at").first()
+    assert latest is not None and latest.pool == "subs"
+    assert "auto-returned from paid" in latest.reason
+    assert any("Pool auto-return: paid -> subs" in r.message for r in caplog.records)
+
+    # Manual switch (rolled_from == "") stays pinned even when subs has capacity.
+    set_pref(user.pk, bot.providers, active_pool="paid")
+    pref.refresh_from_db()
+    assert (pref.active_pool, pref.rolled_from) == ("paid", "")
     assert bot.route(session).startswith(("openai/", "anthropic/"))
-    # "Use preferred order" returns explicitly.
+    # "Use preferred order" clears the manual pin.
     set_pref(user.pk, bot.providers, active_pool="")
     assert bot.route(session).startswith(("claude/", "chatgpt/"))
 
@@ -1182,3 +1198,68 @@ def test_r12_tasks_queued_from_async_code_capture_their_policy(monkeypatch):
 
     async_to_sync(queue)()
     assert captured["kwargs"][background.POLICY_KWARG]["pool"] == "subs"
+
+
+@pytest.mark.django_db
+def test_rollover_auto_return_chat_scope_and_guardrails(monkeypatch):
+    """Bug 3a: chat-scoped rollover auto-returns when origin recovers, while
+    disabled, exhausted, unauthorized, or incompatible origin stays safely on
+    the rolled-over pool without clearing rolled_from."""
+    from django_ergo.bots import routing
+
+    _, bots = registry_of()
+    bot = bots["devbox"]
+    user = User.objects.create(username="lee")
+    fund(parse_providers(POOLS), user)
+    session = chat(bot, user)
+    set_pref(user.pk, bot.providers, auto_rollover=True)
+    set_state("paid", bot.providers, allow_auto_entry=True)
+    # Give the chat its own override on "subs" before exhausting.
+    pools.set_chat_pool(
+        session, "subs", bot.providers, version=pools.chat_revision(session)
+    )
+    monkeypatch.setattr(
+        routing,
+        "current_usage",
+        lambda now=None: {"claude": {"weekly": 100}, "chatgpt": {"weekly": 100}},
+    )
+    assert bot.route(session).startswith(("openai/", "anthropic/"))
+    session.refresh_from_db()
+    assert session.metadata[pools.SESSION_POOL_KEY] == "paid"
+    assert session.metadata[pools.SESSION_ROLLED_KEY] == "subs"
+
+    # While subs is still exhausted, stay on paid and keep rolled_from.
+    assert bot.route(session).startswith(("openai/", "anthropic/"))
+    session.refresh_from_db()
+    assert session.metadata[pools.SESSION_ROLLED_KEY] == "subs"
+
+    # When subs recovers, if subs is disabled, stay cleanly on paid.
+    monkeypatch.setattr(routing, "current_usage", lambda now=None: {})
+    set_state("subs", bot.providers, enabled=False)
+    assert bot.route(session).startswith(("openai/", "anthropic/"))
+    session.refresh_from_db()
+    assert session.metadata[pools.SESSION_POOL_KEY] == "paid"
+    assert session.metadata[pools.SESSION_ROLLED_KEY] == "subs"
+
+    # If the request asks for a model pinned to paid (incompatible with subs),
+    # stay cleanly on paid without clearing rolled_from.
+    set_state("subs", bot.providers, enabled=True)
+    pinned = pools.select_route(bot, session, ref="openai/gpt-6.1-sol")
+    assert pinned.pool == "paid"
+    session.refresh_from_db()
+    assert session.metadata[pools.SESSION_POOL_KEY] == "paid"
+    assert session.metadata[pools.SESSION_ROLLED_KEY] == "subs"
+
+    # Compatible auto request returns chat override to subs and clears rolled_from.
+    assert bot.route(session).startswith(("claude/", "chatgpt/"))
+    session.refresh_from_db()
+    assert session.metadata[pools.SESSION_POOL_KEY] == "subs"
+    assert pools.SESSION_ROLLED_KEY not in session.metadata
+
+    # Manual chat-scoped switch (no SESSION_ROLLED_KEY) stays pinned.
+    pools.set_chat_pool(
+        session, "paid", bot.providers, version=pools.chat_revision(session)
+    )
+    assert bot.route(session).startswith(("openai/", "anthropic/"))
+    session.refresh_from_db()
+    assert session.metadata[pools.SESSION_POOL_KEY] == "paid"

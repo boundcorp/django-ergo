@@ -1740,8 +1740,10 @@ class ModelPoolPreference(models.Model):
     order = models.JSONField(default=list, blank=True)
     active_pool = models.CharField(max_length=64, blank=True, default="")
     # Set when ``active_pool`` came from an automatic rollover: the pool it
-    # left. Work stays on the rolled-over pool until the person switches
-    # back or picks "use preferred order" (clearing ``active_pool``).
+    # left. Selection automatically returns to ``rolled_from`` (and clears it)
+    # when ``rolled_from`` is enabled, authorized, compatible, and has usable
+    # capacity again; manual switches leave ``rolled_from`` empty and stay
+    # pinned until the person switches back or picks "use preferred order".
     rolled_from = models.CharField(max_length=64, blank=True, default="")
     auto_rollover = models.BooleanField(null=True, blank=True)
     version = models.PositiveIntegerField(default=1)

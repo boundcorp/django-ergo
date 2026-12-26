@@ -228,6 +228,34 @@ def openai_message_dicts(
     return out
 
 
+def _text_only_messages(messages):
+    """Replace non-text content parts (e.g. historical image_url, file, or
+    input_audio attachments) with a short text note so text-only metered
+    models can serve chats with media history without unpriced tokens."""
+    if not isinstance(messages, list):
+        return messages
+    out = []
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            out.append(msg)
+            continue
+        parts = []
+        for part in msg["content"]:
+            kind = part.get("type") if isinstance(part, dict) else None
+            if kind in ("text", "refusal"):
+                parts.append(part)
+            else:
+                label = kind or "non-text"
+                parts.append(
+                    {
+                        "type": "text",
+                        "text": f"[{label} attachment omitted on text-only metered model]",
+                    }
+                )
+        out.append({**msg, "content": parts})
+    return out
+
+
 class OpenAIAPIEngine(StoredMessagesMixin, Engine):
     """Engine implementation using the OpenAI API SDK."""
 
@@ -330,6 +358,8 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
         guard = getattr(self, "spend_guard", None)
         if guard is not None:
             guard.check_transport(self._transport_identity)
+            if "messages" in kwargs:
+                kwargs = {**kwargs, "messages": _text_only_messages(kwargs["messages"])}
             return await guard.call(
                 kwargs, self.spend_adapter, lambda: self._send_completion(kwargs)
             )
