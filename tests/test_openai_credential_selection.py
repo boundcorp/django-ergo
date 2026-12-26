@@ -52,6 +52,7 @@ def test_embedding_named_key_never_falls_back(monkeypatch):
     )
 
 
+@pytest.mark.django_db(transaction=True)
 async def test_concurrent_instance_clients_use_only_selected_keys(monkeypatch):
     import asyncio
     from concurrent.futures import ThreadPoolExecutor

@@ -1268,7 +1268,7 @@ def test_coding_uses_free_rolled_from_pool_when_chat_rolled_to_chat_only_paid_po
 ):
     """When chat auto-rolls from free subscriptions to a chat-only paid pool
     (e.g. paid-gemini), coding launches still use the free rolled_from pool
-    without clearing the chat rollover preference."""
+    and persist the automatic return to subscription routing."""
     fresh_coding_usage(monkeypatch)
     monkeypatch.setenv("TEST_POOL_GOOGLE_KEY", "test-key")
     _, found = registry_of(GEMINI_ROLLOVER_POOLS)
@@ -1300,17 +1300,17 @@ def test_coding_uses_free_rolled_from_pool_when_chat_rolled_to_chat_only_paid_po
     # Chat exhausts claude and auto-rolls over to paid-gemini.
     assert bot.route(session) == "google/gemini-4-neon"
     pref = pools.preference(user.pk)
-    assert (pref.active_pool, pref.rolled_from) == ("paid-gemini", "subs")
+    assert (pref.active_pool, pref.rolled_from) == ("paid-gemini", "auto:subs")
 
-    # Coding launch falls back to the free rolled_from subscriptions pool (google-ai).
+    # Coding launch returns to the free rolled_from subscriptions pool (google-ai).
     decision = pools.select_agent(bot, session, tier="medium")
     assert decision.pool == "subs"
     assert decision.provider == "google-ai"
     assert decision.choice.agent == "antigravity"
     assert not decision.metered
-    # Chat rollover preference stays intact (R16).
+    # Recovery returns the preference to automatic ordering.
     pref.refresh_from_db()
-    assert (pref.active_pool, pref.rolled_from) == ("paid-gemini", "subs")
+    assert (pref.active_pool, pref.rolled_from) == ("", "")
 
     # Manual selection of paid-gemini (no rolled_from) still refuses coding launches.
     set_pref(user.pk, bot.providers, active_pool="paid-gemini")

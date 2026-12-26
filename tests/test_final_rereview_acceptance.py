@@ -329,3 +329,81 @@ def test_transcription_custom_base_url_works_and_refuses_private_host(monkeypatc
         pytest.raises(PolicyError, match="fireworks.ai"),
     ):
         async_to_sync(openai_transcription)(b"RIFF", "audio/wav", "a.wav")
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ("explicit", "expected"), [(False, "whisper-local"), (True, "local-key")]
+)
+def test_custom_transcription_only_uses_explicit_key(monkeypatch, explicit, expected):
+    import httpx
+    import openai
+    from django.test import override_settings
+
+    from django_ergo.conversation.attachments import openai_transcription
+
+    monkeypatch.setenv("OPENAI_API_KEY", "ambient-secret")
+    monkeypatch.setenv("LOCAL_VOICE", "local-key")
+    seen = []
+    real = openai.AsyncOpenAI
+    monkeypatch.setattr(
+        openai,
+        "AsyncOpenAI",
+        lambda **kw: real(
+            **kw,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: (
+                        seen.append(req.headers["authorization"])
+                        or httpx.Response(200, json={"text": "ok"})
+                    )
+                )
+            ),
+        ),
+    )
+    settings = {
+        "VOICE_TRANSCRIPTION_BASE_URL": "http://127.0.0.1:8080/v1",
+        "OPENAI_API_KEY_ENV": "UNSET_HOST_VOICE",
+    }
+    monkeypatch.delenv("UNSET_HOST_VOICE", raising=False)
+    if explicit:
+        settings["VOICE_OPENAI_API_KEY_ENV"] = "LOCAL_VOICE"
+    with override_settings(DJANGO_ERGO=settings):
+        async_to_sync(openai_transcription)(b"RIFF", "audio/wav", "a.wav")
+    assert seen == [f"Bearer {expected}"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_transcription_reservation_settles_and_releases_budget():
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from django.test import override_settings
+
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    with override_settings(DJANGO_ERGO={"VOICE_TRANSCRIPTION_DAILY_USD": "0.001"}):
+        call_id = async_to_sync(spend_guard.reserve_transcription)(
+            data_len=3000, model="gpt-transcribe"
+        )
+        row = StructuredCall.objects.get(pk=call_id)
+        assert row.status == StructuredCallStatus.IN_PROGRESS
+        assert row.cost_usd > 0
+        async_to_sync(spend_guard.settle_transcription)(call_id)
+        row.refresh_from_db()
+        assert row.status == StructuredCallStatus.FAILED
+        assert row.cost_usd == 0
+        call_id = async_to_sync(spend_guard.reserve_transcription)(
+            data_len=3000, model="gpt-transcribe"
+        )
+        async_to_sync(spend_guard.settle_transcription)(
+            call_id, SimpleNamespace(usage=SimpleNamespace(seconds=30))
+        )
+        row = StructuredCall.objects.get(pk=call_id)
+        assert row.status == StructuredCallStatus.COMPLETED
+        assert row.cost_usd == Decimal("0.00225")
+        with pytest.raises(spend_guard.SpendDenied, match="Daily transcription"):
+            async_to_sync(spend_guard.reserve_transcription)(
+                data_len=1, model="gpt-transcribe"
+            )

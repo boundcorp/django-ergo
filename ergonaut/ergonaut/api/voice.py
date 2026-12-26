@@ -120,7 +120,8 @@ def _record_transcription(user, session, model, response, duration):
         metadata["transcription"]["seconds"] = seconds
     if parts is not None:
         metadata["cost_parts"] = parts
-    StructuredCall.objects.create(
+    call_id = getattr(response, "_ergo_transcription_call_id", None)
+    values = dict(
         kind="voice_transcription",
         user=user,
         session=session,
@@ -132,6 +133,12 @@ def _record_transcription(user, session, model, response, duration):
         cost_usd=Decimal(str(sum(parts.values()))) if parts is not None else None,
         metadata=metadata,
     )
+    if call_id:
+        if parts is None:
+            values.pop("cost_usd")
+        StructuredCall.objects.filter(pk=call_id, kind="voice_transcription").update(**values)
+    else:
+        StructuredCall.objects.create(**values)
 
 
 def _charge(user):

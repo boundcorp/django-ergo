@@ -833,7 +833,7 @@ def test_r16_rollover_auto_returns_when_origin_recovers(monkeypatch, caplog):
     )
     assert bot.route(session).startswith(("openai/", "anthropic/"))
     pref = pools.preference(user.pk)
-    assert (pref.active_pool, pref.rolled_from) == ("paid", "subs")
+    assert (pref.active_pool, pref.rolled_from) == ("paid", "auto:subs")
     listed = pools.listing(bot, session)
     assert listed["selected"] == "paid" and listed["rolled_from"] == "subs"
 
@@ -843,7 +843,8 @@ def test_r16_rollover_auto_returns_when_origin_recovers(monkeypatch, caplog):
     with caplog.at_level("INFO"):
         assert bot.route(session).startswith(("claude/", "chatgpt/"))
     pref.refresh_from_db()
-    assert (pref.active_pool, pref.rolled_from) == ("subs", "")
+    assert (pref.active_pool, pref.rolled_from) == ("", "")
+    assert pools.listing(bot, session)["mode"] == "auto"
     latest = RouteDecision.objects.order_by("-created_at").first()
     assert latest is not None and latest.pool == "subs"
     assert "auto-returned from paid" in latest.reason
@@ -1263,3 +1264,28 @@ def test_rollover_auto_return_chat_scope_and_guardrails(monkeypatch):
     assert bot.route(session).startswith(("openai/", "anthropic/"))
     session.refresh_from_db()
     assert session.metadata[pools.SESSION_POOL_KEY] == "paid"
+
+
+@pytest.mark.django_db
+def test_chat_rollover_return_without_saved_session_keeps_user_preference():
+    from types import SimpleNamespace
+
+    from django_ergo.conversation.models import ModelPoolPreference
+
+    user = User.objects.create(username="unsaved-chat-return")
+    pref = ModelPoolPreference.objects.create(
+        key=pools.preference_key(user.pk),
+        user_id=user.pk,
+        active_pool="paid",
+        rolled_from="subs",
+    )
+    snap = pools.Snapshot(
+        providers=None,
+        pools=[],
+        auto_rollover=True,
+        active_scope="chat",
+        rolled_from="subs",
+    )
+    pools._persist_rollover_return(snap, "subs", SimpleNamespace(pk=None), user.pk)
+    pref.refresh_from_db()
+    assert (pref.active_pool, pref.rolled_from) == ("paid", "subs")

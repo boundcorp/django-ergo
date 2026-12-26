@@ -1775,6 +1775,7 @@ class Snapshot:
     user_version: int = 0
     chat_version: int = 0
     rolled_from: str = ""
+    rolled_from_auto: bool = False
     user_id: object = None
     explicit_order: bool = False
 
@@ -1930,6 +1931,13 @@ def snapshot(providers: Providers, user_id=None, session=None) -> Snapshot:
         elif pref is not None and pref.active_pool:
             active, scope = pref.active_pool, "user"
             rolled = pref.rolled_from
+    rolled_auto = (
+        bool(meta.get("pool_rolled_from_auto"))
+        if scope == "chat"
+        else rolled.startswith("auto:")
+    )
+    if rolled.startswith("auto:") and scope == "user":
+        rolled = rolled[5:]
     return Snapshot(
         providers=providers,
         pools=views,
@@ -1943,6 +1951,7 @@ def snapshot(providers: Providers, user_id=None, session=None) -> Snapshot:
         user_version=pref.version if pref is not None else 0,
         chat_version=chat_revision(session),
         rolled_from=rolled,
+        rolled_from_auto=rolled_auto,
         user_id=user_id,
         explicit_order=bool(pref and pref.order),
     )
@@ -2764,12 +2773,18 @@ def _persist_rollover_return(snap: Snapshot, target: str, session, user_id) -> N
     if snap.active_scope not in ("user", "chat"):
         return
     with transaction.atomic():
-        if snap.active_scope == "chat" and getattr(session, "pk", None):
+        if snap.active_scope == "chat":
+            if not getattr(session, "pk", None):
+                return
             row = ConversationSession.objects.select_for_update().get(pk=session.pk)
             meta = dict(row.metadata or {})
             if chat_revision(row) != snap.chat_version:
                 return
-            meta[SESSION_POOL_KEY] = target
+            if snap.rolled_from_auto:
+                meta.pop(SESSION_POOL_KEY, None)
+            else:
+                meta[SESSION_POOL_KEY] = target
+            meta.pop("pool_rolled_from_auto", None)
             meta.pop(SESSION_ROLLED_KEY, None)
             meta[SESSION_VERSION_KEY] = snap.chat_version + 1
             row.metadata = meta
@@ -2779,6 +2794,9 @@ def _persist_rollover_return(snap: Snapshot, target: str, session, user_id) -> N
                 SESSION_POOL_KEY: target,
                 SESSION_VERSION_KEY: snap.chat_version + 1,
             }
+            if snap.rolled_from_auto:
+                session.metadata.pop(SESSION_POOL_KEY, None)
+            session.metadata.pop("pool_rolled_from_auto", None)
             session.metadata.pop(SESSION_ROLLED_KEY, None)
             return
         pref, _ = ModelPoolPreference.objects.select_for_update().get_or_create(
@@ -2786,7 +2804,7 @@ def _persist_rollover_return(snap: Snapshot, target: str, session, user_id) -> N
         )
         if pref.version != snap.user_version:
             return
-        pref.active_pool = target
+        pref.active_pool = "" if snap.rolled_from_auto else target
         pref.rolled_from = ""
         pref.version += 1
         pref.save()
@@ -2813,6 +2831,7 @@ def _persist_rollover(snap: Snapshot, decision: Decision, session, user_id) -> N
                 return  # changed since this selection; that choice wins
             meta[SESSION_POOL_KEY] = target
             meta[SESSION_ROLLED_KEY] = left
+            meta["pool_rolled_from_auto"] = not bool(snap.active_pool)
             meta[SESSION_VERSION_KEY] = snap.chat_version + 1
             row.metadata = meta
             row.save(update_fields=["metadata", "updated_at"])
@@ -2820,6 +2839,7 @@ def _persist_rollover(snap: Snapshot, decision: Decision, session, user_id) -> N
                 **(session.metadata or {}),
                 SESSION_POOL_KEY: target,
                 SESSION_ROLLED_KEY: left,
+                "pool_rolled_from_auto": not bool(snap.active_pool),
                 SESSION_VERSION_KEY: snap.chat_version + 1,
             }
             return
@@ -2828,8 +2848,9 @@ def _persist_rollover(snap: Snapshot, decision: Decision, session, user_id) -> N
         )
         if pref.version != snap.user_version:
             return
+        was_auto = not bool(pref.active_pool)
         pref.active_pool = target
-        pref.rolled_from = left
+        pref.rolled_from = f"auto:{left}" if was_auto else left
         pref.version += 1
         pref.save()
     decision.scope = decision.scope or "user"
@@ -3391,22 +3412,8 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
         fallback.revision = snap.revision(origin)
         return fallback
 
-    active_view = snap.get(snap.active_pool) if snap.active_pool else None
-    active_supports_coding = bool(
-        active_view is not None
-        and any(
-            admitted(c, tier_of(tier) if tier else "")
-            for c in agent_candidates(
-                bot_providers, active_view.pool, tier_of(tier) if tier else ""
-            )
-        )
-    )
     returned_from = ""
-    auto_returned = (
-        _try_auto_return(snap, privacy, CODING, attempt)
-        if active_supports_coding
-        else None
-    )
+    auto_returned = _try_auto_return(snap, privacy, CODING, attempt)
     if auto_returned is not None:
         decision, returned_from = auto_returned
     else:

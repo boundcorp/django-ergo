@@ -166,6 +166,7 @@ assert "REVIEW_STANDALONE_ALIAS" not in scrubbed_env()
 
 
 @pytest.mark.parametrize("consumer", ["chat", "embedding", "transcription"])
+@pytest.mark.django_db(transaction=True)
 async def test_each_consumer_sends_org_key_with_explicit_sdk_argument(
     consumer, monkeypatch
 ):

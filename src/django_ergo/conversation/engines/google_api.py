@@ -117,6 +117,8 @@ def _text_only_google_body(body: dict) -> dict:
     """Replace non-text parts (e.g. inlineData audio/image/PDF) with text
     placeholders before bounding and sending on a text-only metered route."""
     out = dict(body)
+    if isinstance(out.get("generationConfig"), dict):
+        out["generationConfig"] = dict(out["generationConfig"])
     contents = out.get("contents")
     if isinstance(contents, list):
         out["contents"] = [
@@ -235,6 +237,8 @@ class GoogleAPIEngine(OpenAIAPIEngine):
         through here. With ``request_limits`` (a budgeted turn) the request is
         refused if its input could pass them, its output tokens (thinking
         included) are cut to what is left, and the time left is its timeout."""
+        if getattr(self, "spend_guard", None) is not None:
+            body = _text_only_google_body(body)
         timeout = self.timeout
         limits = self.request_limits
         if limits is not None:

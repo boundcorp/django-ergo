@@ -131,6 +131,8 @@ async def openai_transcription(
     import openai
 
     from django_ergo.conversation.spend_guard import check_transcription_dispatch
+    from django_ergo.conversation.spend_guard import reserve_transcription
+    from django_ergo.conversation.spend_guard import settle_transcription
 
     await check_transcription_dispatch(data_len=len(data), model=model)
     what = "The audio transcriber"
@@ -149,24 +151,29 @@ async def openai_transcription(
     )
     if custom_base_url:
         options["base_url"] = custom_base_url
-    from django_ergo.openai_credentials import host_openai_key_env
     from django_ergo.openai_credentials import voice_openai_key
 
-    if custom_base_url and not (
-        api_settings.VOICE_OPENAI_API_KEY_ENV
-        or host_openai_key_env()
-        or os.environ.get("OPENAI_API_KEY")
-    ):
-        api_key = "whisper-local"
+    if custom_base_url:
+        key_env = api_settings.VOICE_OPENAI_API_KEY_ENV
+        api_key = os.environ.get(key_env) if key_env else None
+        api_key = api_key or "whisper-local"
     else:
         api_key = voice_openai_key()
     client = openai.AsyncOpenAI(api_key=api_key, **options)
     assert_public_endpoint(getattr(client, "base_url", None), what=what)
-    return await client.audio.transcriptions.create(
-        model=model,
-        file=(filename or "audio", data, media_type),
-        response_format="json",
-    )
+    call_id = await reserve_transcription(data_len=len(data), model=model)
+    try:
+        response = await client.audio.transcriptions.create(
+            model=model,
+            file=(filename or "audio", data, media_type),
+            response_format="json",
+        )
+    except BaseException:
+        await settle_transcription(call_id)
+        raise
+    await settle_transcription(call_id, response)
+    object.__setattr__(response, "_ergo_transcription_call_id", call_id)
+    return response
 
 
 async def save_attachments(

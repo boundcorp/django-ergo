@@ -864,14 +864,14 @@ def paid_dispatch_problem(*, legacy: bool = False) -> str:
 
 
 # Conservative per-minute transcription tariffs (USD/min) and worst-case
-# compressed audio bitrate assumption (8 kbps = 1,000 B/s = 60,000 B/min).
+# compressed audio bitrate assumption (4 kbps = 500 B/s = 30,000 B/min).
 TRANSCRIPTION_MINUTE_PRICES = {
     "gpt-transcribe": Decimal("0.0045"),
     "gpt-4o-mini-transcribe": Decimal("0.003"),
     "whisper-1": Decimal("0.006"),
 }
 _DEFAULT_TRANSCRIPTION_MINUTE_PRICE = Decimal("0.01")
-_WORST_CASE_BYTES_PER_MINUTE = Decimal(60_000)
+_WORST_CASE_BYTES_PER_MINUTE = Decimal(30_000)
 
 
 def transcription_cost_upper_bound(
@@ -956,6 +956,115 @@ async def check_transcription_dispatch(
             )
             raise SpendDenied(msg)
     return estimated_cost
+
+
+async def reserve_transcription(*, data_len: int, model: str):
+    """Reserve estimated daily spend while serializing all transcription sends."""
+    from decimal import ROUND_CEILING
+
+    from django.db import transaction
+
+    from django_ergo.conversation.models import PaidDispatchState
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import StructuredCallStatus
+    from django_ergo.settings import api_settings
+
+    estimated = await check_transcription_dispatch(data_len=data_len, model=model)
+    estimated = estimated.quantize(Decimal("0.00000001"), rounding=ROUND_CEILING)
+
+    def reserve():
+        with transaction.atomic():
+            PaidDispatchState.objects.get_or_create(pk=1)
+            PaidDispatchState.objects.select_for_update().get(pk=1)
+            problem = paid_dispatch_problem(legacy=False)
+            if problem:
+                raise SpendDenied(problem)
+            cap = api_settings.VOICE_TRANSCRIPTION_DAILY_USD
+            if (
+                cap is not None
+                and _daily_transcription_spent_usd() + estimated > Decimal(str(cap))
+            ):
+                msg = "Daily transcription spend would exceed daily limit"
+                raise SpendDenied(msg)
+            return StructuredCall.objects.create(
+                kind="voice_transcription",
+                status=StructuredCallStatus.IN_PROGRESS,
+                engine_type="openai",
+                model_name=model,
+                cost_usd=estimated,
+            ).pk
+
+    return await sync_to_async(reserve, thread_sensitive=True)()
+
+
+async def settle_transcription(call_id, response=None):
+    """Settle a reservation using provider duration when available."""
+    import math
+
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    def settle():
+        call = StructuredCall.objects.get(pk=call_id)
+        if response is None:
+            call.status = StructuredCallStatus.FAILED
+            call.cost_usd = Decimal(0)
+        else:
+            call.status = StructuredCallStatus.COMPLETED
+            usage = getattr(response, "usage", None)
+            seconds = getattr(usage, "seconds", None)
+            details = getattr(usage, "input_token_details", None)
+            audio = getattr(details, "audio_tokens", None)
+            text = getattr(details, "text_tokens", None)
+            inputs = getattr(usage, "input_tokens", None)
+            output = getattr(usage, "output_tokens", None)
+            if text is None and all(
+                isinstance(n, int) and not isinstance(n, bool) for n in (inputs, audio)
+            ):
+                text = inputs - audio
+            valid_tokens = (
+                all(
+                    isinstance(n, int) and not isinstance(n, bool) and n >= 0
+                    for n in (inputs, output, audio, text)
+                )
+                and audio + text == inputs
+            )
+            if call.model_name == "gpt-4o-mini-transcribe" and valid_tokens:
+                call.cost_usd = (
+                    audio * Decimal("3")
+                    + text * Decimal("1.25")
+                    + output * Decimal("5")
+                ) / Decimal(1_000_000)
+                call.metadata = {
+                    "transcription": {
+                        "cost_source": "tokens",
+                        "audio_tokens": audio,
+                        "text_tokens": text,
+                    }
+                }
+            elif (
+                isinstance(seconds, int | float)
+                and not isinstance(seconds, bool)
+                and math.isfinite(seconds)
+                and seconds > 0
+            ):
+                rate = TRANSCRIPTION_MINUTE_PRICES.get(call.model_name)
+                if rate is not None:
+                    call.cost_usd = Decimal(str(seconds)) * rate / Decimal(60)
+                    call.metadata = {
+                        "transcription": {"cost_source": "duration", "seconds": seconds}
+                    }
+            for field in ("input_tokens", "output_tokens"):
+                value = getattr(usage, field, None)
+                if (
+                    isinstance(value, int)
+                    and not isinstance(value, bool)
+                    and value >= 0
+                ):
+                    setattr(call, field, value)
+        call.save()
+
+    await sync_to_async(settle, thread_sensitive=True)()
 
 
 @dataclass
