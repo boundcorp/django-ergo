@@ -1300,7 +1300,7 @@ def test_coding_uses_free_rolled_from_pool_when_chat_rolled_to_chat_only_paid_po
     # Chat exhausts claude and auto-rolls over to paid-gemini.
     assert bot.route(session) == "google/gemini-4-neon"
     pref = pools.preference(user.pk)
-    assert (pref.active_pool, pref.rolled_from) == ("paid-gemini", "auto:subs")
+    assert (pref.active_pool, pref.rolled_from) == ("paid-gemini", "subs")
 
     # Coding launch returns to the free rolled_from subscriptions pool (google-ai).
     decision = pools.select_agent(bot, session, tier="medium")

@@ -833,7 +833,7 @@ def test_r16_rollover_auto_returns_when_origin_recovers(monkeypatch, caplog):
     )
     assert bot.route(session).startswith(("openai/", "anthropic/"))
     pref = pools.preference(user.pk)
-    assert (pref.active_pool, pref.rolled_from) == ("paid", "auto:subs")
+    assert (pref.active_pool, pref.rolled_from) == ("paid", "subs")
     listed = pools.listing(bot, session)
     assert listed["selected"] == "paid" and listed["rolled_from"] == "subs"
 
@@ -849,6 +849,23 @@ def test_r16_rollover_auto_returns_when_origin_recovers(monkeypatch, caplog):
     assert latest is not None and latest.pool == "subs"
     assert "auto-returned from paid" in latest.reason
     assert any("Pool auto-return: paid -> subs" in r.message for r in caplog.records)
+
+    # Genuine manual pin (active_pool="subs") that rolls over stays manually
+    # pinned to "subs" on auto-return instead of reverting to auto-order.
+    set_pref(user.pk, bot.providers, active_pool="subs", auto_rollover=True)
+    monkeypatch.setattr(
+        routing,
+        "current_usage",
+        lambda now=None: {"claude": {"weekly": 100}, "chatgpt": {"weekly": 100}},
+    )
+    assert bot.route(session).startswith(("openai/", "anthropic/"))
+    pref.refresh_from_db()
+    assert (pref.active_pool, pref.rolled_from) == ("paid", "subs")
+    monkeypatch.setattr(routing, "current_usage", lambda now=None: {})
+    assert bot.route(session).startswith(("claude/", "chatgpt/"))
+    pref.refresh_from_db()
+    assert (pref.active_pool, pref.rolled_from) == ("subs", "")
+    assert pools.listing(bot, session)["mode"] == "manual"
 
     # Manual switch (rolled_from == "") stays pinned even when subs has capacity.
     set_pref(user.pk, bot.providers, active_pool="paid")

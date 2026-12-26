@@ -1931,13 +1931,7 @@ def snapshot(providers: Providers, user_id=None, session=None) -> Snapshot:
         elif pref is not None and pref.active_pool:
             active, scope = pref.active_pool, "user"
             rolled = pref.rolled_from
-    rolled_auto = (
-        bool(meta.get("pool_rolled_from_auto"))
-        if scope == "chat"
-        else rolled.startswith("auto:")
-    )
-    if rolled.startswith("auto:") and scope == "user":
-        rolled = rolled[5:]
+    rolled_auto = bool(meta.get("pool_rolled_from_auto")) if scope == "chat" else False
     return Snapshot(
         providers=providers,
         pools=views,
@@ -2804,7 +2798,28 @@ def _persist_rollover_return(snap: Snapshot, target: str, session, user_id) -> N
         )
         if pref.version != snap.user_version:
             return
-        pref.active_pool = "" if snap.rolled_from_auto else target
+        from django_ergo.conversation.models import RouteDecision
+
+        recent_rollovers = [
+            row
+            for row in RouteDecision.objects.filter(
+                user_id=user_id,
+                outcome="selected",
+                pool=pref.active_pool,
+            )
+            .exclude(rollover=[])
+            .order_by("-created_at")[:10]
+            if target in (row.rollover or [])
+        ]
+        latest_rollover = max(
+            recent_rollovers,
+            key=lambda r: (r.created_at, (r.revision or {}).get("preference", -1)),
+            default=None,
+        )
+        rolled_from_auto = (
+            latest_rollover is not None and latest_rollover.mode == "auto"
+        )
+        pref.active_pool = "" if rolled_from_auto else target
         pref.rolled_from = ""
         pref.version += 1
         pref.save()
@@ -2824,7 +2839,9 @@ def _persist_rollover(snap: Snapshot, decision: Decision, session, user_id) -> N
     if snap.active_scope == "job":
         return
     with transaction.atomic():
-        if snap.active_scope == "chat" and getattr(session, "pk", None):
+        if snap.active_scope == "chat":
+            if not getattr(session, "pk", None):
+                return
             row = ConversationSession.objects.select_for_update().get(pk=session.pk)
             meta = dict(row.metadata or {})
             if chat_revision(row) != snap.chat_version:
@@ -2848,9 +2865,8 @@ def _persist_rollover(snap: Snapshot, decision: Decision, session, user_id) -> N
         )
         if pref.version != snap.user_version:
             return
-        was_auto = not bool(pref.active_pool)
         pref.active_pool = target
-        pref.rolled_from = f"auto:{left}" if was_auto else left
+        pref.rolled_from = left
         pref.version += 1
         pref.save()
     decision.scope = decision.scope or "user"

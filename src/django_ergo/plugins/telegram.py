@@ -343,6 +343,9 @@ ROOM_REFUSED_KEEP = 1000  # calls remembered as refused a room text (in memory)
 _current_job: contextvars.ContextVar = contextvars.ContextVar(
     "telegram_update_job", default=None
 )
+_turn_failure_context: contextvars.ContextVar = contextvars.ContextVar(
+    "telegram_turn_failure_context", default=None
+)
 
 
 class _UpdateAlreadyClaimedError(Exception):
@@ -5531,11 +5534,15 @@ class TelegramPlugin(BotPlugin):
         messages = self._albums.pop(key, [])
         if not messages:
             return
+        failure_context: dict[str, Any] = {}
+        failure_token = _turn_failure_context.set(failure_context)
         try:
             await self.handle_messages(messages)
         except Exception as error:
             logger.exception("Telegram album %s failed", key[1])
             await self._failed({"message": messages[0]}, error)
+        finally:
+            _turn_failure_context.reset(failure_token)
 
     async def flush_albums(self) -> None:
         """Handle every album still being collected, now."""
@@ -6126,14 +6133,26 @@ class TelegramPlugin(BotPlugin):
             # Update shared session link strictly inside the session lock and
             # only after passing the pending-approval gate.
             await self.link_chat(session, messages[-1])
-            result = await self.bot.ask(
-                session,
-                text,
-                attachments=attachments or None,
-                author=author,
-                control=control,
-                turn_metadata=turn_metadata,
-            )
+            try:
+                result = await self.bot.ask(
+                    session,
+                    text,
+                    attachments=attachments or None,
+                    author=author,
+                    control=control,
+                    turn_metadata=turn_metadata,
+                )
+            except Exception as exc:
+                if (ctx := _turn_failure_context.get()) is not None:
+                    ctx.update(
+                        foreground=True,
+                        error=exc,
+                        session=session,
+                        reply_target=reply_target,
+                        actor_envelope=actor_envelope,
+                        turn_metadata=turn_metadata,
+                    )
+                raise
             await self.deliver(
                 reply_target["chat_id"], result, reply_target=reply_target
             )
@@ -6380,6 +6399,22 @@ class TelegramPlugin(BotPlugin):
                         control=control,
                         call_id=str(pending.pk),
                     )
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    await pending.arefresh_from_db()
+                if (
+                    _is_foreground_user_turn(pending)
+                    and str(chat["id"]) == str(target_chat_id)
+                    and (ctx := _turn_failure_context.get()) is not None
+                ):
+                    ctx.update(
+                        foreground=True,
+                        error=exc,
+                        session=session,
+                        reply_target=reply_target,
+                        call=pending,
+                    )
+                raise
             finally:
                 authenticated_approval_batch.reset(token)
 
@@ -6502,6 +6537,8 @@ class TelegramPlugin(BotPlugin):
         jobs = jobs or [job]
         update = job.args["update"]
         token = _current_job.set(jobs)
+        failure_context: dict[str, Any] = {}
+        failure_token = _turn_failure_context.set(failure_context)
         try:
             if len(jobs) > 1 or self._batch_key(update):
                 await self.handle_messages(
@@ -6539,6 +6576,7 @@ class TelegramPlugin(BotPlugin):
                 )
             return
         finally:
+            _turn_failure_context.reset(failure_token)
             _current_job.reset(token)
         # Ignored/unauthorized updates have no turn to claim.
         await self._complete(jobs)
@@ -6679,6 +6717,9 @@ class TelegramPlugin(BotPlugin):
                 kind="intake failure",
                 key=_incident_key("update", ident=update.get("update_id")),
             )
+            await self._maybe_send_group_turn_error_notice(
+                update, error, chat_id, reply_target
+            )
             return
         with contextlib.suppress(Exception):
             await self.send_text(
@@ -6687,6 +6728,171 @@ class TelegramPlugin(BotPlugin):
                 "Please send it again.",
                 **self._delivery_extra(reply_target, include_reply_threading=False),
             )
+
+    async def _resolve_foreground_message_error(
+        self, message: dict, ctx: dict
+    ) -> tuple[bool, Any]:
+        from django_ergo.bots.policy_review import UNTRUSTED_ENVELOPE_KEY
+        from django_ergo.bots.room_replies import room_request
+
+        if not self.message_allowed(message) or not await self.wanted(message):
+            return False, None
+        turn_meta = ctx.get("turn_metadata") or {}
+        if (
+            turn_meta.get("thread_message")
+            or "service_actor" in turn_meta
+            or UNTRUSTED_ENVELOPE_KEY in turn_meta
+        ):
+            return False, None
+        if self.rooms or self.policy:
+            actor_envelope = ctx.get("actor_envelope")
+            if (
+                not isinstance(actor_envelope, dict)
+                or actor_envelope.get("verified") is not True
+            ):
+                return False, None
+        return True, room_request(turn_meta)
+
+    async def _resolve_foreground_callback_error(
+        self, callback: dict, ctx: dict
+    ) -> tuple[bool, Any]:
+        from asgiref.sync import sync_to_async
+
+        from django_ergo.bots.room_replies import call_room_request
+
+        sender = callback.get("from") or {}
+        if self.rooms or self.policy:
+            entry = self.user_entry_for(sender.get("id"))
+            if entry is None or not self.is_super_admin_role(entry.role):
+                return False, None
+        elif not self.allowed(sender):
+            return False, None
+        call = ctx.get("call")
+        if call is None or not _is_foreground_user_turn(call):
+            return False, None
+        request, is_origin = await sync_to_async(
+            call_room_request, thread_sensitive=True
+        )(call, ctx.get("session"))
+        if request is not None and not is_origin:
+            return False, None
+        return True, request
+
+    async def _resolve_foreground_group_error(
+        self, update: dict, ctx: dict
+    ) -> tuple[bool, Any]:
+        """Validate that ``update`` failed on an allowed foreground turn and
+        resolve its ``RoomRequest`` if one applies."""
+        if message := update.get("message"):
+            return await self._resolve_foreground_message_error(message, ctx)
+        if callback := update.get("callback_query"):
+            return await self._resolve_foreground_callback_error(callback, ctx)
+        return False, None
+
+    async def _send_room_group_error_notice(
+        self, request, chat_id, ctx_target: dict, extra: dict
+    ) -> None:
+        from asgiref.sync import sync_to_async
+
+        from django_ergo.bots.room_replies import claim_room_reply
+        from django_ergo.bots.room_replies import targets_request
+
+        if (
+            request.bot_name != self.bot.name
+            or not targets_request(request, chat_id)
+            or not request.has_slot
+        ):
+            return
+        attempt = await sync_to_async(claim_room_reply, thread_sensitive=True)(request)
+        if attempt is None:
+            return
+        try:
+            await self.send_room_text(
+                (request, attempt), chat_id, GROUP_TURN_ERROR_NOTICE, **extra
+            )
+        except Exception as exc:  # noqa: BLE001 — never mask the turn failure
+            if hasattr(exc, "room_reply_retry"):
+                with contextlib.suppress(Exception):
+                    await self._queue_room_reply(
+                        request,
+                        ctx_target,
+                        GROUP_TURN_ERROR_NOTICE,
+                        exc.room_reply_retry,
+                    )
+
+    async def _send_fallback_group_error_notice(
+        self, update: dict, chat_id, ctx_target: dict, extra: dict
+    ) -> None:
+        from asgiref.sync import sync_to_async
+        from django.utils import timezone
+
+        from django_ergo.conversation.models import TelegramNotice
+
+        message = update.get("message") or {}
+        ident = message.get("message_id") or update.get("update_id") or uuid.uuid4().hex
+        digest = hashlib.sha256(
+            f"{getattr(self.bot, 'name', '')}|{chat_id}|{ident}".encode()
+        ).hexdigest()[:40]
+        notice_key = f"group-turn-error:{digest}"
+
+        def claim_fallback() -> bool:
+            _row, created = TelegramNotice.objects.get_or_create(
+                notice_key=notice_key,
+                defaults={
+                    "bot_name": getattr(self.bot, "name", "") or "",
+                    "kind": "group_turn_error",
+                    "text": GROUP_TURN_ERROR_NOTICE,
+                    "notice": "sending",
+                    "notice_target": _notice_target(ctx_target),
+                },
+            )
+            return created
+
+        if not await sync_to_async(claim_fallback, thread_sensitive=True)():
+            return
+        try:
+            await self.send_text(chat_id, GROUP_TURN_ERROR_NOTICE, **extra)
+        except Exception:  # noqa: BLE001 — never mask the turn failure
+            with contextlib.suppress(Exception):
+                await TelegramNotice.objects.filter(notice_key=notice_key).aupdate(
+                    notice="failed", updated_at=timezone.now()
+                )
+            return
+        with contextlib.suppress(Exception):
+            await TelegramNotice.objects.filter(notice_key=notice_key).aupdate(
+                notice="sent",
+                notice_at=timezone.now(),
+                updated_at=timezone.now(),
+            )
+
+    async def _maybe_send_group_turn_error_notice(
+        self,
+        update: dict,
+        error: Exception,
+        chat_id,
+        reply_target: dict,
+    ) -> None:
+        """Deliver a safe notice when an allowed foreground group turn fails
+        before producing a ``TurnResult``, gated by the room reply slot."""
+        ctx = _turn_failure_context.get()
+        if (
+            not isinstance(ctx, dict)
+            or ctx.get("foreground") is not True
+            or ctx.get("error") is not error
+        ):
+            return
+        allowed, request = await self._resolve_foreground_group_error(update, ctx)
+        if not allowed:
+            return
+        ctx_target = ctx.get("reply_target") or reply_target
+        extra = self._delivery_extra(ctx_target, include_reply_threading=True)
+        if request is not None:
+            await self._send_room_group_error_notice(
+                request, chat_id, ctx_target, extra
+            )
+            return
+        if self.rooms or self.policy:
+            return
+        await self._send_fallback_group_error_notice(update, chat_id, ctx_target, extra)
 
     async def replay(self, *, startup: bool = False) -> int:
         """Queue saved updates that never started, and forget old handled ones.
