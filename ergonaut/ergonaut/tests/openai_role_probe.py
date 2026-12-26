@@ -83,11 +83,14 @@ openai.AsyncOpenAI = async_client
 from django_ergo.conversation import spend_guard  # noqa: E402
 
 
-async def _no_dispatch_check():  # the spend ledger needs a database; not under test
+async def _no_dispatch_check(*args, **kwargs):  # the spend ledger needs a database; not under test
     return None
 
 
 spend_guard.check_unguarded_dispatch = _no_dispatch_check
+spend_guard.check_transcription_dispatch = _no_dispatch_check
+spend_guard.reserve_transcription = _no_dispatch_check
+spend_guard.settle_transcription = _no_dispatch_check
 
 from django_ergo.conversation.attachments import openai_transcription  # noqa: E402
 from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine  # noqa: E402
