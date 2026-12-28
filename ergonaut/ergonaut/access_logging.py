@@ -4,7 +4,7 @@ import logging
 from urllib.parse import unquote
 
 _STRIP_QUERY_PATHS = ("/oauth/google/callback/",)
-_STRIP_QUERY_PREFIXES = ("/api/studio-render-bridge/",)
+_STRIP_QUERY_PREFIXES = ("/api/studio-render-bridge/", "/vault/")
 
 
 class OAuthCallbackQueryFilter(logging.Filter):
