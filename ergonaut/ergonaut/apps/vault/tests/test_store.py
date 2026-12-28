@@ -64,11 +64,37 @@ def test_session_encrypt_decrypt_status_and_lock(monkeypatch):
     assert b"lee@example.test" not in raw_redis
 
     assert store.get_session() == session_key
+    bundle = store.get_session_bundle()
+    assert bundle is not None
+    assert bundle["session_key"] == session_key
+    assert isinstance(bundle["session_id"], str) and bundle["session_id"]
+    assert bundle["bootstrap_data_json"] is None
     assert "session_key" not in store.session_status()
+    assert "bootstrap_data_json" not in store.session_status()
+
+    bootstrap_json = json.dumps({"__PROTECTED__userKey": "protected-val", "serverUrl": "https://vault.example.test"})
+    status2 = store.set_session(
+        session_key,
+        ttl_seconds=DEFAULT_SESSION_TTL,
+        unlocked_by="lee@example.test",
+        session_id="sid-123",
+        bootstrap_data_json=bootstrap_json,
+    )
+    assert "session_key" not in status2
+    assert "bootstrap_data_json" not in status2
+    assert "protected-val" not in json.dumps(status2)
+    assert "protected-val" not in json.dumps(store.session_status())
+    assert "bootstrap_data_json" not in store.session_status()
+    assert store.get_session_bundle() == {
+        "session_key": session_key,
+        "session_id": "sid-123",
+        "bootstrap_data_json": bootstrap_json,
+    }
 
     assert store.clear_session() is True
     assert store.clear_session() is False
     assert store.get_session() is None
+    assert store.get_session_bundle() is None
     assert store.session_status()["unlocked"] is False
 
 

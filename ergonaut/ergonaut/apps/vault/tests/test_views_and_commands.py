@@ -90,6 +90,7 @@ def test_superuser_and_authorized_user_get_200_with_ttl_options(db, client, owne
     assert resp["Referrer-Policy"] == "no-referrer"
     assert resp["X-Frame-Options"] == "DENY"
     body = resp.content.decode()
+    assert '<meta name="referrer" content="no-referrer">' in body
     for ttl in ("1800", "3600", "7200", "14400", "28800"):
         assert f'value="{ttl}"' in body
     assert re.search(r'<option value="7200"\s+selected>', body)

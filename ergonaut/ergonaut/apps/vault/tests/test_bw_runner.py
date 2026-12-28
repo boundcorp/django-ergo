@@ -6,6 +6,7 @@ import json
 import logging
 import stat
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -45,46 +46,68 @@ def test_unlock_creates_0700_appdata_pipes_stdin_and_isolates_env(tmp_path, env_
     assert status["ttl_seconds"] == 3600
     assert stat.S_IMODE(appdata.stat().st_mode) == 0o700
     assert (appdata / ".bw.lock").exists()
+    assert (appdata / "data.json").exists()
+    assert (appdata / ".session_id").exists()
+    assert stat.S_IMODE((appdata / "data.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((appdata / ".session_id").stat().st_mode) == 0o600
+    assert not list(appdata.glob(".bw-unlock-*"))
+    assert "__PROTECTED__userKey" in json.loads((appdata / "data.json").read_text(encoding="utf-8"))
 
     traces = [json.loads(line) for line in trace_path.read_text().splitlines()]
-    # Expected sequence: status -> config server -> login --apikey -> unlock --raw -> sync
+    # Expected sequence: config server -> login --apikey -> unlock (temp dir) -> sync (appdata)
     assert [t["args"][:2] for t in traces] == [
-        ["status"],
         ["config", "server"],
         ["login", "--apikey"],
         ["unlock", "--raw"],
         ["sync"],
     ]
     for entry in traces:
-        assert entry["appdata"] == str(appdata)
+        assert entry["nointeraction"] is True
         assert master_pw not in json.dumps(entry["args"])
         if entry["args"] == ["login", "--apikey"]:
             assert entry["has_clientid"] is True and entry["has_clientsecret"] is True
         else:
             assert entry["has_clientid"] is False and entry["has_clientsecret"] is False
         if entry["args"] == ["sync"]:
+            assert entry["appdata"] == str(appdata)
             assert entry["has_session"] is True and entry["session_matches"] is True
         else:
+            assert Path(entry["appdata"]).parent == appdata
             assert entry["has_session"] is False
 
-    # Master password was sent via stdin to unlock --raw
-    unlock_trace = traces[3]
-    assert unlock_trace["stdin_len"] == len(master_pw)
+    # Master password was sent via stdin to unlock --raw --passwordfile /dev/stdin
+    unlock_trace = traces[2]
+    assert unlock_trace["args"] == ["unlock", "--raw", "--passwordfile", "/dev/stdin"]
+    assert unlock_trace["stdin_len"] == len(master_pw) + 1
 
     assert master_pw not in caplog.text
     assert "synthetic-session-abc" not in caplog.text
     assert "synthetic-bw-client-secret" not in caplog.text
 
 
+@pytest.mark.parametrize("bad_password", ["pw\nextra", "pw\rextra", "pw\r\n"])
+def test_unlock_rejects_newline_master_passwords(tmp_path, env_creds, bad_password):
+    redis = FakeRedis()
+    store = VaultStore(redis_client=redis, secret_key="synthetic-secret-key")
+    bw_bin, _ = write_fake_bw(tmp_path)
+    with pytest.raises(ValueError, match="newline"):
+        bw_runner.unlock_with_master_password(
+            bad_password,
+            store=store,
+            appdata_dir=tmp_path / "appdata",
+            bw_bin=str(bw_bin),
+        )
+
+
 def test_cross_pod_portability_two_fresh_appdata_dirs_share_redis(tmp_path, env_creds):
-    """Pod 1 unlocks into Redis; Pod 2 with a fresh empty appdata dir seamlessly operates."""
+    """Pod 1 unlocks into Redis; Pod 2 with a fresh empty appdata dir hydrates data.json and operates."""
     redis = FakeRedis()
     store_pod1 = VaultStore(redis_client=redis, secret_key="shared-cluster-secret-key")
     store_pod2 = VaultStore(redis_client=redis, secret_key="shared-cluster-secret-key")
     bw_bin, trace_path = write_fake_bw(tmp_path, session_token="synthetic-cross-pod-session")
 
-    appdata_pod1 = tmp_path / "pod1-appdata"
-    appdata_pod2 = tmp_path / "pod2-appdata"
+    appdata_a = tmp_path / "pod1-appdata"
+    appdata_b = tmp_path / "pod2-appdata"
 
     # Pod 1 unlocks
     bw_runner.unlock_with_master_password(
@@ -92,16 +115,16 @@ def test_cross_pod_portability_two_fresh_appdata_dirs_share_redis(tmp_path, env_
         ttl_seconds=7200,
         unlocked_by="lee@example.test",
         store=store_pod1,
-        appdata_dir=appdata_pod1,
+        appdata_dir=appdata_a,
         bw_bin=str(bw_bin),
     )
 
-    # Pod 2 starts with a completely fresh appdata directory (unauthenticated locally)
-    assert not appdata_pod2.exists()
+    # Pod 2 starts with a completely fresh empty appdata directory
+    assert not appdata_b.exists()
     items = bw_runner.list_items(
         search="Acme",
         store=store_pod2,
-        appdata_dir=appdata_pod2,
+        appdata_dir=appdata_b,
         bw_bin=str(bw_bin),
     )
     assert len(items) == 1
@@ -113,20 +136,72 @@ def test_cross_pod_portability_two_fresh_appdata_dirs_share_redis(tmp_path, env_
     assert "synthetic-item-password-secret" not in json.dumps(items)
     assert "synthetic-hidden-pin" not in json.dumps(items)
 
-    # Verify Pod 2 initialized its own appdata dir, configured server, logged in via apikey, synced, and listed items
+    # Pod 2 wrote data.json and .session_id with 0600 permissions
+    assert stat.S_IMODE((appdata_b / "data.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((appdata_b / ".session_id").stat().st_mode) == 0o600
+
+    # Verify Pod 2 hydrated data.json and synced directly without re-running login --apikey
     pod2_traces = [
         json.loads(line)
         for line in trace_path.read_text().splitlines()
-        if json.loads(line)["appdata"] == str(appdata_pod2)
+        if json.loads(line)["appdata"] == str(appdata_b)
     ]
     assert [t["args"][:2] for t in pod2_traces] == [
-        ["status"],
-        ["config", "server"],
-        ["login", "--apikey"],
         ["sync"],
         ["list", "items"],
     ]
     assert pod2_traces[-1]["has_session"] is True and pod2_traces[-1]["session_matches"] is True
+
+    # Subsequent call on Pod 2 reuses cached .session_id without extra sync
+    bw_runner.list_items(store=store_pod2, appdata_dir=appdata_b, bw_bin=str(bw_bin))
+    pod2_traces_after = [
+        json.loads(line)
+        for line in trace_path.read_text().splitlines()
+        if json.loads(line)["appdata"] == str(appdata_b)
+    ]
+    assert [t["args"][:2] for t in pod2_traces_after] == [
+        ["sync"],
+        ["list", "items"],
+        ["list", "items"],
+    ]
+
+    # Locking wipes local data.json on appdata_a and rejects appdata_b
+    bw_runner.lock(store=store_pod1, appdata_dir=appdata_a, bw_bin=str(bw_bin))
+    assert not (appdata_a / "data.json").exists()
+    assert not (appdata_a / ".session_id").exists()
+    with pytest.raises(VaultLockedError):
+        bw_runner.list_items(store=store_pod2, appdata_dir=appdata_b, bw_bin=str(bw_bin))
+    assert not (appdata_b / "data.json").exists()
+    assert not (appdata_b / ".session_id").exists()
+
+
+def test_redis_bootstrap_payload_contains_zero_vault_items_or_ciphers(tmp_path, env_creds):
+    redis = FakeRedis()
+    store = VaultStore(redis_client=redis, secret_key="synthetic-secret-key")
+    bw_bin, _ = write_fake_bw(
+        tmp_path,
+        session_token="synthetic-strip-session",
+        inject_unlock_cached_keys=True,
+    )
+    appdata = tmp_path / "appdata"
+    bw_runner.unlock_with_master_password(
+        "synthetic-master-pw",
+        store=store,
+        appdata_dir=appdata,
+        bw_bin=str(bw_bin),
+    )
+
+    bundle = store.get_session_bundle()
+    assert bundle is not None
+    bootstrap_raw = bundle["bootstrap_data_json"]
+    assert bootstrap_raw is not None
+    parsed = json.loads(bootstrap_raw)
+    assert "__PROTECTED__userKey" in parsed
+    for forbidden_key in ("ciphers", "folders", "collections", "sends"):
+        assert forbidden_key not in parsed
+        assert forbidden_key not in parsed.get("data", {})
+    for secret in ("synthetic-item-password-secret", "synthetic-hidden-pin", "SecretCol", "SecretSend"):
+        assert secret not in bootstrap_raw
 
 
 def test_lock_clears_redis_and_blocks_run_bw(tmp_path, env_creds):
@@ -142,10 +217,14 @@ def test_lock_clears_redis_and_blocks_run_bw(tmp_path, env_creds):
         bw_bin=str(bw_bin),
     )
     assert store.get_session() == "synthetic-session-lock"
+    assert (appdata / "data.json").exists()
+    assert (appdata / ".session_id").exists()
 
     status = bw_runner.lock(store=store, appdata_dir=appdata, bw_bin=str(bw_bin))
     assert status["unlocked"] is False
     assert store.get_session() is None
+    assert not (appdata / "data.json").exists()
+    assert not (appdata / ".session_id").exists()
 
     with pytest.raises(VaultLockedError):
         bw_runner.list_items(store=store, appdata_dir=appdata, bw_bin=str(bw_bin))
@@ -205,8 +284,41 @@ def test_sanitized_errors_never_leak_sentinel_secrets(tmp_path, env_creds, caplo
     assert sentinel_master not in str(exc2.value)
     assert sentinel_stdout not in str(exc2.value)
 
+    # Hidden custom field (type == 1) and card secret fields (number, code) are scrubbed from errors
+    sentinel_hidden_val = "SENTINEL_HIDDEN_FIELD_SECRET"
+    sentinel_card_num = "4111111111119999"
+    sentinel_card_cvv = "876"
+    create_fail_bw, _ = write_fake_bw(
+        tmp_path / "create_fail",
+        session_token="synthetic-create-fail-session",
+        fail_command="create item",
+        fail_stderr=f"bad field {sentinel_hidden_val} card {sentinel_card_num} cvv {sentinel_card_cvv}",
+    )
+    appdata3 = tmp_path / "appdata3"
+    bw_runner.unlock_with_master_password(
+        sentinel_master,
+        store=store,
+        appdata_dir=appdata3,
+        bw_bin=str(create_fail_bw),
+    )
+    with pytest.raises(VaultCommandError) as exc3:
+        bw_runner.create_item(
+            {
+                "name": "Card Item",
+                "type": 3,
+                "fields": [{"name": "pin", "value": sentinel_hidden_val, "type": 1}],
+                "card": {"number": sentinel_card_num, "code": sentinel_card_cvv},
+            },
+            store=store,
+            appdata_dir=appdata3,
+            bw_bin=str(create_fail_bw),
+        )
+    for secret in (sentinel_hidden_val, sentinel_card_num, sentinel_card_cvv):
+        assert secret not in str(exc3.value)
+        assert secret not in caplog.text
 
-def test_typed_helpers_folders_edit_totp_and_sync(tmp_path, env_creds):
+
+def test_typed_helpers_folders_edit_create_delete_totp_and_sync(tmp_path, env_creds):
     redis = FakeRedis()
     store = VaultStore(redis_client=redis, secret_key="synthetic-secret-key")
     bw_bin, _ = write_fake_bw(tmp_path, session_token="synthetic-session-helpers", totp_code="654321")
@@ -231,6 +343,35 @@ def test_typed_helpers_folders_edit_totp_and_sync(tmp_path, env_creds):
     assert created["name"] == "Personal"
     renamed = bw_runner.rename_folder(created["id"], "Private", store=store, appdata_dir=appdata, bw_bin=str(bw_bin))
     assert renamed["name"] == "Private"
+    deleted = bw_runner.delete_folder(created["id"], store=store, appdata_dir=appdata, bw_bin=str(bw_bin))
+    assert deleted == {"deleted": True, "folder_id": created["id"]}
+    assert bw_runner.list_folders(store=store, appdata_dir=appdata, bw_bin=str(bw_bin)) == [
+        {"id": "folder-1", "name": "Work"}
+    ]
+
+    redacted_list = bw_runner.list_items(store=store, appdata_dir=appdata, bw_bin=str(bw_bin))
+    assert len(redacted_list) == 1
+    assert "password" not in redacted_list[0]["login"]
+    assert redacted_list[0]["has_password"] is True
+
+    raw_list = bw_runner.list_items(redact=False, store=store, appdata_dir=appdata, bw_bin=str(bw_bin))
+    assert len(raw_list) == 1
+    assert raw_list[0]["login"]["password"] == "synthetic-item-password-secret"
+
+    created_item = bw_runner.create_item(
+        {
+            "name": "New Service",
+            "type": 1,
+            "login": {"username": "bob@example.test", "password": "synthetic-new-item-password"},
+        },
+        store=store,
+        appdata_dir=appdata,
+        bw_bin=str(bw_bin),
+    )
+    assert created_item["name"] == "New Service"
+    assert created_item["has_password"] is True
+    assert "password" not in created_item["login"]
+    assert "synthetic-new-item-password" not in json.dumps(created_item)
 
     redacted_item = bw_runner.get_item("item-1", store=store, appdata_dir=appdata, bw_bin=str(bw_bin))
     assert "password" not in redacted_item["login"]

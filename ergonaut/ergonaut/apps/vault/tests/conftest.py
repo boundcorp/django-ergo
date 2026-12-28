@@ -83,11 +83,15 @@ def write_fake_bw(
     fail_command: str | None = None,
     fail_stderr: str = "",
     fail_stdout: str = "",
+    inject_unlock_cached_keys: bool = False,
 ) -> tuple[Path, Path]:
     """Create an executable fake ``bw`` script and return ``(script_path, trace_path)``."""
+    import json as _json
+
     tmp_path.mkdir(parents=True, exist_ok=True)
     script_path = tmp_path / "fake-bw"
     trace_path = tmp_path / "bw-trace.jsonl"
+    server_state_path = tmp_path / "bw-server-state.json"
     seed_items = (
         items
         if items is not None
@@ -116,42 +120,51 @@ def write_fake_bw(
         ]
     )
     seed_folders = folders if folders is not None else [{"id": "folder-1", "name": "Work"}]
+    server_state_path.write_text(
+        _json.dumps({"items": seed_items, "folders": seed_folders}),
+        encoding="utf-8",
+    )
 
     code = textwrap.dedent(
         f"""\
         #!/usr/bin/env python3
         import base64
+        import hashlib
         import json
         import os
         import sys
-        import time
         from pathlib import Path
 
         TRACE_PATH = Path({str(trace_path)!r})
+        SERVER_STATE_PATH = Path({str(server_state_path)!r})
         SESSION_TOKEN = {session_token!r}
-        SEED_ITEMS = {seed_items!r}
-        SEED_FOLDERS = {seed_folders!r}
         TOTP_CODE = {totp_code!r}
         FAIL_COMMAND = {fail_command!r}
         FAIL_STDERR = {fail_stderr!r}
         FAIL_STDOUT = {fail_stdout!r}
+        INJECT_UNLOCK_CACHED_KEYS = {inject_unlock_cached_keys!r}
+
+        def protected_tag(token: str) -> str:
+            return "protected:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
 
         appdata = Path(os.environ["BITWARDENCLI_APPDATA_DIR"])
         state_file = appdata / "data.json"
         if state_file.exists():
-            state = json.loads(state_file.read_text())
+            state = json.loads(state_file.read_text(encoding="utf-8"))
         else:
             state = {{
                 "status": "unauthenticated",
                 "serverUrl": "",
-                "items": SEED_ITEMS,
-                "folders": SEED_FOLDERS,
                 "synced": False,
             }}
 
         stdin_data = sys.stdin.read() if not sys.stdin.isatty() else ""
         args = sys.argv[1:]
-        subcmd = " ".join(args[:2]) if len(args) >= 2 and args[0] in ("list", "get", "create", "edit", "config") else (args[0] if args else "")
+        subcmd = (
+            " ".join(args[:2])
+            if len(args) >= 2 and args[0] in ("list", "get", "create", "edit", "delete", "config")
+            else (args[0] if args else "")
+        )
 
         trace_entry = {{
             "args": args,
@@ -160,6 +173,7 @@ def write_fake_bw(
             "has_clientsecret": "BW_CLIENTSECRET" in os.environ,
             "has_session": "BW_SESSION" in os.environ,
             "session_matches": os.environ.get("BW_SESSION") == SESSION_TOKEN,
+            "nointeraction": os.environ.get("BW_NOINTERACTION") == "true",
             "stdin_len": len(stdin_data),
         }}
         with TRACE_PATH.open("a", encoding="utf-8") as fh:
@@ -173,13 +187,19 @@ def write_fake_bw(
             sys.exit(1)
 
         def save():
-            state_file.write_text(json.dumps(state))
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+
+        def load_server():
+            return json.loads(SERVER_STATE_PATH.read_text(encoding="utf-8"))
+
+        def save_server(server):
+            SERVER_STATE_PATH.write_text(json.dumps(server), encoding="utf-8")
 
         if args == ["status"]:
             print(json.dumps({{
-                "serverUrl": state["serverUrl"],
-                "lastSync": "2026-01-01T00:00:00Z" if state["synced"] else None,
-                "status": state["status"],
+                "serverUrl": state.get("serverUrl", ""),
+                "lastSync": "2026-01-01T00:00:00Z" if state.get("synced") else None,
+                "status": state.get("status", "unauthenticated"),
             }}))
             sys.exit(0)
 
@@ -200,39 +220,70 @@ def write_fake_bw(
 
         if args == ["logout"]:
             state["status"] = "unauthenticated"
+            state.pop("__PROTECTED__userKey", None)
             save()
             sys.exit(0)
 
         if args == ["lock"]:
             state["status"] = "locked"
+            state.pop("__PROTECTED__userKey", None)
             save()
             sys.exit(0)
 
-        if args == ["unlock", "--raw"]:
-            if not stdin_data.strip():
+        if args and args[0] == "unlock":
+            if os.environ.get("BW_NOINTERACTION") != "true":
+                sys.stderr.write("BW_NOINTERACTION=true is required.")
+                sys.exit(1)
+            if args != ["unlock", "--raw", "--passwordfile", "/dev/stdin"]:
+                sys.stderr.write("Interactive unlock prompt blocked under BW_NOINTERACTION=true.")
+                sys.exit(1)
+            if state.get("status") == "unauthenticated":
+                sys.stderr.write("You are not logged in.")
+                sys.exit(1)
+            pw_line = stdin_data.splitlines()[0] if stdin_data else ""
+            if not pw_line or not stdin_data.endswith("\\n"):
                 sys.stderr.write("Invalid master password.")
                 sys.exit(1)
             state["status"] = "locked"
+            state["__PROTECTED__userKey"] = protected_tag(SESSION_TOKEN)
+            if INJECT_UNLOCK_CACHED_KEYS:
+                server = load_server()
+                state["ciphers"] = server["items"]
+                state["folders"] = server["folders"]
+                state["collections"] = [{{"id": "col-1", "name": "SecretCol"}}]
+                state["sends"] = [{{"id": "send-1", "name": "SecretSend"}}]
+                state["data"] = {{
+                    "ciphers": server["items"],
+                    "folders": server["folders"],
+                    "collections": [{{"id": "col-1", "name": "SecretCol"}}],
+                    "sends": [{{"id": "send-1", "name": "SecretSend"}}],
+                }}
             save()
             sys.stdout.write(SESSION_TOKEN)
             sys.exit(0)
 
-        # Commands below require valid session and authenticated state
-        if state["status"] == "unauthenticated":
+        # Commands below require authenticated state, matching BW_SESSION, and __PROTECTED__userKey in data.json
+        if state.get("status") == "unauthenticated":
             sys.stderr.write("You are not logged in.")
             sys.exit(1)
-        if os.environ.get("BW_SESSION") != SESSION_TOKEN:
+        env_session = os.environ.get("BW_SESSION", "")
+        if env_session != SESSION_TOKEN or state.get("__PROTECTED__userKey") != protected_tag(env_session):
             sys.stderr.write("Vault is locked.")
             sys.exit(1)
 
         if args == ["sync"]:
+            server = load_server()
             state["synced"] = True
+            state["ciphers"] = server["items"]
+            state["folders"] = server["folders"]
             save()
             print("Syncing complete.")
             sys.exit(0)
 
+        server = load_server()
+
         if args[:2] == ["list", "items"]:
-            items = list(state["items"])
+            items = list(server["items"])
             if "--folderid" in args:
                 fid = args[args.index("--folderid") + 1]
                 items = [it for it in items if it.get("folderId") == fid]
@@ -244,7 +295,7 @@ def write_fake_bw(
 
         if args[:2] == ["get", "item"] and len(args) == 3:
             item_id = args[2]
-            for it in state["items"]:
+            for it in server["items"]:
                 if it.get("id") == item_id:
                     print(json.dumps(it))
                     sys.exit(0)
@@ -256,36 +307,55 @@ def write_fake_bw(
             sys.exit(0)
 
         if args[:2] == ["list", "folders"]:
-            print(json.dumps(state["folders"]))
+            print(json.dumps(server["folders"]))
             sys.exit(0)
 
         if args[:2] == ["create", "folder"]:
             payload = json.loads(base64.b64decode(stdin_data.strip()).decode("utf-8"))
-            folder = {{"id": f"folder-{{len(state['folders']) + 1}}", "name": payload["name"]}}
-            state["folders"].append(folder)
-            save()
+            folder = {{"id": f"folder-{{len(server['folders']) + 1}}", "name": payload["name"]}}
+            server["folders"].append(folder)
+            save_server(server)
             print(json.dumps(folder))
             sys.exit(0)
 
         if args[:2] == ["edit", "folder"] and len(args) == 3:
             fid = args[2]
             payload = json.loads(base64.b64decode(stdin_data.strip()).decode("utf-8"))
-            for f in state["folders"]:
+            for f in server["folders"]:
                 if f["id"] == fid:
                     f["name"] = payload["name"]
-                    save()
+                    save_server(server)
                     print(json.dumps(f))
                     sys.exit(0)
             sys.stderr.write("Folder not found.")
             sys.exit(1)
 
+        if args[:2] == ["delete", "folder"] and len(args) == 3:
+            fid = args[2]
+            for idx, f in enumerate(server["folders"]):
+                if f["id"] == fid:
+                    server["folders"].pop(idx)
+                    save_server(server)
+                    sys.exit(0)
+            sys.stderr.write("Folder not found.")
+            sys.exit(1)
+
+        if args[:2] == ["create", "item"]:
+            payload = json.loads(base64.b64decode(stdin_data.strip()).decode("utf-8"))
+            item = dict(payload)
+            item.setdefault("id", f"item-{{len(server['items']) + 1}}")
+            server["items"].append(item)
+            save_server(server)
+            print(json.dumps(item))
+            sys.exit(0)
+
         if args[:2] == ["edit", "item"] and len(args) == 3:
             iid = args[2]
             payload = json.loads(base64.b64decode(stdin_data.strip()).decode("utf-8"))
-            for idx, it in enumerate(state["items"]):
+            for idx, it in enumerate(server["items"]):
                 if it["id"] == iid:
-                    state["items"][idx] = payload
-                    save()
+                    server["items"][idx] = payload
+                    save_server(server)
                     print(json.dumps(payload))
                     sys.exit(0)
             sys.stderr.write("Item not found.")

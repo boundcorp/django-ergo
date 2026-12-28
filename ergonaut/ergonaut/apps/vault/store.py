@@ -145,16 +145,25 @@ class VaultStore:
         *,
         ttl_seconds: int = DEFAULT_SESSION_TTL,
         unlocked_by: str = "",
+        session_id: str | None = None,
+        bootstrap_data_json: str | None = None,
     ) -> dict[str, Any]:
-        """Encrypt and store ``session_key`` in Redis with bounded TTL; return non-secret status."""
+        """Encrypt and store ``session_key`` (with optional bootstrap appdata) in Redis; return non-secret status."""
         if not isinstance(session_key, str) or not session_key.strip():
             raise ValueError("session_key must be a non-empty string.")
+        if session_id is not None and (not isinstance(session_id, str) or not session_id.strip()):
+            raise ValueError("session_id must be a non-empty string when provided.")
+        if bootstrap_data_json is not None and not isinstance(bootstrap_data_json, str):
+            raise ValueError("bootstrap_data_json must be a string or None.")
         ttl = _validate_ttl(ttl_seconds, minimum=MIN_SESSION_TTL, maximum=MAX_SESSION_TTL, label="Session")
 
+        resolved_session_id = session_id.strip() if session_id is not None else secrets.token_urlsafe(16)
         now = datetime.now(UTC)
         expires_at = now + timedelta(seconds=ttl)
         payload = {
             "session_key": session_key.strip(),
+            "session_id": resolved_session_id,
+            "bootstrap_data_json": bootstrap_data_json,
             "unlocked_at": now.isoformat(),
             "expires_at": expires_at.isoformat(),
             "ttl_seconds": ttl,
@@ -201,6 +210,17 @@ class VaultStore:
         """Return decrypted ``BW_SESSION`` if unlocked and unexpired, else ``None``."""
         payload, _ = self._read_session_payload()
         return payload["session_key"] if payload is not None else None
+
+    def get_session_bundle(self) -> dict[str, Any] | None:
+        """Return decrypted ``session_key``, ``session_id``, and ``bootstrap_data_json`` if unlocked."""
+        payload, _ = self._read_session_payload()
+        if payload is None:
+            return None
+        return {
+            "session_key": payload["session_key"],
+            "session_id": payload.get("session_id"),
+            "bootstrap_data_json": payload.get("bootstrap_data_json"),
+        }
 
     def clear_session(self) -> bool:
         """Delete the ephemeral ``BW_SESSION`` from Redis."""

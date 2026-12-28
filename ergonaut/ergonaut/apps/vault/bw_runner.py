@@ -16,8 +16,10 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import subprocess
+import tempfile
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 from typing import Any
@@ -47,8 +49,11 @@ DEFAULT_APPDATA_DIR = "/tmp/bw-appdata"
 DEFAULT_BW_BIN = "bw"
 BW_TIMEOUT_SECONDS = 60
 _LOCK_FILENAME = ".bw.lock"
+_DATA_JSON_FILENAME = "data.json"
+_SESSION_ID_FILENAME = ".session_id"
 _VALID_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _STRIPPED_ENV_VARS = ("BW_CLIENTID", "BW_CLIENTSECRET", "BW_SESSION", "BW_PASSWORD")
+_STRIPPED_BOOTSTRAP_KEYS = frozenset({"ciphers", "folders", "collections", "sends"})
 
 
 def _resolve_appdata_dir(appdata_dir: str | Path | None = None) -> Path:
@@ -99,15 +104,77 @@ def _encode_bw_json(payload: dict[str, Any]) -> str:
 def _extract_dict_secrets(obj: Any) -> list[str]:
     found: list[str] = []
     if isinstance(obj, dict):
+        field_type = obj.get("type")
+        field_val = obj.get("value")
+        if field_type == 1 and not isinstance(field_type, bool) and isinstance(field_val, str) and field_val:
+            found.append(field_val)
         for k, v in obj.items():
             if k in ("password", "totp", "privateKey") and isinstance(v, str) and v:
                 found.append(v)
+            elif k == "card" and isinstance(v, dict):
+                for card_key in ("number", "code"):
+                    card_val = v.get(card_key)
+                    if isinstance(card_val, str) and card_val:
+                        found.append(card_val)
+                found.extend(_extract_dict_secrets(v))
             else:
                 found.extend(_extract_dict_secrets(v))
     elif isinstance(obj, list):
         for item in obj:
             found.extend(_extract_dict_secrets(item))
     return found
+
+
+def _strip_cached_vault_data(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {k: _strip_cached_vault_data(v) for k, v in obj.items() if k not in _STRIPPED_BOOTSTRAP_KEYS}
+    if isinstance(obj, list):
+        return [_strip_cached_vault_data(item) for item in obj]
+    return obj
+
+
+def _sanitize_bootstrap_data_json(raw_json: str) -> str:
+    parsed = _parse_json(raw_json, context="unlock data.json")
+    if not isinstance(parsed, dict):
+        raise VaultCommandError("Vaultwarden unlock produced malformed data.json.")
+    return json.dumps(_strip_cached_vault_data(parsed))
+
+
+def _atomic_write_0600(target: Path, content: str) -> None:
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target.parent,
+            prefix=f".{target.name}.",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            os.chmod(tmp_path, 0o600)
+            fh.write(content)
+            fh.flush()
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o600)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+
+
+def _unlink_local_session_files(appdata_path: Path) -> None:
+    for filename in (_DATA_JSON_FILENAME, _SESSION_ID_FILENAME):
+        with contextlib.suppress(OSError):
+            (appdata_path / filename).unlink()
+
+
+def _read_local_session_id(appdata_path: Path) -> str | None:
+    sid_path = appdata_path / _SESSION_ID_FILENAME
+    try:
+        return sid_path.read_text(encoding="utf-8") if sid_path.is_file() else None
+    except OSError:
+        return None
 
 
 @sensitive_variables("session_key", "api_creds", "input_data", "env", "scrub_list")
@@ -126,6 +193,7 @@ def _exec_bw(
     for var in _STRIPPED_ENV_VARS:
         env.pop(var, None)
     env["BITWARDENCLI_APPDATA_DIR"] = str(appdata_path)
+    env["BW_NOINTERACTION"] = "true"
     if api_creds is not None:
         env["BW_CLIENTID"], env["BW_CLIENTSECRET"] = api_creds
     if session_key is not None:
@@ -234,7 +302,7 @@ def _ensure_authenticated(
     return True
 
 
-@sensitive_variables("master_password", "session_key")
+@sensitive_variables("master_password", "session_key", "client_id", "client_secret", "bootstrap_data_json")
 def unlock_with_master_password(
     master_password: str,
     *,
@@ -244,9 +312,11 @@ def unlock_with_master_password(
     appdata_dir: str | Path | None = None,
     bw_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Unlock Vaultwarden via ``stdin``, encrypt ``BW_SESSION`` in Redis, and sync."""
+    """Unlock Vaultwarden via ``stdin``, encrypt ``BW_SESSION`` + bootstrap appdata in Redis, and sync."""
     if not isinstance(master_password, str) or not master_password:
         raise ValueError("Master password must be a non-empty string.")
+    if "\n" in master_password or "\r" in master_password:
+        raise ValueError("Master password must not contain newline characters.")
     if (
         isinstance(ttl_seconds, bool)
         or not isinstance(ttl_seconds, int)
@@ -258,22 +328,56 @@ def unlock_with_master_password(
     # Ensure Redis is available before hitting Vaultwarden.
     vault_store._client()  # noqa: SLF001
 
+    client_id = (os.environ.get("BW_CLIENTID") or "").strip()
+    client_secret = (os.environ.get("BW_CLIENTSECRET") or "").strip()
+    if not client_id or not client_secret:
+        raise VaultNotConfiguredError("BW_CLIENTID and BW_CLIENTSECRET must be configured.")
+
     appdata_path = _resolve_appdata_dir(appdata_dir)
     resolved_bw = _resolve_bw_bin(bw_bin)
 
     with _flock_appdata(appdata_path):
-        _ensure_authenticated(appdata_path=appdata_path, bw_bin=resolved_bw, sync_after_login=False)
-        proc = _exec_bw(
-            ["unlock", "--raw"],
-            appdata_path=appdata_path,
-            bw_bin=resolved_bw,
-            input_data=master_password,
-            secrets_to_scrub=(master_password,),
+        temp_dir = Path(tempfile.mkdtemp(prefix=".bw-unlock-", dir=appdata_path))
+        os.chmod(temp_dir, 0o700)
+        try:
+            _exec_bw(
+                ["config", "server", get_vaultwarden_url()],
+                appdata_path=temp_dir,
+                bw_bin=resolved_bw,
+            )
+            _exec_bw(
+                ["login", "--apikey"],
+                appdata_path=temp_dir,
+                bw_bin=resolved_bw,
+                api_creds=(client_id, client_secret),
+            )
+            proc = _exec_bw(
+                ["unlock", "--raw", "--passwordfile", "/dev/stdin"],
+                appdata_path=temp_dir,
+                bw_bin=resolved_bw,
+                input_data=f"{master_password}\n",
+                secrets_to_scrub=(master_password,),
+            )
+            session_key = proc.stdout.strip()
+            if not session_key:
+                raise VaultCommandError("Vaultwarden unlock did not return a session key.")
+            data_file = temp_dir / _DATA_JSON_FILENAME
+            if not data_file.is_file():
+                raise VaultCommandError("Vaultwarden unlock did not write appdata state.")
+            bootstrap_data_json = _sanitize_bootstrap_data_json(data_file.read_text(encoding="utf-8"))
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+        session_id = secrets.token_urlsafe(16)
+        status = vault_store.set_session(
+            session_key,
+            ttl_seconds=ttl_seconds,
+            unlocked_by=unlocked_by,
+            session_id=session_id,
+            bootstrap_data_json=bootstrap_data_json,
         )
-        session_key = proc.stdout.strip()
-        if not session_key:
-            raise VaultCommandError("Vaultwarden unlock did not return a session key.")
-        status = vault_store.set_session(session_key, ttl_seconds=ttl_seconds, unlocked_by=unlocked_by)
+        _atomic_write_0600(appdata_path / _DATA_JSON_FILENAME, bootstrap_data_json)
+        _atomic_write_0600(appdata_path / _SESSION_ID_FILENAME, session_id)
         _exec_bw(
             ["sync"],
             appdata_path=appdata_path,
@@ -290,22 +394,25 @@ def lock(
     appdata_dir: str | Path | None = None,
     bw_bin: str | None = None,
 ) -> dict[str, Any]:
-    """Clear the Redis session immediately and best-effort lock the local CLI appdata."""
+    """Clear the Redis session immediately, best-effort lock the local CLI, and wipe local appdata."""
     vault_store = store or default_store()
     vault_store.clear_session()
 
     try:
         appdata_path = _resolve_appdata_dir(appdata_dir)
-        resolved_bw = _resolve_bw_bin(bw_bin)
         with _flock_appdata(appdata_path):
-            _exec_bw(["lock"], appdata_path=appdata_path, bw_bin=resolved_bw)
+            try:
+                resolved_bw = _resolve_bw_bin(bw_bin)
+                _exec_bw(["lock"], appdata_path=appdata_path, bw_bin=resolved_bw)
+            finally:
+                _unlink_local_session_files(appdata_path)
     except VaultError:
         pass
 
     return vault_store.session_status()
 
 
-@sensitive_variables("session_key", "input_data")
+@sensitive_variables("session_key", "input_data", "bootstrap_data_json")
 def run_bw(
     args: Sequence[str],
     *,
@@ -317,26 +424,49 @@ def run_bw(
     appdata_dir: str | Path | None = None,
     bw_bin: str | None = None,
 ) -> str:
-    """Execute a ``bw`` subcommand under per-pod flock with Redis ``BW_SESSION`` injection."""
+    """Execute a ``bw`` subcommand under per-pod flock with Redis ``BW_SESSION`` and appdata hydration."""
     vault_store = store or default_store()
-    session_key: str | None = None
-    if require_session:
-        session_key = vault_store.get_session()
-        if session_key is None:
-            raise VaultLockedError("Vaultwarden is locked. Unlock it via /vault/ first.")
-
     appdata_path = _resolve_appdata_dir(appdata_dir)
+
+    session_key: str | None = None
+    session_id: str | None = None
+    bootstrap_data_json: str | None = None
+    if require_session:
+        bundle = vault_store.get_session_bundle()
+        if bundle is None:
+            with _flock_appdata(appdata_path):
+                _unlink_local_session_files(appdata_path)
+            raise VaultLockedError("Vaultwarden is locked. Unlock it via /vault/ first.")
+        session_key = bundle["session_key"]
+        session_id = bundle.get("session_id")
+        bootstrap_data_json = bundle.get("bootstrap_data_json")
+
     resolved_bw = _resolve_bw_bin(bw_bin)
 
     with _flock_appdata(appdata_path):
         did_sync = False
         if require_session:
-            did_sync = _ensure_authenticated(
-                appdata_path=appdata_path,
-                bw_bin=resolved_bw,
-                session_key=session_key,
-                sync_after_login=True,
-            )
+            if bootstrap_data_json is not None:
+                data_path = appdata_path / _DATA_JSON_FILENAME
+                local_sid = _read_local_session_id(appdata_path)
+                if not data_path.is_file() or not session_id or local_sid != session_id:
+                    _atomic_write_0600(data_path, bootstrap_data_json)
+                    _atomic_write_0600(appdata_path / _SESSION_ID_FILENAME, session_id or "")
+                    _exec_bw(
+                        ["sync"],
+                        appdata_path=appdata_path,
+                        bw_bin=resolved_bw,
+                        session_key=session_key,
+                        secrets_to_scrub=secrets_to_scrub,
+                    )
+                    did_sync = True
+            else:
+                did_sync = _ensure_authenticated(
+                    appdata_path=appdata_path,
+                    bw_bin=resolved_bw,
+                    session_key=session_key,
+                    sync_after_login=True,
+                )
         if sync_first and not did_sync:
             _exec_bw(
                 ["sync"],
@@ -395,11 +525,12 @@ def list_items(
     folder_id: str | None = None,
     sync: bool = False,
     *,
+    redact: bool = True,
     store: VaultStore | None = None,
     appdata_dir: str | Path | None = None,
     bw_bin: str | None = None,
 ) -> list[dict[str, Any]]:
-    """List vault items, returning centralized redacted dicts only."""
+    """List vault items (redacted by default; ``redact=False`` for trusted in-process audit only)."""
     args = ["list", "items"]
     if search is not None and str(search).strip():
         args.extend(["--search", str(search)])
@@ -409,7 +540,7 @@ def list_items(
     parsed = _parse_json(raw, context="list items")
     if not isinstance(parsed, list):
         raise VaultCommandError("Vaultwarden returned non-list output for list items.")
-    return redact_items(parsed)
+    return redact_items(parsed) if redact else parsed
 
 
 def get_item(
@@ -511,7 +642,73 @@ def rename_folder(
     return parsed
 
 
+def delete_folder(
+    folder_id: str,
+    *,
+    store: VaultStore | None = None,
+    appdata_dir: str | Path | None = None,
+    bw_bin: str | None = None,
+) -> dict[str, Any]:
+    """Delete a vault folder by ID."""
+    validated_id = _validate_id(folder_id, "folder_id")
+    run_bw(
+        ["delete", "folder", validated_id],
+        require_session=True,
+        store=store,
+        appdata_dir=appdata_dir,
+        bw_bin=bw_bin,
+    )
+    return {"deleted": True, "folder_id": validated_id}
+
+
 @sensitive_variables("item_dict", "encoded")
+def _mutate_item(
+    args: Sequence[str],
+    item_dict: dict[str, Any],
+    *,
+    context: str,
+    store: VaultStore | None = None,
+    appdata_dir: str | Path | None = None,
+    bw_bin: str | None = None,
+) -> dict[str, Any]:
+    if not isinstance(item_dict, dict):
+        raise ValueError("item_dict must be a dict.")
+    encoded = _encode_bw_json(item_dict)
+    raw = run_bw(
+        args,
+        input_data=encoded,
+        require_session=True,
+        secrets_to_scrub=_extract_dict_secrets(item_dict),
+        store=store,
+        appdata_dir=appdata_dir,
+        bw_bin=bw_bin,
+    )
+    parsed = _parse_json(raw, context=context)
+    if not isinstance(parsed, dict):
+        raise VaultCommandError(f"Vaultwarden returned non-object output for {context}.")
+    return redact_item(parsed)
+
+
+@sensitive_variables("item_dict")
+def create_item(
+    item_dict: dict[str, Any],
+    *,
+    store: VaultStore | None = None,
+    appdata_dir: str | Path | None = None,
+    bw_bin: str | None = None,
+) -> dict[str, Any]:
+    """Create a vault item via base64 JSON on stdin and return its redacted representation."""
+    return _mutate_item(
+        ["create", "item"],
+        item_dict,
+        context="create item",
+        store=store,
+        appdata_dir=appdata_dir,
+        bw_bin=bw_bin,
+    )
+
+
+@sensitive_variables("item_dict")
 def edit_item(
     item_id: str,
     item_dict: dict[str, Any],
@@ -522,22 +719,14 @@ def edit_item(
 ) -> dict[str, Any]:
     """Update a vault item via base64 JSON on stdin and return its redacted representation."""
     validated_id = _validate_id(item_id, "item_id")
-    if not isinstance(item_dict, dict):
-        raise ValueError("item_dict must be a dict.")
-    encoded = _encode_bw_json(item_dict)
-    raw = run_bw(
+    return _mutate_item(
         ["edit", "item", validated_id],
-        input_data=encoded,
-        require_session=True,
-        secrets_to_scrub=_extract_dict_secrets(item_dict),
+        item_dict,
+        context="edit item",
         store=store,
         appdata_dir=appdata_dir,
         bw_bin=bw_bin,
     )
-    parsed = _parse_json(raw, context="edit item")
-    if not isinstance(parsed, dict):
-        raise VaultCommandError("Vaultwarden returned non-object output for edit item.")
-    return redact_item(parsed)
 
 
 def get_totp(
