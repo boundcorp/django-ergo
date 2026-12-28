@@ -79,6 +79,8 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -97,6 +99,12 @@ from django_ergo.bots.tools import bot_tool
 from django_ergo.conversation.context import TextContextSource
 from django_ergo.plugins._common import clip
 from django_ergo.plugins._common import trim
+from django_ergo.plugins.browser_secrets import SecretFillOriginError
+from django_ergo.plugins.browser_secrets import compile_secret_pattern
+from django_ergo.plugins.browser_secrets import normalize_allowed_uris
+from django_ergo.plugins.browser_secrets import scrub_exception
+from django_ergo.plugins.browser_secrets import scrub_text
+from django_ergo.plugins.browser_secrets import verify_page_origin
 from django_ergo.protected_env import scrubbed_env
 
 if TYPE_CHECKING:
@@ -900,6 +908,132 @@ class BrowserPlugin(BotPlugin):
 
     def press(self, ctx: ToolContext, key: str, tab: str = "") -> dict:
         return self.act(ctx, tab, lambda page: page.keyboard.press(key))
+
+    def fill_secret_fields(  # noqa: PLR0913
+        self,
+        ctx: ToolContext,
+        *,
+        fields: Mapping[str, str],
+        allowed_uris: Sequence[str],
+        tab: str = "",
+        submit_target: str = "",
+        submit: bool = False,
+        scrub_values: Sequence[str] | None = None,
+    ) -> dict:
+        """Fill secret fields directly over CDP after verifying the live tab origin.
+
+        Python-only primitive for trusted tools; never expose as an LLM tool.
+        Secrets (``scrub_values``, or all filled field values when ``None``) are
+        never logged and are scrubbed from page-derived response fields, worker
+        bookkeeping, and re-raised exceptions without altering metadata keys.
+        """
+        clean_fields, clean_submit, clean_scrub_values = (
+            self._validate_secret_fill_args(
+                fields, allowed_uris, submit_target, submit, scrub_values
+            )
+        )
+        allowed_targets = normalize_allowed_uris(allowed_uris)
+        secret_pattern = compile_secret_pattern(clean_scrub_values)
+
+        try:
+            with self._use(ctx) as use:
+
+                def work(context: Any) -> dict:
+                    tab_id, page = self._page(context, use, tab)
+                    verify_page_origin(page.url, allowed_targets)
+                    note = self._check_tab(use, tab_id, page)
+                    with self._acting(page):
+                        last_locator = None
+                        for target, value in clean_fields.items():
+                            verify_page_origin(page.url, allowed_targets)
+                            last_locator = self._locator(page, target)
+                            last_locator.fill(value)
+                        if clean_submit:
+                            verify_page_origin(page.url, allowed_targets)
+                            self._locator(page, clean_submit).click()
+                        elif submit and last_locator is not None:
+                            verify_page_origin(page.url, allowed_targets)
+                            last_locator.press("Enter")
+                    state = self._state(tab_id, page, use)
+                    if tab_id in use.seen and secret_pattern is not None:
+                        use.seen[tab_id] = scrub_text(use.seen[tab_id], secret_pattern)
+                    payload: dict[str, Any] = {
+                        "tab": state["tab"],
+                        "title": scrub_text(state["title"], secret_pattern),
+                        "url": scrub_text(state["url"], secret_pattern),
+                        "snapshot": scrub_text(state["snapshot"], secret_pattern),
+                        "filled_targets": list(clean_fields),
+                        "submitted": bool(clean_submit or submit),
+                        "origin_verified": True,
+                    }
+                    if note:
+                        payload["note"] = scrub_text(note, secret_pattern)
+                    return payload
+
+                return self._run(work)
+        except SecretFillOriginError as exc:
+            raise scrub_exception(exc, secret_pattern) from None
+        except Exception as exc:  # noqa: BLE001 — scrub secrets from any raised exception
+            raise scrub_exception(exc, secret_pattern) from None
+
+    @staticmethod
+    def _validate_secret_fields(fields: Mapping[str, str]) -> dict[str, str]:
+        if not isinstance(fields, Mapping) or not fields:
+            msg = "fields must be a non-empty mapping of {target: value}."
+            raise ValueError(msg)
+        clean_fields: dict[str, str] = {}
+        for target, value in fields.items():
+            if not isinstance(target, str) or not target.strip():
+                msg = "Each field target must be a non-empty string."
+                raise ValueError(msg)
+            if not isinstance(value, str):
+                msg = f"Secret value for target {target!r} must be a string."
+                raise TypeError(msg)
+            clean_fields[target.strip()] = value
+        return clean_fields
+
+    @staticmethod
+    def _validate_scrub_values(scrub_values: Sequence[str]) -> tuple[str, ...]:
+        if isinstance(scrub_values, str | bytes) or not isinstance(
+            scrub_values, Sequence
+        ):
+            msg = "scrub_values must be a sequence of strings or None."
+            raise TypeError(msg)
+        for item in scrub_values:
+            if not isinstance(item, str):
+                msg = "Each entry in scrub_values must be a string."
+                raise TypeError(msg)
+        return tuple(scrub_values)
+
+    @classmethod
+    def _validate_secret_fill_args(
+        cls,
+        fields: Mapping[str, str],
+        allowed_uris: Sequence[str],
+        submit_target: str,
+        submit: bool,
+        scrub_values: Sequence[str] | None,
+    ) -> tuple[dict[str, str], str, tuple[str, ...]]:
+        clean_fields = cls._validate_secret_fields(fields)
+        if (
+            isinstance(allowed_uris, str | bytes)
+            or not isinstance(allowed_uris, Sequence)
+            or not allowed_uris
+        ):
+            msg = "allowed_uris must be a non-empty sequence of URIs or hostnames."
+            raise ValueError(msg)
+        if not isinstance(submit_target, str):
+            msg = "submit_target must be a string."
+            raise TypeError(msg)
+        if not isinstance(submit, bool):
+            msg = "submit must be a bool."
+            raise TypeError(msg)
+        clean_scrub_values = (
+            tuple(clean_fields.values())
+            if scrub_values is None
+            else cls._validate_scrub_values(scrub_values)
+        )
+        return clean_fields, submit_target.strip(), clean_scrub_values
 
     def batch(self, ctx: ToolContext, steps: list[dict], tab: str = "") -> dict:
         """Run ``steps`` in order on one connection; stop at the first that fails."""
