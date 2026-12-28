@@ -137,6 +137,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Agent toolchain: bots shell out to git/ssh/gh, kubectl, the Claude Code and omp
 # CLIs, and the Orca CLI.
+ARG BW_CLI_VERSION=2026.11.2
+ARG BW_CLI_LINUX_ZIP_SHA256=c03ed7f6612a39e9850b53db9154358e301679a162b06f31acd428be3fa6bd88
 ARG ORCA_VERSION=1.4.180
 ARG ORCA_LINUX_APPIMAGE_SHA256=af3b6e6a67fcc3cd034ca469ff8ee1d224b1a6e2df6215fd8452afd0fd8e92ab
 
@@ -157,6 +159,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         > /etc/apt/sources.list.d/github-cli.list \
     && apt-get update && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
+
+# Bitwarden CLI: pin and verify the standalone Linux x64 release.
+RUN curl -fsSL \
+        "https://github.com/bitwarden/clients/releases/download/cli-v${BW_CLI_VERSION}/bw-oss-linux-${BW_CLI_VERSION}.zip" \
+        -o /tmp/bw.zip \
+    && echo "${BW_CLI_LINUX_ZIP_SHA256}  /tmp/bw.zip" | sha256sum --check \
+    && unzip -q /tmp/bw.zip bw -d /usr/local/bin \
+    && chmod 0755 /usr/local/bin/bw \
+    && rm /tmp/bw.zip \
+    && bw --version
 
 # omp runs on Bun. Codex runs OpenAI models on a ChatGPT login (transport: cli).
 # Codex is pinned: its native binary ships as an optional dependency

@@ -17,6 +17,9 @@ from django_ergo.plugins.bash import BashPlugin
 from django_ergo.plugins.local_shell import LocalShellPlugin
 from django_ergo.plugins.orca import OrcaPlugin
 from django_ergo.plugins.telegram import TelegramPlugin
+from django_ergo.protected_env import DEFAULT_PROTECTED_ENV_PREFIXES
+from django_ergo.protected_env import is_protected_env
+from django_ergo.protected_env import scrubbed_env
 
 SENTINEL = "fw-test-sentinel-123"
 
@@ -25,6 +28,15 @@ SENTINEL = "fw-test-sentinel-123"
 def protected(monkeypatch):
     monkeypatch.setenv("FIREWORKS_API_KEY", SENTINEL)
     monkeypatch.setenv("FIREWORKS_OTHER", SENTINEL)
+    for name in (
+        "BW_CLIENTID",
+        "BW_CLIENTSECRET",
+        "BW_SESSION",
+        "BW_PASSWORD",
+        "VAULTWARDEN_URL",
+        "VAULTWARDEN_ADMIN_TOKEN",
+    ):
+        monkeypatch.setenv(name, SENTINEL)
     monkeypatch.setenv("ERGO_PUBLIC_VAR", "kept")
 
 
@@ -38,7 +50,11 @@ def house_prefix(settings, monkeypatch):
 
 
 def assert_scrubbed(env: dict) -> None:
-    assert not [k for k in env if k.upper().startswith(("FIREWORKS_", "HOUSE_"))]
+    assert not [
+        k
+        for k in env
+        if k.upper().startswith(("FIREWORKS_", "HOUSE_", "BW_", "VAULTWARDEN_"))
+    ]
     assert SENTINEL not in env.values()
 
 
@@ -224,7 +240,7 @@ def test_other_subprocess_callers_get_a_scrubbed_environment(
 
     calls = capture_run(monkeypatch, "subprocess.run", returncode=1)
     monkeypatch.setattr("django_ergo.bots.overview.shutil.which", lambda _: "gh")
-    KubectlPlugin._run_argv(SimpleNamespace(timeout=5), ["kubectl", "version"])
+    KubectlPlugin._run_argv_raw(SimpleNamespace(timeout=5), ["kubectl", "version"])
     with pytest.raises(usage_sync.UsageSyncError):
         usage_sync.fetch_report("omp usage --json", timeout=5)
     assert links.refresh_pull_request(SimpleNamespace(url="https://x/pull/1")) is False
@@ -240,3 +256,40 @@ def test_other_subprocess_callers_get_a_scrubbed_environment(
     for kwargs in calls:
         assert_scrubbed(kwargs["env"])
     assert_scrubbed(git_environment())
+
+
+def test_bitwarden_protected_prefixes_and_scrubbing():
+    assert DEFAULT_PROTECTED_ENV_PREFIXES == ("FIREWORKS_", "BW_", "VAULTWARDEN_")
+    names = (
+        "BW_CLIENTID",
+        "BW_CLIENTSECRET",
+        "BW_SESSION",
+        "bw_password",
+        "VAULTWARDEN_URL",
+        "vaultwarden_token",
+    )
+    assert all(is_protected_env(name) for name in names)
+    env = dict.fromkeys(names, "placeholder")
+    env["NORMAL_VAR"] = "kept"
+    assert scrubbed_env(env) == {"NORMAL_VAR": "kept"}
+
+
+@pytest.mark.parametrize("name", ["BW_CLIENTSECRET", "VAULTWARDEN_URL"])
+def test_bitwarden_secrets_are_reserved(name):
+    with pytest.raises(PolicyError):
+        ToolContext().secret(name)
+
+
+def test_dockerfile_pins_and_checks_bitwarden_cli():
+    from pathlib import Path
+
+    dockerfile = (
+        Path(__file__).resolve().parents[1] / "ergonaut/Dockerfile"
+    ).read_text()
+    assert "ARG BW_CLI_VERSION=2026.11.2" in dockerfile
+    assert (
+        "ARG BW_CLI_LINUX_ZIP_SHA256=c03ed7f6612a39e9850b53db9154358e301679a162b06f31acd428be3fa6bd88"
+        in dockerfile
+    )
+    assert "sha256sum --check" in dockerfile
+    assert "bw --version" in dockerfile
