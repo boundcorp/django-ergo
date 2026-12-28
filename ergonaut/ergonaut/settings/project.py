@@ -217,6 +217,7 @@ INSTALLED_APPS = [
     "ergonaut.apps.bots",
     "ergonaut.apps.relogin",
     "ergonaut.apps.google_oauth",
+    "ergonaut.apps.vault",
 ]
 
 # The built web app (npm run build in frontend/), served for unknown paths.

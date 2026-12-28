@@ -55,6 +55,32 @@ def test_filter_installed_once():
         logger.filters[:] = old_filters
 
 
+@pytest.mark.parametrize(
+    "target",
+    [
+        "/vault/?master_password=synthetic_secret&token=synthetic_tok",
+        "/vault/unlock/?master_password=synthetic_secret",
+        "/%76ault/unlock/?master_password=synthetic_secret",
+    ],
+)
+def test_vault_paths_redact_query_in_uvicorn_formatter(target):
+    record = logging.LogRecord(
+        "uvicorn.access",
+        logging.INFO,
+        __file__,
+        1,
+        '%s - "%s %s HTTP/%s" %d',
+        ("127.0.0.1:123", "POST", target, "1.1", 302),
+        None,
+    )
+    assert OAuthCallbackQueryFilter().filter(record)
+    rendered = AccessFormatter('%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s').format(record)
+    assert "synthetic_secret" not in rendered
+    assert "synthetic_tok" not in rendered
+    assert "?" not in rendered
+    assert "302" in rendered
+
+
 @pytest.mark.asyncio
 async def test_running_uvicorn_access_log(caplog):
     import asyncio
