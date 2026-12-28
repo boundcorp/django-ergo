@@ -69,6 +69,11 @@ class FakeLocator:
         if self._page.on_click is not None:
             self._page.on_click(self._selector)
 
+    def press(self, key: str) -> None:
+        self._page.press_calls.append((self._selector, key))
+        if self._page.on_press is not None:
+            self._page.on_press(self._selector, key)
+
 
 @dataclass
 class FakePage:
@@ -84,8 +89,10 @@ class FakePage:
     acting: bool = False
     fill_calls: list[tuple[str, str]] = field(default_factory=list)
     click_calls: list[str] = field(default_factory=list)
+    press_calls: list[tuple[str, str]] = field(default_factory=list)
     on_fill: Any = None
     on_click: Any = None
+    on_press: Any = None
     context: Any = None
 
     def title(self) -> str:
@@ -311,8 +318,49 @@ def test_fill_secret_fields_validates_inputs(monkeypatch):
             ctx, fields={"e4": "secret"}, allowed_uris="https://example.com"
         )
 
+    with pytest.raises(TypeError, match="submit must be a bool"):
+        plugin.fill_secret_fields(
+            ctx,
+            fields={"e4": "secret"},
+            allowed_uris=["https://example.com"],
+            submit="yes",  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(TypeError, match="submit must be a bool"):
+        plugin.fill_secret_fields(
+            ctx,
+            fields={"e4": "secret"},
+            allowed_uris=["https://example.com"],
+            submit=1,  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(TypeError, match="scrub_values must be a sequence"):
+        plugin.fill_secret_fields(
+            ctx,
+            fields={"e4": "secret"},
+            allowed_uris=["https://example.com"],
+            scrub_values="secret",
+        )
+
+    with pytest.raises(TypeError, match="scrub_values must be a sequence"):
+        plugin.fill_secret_fields(
+            ctx,
+            fields={"e4": "secret"},
+            allowed_uris=["https://example.com"],
+            scrub_values={"secret"},  # type: ignore[arg-type]
+        )
+
+    with pytest.raises(TypeError, match="Each entry in scrub_values must be a string"):
+        plugin.fill_secret_fields(
+            ctx,
+            fields={"e4": "secret"},
+            allowed_uris=["https://example.com"],
+            scrub_values=["secret", 123],  # type: ignore[list-item]
+        )
+
     assert page.fill_calls == []
     assert page.click_calls == []
+    assert page.press_calls == []
 
 
 def test_fill_secret_fields_zero_fills_on_origin_mismatch(monkeypatch):
@@ -360,6 +408,179 @@ def test_fill_secret_fields_aborts_if_page_redirects_mid_fill(monkeypatch):
 
     assert page.fill_calls == [("aria-ref=e4", pw)]
     assert page.click_calls == []
+    assert page.press_calls == []
+
+
+@pytest.mark.parametrize(
+    "submit_kwargs",
+    [
+        {"submit_target": "e6"},
+        {"submit": True},
+    ],
+)
+def test_fill_secret_fields_aborts_submit_if_last_fill_redirects(
+    monkeypatch, submit_kwargs
+):
+    _, plugin = _make_browser_plugin()
+    pw = "pw-first-secret"
+    totp = "987654-totp"
+    page = FakePage(url="https://example.com/login")
+
+    def redirect_on_last_fill(selector: str, value: str) -> None:
+        if selector == "aria-ref=e5":
+            page.url = "https://evil.net/steal"
+
+    page.on_fill = redirect_on_last_fill
+    _wire_fake_page(plugin, monkeypatch, page)
+    ctx = ToolContext(bot=plugin.bot)
+
+    with pytest.raises(SecretFillOriginError):
+        plugin.fill_secret_fields(
+            ctx,
+            fields={"e4": pw, "e5": totp},
+            allowed_uris=["https://example.com"],
+            **submit_kwargs,
+        )
+
+    assert page.fill_calls == [("aria-ref=e4", pw), ("aria-ref=e5", totp)]
+    assert page.click_calls == []
+    assert page.press_calls == []
+
+
+def test_fill_secret_fields_submit_enter_presses_last_locator_and_scrubs_snapshot(
+    monkeypatch,
+):
+    _, plugin = _make_browser_plugin()
+    username = "alice@example.com"
+    pw = "Visible$ecretOnError99"
+    page = FakePage(url="https://example.com/login")
+
+    def show_validation_error(selector: str, key: str) -> None:
+        assert selector == "aria-ref=e4"
+        assert key == "Enter"
+        page.snapshot_text = (
+            '- alert "Invalid credentials"\n'
+            f'- textbox "Email" [ref=e3]: {username}\n'
+            f'- textbox "Password" [ref=e4]: {pw}'
+        )
+
+    page.on_press = show_validation_error
+    _wire_fake_page(plugin, monkeypatch, page)
+    ctx = ToolContext(bot=plugin.bot)
+
+    result = plugin.fill_secret_fields(
+        ctx,
+        fields={"e3": username, "e4": pw},
+        allowed_uris=["https://example.com"],
+        submit=True,
+    )
+
+    assert page.fill_calls == [
+        ("aria-ref=e3", username),
+        ("aria-ref=e4", pw),
+    ]
+    assert page.press_calls == [("aria-ref=e4", "Enter")]
+    assert page.click_calls == []
+    assert result["submitted"] is True
+    assert result["filled_targets"] == ["e3", "e4"]
+    assert "Invalid credentials" in result["snapshot"]
+    assert pw not in result["snapshot"]
+    assert username not in result["snapshot"]
+    assert "[REDACTED]" in result["snapshot"]
+
+
+def test_fill_secret_fields_scrub_values_subset_vs_default_none(monkeypatch):
+    _, plugin = _make_browser_plugin()
+    username = "alice@example.com"
+    pw = "Sub$etSecret42"
+    totp = "654987"
+    ctx = ToolContext(bot=plugin.bot)
+
+    def make_page() -> FakePage:
+        return FakePage(
+            url=f"https://example.com/login?user={username}&pw={pw}",
+            title_text=f"Sign in {username} {pw} {totp}",
+            snapshot_text=(
+                f'- textbox "Email" [ref=e3]: {username}\n'
+                f'- textbox "Password" [ref=e4]: {pw}\n'
+                f'- textbox "TOTP" [ref=e5]: {totp}'
+            ),
+        )
+
+    # Custom scrub_values leaves non-secret username intact while redacting secrets.
+    page_subset = make_page()
+    _wire_fake_page(plugin, monkeypatch, page_subset)
+    subset_result = plugin.fill_secret_fields(
+        ctx,
+        fields={"e3": username, "e4": pw, "e5": totp},
+        allowed_uris=["https://example.com"],
+        scrub_values=[pw, totp],
+    )
+    assert username in subset_result["url"]
+    assert username in subset_result["title"]
+    assert username in subset_result["snapshot"]
+    assert pw not in repr(subset_result)
+    assert totp not in repr(subset_result)
+    assert "[REDACTED]" in subset_result["snapshot"]
+
+    # Default scrub_values=None scrubs all filled values fail-safely.
+    _, plugin_default = _make_browser_plugin()
+    ctx_default = ToolContext(bot=plugin_default.bot)
+    page_default = make_page()
+    _wire_fake_page(plugin_default, monkeypatch, page_default)
+    default_result = plugin_default.fill_secret_fields(
+        ctx_default,
+        fields={"e3": username, "e4": pw, "e5": totp},
+        allowed_uris=["https://example.com"],
+    )
+    assert username not in repr(default_result)
+    assert pw not in repr(default_result)
+    assert totp not in repr(default_result)
+    assert "[REDACTED]" in default_result["snapshot"]
+
+
+def test_fill_secret_fields_preserves_metadata_when_secret_matches_target_or_key(
+    monkeypatch,
+):
+    _, plugin = _make_browser_plugin()
+    page = FakePage(
+        url="https://example.com/login?ref=e1&mode=pass",
+        title_text="Sign in e1 pass",
+        snapshot_text=(
+            '- textbox "Code" [ref=e2]: e1\n- textbox "Password" [ref=e3]: pass'
+        ),
+        target_id="e1pass99abcdef",
+    )
+    _wire_fake_page(plugin, monkeypatch, page)
+    monkeypatch.setattr(plugin, "_check_tab", lambda use, tab_id, p: "note e1 pass")
+    ctx = ToolContext(bot=plugin.bot)
+
+    result = plugin.fill_secret_fields(
+        ctx,
+        fields={"e1": "e1", "#pass": "pass"},
+        allowed_uris=["https://example.com"],
+    )
+
+    assert set(result.keys()) == {
+        "tab",
+        "title",
+        "url",
+        "snapshot",
+        "filled_targets",
+        "submitted",
+        "origin_verified",
+        "note",
+    }
+    assert result["tab"] == "e1pass99"
+    assert result["filled_targets"] == ["e1", "#pass"]
+    assert result["submitted"] is False
+    assert result["origin_verified"] is True
+    assert result["title"] == "Sign in [REDACTED] [REDACTED]"
+    assert result["url"] == "https://example.com/login?ref=[REDACTED]&mode=[REDACTED]"
+    assert result["note"] == "note [REDACTED] [REDACTED]"
+    assert "e1" not in result["snapshot"]
+    assert "pass" not in result["snapshot"]
+    assert "[REDACTED]" in result["snapshot"]
 
 
 def test_fill_secret_fields_success_and_submit(monkeypatch):
