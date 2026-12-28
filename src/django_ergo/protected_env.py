@@ -2,7 +2,7 @@
 
 import os
 
-DEFAULT_PROTECTED_ENV_PREFIXES = ("FIREWORKS_",)
+DEFAULT_PROTECTED_ENV_PREFIXES = ("FIREWORKS_", "BW_", "VAULTWARDEN_")
 
 
 def protected_env_prefixes() -> tuple[str, ...]:
