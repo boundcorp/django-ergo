@@ -74,7 +74,7 @@ def user_may_access_vault(bot, user) -> bool:
 
 def _apply_security_headers(response):
     response["Cache-Control"] = "no-store"
-    response["Referrer-Policy"] = "no-referrer"
+    response["Referrer-Policy"] = "same-origin"
     response["X-Frame-Options"] = "DENY"
     return response
 

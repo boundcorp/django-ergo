@@ -64,7 +64,7 @@ def test_unauthenticated_redirects_to_login_with_headers(db, client, vault_env):
         assert response.status_code == 302
         assert response["Location"].startswith("/login?next=")
         assert response["Cache-Control"] == "no-store"
-        assert response["Referrer-Policy"] == "no-referrer"
+        assert response["Referrer-Policy"] == "same-origin"
         assert response["X-Frame-Options"] == "DENY"
 
 
@@ -87,10 +87,10 @@ def test_superuser_and_authorized_user_get_200_with_ttl_options(db, client, owne
     resp = auth_client.get(reverse("vault-index"))
     assert resp.status_code == 200
     assert resp["Cache-Control"] == "no-store"
-    assert resp["Referrer-Policy"] == "no-referrer"
+    assert resp["Referrer-Policy"] == "same-origin"
     assert resp["X-Frame-Options"] == "DENY"
     body = resp.content.decode()
-    assert '<meta name="referrer" content="no-referrer">' in body
+    assert '<meta name="referrer" content="same-origin">' in body
     for ttl in ("1800", "3600", "7200", "14400", "28800"):
         assert f'value="{ttl}"' in body
     assert re.search(r'<option value="7200"\s+selected>', body)
@@ -106,7 +106,7 @@ def test_get_rejected_on_unlock_and_lock(owner_client, vault_env):
         resp = auth_client.get(url)
         assert resp.status_code == 405
         assert resp["Cache-Control"] == "no-store"
-        assert resp["Referrer-Policy"] == "no-referrer"
+        assert resp["Referrer-Policy"] == "same-origin"
         assert resp["X-Frame-Options"] == "DENY"
 
 
@@ -156,6 +156,37 @@ def test_csrf_and_same_origin_enforced(db, vault_env):
     assert VaultStore(redis_client=vault_env.redis).get_session() == "synthetic-view-session-secret"
 
 
+def test_https_csrf_post_rejects_null_origin_and_allows_same_origin(db, vault_env):
+    strict = Client(enforce_csrf_checks=True)
+    strict.force_login(UserFactory(email=OWNER))
+
+    page = strict.get(reverse("vault-index"), secure=True)
+    assert page.status_code == 200
+    assert page["Referrer-Policy"] == "same-origin"
+    assert b'<meta name="referrer" content="same-origin">' in page.content
+    token = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', page.content).group(1).decode()
+
+    unlock_form = {"master_password": "synthetic-pw", "ttl_seconds": "3600", "csrfmiddlewaretoken": token}
+    assert strict.post(reverse("vault-unlock"), unlock_form, secure=True, headers={"Origin": "null"}).status_code == 403
+    assert VaultStore(redis_client=vault_env.redis).get_session() is None
+
+    unlock_ok = strict.post(reverse("vault-unlock"), unlock_form, secure=True, headers={"Origin": "https://testserver"})
+    assert unlock_ok.status_code == 302 and unlock_ok["Location"] == reverse("vault-index")
+    assert VaultStore(redis_client=vault_env.redis).get_session() == "synthetic-view-session-secret"
+
+    # Re-fetch page while unlocked to grab the lock form CSRF token
+    unlocked_page = strict.get(reverse("vault-index"), secure=True)
+    lock_token = re.search(rb'name="csrfmiddlewaretoken" value="([^"]+)"', unlocked_page.content).group(1).decode()
+    lock_form = {"csrfmiddlewaretoken": lock_token}
+
+    assert strict.post(reverse("vault-lock"), lock_form, secure=True, headers={"Origin": "null"}).status_code == 403
+    assert VaultStore(redis_client=vault_env.redis).get_session() == "synthetic-view-session-secret"
+
+    lock_ok = strict.post(reverse("vault-lock"), lock_form, secure=True, headers={"Origin": "https://testserver"})
+    assert lock_ok.status_code == 302 and lock_ok["Location"] == reverse("vault-index")
+    assert VaultStore(redis_client=vault_env.redis).get_session() is None
+
+
 def test_unlock_and_lock_flow_never_leaks_secrets(owner_client, vault_env, caplog):
     caplog.set_level(logging.DEBUG)
     _, auth_client = owner_client
@@ -168,7 +199,7 @@ def test_unlock_and_lock_flow_never_leaks_secrets(owner_client, vault_env, caplo
     assert resp.status_code == 302
     assert resp["Location"] == reverse("vault-index")
     assert resp["Cache-Control"] == "no-store"
-    assert resp["Referrer-Policy"] == "no-referrer"
+    assert resp["Referrer-Policy"] == "same-origin"
     assert resp["X-Frame-Options"] == "DENY"
 
     page = auth_client.get(reverse("vault-index"))
@@ -205,7 +236,7 @@ def test_unlock_view_rejects_newline_password_without_500_or_leak(owner_client, 
     assert resp.status_code == 302
     assert resp["Location"] == reverse("vault-index")
     assert resp["Cache-Control"] == "no-store"
-    assert resp["Referrer-Policy"] == "no-referrer"
+    assert resp["Referrer-Policy"] == "same-origin"
     assert resp["X-Frame-Options"] == "DENY"
     assert VaultStore(redis_client=vault_env.redis).get_session() is None
 
