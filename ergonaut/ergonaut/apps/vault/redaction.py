@@ -67,7 +67,8 @@ def redact_item(item: dict[str, Any]) -> dict[str, Any]:
         for field in raw_fields:
             if not isinstance(field, dict):
                 continue
-            if field.get("type") == 1:
+            field_type = field.get("type")
+            if field_type == 1 and not isinstance(field_type, bool):
                 hidden_field_count += 1
             else:
                 visible_fields.append(copy.deepcopy(field))

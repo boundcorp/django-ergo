@@ -84,6 +84,7 @@ def write_fake_bw(
     fail_stderr: str = "",
     fail_stdout: str = "",
     inject_unlock_cached_keys: bool = False,
+    inject_cli_v2026_user_id: str | None = None,
 ) -> tuple[Path, Path]:
     """Create an executable fake ``bw`` script and return ``(script_path, trace_path)``."""
     import json as _json
@@ -143,6 +144,7 @@ def write_fake_bw(
         FAIL_STDERR = {fail_stderr!r}
         FAIL_STDOUT = {fail_stdout!r}
         INJECT_UNLOCK_CACHED_KEYS = {inject_unlock_cached_keys!r}
+        INJECT_CLI_V2026_USER_ID = {inject_cli_v2026_user_id!r}
 
         def protected_tag(token: str) -> str:
             return "protected:" + hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -214,6 +216,32 @@ def write_fake_bw(
                 sys.stderr.write("Missing API key env vars")
                 sys.exit(1)
             state["status"] = "locked"
+            if INJECT_CLI_V2026_USER_ID:
+                guid = INJECT_CLI_V2026_USER_ID
+                server = load_server()
+                state["global_account_accounts"] = {{guid: {{"email": "lee@example.test", "name": "Lee"}}}}
+                state["global_account_activeAccountId"] = guid
+                state["global_environment_environment"] = {{"urls": {{"base": state.get("serverUrl", "")}}}}
+                state[f"user_{{guid}}_token_accessToken"] = "synthetic-access-token"
+                state[f"user_{{guid}}_token_refreshToken"] = "synthetic-refresh-token"
+                state[f"user_{{guid}}_crypto_privateKey"] = "synthetic-encrypted-private-key"
+                state[f"user_{{guid}}_keyManagement_autoConfirmFingerprints"] = False
+                state[f"user_{{guid}}_masterPassword_kdfType"] = 0
+                state[f"user_{{guid}}_masterPasswordUnlock_kdf"] = {{"kdfType": 0, "iterations": 600000}}
+                state[f"user_{{guid}}_userDecryptionOptions_decryptionOptions"] = {{"hasMasterPassword": True}}
+                state[f"user_{{guid}}_account_profile"] = {{"userId": guid, "email": "lee@example.test"}}
+                state[f"user_{{guid}}_organizations_organizations"] = {{"org-1": {{"id": "org-1", "name": "BoundCorp"}}}}
+                state[f"user_{{guid}}_policies_policies"] = {{}}
+                state[f"user_{{guid}}_ciphers_ciphers"] = {{it["id"]: it for it in server["items"]}}
+                state[f"user_{{guid}}_ciphersLocal_localData"] = {{
+                    it["id"]: {{"lastLaunched": "2026-01-01T00:00:00Z"}} for it in server["items"]
+                }}
+                state[f"user_{{guid}}_folder_folders"] = {{f["id"]: f for f in server["folders"]}}
+                state[f"user_{{guid}}_collection_collections"] = {{"col-1": {{"id": "col-1", "name": "SecretCol"}}}}
+                state[f"user_{{guid}}_encryptedSend_sends"] = {{"send-1": {{"id": "send-1", "name": "SecretSend"}}}}
+                state[f"user_{{guid}}_sync_lastSync"] = "2026-01-01T00:00:00.000Z"
+                state[f"user_{{guid}}_eventCollection_events"] = [{{"type": 100, "cipherId": "item-1"}}]
+                state[f"user_{{guid}}_vaultPinnedSharedFolders_pinned"] = ["col-1"]
             save()
             print("You are logged in!")
             sys.exit(0)
@@ -221,12 +249,16 @@ def write_fake_bw(
         if args == ["logout"]:
             state["status"] = "unauthenticated"
             state.pop("__PROTECTED__userKey", None)
+            if INJECT_CLI_V2026_USER_ID:
+                state.pop(f"__PROTECTED__user_{{INJECT_CLI_V2026_USER_ID}}_crypto_userKey", None)
             save()
             sys.exit(0)
 
         if args == ["lock"]:
             state["status"] = "locked"
             state.pop("__PROTECTED__userKey", None)
+            if INJECT_CLI_V2026_USER_ID:
+                state.pop(f"__PROTECTED__user_{{INJECT_CLI_V2026_USER_ID}}_crypto_userKey", None)
             save()
             sys.exit(0)
 
@@ -245,7 +277,10 @@ def write_fake_bw(
                 sys.stderr.write("Invalid master password.")
                 sys.exit(1)
             state["status"] = "locked"
-            state["__PROTECTED__userKey"] = protected_tag(SESSION_TOKEN)
+            if INJECT_CLI_V2026_USER_ID:
+                state[f"__PROTECTED__user_{{INJECT_CLI_V2026_USER_ID}}_crypto_userKey"] = protected_tag(SESSION_TOKEN)
+            else:
+                state["__PROTECTED__userKey"] = protected_tag(SESSION_TOKEN)
             if INJECT_UNLOCK_CACHED_KEYS:
                 server = load_server()
                 state["ciphers"] = server["items"]
@@ -267,15 +302,32 @@ def write_fake_bw(
             sys.stderr.write("You are not logged in.")
             sys.exit(1)
         env_session = os.environ.get("BW_SESSION", "")
-        if env_session != SESSION_TOKEN or state.get("__PROTECTED__userKey") != protected_tag(env_session):
+        if INJECT_CLI_V2026_USER_ID:
+            guid = INJECT_CLI_V2026_USER_ID
+            protected_key = state.get(f"__PROTECTED__user_{{guid}}_crypto_userKey")
+            has_bootstrap = (
+                state.get("global_account_activeAccountId") == guid
+                and guid in state.get("global_account_accounts", {{}})
+                and f"user_{{guid}}_token_accessToken" in state
+            )
+            if env_session != SESSION_TOKEN or protected_key != protected_tag(env_session) or not has_bootstrap:
+                sys.stderr.write("Vault is locked.")
+                sys.exit(1)
+        elif env_session != SESSION_TOKEN or state.get("__PROTECTED__userKey") != protected_tag(env_session):
             sys.stderr.write("Vault is locked.")
             sys.exit(1)
 
         if args == ["sync"]:
             server = load_server()
             state["synced"] = True
-            state["ciphers"] = server["items"]
-            state["folders"] = server["folders"]
+            if INJECT_CLI_V2026_USER_ID:
+                guid = INJECT_CLI_V2026_USER_ID
+                state[f"user_{{guid}}_ciphers_ciphers"] = {{it["id"]: it for it in server["items"]}}
+                state[f"user_{{guid}}_folder_folders"] = {{f["id"]: f for f in server["folders"]}}
+                state[f"user_{{guid}}_sync_lastSync"] = "2026-01-01T00:00:00.000Z"
+            else:
+                state["ciphers"] = server["items"]
+                state["folders"] = server["folders"]
             save()
             print("Syncing complete.")
             sys.exit(0)

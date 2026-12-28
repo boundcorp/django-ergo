@@ -53,7 +53,23 @@ _DATA_JSON_FILENAME = "data.json"
 _SESSION_ID_FILENAME = ".session_id"
 _VALID_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _STRIPPED_ENV_VARS = ("BW_CLIENTID", "BW_CLIENTSECRET", "BW_SESSION", "BW_PASSWORD")
-_STRIPPED_BOOTSTRAP_KEYS = frozenset({"ciphers", "folders", "collections", "sends"})
+_STRIPPED_BOOTSTRAP_KEYS = frozenset(
+    {
+        "ciphers",
+        "cipherslocal",
+        "folders",
+        "folder",
+        "collections",
+        "collection",
+        "sends",
+        "encryptedsend",
+        "lastsync",
+    }
+)
+_STRIPPED_FLAT_USER_KEY_RE = re.compile(
+    r"^user_[^_]+_(?:ciphers|cipherslocal|folder|folders|collection|collections|encryptedsend|send|sends|sync|eventcollection|vaultpinnedsharedfolders)(?:_|$)",
+    re.IGNORECASE,
+)
 
 
 def _resolve_appdata_dir(appdata_dir: str | Path | None = None) -> Path:
@@ -125,9 +141,17 @@ def _extract_dict_secrets(obj: Any) -> list[str]:
     return found
 
 
+def _is_cached_vault_data_key(key: str) -> bool:
+    if not isinstance(key, str):
+        return False
+    if key.lower() in _STRIPPED_BOOTSTRAP_KEYS:
+        return True
+    return bool(_STRIPPED_FLAT_USER_KEY_RE.match(key))
+
+
 def _strip_cached_vault_data(obj: Any) -> Any:
     if isinstance(obj, dict):
-        return {k: _strip_cached_vault_data(v) for k, v in obj.items() if k not in _STRIPPED_BOOTSTRAP_KEYS}
+        return {k: _strip_cached_vault_data(v) for k, v in obj.items() if not _is_cached_vault_data_key(k)}
     if isinstance(obj, list):
         return [_strip_cached_vault_data(item) for item in obj]
     return obj

@@ -100,6 +100,23 @@ def test_redact_items_handles_empty_and_no_secret_items():
     assert items[0]["password_history_count"] == 0
 
 
+def test_redact_item_does_not_treat_bool_true_field_type_as_hidden():
+    redacted = redact_item(
+        {
+            "id": "item-bool",
+            "name": "Bool Field Item",
+            "type": 1,
+            "fields": [
+                {"name": "bool_flag", "value": "visible-bool-value", "type": True},
+                {"name": "secret_pin", "value": "synthetic-hidden-pin", "type": 1},
+            ],
+        }
+    )
+    assert redacted["hidden_field_count"] == 1
+    assert redacted["fields"] == [{"name": "bool_flag", "value": "visible-bool-value", "type": True}]
+    assert "synthetic-hidden-pin" not in json.dumps(redacted)
+
+
 def test_scrub_secrets_handles_nested_structures_and_overlapping_needles():
     secrets = ["sec", "sec-longer-secret", None, ""]
     data = {

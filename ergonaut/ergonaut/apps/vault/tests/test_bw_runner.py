@@ -204,6 +204,146 @@ def test_redis_bootstrap_payload_contains_zero_vault_items_or_ciphers(tmp_path, 
         assert secret not in bootstrap_raw
 
 
+@pytest.mark.parametrize(
+    "key",
+    [
+        "ciphers",
+        "CIPHERS",
+        "ciphersLocal",
+        "folders",
+        "folder",
+        "collections",
+        "collection",
+        "sends",
+        "encryptedSend",
+        "lastSync",
+        "user_11111111-2222-3333-4444-555555555555_ciphers_ciphers",
+        "user_11111111-2222-3333-4444-555555555555_ciphersLocal_localData",
+        "user_11111111-2222-3333-4444-555555555555_folder_folders",
+        "user_11111111-2222-3333-4444-555555555555_folders_custom",
+        "user_11111111-2222-3333-4444-555555555555_collection_collections",
+        "user_11111111-2222-3333-4444-555555555555_collections_custom",
+        "user_11111111-2222-3333-4444-555555555555_encryptedSend_sends",
+        "user_11111111-2222-3333-4444-555555555555_send_sends",
+        "user_11111111-2222-3333-4444-555555555555_sends_sends",
+        "user_11111111-2222-3333-4444-555555555555_sync_lastSync",
+        "user_11111111-2222-3333-4444-555555555555_eventCollection_events",
+        "user_11111111-2222-3333-4444-555555555555_vaultPinnedSharedFolders_pinned",
+        "USER_11111111-2222-3333-4444-555555555555_CIPHERS_ciphers",
+        "user_11111111-2222-3333-4444-555555555555_ciphers",
+    ],
+)
+def test_is_cached_vault_data_key_matches_vault_content_keys(key):
+    assert bw_runner._is_cached_vault_data_key(key) is True  # noqa: SLF001
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "global_account_accounts",
+        "global_account_activeAccountId",
+        "global_environment_environment",
+        "user_11111111-2222-3333-4444-555555555555_token_accessToken",
+        "user_11111111-2222-3333-4444-555555555555_token_refreshToken",
+        "user_11111111-2222-3333-4444-555555555555_crypto_privateKey",
+        "user_11111111-2222-3333-4444-555555555555_keyManagement_autoConfirmFingerprints",
+        "user_11111111-2222-3333-4444-555555555555_masterPassword_kdfType",
+        "user_11111111-2222-3333-4444-555555555555_masterPasswordUnlock_kdf",
+        "user_11111111-2222-3333-4444-555555555555_userDecryptionOptions_decryptionOptions",
+        "user_11111111-2222-3333-4444-555555555555_account_profile",
+        "user_11111111-2222-3333-4444-555555555555_organizations_organizations",
+        "user_11111111-2222-3333-4444-555555555555_policies_policies",
+        "__PROTECTED__user_11111111-2222-3333-4444-555555555555_crypto_userKey",
+        "__PROTECTED__userKey",
+        "user_11111111-2222-3333-4444-555555555555_ciphersOther_foo",
+    ],
+)
+def test_is_cached_vault_data_key_preserves_bootstrap_keys(key):
+    assert bw_runner._is_cached_vault_data_key(key) is False  # noqa: SLF001
+
+
+def test_redis_bootstrap_strips_cli_v2026_flat_keys_and_hydrates_fresh_pod(tmp_path, env_creds):
+    guid = "11111111-2222-3333-4444-555555555555"
+    redis = FakeRedis()
+    store_pod1 = VaultStore(redis_client=redis, secret_key="shared-cluster-secret-key")
+    store_pod2 = VaultStore(redis_client=redis, secret_key="shared-cluster-secret-key")
+    bw_bin, trace_path = write_fake_bw(
+        tmp_path,
+        session_token="synthetic-v2026-session",
+        inject_cli_v2026_user_id=guid,
+    )
+
+    appdata_pod1 = tmp_path / "pod1-appdata"
+    appdata_pod2 = tmp_path / "pod2-appdata"
+
+    bw_runner.unlock_with_master_password(
+        "synthetic-master-pw",
+        store=store_pod1,
+        appdata_dir=appdata_pod1,
+        bw_bin=str(bw_bin),
+    )
+
+    bundle = store_pod1.get_session_bundle()
+    assert bundle is not None
+    bootstrap_raw = bundle["bootstrap_data_json"]
+    assert bootstrap_raw is not None
+    parsed = json.loads(bootstrap_raw)
+
+    # Zero flat CLI v2026.11.2 vault-content keys survive in Redis bootstrap_data_json
+    stripped_keys = (
+        f"user_{guid}_ciphers_ciphers",
+        f"user_{guid}_ciphersLocal_localData",
+        f"user_{guid}_folder_folders",
+        f"user_{guid}_collection_collections",
+        f"user_{guid}_encryptedSend_sends",
+        f"user_{guid}_sync_lastSync",
+        f"user_{guid}_eventCollection_events",
+        f"user_{guid}_vaultPinnedSharedFolders_pinned",
+    )
+    for forbidden_key in stripped_keys:
+        assert forbidden_key not in parsed
+
+    for secret in ("synthetic-item-password-secret", "synthetic-hidden-pin", "Acme Corp", "SecretCol", "SecretSend"):
+        assert secret not in bootstrap_raw
+
+    # Auth, account, environment, token, org/policy, and protected key bootstrap keys survive
+    preserved_keys = (
+        "global_account_accounts",
+        "global_account_activeAccountId",
+        "global_environment_environment",
+        f"user_{guid}_token_accessToken",
+        f"user_{guid}_token_refreshToken",
+        f"user_{guid}_crypto_privateKey",
+        f"user_{guid}_keyManagement_autoConfirmFingerprints",
+        f"user_{guid}_masterPassword_kdfType",
+        f"user_{guid}_masterPasswordUnlock_kdf",
+        f"user_{guid}_userDecryptionOptions_decryptionOptions",
+        f"user_{guid}_account_profile",
+        f"user_{guid}_organizations_organizations",
+        f"user_{guid}_policies_policies",
+        f"__PROTECTED__user_{guid}_crypto_userKey",
+    )
+    for expected_key in preserved_keys:
+        assert expected_key in parsed
+
+    # Fresh pod hydrates stripped bootstrap data.json from Redis and operates without re-login
+    items = bw_runner.list_items(store=store_pod2, appdata_dir=appdata_pod2, bw_bin=str(bw_bin))
+    assert len(items) == 1
+    assert items[0]["name"] == "Acme Corp"
+    assert items[0]["has_password"] is True
+    assert "password" not in items[0]["login"]
+
+    pod2_traces = [
+        json.loads(line)
+        for line in trace_path.read_text().splitlines()
+        if json.loads(line)["appdata"] == str(appdata_pod2)
+    ]
+    assert [t["args"][:2] for t in pod2_traces] == [
+        ["sync"],
+        ["list", "items"],
+    ]
+
+
 def test_lock_clears_redis_and_blocks_run_bw(tmp_path, env_creds):
     redis = FakeRedis()
     store = VaultStore(redis_client=redis, secret_key="synthetic-secret-key")

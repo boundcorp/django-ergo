@@ -187,6 +187,42 @@ def test_unlock_and_lock_flow_never_leaks_secrets(owner_client, vault_env, caplo
     assert "Vaultwarden locked." in locked_page
 
 
+@pytest.mark.parametrize(
+    "bad_password",
+    [
+        "synthetic-secret-part1\nsynthetic-secret-part2",
+        "synthetic-secret-part1\rsynthetic-secret-part2",
+    ],
+)
+def test_unlock_view_rejects_newline_password_without_500_or_leak(owner_client, vault_env, caplog, bad_password):
+    caplog.set_level(logging.DEBUG)
+    _, auth_client = owner_client
+
+    resp = auth_client.post(
+        reverse("vault-unlock"),
+        {"master_password": bad_password, "ttl_seconds": "7200"},
+    )
+    assert resp.status_code == 302
+    assert resp["Location"] == reverse("vault-index")
+    assert resp["Cache-Control"] == "no-store"
+    assert resp["Referrer-Policy"] == "no-referrer"
+    assert resp["X-Frame-Options"] == "DENY"
+    assert VaultStore(redis_client=vault_env.redis).get_session() is None
+
+    page = auth_client.get(reverse("vault-index"))
+    assert page.status_code == 200
+    body = page.content.decode()
+    assert vault_views.REASONS["unlock_failed"] in body
+    assert vault_views.REASONS["unlocked"] not in body
+    assert "ValueError" in caplog.text
+
+    for leaked in (bad_password, "synthetic-secret-part1", "synthetic-secret-part2"):
+        assert leaked not in resp.content.decode()
+        assert leaked not in body
+        assert leaked not in caplog.text
+        assert leaked not in str(dict(auth_client.session.items()))
+
+
 def test_management_commands_vault_unlock_and_vault_lock(vault_env, monkeypatch, capsys):
     from ergonaut.apps.vault.management.commands import vault_unlock as cmd_mod
 

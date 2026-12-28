@@ -207,7 +207,7 @@ def unlock(request):
     except VaultNotConfiguredError:
         logger.warning("vault unlock failed: not_configured")
         _flash(request, "not_configured")
-    except VaultError as exc:
+    except (VaultError, ValueError) as exc:
         logger.warning("vault unlock failed: %s", type(exc).__name__)
         _flash(request, "unlock_failed")
     else:
