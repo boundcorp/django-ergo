@@ -1093,6 +1093,8 @@ class BotManagementPlugin(BotPlugin):
 
         @bot_tool(
             name="ergo_config_repo_read",
+            # Native MAX_READ_CHARS = 50,000 cap + start_line continuation footer.
+            max_output_bytes=None,
             parameters={
                 "path": {"type": "string"},
                 "start_line": {"type": "integer"},

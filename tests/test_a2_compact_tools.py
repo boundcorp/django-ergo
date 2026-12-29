@@ -9,6 +9,7 @@ import pytest
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 from pydantic import BaseModel
+from pydantic import RootModel
 
 from django_ergo.bots import orchestrator
 from django_ergo.bots import snapshot
@@ -124,17 +125,181 @@ def test_bot_tool_structured_list_dict_and_json_string_stay_valid_json(cap):
     )
     for name in ("list_tool", "dict_tool", "model_tool", "json_str_tool"):
         raw = kit.execute_tool(name, {})
+        assert len(raw.encode("utf-8")) <= cap
+        parsed = json.loads(raw)
+        if name in ("list_tool", "json_str_tool"):
+            assert isinstance(parsed, list)
+            tail = parsed[-1]
+            meta = tail.get("_truncation", tail)
+        else:
+            assert isinstance(parsed, dict)
+            meta = parsed.get("_truncation", parsed)
+        assert meta["truncated"] is True
+        if cap >= 100:
+            assert meta["max_output_bytes"] == cap
+            assert meta["original_bytes"] > cap
+
+
+@pytest.mark.parametrize("cap", [1, 2, 4, 10, 18, 32, 64, 128, 512])
+def test_bot_tool_strict_byte_cap_tiny_json_values(cap):
+    @bot_tool(max_output_bytes=cap)
+    def dict_tool() -> dict:
+        return {"id": "item-1", "report": "x" * 2000}
+
+    @bot_tool(max_output_bytes=cap)
+    def list_tool() -> list[dict]:
+        return [{"id": i, "text": "y" * 200} for i in range(10)]
+
+    @bot_tool(max_output_bytes=cap)
+    def json_str_tool() -> str:
+        return json.dumps("z" * 2000)
+
+    @bot_tool(max_output_bytes=cap)
+    def int_tool() -> int:
+        return 10**600
+
+    kit = FunctionToolkit.from_functions(
+        [dict_tool, list_tool, json_str_tool, int_tool], ToolContext()
+    )
+    for name in ("dict_tool", "list_tool", "json_str_tool", "int_tool"):
+        raw = kit.execute_tool(name, {})
+        assert len(raw.encode("utf-8")) <= cap
+        parsed = json.loads(raw)
+        if name == "list_tool" and cap >= 2:
+            assert isinstance(parsed, list)
+
+
+def test_bot_tool_preserves_valid_json_for_primitives():
+    @bot_tool
+    def huge_int_tool() -> int:
+        return 10**50_000
+
+    @bot_tool
+    def root_int_tool() -> RootModel[int]:
+        return RootModel[int](10**50_000)
+
+    @bot_tool(max_output_bytes=2)
+    def tiny_bool_tool() -> bool:
+        return True
+
+    @bot_tool(max_output_bytes=2)
+    def tiny_null_tool() -> None:
+        return None
+
+    kit = FunctionToolkit.from_functions(
+        [huge_int_tool, root_int_tool, tiny_bool_tool, tiny_null_tool],
+        ToolContext(),
+    )
+    for name in ("huge_int_tool", "root_int_tool"):
+        raw = kit.execute_tool(name, {})
+        assert len(raw.encode("utf-8")) <= DEFAULT_MAX_OUTPUT_BYTES
         parsed = json.loads(raw)
         assert isinstance(parsed, dict)
-        if cap >= 200:
-            assert len(raw.encode("utf-8")) <= cap
-        else:
-            # Tiny caps keep valid JSON with bounded overhead.
-            assert len(raw.encode("utf-8")) <= 128
-        meta = parsed.get("_truncation", parsed)
-        assert meta["truncated"] is True
-        assert meta["max_output_bytes"] == cap
-        assert meta["original_bytes"] > cap
+        assert parsed["truncated"] is True
+        assert parsed["original_bytes"] > DEFAULT_MAX_OUTPUT_BYTES
+
+    assert json.loads(kit.execute_tool("tiny_bool_tool", {})) == {}
+    assert json.loads(kit.execute_tool("tiny_null_tool", {})) == {}
+
+
+def test_bot_tool_preserves_valid_json_for_strings_and_prose():
+    class _BigCustomObj:
+        def __str__(self) -> str:
+            return "c" * 50_000
+
+    @bot_tool
+    def custom_obj_tool() -> object:
+        return _BigCustomObj()
+
+    @bot_tool
+    def root_str_tool() -> RootModel[str]:
+        return RootModel[str]("r" * 50_000)
+
+    @bot_tool
+    def json_encoded_str_tool() -> str:
+        return json.dumps("j" * 50_000)
+
+    @bot_tool
+    def plain_prose_tool() -> str:
+        return "plain prose " * 5000
+
+    kit = FunctionToolkit.from_functions(
+        [custom_obj_tool, root_str_tool, json_encoded_str_tool, plain_prose_tool],
+        ToolContext(),
+    )
+    for name in ("custom_obj_tool", "root_str_tool", "json_encoded_str_tool"):
+        raw = kit.execute_tool(name, {})
+        assert len(raw.encode("utf-8")) <= DEFAULT_MAX_OUTPUT_BYTES
+        parsed = json.loads(raw)
+        assert isinstance(parsed, str)
+        assert "Output truncated:" in parsed
+
+    prose = kit.execute_tool("plain_prose_tool", {})
+    assert len(prose.encode("utf-8")) <= DEFAULT_MAX_OUTPUT_BYTES
+    assert prose.startswith("plain prose ")
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(prose)
+
+
+def test_bot_tool_list_shape_single_item_and_nested_dict_shrinking():
+    nested_worker = {
+        "id": "worker-1",
+        "title": "Build report",
+        "status": "completed",
+        "result": {
+            "work_disposition": "completed",
+            "report": "R" * 50_000,
+        },
+    }
+    snapshot_input = json.dumps(nested_worker)
+
+    @bot_tool(max_output_bytes=2000)
+    def single_item_list_tool() -> list[dict]:
+        return [nested_worker]
+
+    @bot_tool(max_output_bytes=2000)
+    def multi_item_oversized_first_tool() -> list[dict]:
+        return [nested_worker, {"id": "worker-2", "status": "completed"}]
+
+    @bot_tool(max_output_bytes=2000)
+    def nested_dict_tool() -> dict:
+        return nested_worker
+
+    kit = FunctionToolkit.from_functions(
+        [single_item_list_tool, multi_item_oversized_first_tool, nested_dict_tool],
+        ToolContext(),
+    )
+
+    single_raw = kit.execute_tool("single_item_list_tool", {})
+    assert len(single_raw.encode("utf-8")) <= 2000
+    single_parsed = json.loads(single_raw)
+    assert isinstance(single_parsed, list)
+    assert len(single_parsed) == 1
+    assert single_parsed[0]["id"] == "worker-1"
+    assert single_parsed[0]["title"] == "Build report"
+    assert single_parsed[0]["status"] == "completed"
+    assert single_parsed[0]["result"]["work_disposition"] == "completed"
+    assert single_parsed[0]["result"]["report"].endswith("…")
+    assert single_parsed[0]["_truncation"]["truncated"] is True
+
+    multi_raw = kit.execute_tool("multi_item_oversized_first_tool", {})
+    assert len(multi_raw.encode("utf-8")) <= 2000
+    multi_parsed = json.loads(multi_raw)
+    assert isinstance(multi_parsed, list)
+    assert len(multi_parsed) == 2
+    assert multi_parsed[0]["id"] == "worker-1"
+    assert multi_parsed[0]["result"]["report"].endswith("…")
+    assert multi_parsed[1]["_truncation"]["returned_items"] == 1
+    assert multi_parsed[1]["_truncation"]["total_items"] == 2
+
+    dict_raw = kit.execute_tool("nested_dict_tool", {})
+    assert len(dict_raw.encode("utf-8")) <= 2000
+    dict_parsed = json.loads(dict_raw)
+    assert isinstance(dict_parsed, dict)
+    assert dict_parsed["id"] == "worker-1"
+    assert dict_parsed["result"]["work_disposition"] == "completed"
+    assert dict_parsed["result"]["report"].endswith("…")
+    assert json.dumps(nested_worker) == snapshot_input
 
 
 @pytest.mark.asyncio
@@ -278,6 +443,148 @@ def test_ergo_worker_list_compact_defaults_limits_and_single_worker(tmp_path):
     )
 
 
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("as_dict", [True, False])
+def test_ergo_worker_list_paginates_oversized_worker_result_losslessly(
+    tmp_path, as_dict
+):
+    bot, _ = make_bot(tmp_path)
+    user = User.objects.create_user(username=f"wpaging-{'dict' if as_dict else 'str'}")
+    session = async_to_sync(bot.main_session)(user)
+    ctx = ToolContext(bot=bot, session=session, user=user)
+    kit = workers.worker_toolkit(bot, ctx)
+
+    expected_payload: dict | str = (
+        {
+            "work_disposition": "completed",
+            "subject": "Long report",
+            "report": "".join(f"[{i:04d}] " + ("R" * 60) for i in range(1100)),
+        }
+        if as_dict
+        else "".join(f"line-{i:04d}-" + ("S" * 60) for i in range(1100))
+    )
+    expected_serialized = (
+        json.dumps(expected_payload, ensure_ascii=False, default=str)
+        if as_dict
+        else expected_payload
+    )
+    assert len(expected_serialized.encode("utf-8")) > 70_000
+
+    worker = Worker.objects.create(
+        session=session,
+        bot_name=bot.name,
+        title="Oversized worker",
+        function="agent:orca",
+        status="completed",
+        state={"agent": "claude", "dispatch_receipt": {"launch_model": "sonnet"}},
+        result=expected_payload,
+    )
+    worker.refresh_from_db()
+    expected_serialized = (
+        json.dumps(worker.result, ensure_ascii=False, default=str)
+        if as_dict
+        else worker.result
+    )
+
+    chunks: list[str] = []
+    offset = 0
+    seen_offsets: list[int] = []
+    for _ in range(10):
+        raw = kit.execute_tool(
+            "ergo_worker_list",
+            {"worker_id": str(worker.pk), "result_offset": offset},
+        )
+        assert len(raw.encode("utf-8")) <= DEFAULT_MAX_OUTPUT_BYTES
+        rows = json.loads(raw)
+        assert isinstance(rows, list)
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["id"] == str(worker.pk)
+        assert row["title"] == "Oversized worker"
+        assert row["status"] == "completed"
+        assert row["dispatch_receipt"] == {"launch_model": "sonnet"}
+        assert row["result_truncated"] is True
+        assert row["result_offset"] == offset
+        assert row["result_total_chars"] == len(expected_serialized)
+        seen_offsets.append(offset)
+        chunks.append(row["result"])
+        next_offset = row["next_result_offset"]
+        if next_offset is None:
+            break
+        assert next_offset > offset
+        offset = next_offset
+    else:
+        pytest.fail("Worker result pagination did not terminate")
+
+    assert len(seen_offsets) >= 3
+    reconstructed = "".join(chunks)
+    assert reconstructed == expected_serialized
+    if as_dict:
+        assert json.loads(reconstructed) == expected_payload
+
+
+@pytest.mark.django_db(transaction=True)
+def test_self_capping_and_paginated_tools_preserve_continuation_footers(
+    tmp_path, settings
+):
+    from django_ergo.conversation.attachments import save_session_file
+    from django_ergo.plugins.attachments import AttachmentsPlugin
+    from django_ergo.plugins.bot_management import BotManagementPlugin
+    from django_ergo.plugins.kubectl import KubectlPlugin
+    from django_ergo.plugins.orca import OrcaPlugin
+
+    settings.MEDIA_ROOT = str(tmp_path / "media")
+    bot, _ = make_bot(tmp_path)
+    user = User.objects.create_user(username="attfooter")
+    session = async_to_sync(bot.main_session)(user)
+    ctx = ToolContext(bot=bot, session=session, user=user)
+
+    plugin = AttachmentsPlugin(bot, {})
+    plugin.on_load()
+    att_kit = FunctionToolkit(plugin._tools(), ctx)
+    assert att_kit.tools["ergo_attachments_read"].max_output_bytes is None
+
+    row = save_session_file(session, "big.txt", b"A" * 60_000)
+    out = att_kit.execute_tool("ergo_attachments_read", {"attachment_id": str(row.id)})
+    assert len(out.encode("utf-8")) > DEFAULT_MAX_OUTPUT_BYTES
+    assert "bytes 0:49997 of 60000" in out
+    assert f"start_byte=49997 expected_sha256={row.sha256[:12]}]" in out
+
+    bm = BotManagementPlugin(bot, {"mode": "merge_main"})
+    bm.on_load()
+    bm_kit = FunctionToolkit(bm._tools(), ctx)
+    assert bm_kit.tools["ergo_config_repo_read"].max_output_bytes is None
+    big_repo = tmp_path / "repo"
+    big_repo.mkdir()
+    (big_repo / "big.txt").write_text(
+        "\n".join(f"line-{i:04d} " + ("B" * 40) for i in range(1200))
+    )
+    bm._repo = big_repo
+    repo_out = bm_kit.execute_tool("ergo_config_repo_read", {"path": "big.txt"})
+    assert len(repo_out.encode("utf-8")) > DEFAULT_MAX_OUTPUT_BYTES
+    assert "read on with start_line=" in repo_out
+
+    from django_ergo.bots.folder_kb import FolderKB
+
+    fkb = FolderKB(tmp_path / "kb")
+    fkb_kit = fkb.toolkit(ctx)
+    assert fkb_kit.tools["ergo_kb_read"].max_output_bytes is None
+
+    k8s = KubectlPlugin(
+        bot, {"clusters": {"prod": {"kubeconfig": str(tmp_path / "kubeconfig")}}}
+    )
+    k8s.on_load()
+    k8s_kit = FunctionToolkit(k8s._tools(), ctx)
+    assert k8s_kit.tools["kubectl_read"].max_output_bytes is None
+    assert k8s_kit.tools["kubectl_run"].max_output_bytes is None
+
+    orca = OrcaPlugin(bot, {})
+    orca.on_load()
+    orca_kit = FunctionToolkit(orca._tools(), ctx)
+    assert orca_kit.tools["orca_read"].max_output_bytes is None
+    assert orca_kit.tools["orca_run"].max_output_bytes is None
+
+
 # ---------------------------------------------------------------------------
 # ergo_portfolio_status compact defaults & detail/limit controls
 # ---------------------------------------------------------------------------
@@ -351,8 +658,11 @@ def test_ergo_portfolio_status_compact_defaults_and_controls(tmp_path):
         len(compact["threads"][0]["latest_reply"]["text"])
         <= snapshot.COMPACT_EVIDENCE_CHARS
     )
-    assert "link" not in compact["threads"][0]
-    assert "link" not in compact["workers"][0]["owner"]
+    assert "link" in compact["threads"][0]
+    assert "summary_at" in compact["threads"][0]
+    assert "tags" in compact["threads"][0]
+    assert "link" in compact["workers"][0]["owner"]
+    assert "link" in compact["pull_requests"][0]["chats"][0]
 
     # Explicit limit applies across sources; include_details expands fields.
     detailed_raw = kit.execute_tool(
@@ -371,3 +681,20 @@ def test_ergo_portfolio_status_compact_defaults_and_controls(tmp_path):
     )
     assert "link" in detailed["threads"][0]
     assert "link" in detailed["workers"][0]["owner"]
+
+    # Empty summary / empty tags still preserve summary_at and tags keys.
+    no_summary_sess = async_to_sync(dev.create_session)(user, title="Bare thread")
+    resolved_bare = async_to_sync(dev.create_session)(user, title="Bare resolved")
+    resolved_bare.status = "completed"
+    resolved_bare.save(update_fields=["status"])
+    bare_compact = json.loads(kit.execute_tool("ergo_portfolio_status", {}))
+    bare_thread = next(
+        t for t in bare_compact["threads"] if t["session_id"] == str(no_summary_sess.id)
+    )
+    assert bare_thread["summary"] is None
+    assert bare_thread["summary_at"] is None
+    assert bare_thread["tags"] == []
+    assert "link" in bare_thread
+    assert bare_compact["resolved"]
+    assert bare_compact["resolved"][0]["tags"] == []
+    assert "link" in bare_compact["resolved"][0]

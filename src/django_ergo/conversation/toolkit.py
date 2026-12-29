@@ -1119,6 +1119,23 @@ def _validate_max_output_bytes(value: int | None) -> int | None:
     return value
 
 
+_UNSET = object()
+_MIN_CONTAINER_BYTES = 2
+
+
+def _json_dumps(value: Any, *, compact: bool = False) -> str:
+    kwargs: dict[str, Any] = {"default": str, "ensure_ascii": False}
+    if compact:
+        kwargs["separators"] = (",", ":")
+    try:
+        return json.dumps(value, **kwargs)
+    except ValueError:
+        # Python 3.11+ raises ValueError when int > sys.get_int_max_str_digits() (4300).
+        import pydantic_core
+
+        return pydantic_core.to_json(value, fallback=str).decode("utf-8")
+
+
 def _truncate_utf8(text: str, max_bytes: int) -> str:
     """Truncate ``text`` cleanly on a UTF-8 character boundary within ``max_bytes``."""
     if max_bytes <= 0:
@@ -1153,88 +1170,318 @@ def _truncate_text_output(text: str, *, orig_bytes: int, max_bytes: int) -> str:
     return _truncate_utf8(tiny, max_bytes)
 
 
-def _truncate_json_list(
-    value: list, meta: dict[str, Any], *, max_bytes: int
+def _minimal_json_fallback(
+    meta: dict[str, Any],
+    *,
+    orig_bytes: int,
+    max_bytes: int,
+    as_list: bool = False,
+) -> str:
+    def _wrap(obj: dict[str, Any]) -> Any:
+        return [obj] if as_list else obj
+
+    encoded = _json_dumps(_wrap(meta))
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    note = str(meta.get("note") or "")
+    if note:
+        empty_note = {**meta, "note": ""}
+        base_len = len(_json_dumps(_wrap(empty_note)).encode("utf-8"))
+        if base_len < max_bytes:
+            trimmed = {**meta, "note": _truncate_utf8(note, max_bytes - base_len)}
+            encoded = _json_dumps(_wrap(trimmed))
+            if len(encoded.encode("utf-8")) <= max_bytes:
+                return encoded
+    compact_meta = {
+        "truncated": True,
+        "original_bytes": orig_bytes,
+        "max_output_bytes": max_bytes,
+    }
+    encoded = _json_dumps(_wrap(compact_meta), compact=True)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    encoded = _json_dumps(_wrap({"truncated": True}), compact=True)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    empty = "[]" if as_list else "{}"
+    if max_bytes >= len(empty):
+        return empty
+    return "0"
+
+
+def _truncate_json_string(
+    value: str,
+    *,
+    orig_bytes: int,
+    max_bytes: int,
+    meta: dict[str, Any],
+    allow_fallback: bool = True,
 ) -> str | None:
-    empty = {**meta, "total_items": len(value), "returned_items": 0, "items": []}
-    if len(json.dumps(empty, default=str).encode("utf-8")) > max_bytes:
+    suffixes = (
+        f"… [Output truncated: {orig_bytes} bytes exceeded "
+        f"max_output_bytes={max_bytes}. Request a narrower slice, filter, "
+        "or specific item.]",
+        f"… [Output truncated: {orig_bytes} bytes exceeded max_output_bytes={max_bytes}]",
+        f"… [truncated: {orig_bytes}>{max_bytes}B]",
+    )
+    for suffix in suffixes:
+        if len(_json_dumps(suffix).encode("utf-8")) > max_bytes:
+            continue
+        lo, hi, best = 0, min(len(value), max_bytes), 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = _json_dumps(value[:mid] + suffix)
+            if len(candidate.encode("utf-8")) <= max_bytes:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return _json_dumps(value[:best] + suffix)
+    if allow_fallback:
+        return _minimal_json_fallback(
+            meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=False
+        )
+    return None
+
+
+def _shrink_single_item_json(
+    item: Any, meta: dict[str, Any] | None, *, orig_bytes: int, max_bytes: int
+) -> str | None:
+    if max_bytes < _MIN_CONTAINER_BYTES:
         return None
+    if isinstance(item, dict):
+        return _truncate_json_dict(item, meta, max_bytes=max_bytes)
+    if isinstance(item, str):
+        return _truncate_json_string(
+            item,
+            orig_bytes=orig_bytes,
+            max_bytes=max_bytes,
+            meta=meta or {},
+            allow_fallback=False,
+        )
+    if isinstance(item, list):
+        inner_meta = meta or {
+            "truncated": True,
+            "original_bytes": orig_bytes,
+            "max_output_bytes": max_bytes,
+        }
+        shrunk = _truncate_json_list(
+            item, inner_meta, orig_bytes=orig_bytes, max_bytes=max_bytes
+        )
+        return shrunk if shrunk != "0" else None
+    return None
+
+
+def _pick_list_sentinel_meta(
+    value: list, meta: dict[str, Any], *, orig_bytes: int, max_bytes: int
+) -> dict[str, Any] | None:
+    compact_meta = {
+        "truncated": True,
+        "original_bytes": orig_bytes,
+        "max_output_bytes": max_bytes,
+    }
+    for candidate_meta in (meta, compact_meta):
+        probe = _json_dumps(
+            [
+                {
+                    "_truncation": {
+                        **candidate_meta,
+                        "total_items": len(value),
+                        "returned_items": 0,
+                    }
+                }
+            ]
+        )
+        if len(probe.encode("utf-8")) <= max_bytes:
+            return candidate_meta
+    return None
+
+
+def _shrink_first_list_item(
+    value: list,
+    sentinel_meta: dict[str, Any],
+    sentinel_json: str,
+    *,
+    orig_bytes: int,
+    max_bytes: int,
+) -> str | None:
+    first_budget = max_bytes - (4 + len(sentinel_json.encode("utf-8")))
+    shrunk_first = _shrink_single_item_json(
+        value[0], None, orig_bytes=orig_bytes, max_bytes=first_budget
+    )
+    if shrunk_first is not None:
+        candidate = f"[{shrunk_first}, {sentinel_json}]"
+        if len(candidate.encode("utf-8")) <= max_bytes:
+            return candidate
+    if isinstance(value[0], dict):
+        dict_meta = {**sentinel_meta, "total_items": len(value), "returned_items": 1}
+        shrunk_dict = _truncate_json_dict(
+            value[0], dict_meta, max_bytes=max_bytes - _MIN_CONTAINER_BYTES
+        )
+        if shrunk_dict is not None:
+            candidate = f"[{shrunk_dict}]"
+            if len(candidate.encode("utf-8")) <= max_bytes:
+                return candidate
+    return None
+
+
+def _truncate_multi_item_list(
+    value: list, meta: dict[str, Any], *, orig_bytes: int, max_bytes: int
+) -> str:
+    sentinel_meta = _pick_list_sentinel_meta(
+        value, meta, orig_bytes=orig_bytes, max_bytes=max_bytes
+    )
+    if sentinel_meta is None:
+        return _minimal_json_fallback(
+            meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=True
+        )
+
+    def _sentinel(returned: int) -> dict[str, Any]:
+        return {
+            "_truncation": {
+                **sentinel_meta,
+                "total_items": len(value),
+                "returned_items": returned,
+            }
+        }
+
     lo, hi, best = 0, len(value), 0
     while lo <= hi:
         mid = (lo + hi) // 2
-        candidate = {
-            **meta,
-            "total_items": len(value),
-            "returned_items": mid,
-            "items": value[:mid],
-        }
-        if len(json.dumps(candidate, default=str).encode("utf-8")) <= max_bytes:
+        candidate = [*value[:mid], _sentinel(mid)]
+        if len(_json_dumps(candidate).encode("utf-8")) <= max_bytes:
             best = mid
             lo = mid + 1
         else:
             hi = mid - 1
-    final = {
-        **meta,
-        "total_items": len(value),
-        "returned_items": best,
-        "items": value[:best],
-    }
-    return json.dumps(final, default=str)
+    if best > 0:
+        return _json_dumps([*value[:best], _sentinel(best)])
+
+    sentinel_json = _json_dumps(_sentinel(1))
+    shrunk = _shrink_first_list_item(
+        value,
+        sentinel_meta,
+        sentinel_json,
+        orig_bytes=orig_bytes,
+        max_bytes=max_bytes,
+    )
+    return shrunk if shrunk is not None else _json_dumps([_sentinel(0)])
+
+
+def _truncate_json_list(
+    value: list, meta: dict[str, Any], *, orig_bytes: int, max_bytes: int
+) -> str:
+    if max_bytes < _MIN_CONTAINER_BYTES:
+        return "0"
+    if not value:
+        return "[]"
+    if len(value) == 1:
+        shrunk = _shrink_single_item_json(
+            value[0],
+            meta,
+            orig_bytes=orig_bytes,
+            max_bytes=max_bytes - _MIN_CONTAINER_BYTES,
+        )
+        if shrunk is not None:
+            candidate = f"[{shrunk}]"
+            if len(candidate.encode("utf-8")) <= max_bytes:
+                return candidate
+        return _minimal_json_fallback(
+            meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=True
+        )
+    return _truncate_multi_item_list(
+        value, meta, orig_bytes=orig_bytes, max_bytes=max_bytes
+    )
+
+
+def _shrink_list_action(target_list: list) -> Callable[[], bool]:
+    def _action() -> bool:
+        target_list[:] = target_list[: max(1, len(target_list) // 2)]
+        return True
+
+    return _action
+
+
+def _shrink_str_action(
+    parent: dict | list, key_or_index: str | int, value: str, cur_bytes: int
+) -> Callable[[], bool]:
+    def _action() -> bool:
+        clipped = _truncate_utf8(value, max(_STR_MIN_CLIP_BYTES, cur_bytes // 2))
+        replacement = f"{clipped}…"
+        if len(replacement.encode("utf-8")) >= cur_bytes:
+            return False
+        parent[key_or_index] = replacement
+        return True
+
+    return _action
+
+
+def _iter_shrink_candidates(
+    node: dict[str, Any] | list[Any],
+) -> collections.abc.Iterator[tuple[int, Callable[[], bool]]]:
+    stack: list[dict[str, Any] | list[Any]] = [node]
+    while stack:
+        current = stack.pop()
+        items = (
+            ((k, v) for k, v in current.items() if k != "_truncation")
+            if isinstance(current, dict)
+            else enumerate(current)
+        )
+        for key_or_index, val in items:
+            if isinstance(val, list):
+                if len(val) > 1:
+                    yield (
+                        len(_json_dumps(val).encode("utf-8")),
+                        _shrink_list_action(val),
+                    )
+                stack.append(val)
+            elif isinstance(val, dict):
+                stack.append(val)
+            elif isinstance(val, str):
+                cur_bytes = len(val.encode("utf-8"))
+                if cur_bytes > _STR_SHRINK_THRESHOLD_BYTES:
+                    yield (
+                        cur_bytes,
+                        _shrink_str_action(current, key_or_index, val, cur_bytes),
+                    )
+
+
+def _best_shrink_target(
+    node: dict[str, Any] | list[Any],
+) -> Callable[[], bool] | None:
+    best = max(_iter_shrink_candidates(node), key=lambda pair: pair[0], default=None)
+    return best[1] if best is not None else None
 
 
 def _shrink_dict_step(working: dict[str, Any]) -> bool:
     keys = [k for k in working if k != "_truncation"]
     if not keys:
         return False
-    list_key = max(
-        (k for k in keys if isinstance(working[k], list) and len(working[k]) > 1),
-        key=lambda k: len(json.dumps(working[k], default=str)),
-        default=None,
-    )
-    if list_key is not None:
-        lst = working[list_key]
-        working[list_key] = lst[: max(1, len(lst) // 2)]
+    action = _best_shrink_target(working)
+    if action is not None and action():
         return True
-    str_key = max(
-        (
-            k
-            for k in keys
-            if isinstance(working[k], str)
-            and len(working[k].encode("utf-8")) > _STR_SHRINK_THRESHOLD_BYTES
-        ),
-        key=lambda k: len(working[k].encode("utf-8")),
-        default=None,
-    )
-    if str_key is not None:
-        cur_bytes = len(working[str_key].encode("utf-8"))
-        clipped = _truncate_utf8(
-            working[str_key], max(_STR_MIN_CLIP_BYTES, cur_bytes // 2)
-        )
-        working[str_key] = f"{clipped}…"
-        return True
-    drop_key = max(keys, key=lambda k: len(json.dumps(working[k], default=str)))
+    drop_key = max(keys, key=lambda k: len(_json_dumps(working[k]).encode("utf-8")))
     del working[drop_key]
     return True
 
 
 def _truncate_json_dict(
-    value: dict, meta: dict[str, Any], *, max_bytes: int
+    value: dict, meta: dict[str, Any] | None, *, max_bytes: int
 ) -> str | None:
-    working = {k: v for k, v in value.items() if k != "_truncation"}
-    working["_truncation"] = meta
-    encoded = json.dumps(working, default=str)
+    working = copy.deepcopy({k: v for k, v in value.items() if k != "_truncation"})
+    if meta is not None:
+        working["_truncation"] = dict(meta)
+    encoded = _json_dumps(working)
     while len(encoded.encode("utf-8")) > max_bytes:
         if not _shrink_dict_step(working):
             break
-        encoded = json.dumps(working, default=str)
+        encoded = _json_dumps(working)
     if len(encoded.encode("utf-8")) <= max_bytes:
         return encoded
     return None
 
 
-def _truncate_json_output(
-    value: dict | list, *, orig_bytes: int, max_bytes: int
-) -> str:
+def _truncate_json_output(value: Any, *, orig_bytes: int, max_bytes: int) -> str:
     pointer = (
         f"Output truncated: {orig_bytes} bytes exceeded "
         f"max_output_bytes={max_bytes}. Request a narrower slice, filter, "
@@ -1247,48 +1494,53 @@ def _truncate_json_output(
         "note": pointer,
     }
     if isinstance(value, list):
-        fitted = _truncate_json_list(value, meta, max_bytes=max_bytes)
-        if fitted is not None:
-            return fitted
-    elif isinstance(value, dict):
+        return _truncate_json_list(
+            value, meta, orig_bytes=orig_bytes, max_bytes=max_bytes
+        )
+    if isinstance(value, dict):
         fitted = _truncate_json_dict(value, meta, max_bytes=max_bytes)
         if fitted is not None:
             return fitted
-    encoded = json.dumps(meta, default=str)
-    if len(encoded.encode("utf-8")) <= max_bytes:
-        return encoded
-    base_len = len(json.dumps({**meta, "note": ""}, default=str).encode("utf-8"))
-    if base_len < max_bytes:
-        trimmed = {**meta, "note": _truncate_utf8(pointer, max_bytes - base_len)}
-        encoded = json.dumps(trimmed, default=str)
-        if len(encoded.encode("utf-8")) <= max_bytes:
-            return encoded
-    minimal = {
-        "truncated": True,
-        "original_bytes": orig_bytes,
-        "max_output_bytes": max_bytes,
-    }
-    return json.dumps(minimal, default=str)
+    if isinstance(value, str):
+        return _truncate_json_string(
+            value,
+            orig_bytes=orig_bytes,
+            max_bytes=max_bytes,
+            meta=meta,
+            allow_fallback=True,
+        ) or _minimal_json_fallback(
+            meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=False
+        )
+    return _minimal_json_fallback(
+        meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=False
+    )
 
 
 def _enforce_max_output_bytes(
     text: str,
     max_bytes: int,
     *,
-    structured_value: dict | list | None = None,
+    is_json: bool = False,
+    structured_value: Any = _UNSET,
 ) -> str:
     orig_bytes = len(text.encode("utf-8"))
     if orig_bytes <= max_bytes:
         return text
     parsed = structured_value
-    if parsed is None and text.lstrip().startswith(("{", "[")):
-        with contextlib.suppress(ValueError, TypeError):
-            candidate = json.loads(text)
-            if isinstance(candidate, dict | list):
-                parsed = candidate
-    if isinstance(parsed, dict | list):
-        return _truncate_json_output(parsed, orig_bytes=orig_bytes, max_bytes=max_bytes)
-    return _truncate_text_output(text, orig_bytes=orig_bytes, max_bytes=max_bytes)
+    if parsed is _UNSET:
+        try:
+            parsed = json.loads(text)
+        except (ValueError, TypeError):
+            stripped = text.strip()
+            if stripped.lstrip("-").isdigit() and len(stripped.lstrip("-")) > 0:
+                parsed = 0
+            elif is_json:
+                parsed = None
+            else:
+                return _truncate_text_output(
+                    text, orig_bytes=orig_bytes, max_bytes=max_bytes
+                )
+    return _truncate_json_output(parsed, orig_bytes=orig_bytes, max_bytes=max_bytes)
 
 
 def _format_tool_output(
@@ -1304,20 +1556,26 @@ def _format_tool_output(
             if clipped != result.text:
                 return ToolResult(text=clipped, images=result.images)
         return result
-    structured: dict | list | None = None
+    structured: Any = _UNSET
+    is_json = False
     if isinstance(result, str):
         serialized = result
     elif _is_pydantic_model(type(result)):
         serialized = result.model_dump_json()
+        is_json = True
         if max_output_bytes is not None:
-            dumped = result.model_dump(mode="json")
-            structured = dumped if isinstance(dumped, dict | list) else None
+            structured = result.model_dump(mode="json")
     else:
-        serialized = json.dumps(result, default=str)
-        structured = result if isinstance(result, dict | list) else None
+        serialized = _json_dumps(result)
+        is_json = True
+        if isinstance(result, dict | list | str | int | float | bool) or result is None:
+            structured = result
     if max_output_bytes is not None:
         return _enforce_max_output_bytes(
-            serialized, max_output_bytes, structured_value=structured
+            serialized,
+            max_output_bytes,
+            is_json=is_json,
+            structured_value=structured,
         )
     return serialized
 

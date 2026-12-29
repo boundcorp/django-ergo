@@ -321,7 +321,7 @@ def _thread_row(
     summary = _clip(session.compaction, summary_limit) or None
     tags = list(getattr(session, "tags", None) or [])
     row = {
-        **session_ref(session, include_link=include_details),
+        **session_ref(session),
         "state": state,
         "last_activity": _iso(session.activity),
         "recorded": {
@@ -333,6 +333,8 @@ def _thread_row(
             "waiting_on_approval_of": blocked.get(sid, []),
         },
         "summary": summary,
+        "summary_at": _iso(session.compaction_at),
+        "tags": tags,
         "latest_reply": (
             {
                 "type": session.reply_type or "message",
@@ -343,10 +345,6 @@ def _thread_row(
             else None
         ),
     }
-    if include_details or summary is not None:
-        row["summary_at"] = _iso(session.compaction_at)
-    if include_details or tags:
-        row["tags"] = tags
     if meta.get("started_by_label"):
         row["started_by"] = str(meta["started_by_label"])
     if sid == current.id:
@@ -407,11 +405,12 @@ def _resolved(  # noqa: PLR0913
         meta = session.metadata or {}
         tags_list = list(getattr(session, "tags", None) or [])
         row = {
-            **session_ref(session, include_link=include_details),
+            **session_ref(session),
             "resolved_at": meta.get("archived_at") or _iso(session.updated_at),
             "resolved_by": meta.get("resolved_by"),
             "resolved_summary": _clip(meta.get("resolved_summary"), summary_limit)
             or None,
+            "tags": tags_list,
             "latest_reply": (
                 {
                     "text": _clip(session.reply_text, evidence_limit),
@@ -421,8 +420,6 @@ def _resolved(  # noqa: PLR0913
                 else None
             ),
         }
-        if include_details or tags_list:
-            row["tags"] = tags_list
         rows.append(row)
     return rows, {
         "total": total,
@@ -476,7 +473,7 @@ def _workers(
     rows = [
         {
             "id": str(w.id),
-            "owner": session_ref(w.session, include_link=include_details),
+            "owner": session_ref(w.session),
             "title": _clip(w.title, title_limit),
             "kind": w.function.partition(":")[0],
             "status": w.status,
@@ -556,9 +553,7 @@ def _pull_requests(
                 "chats": [],
             }
         if len(entry["chats"]) < PR_CHATS:
-            entry["chats"].append(
-                session_ref(row.session, include_link=include_details)
-            )
+            entry["chats"].append(session_ref(row.session))
     found = list(by_url.values())
     shown = found[:limit]
     stamps = [
@@ -592,7 +587,7 @@ def _attachments(
             "size": a.size,
             "source": a.source,
             "updated_at": _iso(a.updated_at),
-            "chat": session_ref(a.session, include_link=include_details),
+            "chat": session_ref(a.session),
             "link": ATTACHMENT_LINK.format(id=a.id) if a.file else None,
         }
         for a in qs.select_related("session").order_by("-updated_at", "id")[:limit]
@@ -628,7 +623,7 @@ def portfolio_status(  # noqa: PLR0913
     """The stored snapshot (see the module docstring). ``bot`` narrows the scope,
     ``lookback_hours`` bounds resolved work, workers, files and closed PRs, and
     ``limit``/``offset`` page the active threads. ``include_details`` expands
-    clipped summaries, replies, and nested links. A failing source is reported in
+    clipped summaries, replies, titles, and progress. A failing source is reported in
     ``errors`` and the rest still return."""
     from django_ergo.bots.tags import parse_tag_filters
 

@@ -1156,18 +1156,82 @@ def describe(worker: Worker) -> dict:
     }
 
 
-def _list_workers_for_tool(
+def _paged_worker_describe(worker: Worker, *, result_offset: int = 0) -> dict:
+    from django_ergo.conversation.toolkit import DEFAULT_MAX_OUTPUT_BYTES
+    from django_ergo.conversation.toolkit import _json_dumps
+
+    offset = 0 if isinstance(result_offset, bool) else max(0, int(result_offset or 0))
+    full = describe(worker)
+    if offset == 0 and (
+        len(_json_dumps([full]).encode("utf-8")) <= DEFAULT_MAX_OUTPUT_BYTES
+    ):
+        return full
+
+    raw_result = worker.result
+    if raw_result is None:
+        serialized_result = ""
+    elif isinstance(raw_result, str):
+        serialized_result = raw_result
+    else:
+        serialized_result = _json_dumps(raw_result)
+
+    total_chars = len(serialized_result)
+    start = min(offset, total_chars)
+    entry: dict[str, Any] = {
+        **full,
+        "result": "",
+        "result_truncated": True,
+        "result_offset": start,
+        "next_result_offset": None,
+        "result_total_chars": total_chars,
+    }
+    budget_reserve = 4096
+    if (
+        len(_json_dumps([entry]).encode("utf-8"))
+        > DEFAULT_MAX_OUTPUT_BYTES - budget_reserve
+    ):
+        entry["dispatch_receipt"] = None
+    if (
+        len(_json_dumps([entry]).encode("utf-8"))
+        > DEFAULT_MAX_OUTPUT_BYTES - budget_reserve
+    ):
+        entry["title"] = _clip_worker_text(entry.get("title"), 200)
+        entry["progress"] = _clip_worker_text(entry.get("progress"), 200)
+        entry["error"] = _clip_worker_text(entry.get("error"), 400)
+
+    lo, hi, best = start, total_chars, start
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = {
+            **entry,
+            "result": serialized_result[start:mid],
+            "next_result_offset": mid if mid < total_chars else None,
+        }
+        if len(_json_dumps([candidate]).encode("utf-8")) <= DEFAULT_MAX_OUTPUT_BYTES:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return {
+        **entry,
+        "result": serialized_result[start:best],
+        "next_result_offset": best if best < total_chars else None,
+    }
+
+
+def _list_workers_for_tool(  # noqa: PLR0913
     starter: WorkerStarter,
     *,
     active_only: bool = False,
     limit: int = DEFAULT_WORKER_LIST_LIMIT,
     include_results: bool = False,
     worker_id: str | None = None,
+    result_offset: int = 0,
 ) -> list[dict]:
     target_id = (worker_id or "").strip() if worker_id else None
     if target_id:
         workers = starter.list(active_only=active_only, worker_id=target_id)
-        return [describe(w) for w in workers]
+        return [_paged_worker_describe(w, result_offset=result_offset) for w in workers]
     clamped = _clamp_worker_limit(limit, default=DEFAULT_WORKER_LIST_LIMIT)
     workers = starter.list(active_only=active_only, limit=clamped)
     if include_results:
@@ -1195,15 +1259,17 @@ def worker_toolkit(bot: Bot, ctx):
         limit: int = DEFAULT_WORKER_LIST_LIMIT,
         include_results: bool = False,
         worker_id: str | None = None,
+        result_offset: int = 0,
     ) -> list[dict]:
         """List workers started by this chat (compact summary rows by default).
 
         By default returns at most ``limit`` (default 20, clamped to 1..50)
         compact summary rows without full ``result`` or ``dispatch_receipt``
         payloads. Pass ``worker_id`` to inspect a single worker (returns its full
-        details and ``result`` by default), or pass ``include_results=True`` to
-        include full ``result`` payloads across listed rows. Set
-        ``active_only=True`` to return only queued/running workers.
+        details and ``result`` by default, automatically paging oversized results
+        via ``result_offset`` and ``next_result_offset``), or pass
+        ``include_results=True`` to include full ``result`` payloads across listed
+        rows. Set ``active_only=True`` to return only queued/running workers.
         """
         _require_unrestricted()
         return _list_workers_for_tool(
@@ -1212,6 +1278,7 @@ def worker_toolkit(bot: Bot, ctx):
             limit=limit,
             include_results=include_results,
             worker_id=worker_id,
+            result_offset=result_offset,
         )
 
     @bot_tool(name="ergo_worker_cancel")

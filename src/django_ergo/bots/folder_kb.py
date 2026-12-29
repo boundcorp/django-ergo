@@ -180,7 +180,8 @@ class FolderKB:
             """Search the knowledge base articles by keywords."""
             return kb.render_results(query, top_k)
 
-        @bot_tool(name=f"{prefix}_read")
+        # Native MAX_ARTICLE_CHARS = 50,000 cap on articles.
+        @bot_tool(name=f"{prefix}_read", max_output_bytes=None)
         def read(path: str) -> str:
             """Read one knowledge base article by its path."""
             article = kb.read(path)

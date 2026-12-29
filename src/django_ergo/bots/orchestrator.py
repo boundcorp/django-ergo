@@ -627,7 +627,7 @@ def ergo_bot_list(ctx: ToolContext) -> str:
         },
         "include_details": {
             "type": "boolean",
-            "description": "Include longer summaries, replies, and nested session links (default false for compact output).",
+            "description": "Include longer summaries, replies, titles, and progress (default false for compact output).",
         },
     },
     required=[],

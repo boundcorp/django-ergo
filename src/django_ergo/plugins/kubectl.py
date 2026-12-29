@@ -924,6 +924,8 @@ class KubectlPlugin(BotPlugin):
 
         @bot_tool(
             name="kubectl_read",
+            # Native MAX_OUTPUT_CHARS = 40,000 middle-preserving trim.
+            max_output_bytes=None,
             description=(
                 "Run a read-only kubectl command against one configured cluster: get, describe, logs, "
                 "top, events, explain, api-resources, version, or auth can-i. Secret body output is blocked."
@@ -936,6 +938,8 @@ class KubectlPlugin(BotPlugin):
 
         @bot_tool(
             name="kubectl_run",
+            # Native MAX_OUTPUT_CHARS = 40,000 middle-preserving trim.
+            max_output_bytes=None,
             description=(
                 "Run a non-read-only kubectl command against one configured cluster. "
                 "Each call requires approval; apply, patch, delete, scale, rollout, "
