@@ -126,6 +126,8 @@ export function ThreadGroups({
   sessions,
   scope,
   full,
+  activeSessionId,
+  expandAll,
   onChange,
   onTagClick,
   after,
@@ -133,6 +135,8 @@ export function ThreadGroups({
   sessions: Session[]
   scope: string
   full?: boolean
+  activeSessionId?: string
+  expandAll?: boolean
   onChange?: () => void
   onTagClick?: (tag: string) => void
   after?: (session: Session) => ReactNode // under a slim row (the sidebar shows its pinned files)
@@ -151,8 +155,14 @@ export function ThreadGroups({
     <div className={full ? 'space-y-4' : 'space-y-0.5'}>
       {GROUPS.filter(g => grouped.get(g.key)?.length).map(group => {
         const rows = grouped.get(group.key)!.sort((a, b) => activity(b).localeCompare(activity(a)))
-        const shown = open[group.key] ?? group.open[full ? 1 : 0]
-        const visible = group.capped && !more[group.key] ? rows.slice(0, cap) : rows
+        const shown = expandAll || (open[group.key] ?? group.open[full ? 1 : 0])
+        const capped = group.capped && !expandAll && !more[group.key]
+        const baseVisible = capped ? rows.slice(0, cap) : rows
+        const activeRow = !full && activeSessionId ? rows.find(session => session.id === activeSessionId) : undefined
+        const visible =
+          activeRow && !baseVisible.some(session => session.id === activeRow.id)
+            ? [...baseVisible, activeRow]
+            : baseVisible
         return (
           <section
             key={group.key}
@@ -209,6 +219,12 @@ export function ThreadGroups({
                     Show {rows.length - visible.length} more
                   </button>
                 )}
+              </div>
+            )}
+            {!shown && activeRow && (
+              <div className="mt-0.5">
+                <SlimRow session={activeRow} />
+                {after?.(activeRow)}
               </div>
             )}
           </section>
