@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+import socket
 import time
 import unicodedata
 from collections.abc import Callable
@@ -128,7 +129,7 @@ def _validate_default_endpoint(parsed, port: int | None) -> None:
         raise ValueError(msg)
 
 
-def validate_decisions_endpoint(  # noqa: C901 -- ordered fail-closed URL checks
+def validate_decisions_endpoint(  # noqa: C901, PLR0912 -- ordered fail-closed URL checks
     endpoint: str, *, allow_custom_endpoint: bool = False
 ) -> str:
     """Validate the Decisions API endpoint URL (fail closed)."""
@@ -170,14 +171,22 @@ def validate_decisions_endpoint(  # noqa: C901 -- ordered fail-closed URL checks
     assert_public_endpoint(normalized, what="GeminiDecision2Client")
     if not allow_custom_endpoint:
         _validate_default_endpoint(urlsplit(normalized), url.port)
-        return endpoint
+        return normalized
     if host.rstrip(".") == "localhost" or host.rstrip(".").endswith(".localhost"):
         msg = "Custom Decisions API endpoint must use a public host"
         raise ValueError(msg)
+    bare = host.rstrip(".").strip("[]")
     try:
-        address = ipaddress.ip_address(host.strip("[]"))
+        address = ipaddress.ip_address(bare)
     except ValueError:
         address = None
+        try:
+            socket.inet_aton(bare)
+        except OSError:
+            pass
+        else:
+            msg = "Custom Decisions API endpoint must use canonical IP addresses"
+            raise ValueError(msg) from None
     if address is not None and (
         not address.is_global or address.is_multicast or address.is_reserved
     ):
@@ -274,7 +283,10 @@ def _valid_modality_counts(raw):
         values = raw.values()
     elif isinstance(raw, list):
         if any(
-            not isinstance(item, Mapping) or not item.get("modality") for item in raw
+            not isinstance(item, Mapping)
+            or not isinstance(item.get("modality"), str)
+            or not item["modality"].strip()
+            for item in raw
         ):
             return False
         values = raw
@@ -287,14 +299,18 @@ def _valid_modality_counts(raw):
                 for k, v in value.items()
                 if k in _TOKEN_FIELD_NAMES or "token" in k.lower()
             ]
-            if not counts or any(_non_negative_int(v) is None for v in counts):
+            if (
+                not any(key in value for key in _TOKEN_FIELD_NAMES)
+                or any(_non_negative_int(v) is None for v in counts)
+                or len(set(counts)) != 1
+            ):
                 return False
         elif _non_negative_int(value) is None:
             return False
     return True
 
 
-def extract_usage(payload: Mapping[str, Any]) -> tuple[int | None, dict[str, int], int]:  # noqa: C901, PLR0912
+def extract_usage(payload: Mapping[str, Any]) -> tuple[int | None, dict[str, int], int]:  # noqa: C901, PLR0912, PLR0911
     """Extract ``(input_tokens, input_tokens_by_modality, output_tokens)`` without double-counting."""
     usage = payload.get("usage")
     if not isinstance(usage, Mapping):
@@ -302,44 +318,58 @@ def extract_usage(payload: Mapping[str, Any]) -> tuple[int | None, dict[str, int
     if not isinstance(usage, Mapping):
         return None, {}, 0
 
-    # Validate *all* present aliases before selecting one. A malformed primary
-    # field must never fall back to a smaller, apparently valid token count.
+    structured_keys = (
+        "input_tokens_by_modality",
+        "prompt_tokens_details",
+        "promptTokensDetails",
+    )
+    detail_keys = structured_keys + (
+        "candidatesTokensDetails",
+        "candidates_tokens_details",
+        "cacheTokensDetails",
+        "cache_tokens_details",
+        "toolUsePromptTokensDetails",
+        "tool_use_prompt_tokens_details",
+        "output_tokens_by_modality",
+    )
     for key, value in usage.items():
-        if (
-            ("token" in key.lower() or key in _TOKEN_FIELD_NAMES)
-            and key
-            not in {
-                "input_tokens_by_modality",
-                "prompt_tokens_details",
-                "promptTokensDetails",
-            }
-            and _non_negative_int(value) is None
-        ):
+        if key in detail_keys:
+            if not _valid_modality_counts(value):
+                return None, {}, 0
+        elif (
+            "token" in key.lower() or key in _TOKEN_FIELD_NAMES
+        ) and _non_negative_int(value) is None:
             return None, {}, 0
-    for key in (
-        "input_tokens_by_modality",
-        "prompt_tokens_details",
-        "promptTokensDetails",
+    for aliases in (
+        (
+            "total_input_tokens",
+            "input_tokens",
+            "prompt_token_count",
+            "promptTokenCount",
+        ),
+        (
+            "total_output_tokens",
+            "output_tokens",
+            "candidates_token_count",
+            "candidatesTokenCount",
+        ),
     ):
-        if key in usage and not _valid_modality_counts(usage[key]):
+        if len({usage[key] for key in aliases if key in usage}) > 1:
             return None, {}, 0
-
     by_modality: dict[str, int] = {}
-    for structured_key in (
-        "input_tokens_by_modality",
-        "prompt_tokens_details",
-        "promptTokensDetails",
-    ):
-        if structured_key in usage:
-            by_modality = _extract_modality_dict(usage.get(structured_key))
-            if by_modality:
-                break
-
+    structured = [
+        _extract_modality_dict(usage[key]) for key in structured_keys if key in usage
+    ]
+    if structured:
+        by_modality = structured[0]
+        if any(source != by_modality for source in structured[1:]):
+            return None, {}, 0
     for flat_key, modality in _FLAT_MODALITY_KEYS.items():
-        if modality not in by_modality and flat_key in usage:
-            count = _non_negative_int(usage.get(flat_key))
-            if count is not None:
-                by_modality[modality] = count
+        if flat_key in usage:
+            count = usage[flat_key]
+            if modality in by_modality and by_modality[modality] != count:
+                return None, {}, 0
+            by_modality[modality] = count
 
     input_tokens = _first_int_field(
         usage,
@@ -625,7 +655,7 @@ def _parse_response_payload(  # noqa: PLR0913
             estimated_cost_usd=cost,
             latency_ms=latency_ms,
             error_code=DecisionErrorCode.SAFETY_BLOCKED,
-            error_message=reason[:_MAX_ERROR_MESSAGE_CHARS],
+            error_message=reason,
             http_status=http_status,
         )
 
@@ -680,7 +710,7 @@ def _parse_response_payload(  # noqa: PLR0913
             estimated_cost_usd=cost,
             latency_ms=latency_ms,
             error_code=DecisionErrorCode.MALFORMED_RESPONSE,
-            error_message=str(exc)[:_MAX_ERROR_MESSAGE_CHARS],
+            error_message=str(exc),
             http_status=http_status,
         )
 

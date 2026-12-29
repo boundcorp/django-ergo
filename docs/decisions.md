@@ -208,7 +208,7 @@ new audit row and have no new `call_id`; the original audit row retains its
 original charge or unknown hold. An unknown-usage success can be replayed,
 without releasing its original hold.
 
-DB cache reads are scoped by kind, user and `metadata["project_ref"]`, and fake
+DB cache reads are scoped by kind, user and `metadata["project_ref"]` and `metadata["job_ref"]`, and fake
 responses cannot replay as live provider results. Set `use_cache=False` or
 `replay_cache=False` to bypass caching. A `replay_cache` object with synchronous
 `get(key)` / `set(key, payload)` methods, or a mutable mapping such as `{}`, is a

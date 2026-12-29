@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
@@ -156,12 +157,16 @@ def _reserve_inference(spec, amount, user, guard, identity):
         msg = "Decisions spend guard belongs to another user"
         raise SpendDeniedError(msg)
     captured = getattr(guard.current, "identity", "") or guard.transport_identity
-    family = weekly.family_of(captured) if captured else ""
+    try:
+        family = weekly.family_of(captured) if captured else ""
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        msg = "Invalid Decisions spend guard identity"
+        raise SpendDeniedError(msg) from exc
     if (
         guard.model != spec.model
         or guard.provider
         in {"openai", "anthropic", "claude", "fireworks", "fireworks_metered"}
-        or (family and family != "google")
+        or (captured and family != "google")
         or (not family and guard.provider not in {"google", "studio-gemini"})
     ):
         msg = "Decisions spend guard provider/model does not match the Google request"

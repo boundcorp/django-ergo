@@ -201,10 +201,19 @@ def _check_guard_client(spec, client):
     if identity_getter is None:
         message = "Guarded Decisions clients must expose get_transport_identity()"
         raise SpendDeniedError(message)
-    spec.spend_guard.check_transport(identity_getter(model=spec.model))
+    client_identity = identity_getter(model=spec.model)
+    spec.spend_guard.check_transport(client_identity)
+    current_identity = getattr(spec.spend_guard.current, "identity", "")
+    if current_identity and current_identity != client_identity:
+        message = "Decisions client identity does not match spend authority"
+        raise SpendDeniedError(message)
     refresh = getattr(spec.spend_guard.current, "refresh", None)
     if callable(refresh):
         refresh()
+    current_identity = getattr(spec.spend_guard.current, "identity", "")
+    if current_identity and current_identity != client_identity:
+        message = "Decisions client identity does not match spend authority"
+        raise SpendDeniedError(message)
 
 
 async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch):  # noqa: C901, PLR0912, PLR0913, PLR0915

@@ -283,7 +283,7 @@ def test_endpoint_validation_fail_closed():
         validate_decisions_endpoint(
             "https://generativelanguage.googleapis.com:443/v1beta/decisions"
         )
-        == "https://generativelanguage.googleapis.com:443/v1beta/decisions"
+        == DECISIONS_API_URL
     )
 
     for bad_url in [
@@ -2711,3 +2711,142 @@ def test_review_google_alias_cannot_use_another_captured_family():
     )
     assert result.error_code == DecisionErrorCode.SPEND_DENIED
     assert not InferenceRequest.objects.exists()
+
+
+def test_round2_usage_details_and_conflicts():
+    from django_ergo.decisions.client import extract_usage
+
+    details = [{"modality": "TEXT", "tokenCount": 12}]
+    assert extract_usage(
+        {
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "candidatesTokensDetails": details,
+                "cacheTokensDetails": [],
+            }
+        }
+    ) == (12, {}, 0)
+    for usage in (
+        {"input_tokens": 100, "total_input_tokens": 5000},
+        {"input_tokens": 100, "output_tokens": 1, "candidatesTokenCount": 2},
+        {"input_tokens": 100, "promptTokensDetails": [{"modality": " ", "tokens": 5}]},
+        {
+            "input_tokens": 100,
+            "promptTokensDetails": [
+                {"modality": "TEXT", "tokens": 5, "tokenCount": 50}
+            ],
+        },
+        {
+            "input_tokens": 100,
+            "promptTokensDetails": details,
+            "prompt_tokens_details": {"TEXT": 13},
+        },
+        {"input_tokens": 100, "promptTokensDetails": details, "text_input_tokens": 50},
+        {
+            "input_tokens": 100,
+            "cacheTokensDetails": [{"modality": "TEXT", "tokenCount": -1}],
+        },
+    ):
+        assert extract_usage({"usageMetadata": usage}) == (None, {}, 0)
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "2852039166",
+        "0xa9fea9fe",
+        "169.254.43518",
+        "169.254.169.254.",
+        "2130706433",
+        "0x7f000001",
+        "127.1",
+        "127.0.0.1.",
+        "0177.0.0.1",
+        "167772161",
+        "10.1",
+        "0",
+        "0.0.0.0.",
+    ],
+)
+def test_round2_legacy_ip_rejected(host):
+    with pytest.raises(ValueError, match="endpoint"):
+        validate_decisions_endpoint(f"https://{host}/v1", allow_custom_endpoint=True)
+
+
+def test_round2_default_endpoint_normalized():
+    assert (
+        validate_decisions_endpoint(
+            DECISIONS_API_URL.replace(
+                "generativelanguage.googleapis.com", "GENERATIVELANGUAGE.GOOGLEAPIS.COM"
+            )
+        )
+        == DECISIONS_API_URL
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("shape", ["feedback", "malformed_answer"])
+def test_round2_secret_crosses_truncation_boundary(shape):
+    secret = "offline-test-key"
+    payload = _wire()
+    if shape == "feedback":
+        payload.pop("answers")
+        payload["prompt_feedback"] = {
+            "block_reason": "SAFETY",
+            "block_reason_message": "x" * 985 + secret,
+        }
+    else:
+        payload["answers"]["safe"]["noul"] = "x" * 945 + secret
+    result = run_decision_call(
+        _live_spec(),
+        shape,
+        client=_mock_live(lambda _: httpx.Response(200, json=payload)),
+    )
+    for message in (
+        result.error_message,
+        DecisionCall.objects.get().error_message,
+        InferenceRequest.objects.get().error,
+    ):
+        assert secret[:10] not in message
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("case", ["inline", "unmapped", "mismatch"])
+def test_round2_guard_identity_fails_closed(case):
+    from django_ergo.conversation import weekly_budgets as weekly
+    from django_ergo.conversation.spend_guard import Terms
+    from django_ergo.conversation.transport_identity import identity
+
+    inline = GeminiDecision2Client(api_key="offline-test-key").get_transport_identity(
+        model=DEFAULT_DECISIONS_MODEL
+    )
+    unmapped = identity(
+        "openai",
+        "api",
+        {"base_url": "https://proxy.example/v1"},
+        key_env="PROXY_KEY",
+        model=DEFAULT_DECISIONS_MODEL,
+    )
+
+    class Authority:
+        identity = (
+            unmapped
+            if case == "unmapped"
+            else (_review_identity() if case == "mismatch" else "")
+        )
+
+        def __call__(self, grant):
+            return Terms.of(grant)
+
+    captured = inline if case == "inline" else ""
+    owner, _, guard = _review_guard(current=Authority(), identity=captured)
+    client = _mock_live(lambda _: pytest.fail("must not dispatch"))
+    client.get_transport_identity = (
+        lambda **kwargs: unmapped if case == "unmapped" else inline
+    )
+    result = run_decision_call(
+        _live_spec(spend_guard=guard), case, user=owner, client=client
+    )
+    assert result.error_code == DecisionErrorCode.SPEND_DENIED
+    assert not InferenceRequest.objects.exists()
+    assert weekly.historical_problem("google") == ""
