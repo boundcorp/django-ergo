@@ -603,7 +603,7 @@ def ergo_bot_list(ctx: ToolContext) -> str:
         },
         "limit": {
             "type": "integer",
-            "description": "Active chats and threads to return (default 30, maximum 100).",
+            "description": "Rows per requested source to return (threads default 15, maximum 100).",
         },
         "offset": {
             "type": "integer",
@@ -611,7 +611,7 @@ def ergo_bot_list(ctx: ToolContext) -> str:
         },
         "resolved_limit": {
             "type": "integer",
-            "description": "Recently resolved threads to return (default 10, maximum 30).",
+            "description": "Recently resolved threads to return (default 5, maximum 30).",
         },
         "sources": {
             "type": "array",
@@ -625,6 +625,10 @@ def ergo_bot_list(ctx: ToolContext) -> str:
             ],
             "description": "Filter thread and resolved rows by tag expression or list of expressions (ANDed; comma inside one term is OR; supports key:value, key, key:*, -key:value, -key:*).",
         },
+        "include_details": {
+            "type": "boolean",
+            "description": "Include longer summaries, replies, and nested session links (default false for compact output).",
+        },
     },
     required=[],
 )
@@ -637,8 +641,9 @@ def ergo_portfolio_status(  # noqa: PLR0913
     resolved_limit: int = 0,
     sources: list[str] | None = None,
     tags: list[str] | str | None = None,
+    include_details: bool = False,
 ) -> dict:
-    """One read-only STORED status snapshot of the user's work across the bots you can message: active chats and threads (with recorded state, stored summary and latest reply), recently resolved threads, workers, pull requests (stored check state; review state is "not stored") and recent files. It never calls GitHub, other bots or a model, so it is as fresh as what was last stored (see snapshot, coverage and freshness in the result). Use it first for "what's going on?" instead of listing and reading threads one by one."""
+    """One read-only STORED status snapshot of the user's work across the bots you can message: active chats and threads (with recorded state, compact summary and latest reply), recently resolved threads, workers, pull requests (stored check state; review state is "not stored") and recent files. Pass include_details=true for longer summaries/replies or sources/limit to narrow. It never calls GitHub, other bots or a model, so it is as fresh as what was last stored (see snapshot, coverage and freshness in the result). Use it first for "what's going on?" instead of listing and reading threads one by one."""
     from django_ergo.bots import snapshot
     from django_ergo.bots.policy_review import is_restricted_actor
 
@@ -656,6 +661,7 @@ def ergo_portfolio_status(  # noqa: PLR0913
             resolved_limit=resolved_limit,
             sources=sources,
             tags=tags,
+            include_details=include_details,
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from None
