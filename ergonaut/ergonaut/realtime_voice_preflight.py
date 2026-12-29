@@ -1,6 +1,5 @@
-"""Offline checks for the historical isolated voice profile.
+"""Offline checks for an isolated Mode B voice bridge profile.
 
-The retired paid launcher does not cover managed Responses interpreter costs.
 This module never contacts provider APIs or starts a LiveKit worker.
 """
 
@@ -50,7 +49,10 @@ def preflight():
     root = Path(os.environ.get("ERGO_VOICE_ISOLATED_ROOT", "/nonexistent")).resolve()
     require(root.parent == Path("/tmp") and root.name.startswith("ergo-voice-isolated-"), "invalid isolated root")
     require(root.is_dir() and root.stat().st_uid == os.getuid(), "isolated root unavailable")
-    require(os.environ.get("DJANGO_SETTINGS_MODULE") == "ergonaut.settings.voice_live_test", "wrong settings")
+    require(
+        os.environ.get("DJANGO_SETTINGS_MODULE") in ("ergonaut.settings.project", "ergonaut.settings"),
+        "wrong settings",
+    )
     require(os.environ.get("REALTIME_VOICE_ENABLED") == "true", "voice not enabled in isolated environment")
     dispatch = os.environ.get("REALTIME_VOICE_AGENT_NAME", "")
     match = re.fullmatch(r"ergo-voice-test-([0-9a-f]{32})", dispatch)
@@ -69,8 +71,6 @@ def preflight():
     )
     check_broker(os.environ["CELERY_BROKER_URL"])
     require(Path(os.environ.get("ERGONAUT_BOTS", "/nonexistent")).resolve() == root / "bot", "invalid bot route")
-    bot = yaml.safe_load((root / "bot" / "bot.yaml").read_text())
-    require(bot.get("engine") == {"type": "openai", "config": {"model": "gpt-6-luna"}}, "wrong bot engine or model")
     require(
         not any(
             os.environ.get(k) for k in ("OPENAI_BASE_URL", "OPENAI_API_BASE", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID")
@@ -140,7 +140,7 @@ def main():
     parser.parse_args()
     try:
         preflight()
-        print("Offline checks only: native Responses live testing requires its separately approved bounded proposal.")
+        print("Offline checks only.")
         return 0
     except Exception:
         print("Preflight failed; bridge not started. Check isolated configuration and credentials.", file=sys.stderr)

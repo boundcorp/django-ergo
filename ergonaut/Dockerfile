@@ -246,7 +246,9 @@ COPY ergonaut/ergonaut/ /app/ergonaut
 # which as root would add a `pgserver` user and take uid 1000.
 RUN useradd --uid 1000 --user-group --home-dir /home/dev --no-create-home --shell /bin/bash dev
 RUN uv pip install --no-cache-dir --no-deps -e . \
-    && DATABASE_URL=postgres://build@localhost/build python manage.py collectstatic --noinput
+    && uv pip install --python /app/.voice-venv/bin/python --no-cache-dir --no-deps -e . \
+    && DATABASE_URL=postgres://build@localhost/build python manage.py collectstatic --noinput \
+    && DATABASE_URL=postgres://build@localhost/build DJANGO_SETTINGS_MODULE=ergonaut.settings.project /app/.voice-venv/bin/python -c "import django; django.setup(); import ergonaut.realtime_voice_bridge"
 
 # The django-ergo commit this image was built from; `ergonaut upgrade` compares
 # it with the newest release. CI passes the pushed commit.

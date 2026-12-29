@@ -120,13 +120,14 @@ async def openai_transcriber(
     return response.text
 
 
-async def openai_transcription(
+async def openai_transcription(  # noqa: PLR0913
     data: bytes,
     media_type: str,
     filename: str,
     *,
     model: str = "gpt-transcribe",
     request_timeout: float | None = None,
+    prompt: str | None = None,
 ):
     """Return the OpenAI JSON response, including any provider usage."""
     import openai
@@ -164,11 +165,14 @@ async def openai_transcription(
     assert_public_endpoint(getattr(client, "base_url", None), what=what)
     call_id = await reserve_transcription(data_len=len(data), model=model)
     try:
-        response = await client.audio.transcriptions.create(
-            model=model,
-            file=(filename or "audio", data, media_type),
-            response_format="json",
-        )
+        create_kwargs: dict = {
+            "model": model,
+            "file": (filename or "audio", data, media_type),
+            "response_format": "json",
+        }
+        if prompt and prompt.strip():
+            create_kwargs["prompt"] = prompt
+        response = await client.audio.transcriptions.create(**create_kwargs)
     except BaseException:
         await settle_transcription(call_id)
         raise

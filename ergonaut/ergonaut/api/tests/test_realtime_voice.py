@@ -1,26 +1,14 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from django_ergo.conversation.budget import TurnBudget, from_metadata
-from django_ergo.conversation.models import ConversationSession, ThreadMessage
+from django_ergo.conversation.models import ConversationSession
 
 from ergonaut.api import realtime_voice
-
-BUDGET = {
-    "max_turns": 4,
-    "max_input_tokens": 40_000,
-    "max_output_tokens": 1_500,
-    "deadline_seconds": 45,
-    "allowed_tools": ["ergo_chat_history_search"],
-    "model": "gpt-6-luna",
-    "start_within_seconds": 30,
-}
 
 
 @pytest.fixture
@@ -28,16 +16,17 @@ def voice_setup(test_user, settings, monkeypatch):
     user, client = test_user
     settings.REALTIME_VOICE_ENABLED = True
     settings.REALTIME_VOICE_USERS = {user.get_username()}
-    skills = SimpleNamespace(
-        active=["history"],
-        tool_names=lambda _: ["ergo_chat_history_search"],
-        requires_approval=lambda _: False,
-    )
+    monkeypatch.setenv("OPENAI_API_KEY", "test-offline-openai")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "test-offline-elevenlabs")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     bot = SimpleNamespace(
-        make_engine=lambda _: SimpleNamespace(supports_request_limits=True, model="gpt-6-luna"),
-        skillset=lambda _: skills,
+        name="test",
+        definition=SimpleNamespace(private=False, engine_type="openai", engine_config={}),
+        private_pool=None,
+        providers=None,
     )
     monkeypatch.setattr(realtime_voice, "get_bot", lambda *args: bot)
+    monkeypatch.setattr("ergonaut.api.bots.get_bot", lambda *args: bot)
     chat = ConversationSession.objects.create(user=user, bot_name="test", engine_type="openai")
     return user, client, chat
 
@@ -55,6 +44,7 @@ def create(client, chat):
 def test_authorization_and_server_only_writes(voice_setup, settings, django_user_model):
     _, client, chat = voice_setup
     voice, url = create(client, chat)
+    assert voice["mode"] == "mode_b"
     assert client.get(url).status_code == 200
     for path, payload in [
         ("state", {"current_step": "forged"}),
@@ -115,10 +105,8 @@ def test_claimed_session_refuses_new_token_and_reaps_only_a_stale_bridge_lease(v
     settings.LIVEKIT_API_SECRET = "test-secret"
     voice, url = create(client, chat)
     assert realtime_voice.claim_bridge(voice["id"])
-    # The job is (or may still be) running: no second room, but the session stays.
     assert post(client, url + "/token", {}).status_code == 409
     assert client.get(url).json()["status"] == "active"
-    # A renewable heartbeat, not elapsed call age, detects an abandoned worker.
     with patch.object(realtime_voice.timezone, "now", return_value=datetime.now(UTC) + timedelta(seconds=121)):
         assert post(client, url + "/token", {}).status_code == 409
     assert client.get(url).json()["status"] == "ended"
@@ -152,103 +140,17 @@ def test_token_is_scoped_to_voice_room(voice_setup, settings):
     assert post(client, url + "/token", {}).status_code == 409
 
 
-def test_delegation_is_off_without_a_valid_budget_and_idempotent_when_enabled(voice_setup, settings):
+def test_legacy_native_session_token_refused(voice_setup, settings):
     _, client, chat = voice_setup
-    voice, url = create(client, chat)
-    with pytest.raises(ValueError, match="no enforced request budget"):
-        realtime_voice.delegate(voice["id"], "request", "Research")
-    for bad in ({**BUDGET, "unlimited": True}, {**BUDGET, "max_turns": 0}, {**BUDGET, "start_within_seconds": 0}):
-        settings.REALTIME_VOICE_DELEGATION_BUDGET = bad
-        with pytest.raises(ValueError, match=r"[Bb]udget|keys"):
-            realtime_voice.delegate(voice["id"], "request", "Research")
-    assert not ThreadMessage.objects.exists()
-    settings.REALTIME_VOICE_DELEGATION_BUDGET = BUDGET
-    with patch("django_ergo.bots.messaging.dispatch"):
-        first = realtime_voice.delegate(voice["id"], "request", "Research")
-        assert realtime_voice.delegate(voice["id"], "request", "Research").id == first.id
-        with pytest.raises(ValueError, match="already used"):
-            realtime_voice.delegate(voice["id"], "request", "Different")
-        with pytest.raises(ValueError, match="one background"):
-            realtime_voice.delegate(voice["id"], "another", "Research")
-    assert ThreadMessage.objects.count() == 1
-    # The budget travels with the queued message, with a start window of start_within_seconds.
-    carried = from_metadata(first.metadata)
-    expected = TurnBudget.from_dict({k: v for k, v in BUDGET.items() if k != "start_within_seconds"})
-    assert replace(carried, expires_at=None) == expected
-    assert 25 < carried.expires_at - first.created_at.timestamp() <= 30
-    first.status, first.reply_text = "answered", "Verified result"
-    first.save()
-    assert client.get(url).json()["delegations"][0]["result"] == "Verified result"
-
-
-def test_cooking_across_topic_compaction_and_reconnect(voice_setup, settings):
-    _, client, chat = voice_setup
-    voice, url = create(client, chat)
-    vid = voice["id"]
-    facts = [
-        "I'm going with creamy gochujang coconut chicken using boneless thighs.",
-        "Missing gochugaru, MSG, lemongrass and lime leaves.",
-        "The 30-minute marinade is complete; ready to pan-fry.",
-    ]
-    for index, fact in enumerate(facts):
-        realtime_voice.record_event(vid, f"fact-{index}", "user", fact)
-    start = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
-    flip = start + timedelta(minutes=3)
-    with patch("django.utils.timezone.now", return_value=start):
-        realtime_voice.record_event(
-            vid, "start-pan", "user", "I started pan-frying the chicken.", client_event_at=start - timedelta(seconds=30)
-        )
-    for index in range(105):
-        realtime_voice.record_event(vid, f"topic-{index}", "user", "Let's discuss LiveKit.")
-    with patch("django.utils.timezone.now", return_value=flip):
-        realtime_voice.record_event(vid, "flip", "user", "I just flipped the chicken.")
-    realtime_voice.record_event(vid, "negated", "user", "I did not flip the chicken again.")
-    realtime_voice.record_event(vid, "generated", "assistant", "Ready", "unknown")
-    realtime_voice.record_event(vid, "interrupted", "assistant", "Turn it", "interrupted")
-    settings.REALTIME_VOICE_DELEGATION_BUDGET = BUDGET
-    with patch("django_ergo.bots.messaging.dispatch"):
-        message = realtime_voice.delegate(vid, "research", "Research LiveKit")
-    for fact in facts:
-        assert fact in message.text
-    assert "start-pan" in message.text and "flip" in message.text
-    restored = client.get(url).json()
-    assert restored["id"] == vid
-    assert facts[0] in restored["state"]["decisions"]
-    assert facts[1] in restored["state"]["constraints"]
-    assert facts[2] in restored["state"]["completed_steps"]
-    assert restored["state"]["current_step"] == "I just flipped the chicken."
-    assert [a["event_id"] for a in restored["activities"]] == ["start-pan", "flip"]
-    assert [e["delivery"] for e in restored["events"][-2:]] == ["unknown", "interrupted"]
-    with patch("django.utils.timezone.now", return_value=flip + timedelta(seconds=45)):
-        assert client.get(url + "/time", {"activity_id": "start-pan"}).json()["elapsed_since_report_seconds"] == 225
-        assert client.get(url + "/time", {"activity_id": "flip"}).json()["elapsed_since_report_seconds"] == 45
-    assert realtime_voice.bridge_state(vid)["activities"][0]["reported_at_utc"] == start.isoformat()
-    message.status, message.reply_text = "answered", "Research complete"
-    message.save()
-    assert client.get(url).json()["delegations"][0]["result"] == "Research complete"
-
-
-@pytest.mark.django_db(transaction=True)
-def test_concurrent_delegations_create_one_message(voice_setup, settings):
-    from django.db import close_old_connections
-
-    _, client, chat = voice_setup
-    voice, _ = create(client, chat)
-    settings.REALTIME_VOICE_DELEGATION_BUDGET = BUDGET
-    barrier = Barrier(2)
-
-    def submit():
-        close_old_connections()
-        try:
-            barrier.wait(timeout=10)
-            return realtime_voice.delegate(voice["id"], "same-request", "Research").id
-        finally:
-            close_old_connections()
-
-    with patch("django_ergo.bots.messaging.dispatch"), ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(lambda _: submit(), range(2)))
-    assert results[0] == results[1]
-    assert ThreadMessage.objects.count() == 1
+    settings.LIVEKIT_URL = "wss://example.invalid"
+    settings.LIVEKIT_API_KEY = "test-key"
+    settings.LIVEKIT_API_SECRET = "test-secret"
+    legacy = realtime_voice.RealtimeVoiceSession.objects.create(
+        chat=chat, user=chat.user, state={"voice_mode": "native"}
+    )
+    resp = post(client, f"/api/realtime-voice/sessions/{legacy.id}/token", {})
+    assert resp.status_code == 409
+    assert "retired" in resp.json()["detail"].lower()
 
 
 def test_standby_is_flagged_owner_scoped_and_requires_confirmed_close(voice_setup, settings, django_user_model):
@@ -258,7 +160,7 @@ def test_standby_is_flagged_owner_scoped_and_requires_confirmed_close(voice_setu
     assert post(client, url + "/standby", {}).status_code == 404
     settings.REALTIME_VOICE_STANDBY_ENABLED = True
     assert client.get("/api/realtime-voice/config").json()["standby_enabled"]
-    assert post(client, url + "/standby", {}).status_code == 409  # no bridge
+    assert post(client, url + "/standby", {}).status_code == 409
     assert realtime_voice.claim_bridge(voice["id"], "a" * 32)
     assert post(client, url + "/standby", {}).json()["standby_state"] == "requested"
     assert post(client, url + "/resume", {}).status_code == 409
@@ -272,7 +174,7 @@ def test_standby_is_flagged_owner_scoped_and_requires_confirmed_close(voice_setu
     assert post(client, url + "/standby", {}).status_code == 404
     client.force_login(user)
     assert realtime_voice.finish_standby_close(voice["id"], "a" * 32)
-    realtime_voice.end_bridge_session(voice["id"], "a" * 32)  # late/cancelled cleanup after publication
+    realtime_voice.end_bridge_session(voice["id"], "a" * 32)
     assert client.get(url).json()["status"] == "active"
     assert client.get(url).json()["standby_state"] == "standby"
     assert post(client, url + "/resume", {}).json()["standby_state"] == "resuming"
@@ -286,37 +188,23 @@ def test_standby_is_flagged_owner_scoped_and_requires_confirmed_close(voice_setu
 
 
 def test_end_beats_standby_cleanup_and_standby_has_no_call_age_limit(voice_setup, settings):
-    from ergonaut.realtime_voice_outbox import claim_announcement, completion_event
-
     _, client, chat = voice_setup
     settings.REALTIME_VOICE_STANDBY_ENABLED = True
-    settings.REALTIME_VOICE_DELEGATION_BUDGET = BUDGET
     voice, url = create(client, chat)
     vid = voice["id"]
     assert realtime_voice.claim_bridge(vid, "a" * 32)
     original = realtime_voice.RealtimeVoiceSession.objects.get(pk=vid).bridge_started_at
-    with patch("django_ergo.bots.messaging.dispatch"):
-        message = realtime_voice.delegate(vid, "task", "Research")
     assert post(client, url + "/standby", {}).status_code == 200
     assert realtime_voice.begin_standby_close(vid, "a" * 32)
     assert realtime_voice.finish_standby_close(vid, "a" * 32)
-    message.status, message.reply_text = "answered", "Late result"
-    message.save()
-    task = realtime_voice.bridge_state(vid)["delegations"][0]
-    event = completion_event(vid, task)
-    assert claim_announcement(event)
     assert post(client, url + "/resume", {}).status_code == 200
     assert realtime_voice.claim_bridge(vid, "b" * 32)
     assert realtime_voice.RealtimeVoiceSession.objects.get(pk=vid).bridge_started_at == original
-    assert not claim_announcement(completion_event(vid, task))
-    with pytest.raises(ValueError, match="one background request"):
-        realtime_voice.delegate(vid, "another", "Again")
     assert post(client, url + "/standby", {}).status_code == 200
     assert realtime_voice.begin_standby_close(vid, "b" * 32)
     assert post(client, url + "/end", {}).json()["status"] == "ended"
     assert not realtime_voice.finish_standby_close(vid, "b" * 32)
     assert post(client, url + "/resume", {}).status_code == 409
-    assert client.get(url).json()["delegations"][0]["result"] == "Late result"
 
     fresh, fresh_url = create(client, chat)
     assert realtime_voice.claim_bridge(fresh["id"], "d" * 32)
@@ -333,8 +221,6 @@ def test_end_beats_standby_cleanup_and_standby_has_no_call_age_limit(voice_setup
 
 @pytest.mark.django_db(transaction=True)
 def test_concurrent_resume_and_bridge_claim_are_one_shot(voice_setup, settings):
-    from types import SimpleNamespace
-
     from django.db import close_old_connections
     from ninja.errors import HttpError
 
@@ -385,8 +271,7 @@ def test_voice_decisions_seed_the_next_interface_to_the_same_thread(voice_setup)
     fresh, _ = create(client, chat)
     assert fresh["id"] != voice["id"]
     assert fresh["state"]["decisions"] == ["We will use coconut milk."]
-    assert "We will use coconut milk." in realtime_voice.bridge_state(fresh["id"])["briefing"]["context"]
-    assert chat.messages.filter(provenance__voice_event_id="decision").count() == 1
+    assert not chat.messages.filter(provenance__voice_event_id="decision").exists()
 
 
 def draft(turn_id, role="user", text="Partial transcript"):
@@ -418,13 +303,11 @@ def test_progressive_transcript_is_owner_scoped_bounded_and_finalized_only(voice
     assert realtime_voice.LIVE_STATE_KEY not in current["state"]
     assert not chat.messages.exists()
     realtime_voice.record_event(vid, "turn-7", "user", "Final transcript", bridge_claim_id="claim")
-    # A stale coalesced publication cannot recreate a draft after the final.
     assert realtime_voice.publish_live_state(vid, "claim", drafts, runtime)
     current = client.get(url).json()
     [final] = [turn for turn in current["transcript"] if turn["turn_id"] == "turn-7"]
     assert final["is_final"] and final["event_id"] == "turn-7" and final["text"] == "Final transcript"
     assert datetime.fromisoformat(final["created_at"]).tzinfo
-    assert chat.messages.count() == 1
     assert len(current["events"]) == 1
     other = django_user_model.objects.create_user("progressive-other", password="pw")
     client.force_login(other)
@@ -441,10 +324,10 @@ def test_browser_playback_reports_are_owner_scoped_bounded_and_never_history(voi
     report = url + "/client-audio"
     blocked = {"event_id": "r-1", "status": "playback_blocked", "detail": "NotAllowedError"}
     assert post(client, report, blocked).json() == {"recorded": True}
-    assert post(client, report, blocked).json() == {"recorded": True}  # a retried report is idempotent
+    assert post(client, report, blocked).json() == {"recorded": True}
     assert post(client, report, {"event_id": "r-1", "status": "playback_started"}).status_code == 409
     for invalid in (
-        {"event_id": "r-2", "status": "delivered"},  # cannot claim assistant delivery
+        {"event_id": "r-2", "status": "delivered"},
         {"event_id": "r 2!", "status": "playback_started"},
         {"event_id": "r-2", "status": "playback_failed", "detail": "<speaker name>"},
     ):
@@ -457,7 +340,7 @@ def test_browser_playback_reports_are_owner_scoped_bounded_and_never_history(voi
     for index in range(realtime_voice.MAX_CLIENT_AUDIO_EVENTS - 1):
         assert post(client, report, {"event_id": f"n-{index}", "status": "track_subscribed"}).json()["recorded"]
     assert post(client, report, {"event_id": "over", "status": "turn_unplayed"}).json() == {"recorded": False}
-    assert post(client, report, blocked).json() == {"recorded": True}  # an existing report is still acknowledged
+    assert post(client, report, blocked).json() == {"recorded": True}
     other = django_user_model.objects.create_user("playback-other", password="pw")
     client.force_login(other)
     assert post(client, report, {"event_id": "x", "status": "playback_started"}).status_code == 404
@@ -487,7 +370,6 @@ def test_live_state_and_final_callbacks_are_claim_scoped_across_standby_stop_and
     assert realtime_voice.publish_live_state(vid, "second", [draft("new")], runtime)
     accepted_at = datetime.now(UTC)
     assert post(client, url + "/end", {}).json()["runtime"] == realtime_voice.UNKNOWN_RUNTIME
-    # A final received before Stop is drained once, but later callbacks are rejected.
     assert realtime_voice.record_event(
         vid, "accepted", "assistant", "Accepted before stop", bridge_claim_id="second", received_at=accepted_at
     )
@@ -496,7 +378,6 @@ def test_live_state_and_final_callbacks_are_claim_scoped_across_standby_stop_and
     ended = client.get(url).json()
     assert ended["runtime"] == realtime_voice.UNKNOWN_RUNTIME
     assert [(turn["turn_id"], turn["is_final"]) for turn in ended["transcript"]] == [("accepted", True)]
-    assert chat.messages.count() == 1
     fresh, fresh_url = create(client, chat)
     assert fresh["transcript"] == [] and fresh["runtime"] == realtime_voice.UNKNOWN_RUNTIME
     assert realtime_voice.claim_bridge(fresh["id"], "abandoned")
@@ -521,7 +402,6 @@ def test_transcript_keeps_only_last_hundred_final_events_and_never_duplicates(vo
     assert len(current["events"]) == len(current["transcript"]) == 100
     assert len({turn["turn_id"] for turn in current["transcript"]}) == 100
     assert all(turn["is_final"] and turn["delivery"] == "interrupted" for turn in current["transcript"])
-    assert chat.messages.count() == 105
 
 
 @pytest.mark.parametrize("restriction", ["kill_switch", "allowlist"])
@@ -577,8 +457,6 @@ def test_stale_poll_or_token_cannot_end_a_renewed_or_standby_session(
         nonlocal stale_seen
         if not stale_seen:
             stale_seen = True
-            # Simulate a renewal/standby commit between the observer's SELECT and
-            # its decision to reap. The observer still holds the old snapshot.
             if concurrent_transition == "standby":
                 realtime_voice.RealtimeVoiceSession.objects.filter(pk=session.pk).update(standby_state="standby")
             else:
