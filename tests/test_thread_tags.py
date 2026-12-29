@@ -27,6 +27,7 @@ from django_ergo.bots.tags import set_tags
 from django_ergo.bots.tags import slugify_tag_value
 from django_ergo.bots.tags import tag_hints_for
 from django_ergo.bots.tags import update_tags
+from django_ergo.bots.tags import validate_key
 from django_ergo.bots.tools import ToolContext
 from django_ergo.bots.workers import WorkerContext
 from django_ergo.conversation.models import ConversationSession
@@ -96,6 +97,7 @@ def test_validation_key_value_and_max_tags_limit():
         "_bad:val",
         ".bad:val",
         "a" * 65 + ":val",
+        "foo\n:bar",
         "project:",
         "project:has space",
         "project:a,b",
@@ -105,6 +107,10 @@ def test_validation_key_value_and_max_tags_limit():
     ]:
         with pytest.raises(TagError):
             parse_tag(bad)
+
+    for bad_key in ["foo\n", "foo\r\n", "\nfoo"]:
+        with pytest.raises(TagError):
+            validate_key(bad_key)
 
     user = User.objects.create_user(username="tag-limit-user")
     session = _make_session(user)
@@ -282,11 +288,13 @@ def test_filter_grammar_exact_bare_wildcard_negation_or_and_malformed():
     s2 = _make_session(user, title="s2")
     s3 = _make_session(user, title="s3")
     s4 = _make_session(user, title="s4")
+    s5 = _make_session(user, title="s5")
 
     set_tags(s1, add=["project:storytime", "kind:fix", "urgent"], source="user")
-    set_tags(s2, add=["project:pds", "kind:ops"], source="user")
-    set_tags(s3, add=["project", "kind:test"], source="user")
+    set_tags(s2, add=["project:pds", "kind:ops", "env:prod"], source="user")
+    set_tags(s3, add=["project", "kind:test", "env:prod"], source="user")
     set_tags(s4, add=["my_key:val"], source="user")
+    set_tags(s5, add=["kind:ops", "kind:test"], source="user")
 
     qs = ConversationSession.objects.filter(user=user)
     assert set(filter_sessions(qs, "project:storytime")) == {s1}
@@ -294,10 +302,16 @@ def test_filter_grammar_exact_bare_wildcard_negation_or_and_malformed():
     assert set(filter_sessions(qs, "project:*")) == {s1, s2, s3}
     # Underscore key wildcard must not falsely match other keys.
     assert set(filter_sessions(qs, "my_key:*")) == {s4}
-    assert set(filter_sessions(qs, "-project:*")) == {s4}
+    assert set(filter_sessions(qs, "-project:*")) == {s4, s5}
     assert set(filter_sessions(qs, "-kind:ops")) == {s1, s3, s4}
     assert set(filter_sessions(qs, "project:storytime,project:pds")) == {s1, s2}
-    assert set(filter_sessions(qs, "-kind:ops,-kind:test")) == {s1, s4}
+    # Comma strictly means OR over individually evaluated atoms:
+    # -kind:ops,-kind:test matches sessions missing kind:ops OR missing kind:test.
+    assert set(filter_sessions(qs, "-kind:ops,-kind:test")) == {s1, s2, s3, s4}
+    # Repeated terms are ANDed, so ["-kind:ops", "-kind:test"] excludes both.
+    assert set(filter_sessions(qs, ["-kind:ops", "-kind:test"])) == {s1, s4}
+    # Mixed positive + negative comma OR: kind:ops OR not env:prod.
+    assert set(filter_sessions(qs, "kind:ops,-env:prod")) == {s1, s2, s4, s5}
     assert set(filter_sessions(qs, ["project:*", "-kind:ops"])) == {s1, s3}
     assert set(filter_sessions(qs, ["project:storytime,project:pds", "-kind:ops"])) == {
         s1
@@ -320,7 +334,6 @@ def test_filter_grammar_exact_bare_wildcard_negation_or_and_malformed():
         ",a",
         "a,",
         "BadKey:val",
-        "project:a,-kind:ops",
         "- project:a",
     ]:
         with pytest.raises(TagError):

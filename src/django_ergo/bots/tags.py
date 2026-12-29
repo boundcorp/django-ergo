@@ -34,7 +34,7 @@ if TYPE_CHECKING:
 
     from django_ergo.conversation.models import ConversationSession
 
-KEY_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+KEY_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
 KEY_MAX = 64
 VALUE_MAX = 128
 MAX_TAGS_PER_THREAD = 32
@@ -105,12 +105,11 @@ class TagAtom:
 @dataclass(frozen=True)
 class TagFilterClause:
     atoms: tuple[TagAtom, ...]
-    negated: bool
 
 
 def validate_key(key: str) -> str:
-    """Validate a tag key against ``^[a-z0-9][a-z0-9._-]{0,63}$``."""
-    if not isinstance(key, str) or not KEY_PATTERN.match(key):
+    """Validate a tag key against ``\\A[a-z0-9][a-z0-9._-]{0,63}\\Z``."""
+    if not isinstance(key, str) or not KEY_PATTERN.fullmatch(key):
         msg = f"Invalid tag key {key!r}: must match ^[a-z0-9][a-z0-9._-]{{0,63}}$"
         raise TagError(msg)
     return key
@@ -607,7 +606,7 @@ def parse_tag_atom(raw: str) -> TagAtom:
 
 
 def parse_tag_filter(term: str) -> TagFilterClause:
-    """Parse one filter term; comma-separated atoms are ORed (or NORed if all negated)."""
+    """Parse one filter term; comma-separated atoms are ORed."""
     if not isinstance(term, str):
         msg = f"Tag filter {term!r} must be a string"
         raise TagError(msg)
@@ -620,14 +619,7 @@ def parse_tag_filter(term: str) -> TagFilterClause:
         msg = f"Malformed tag filter {term!r}: empty clause around ','"
         raise TagError(msg)
     atoms = tuple(parse_tag_atom(part) for part in parts)
-    polarities = {atom.negated for atom in atoms}
-    if len(polarities) > 1:
-        msg = (
-            f"Cannot mix positive and negated tags in {term!r}; "
-            "pass separate tag filter terms instead"
-        )
-        raise TagError(msg)
-    return TagFilterClause(atoms=atoms, negated=atoms[0].negated)
+    return TagFilterClause(atoms=atoms)
 
 
 def parse_tag_filters(tags: str | Sequence[str] | None) -> list[TagFilterClause]:
@@ -638,26 +630,34 @@ def parse_tag_filters(tags: str | Sequence[str] | None) -> list[TagFilterClause]
     return [parse_tag_filter(term) for term in terms]
 
 
-def _clause_q(clause: TagFilterClause) -> Q:
-    exact = [
-        format_tag(atom.key, atom.value) for atom in clause.atoms if not atom.wildcard
-    ]
-    wildcards = [atom.key for atom in clause.atoms if atom.wildcard]
-    parts: list[Q] = []
-    if len(exact) == 1:
-        parts.append(Q(tags__contains=exact))
-    elif len(exact) > 1:
-        parts.append(Q(tags__overlap=exact))
-    parts.extend(
-        Q(
+def _atom_q(atom: TagAtom) -> Q:
+    if atom.wildcard:
+        base = Q(
             RawSQL(
                 "EXISTS (SELECT 1 FROM unnest(tags) AS _tag "
                 "WHERE split_part(_tag, ':', 1) = %s)",
-                [key],
+                [atom.key],
                 output_field=BooleanField(),
             )
         )
-        for key in wildcards
+    else:
+        base = Q(tags__contains=[format_tag(atom.key, atom.value)])
+    return ~base if atom.negated else base
+
+
+def _clause_q(clause: TagFilterClause) -> Q:
+    positive_exact = [
+        format_tag(atom.key, atom.value)
+        for atom in clause.atoms
+        if not atom.negated and not atom.wildcard
+    ]
+    parts: list[Q] = []
+    if len(positive_exact) == 1:
+        parts.append(Q(tags__contains=positive_exact))
+    elif len(positive_exact) > 1:
+        parts.append(Q(tags__overlap=positive_exact))
+    parts.extend(
+        _atom_q(atom) for atom in clause.atoms if atom.negated or atom.wildcard
     )
     return reduce(operator.or_, parts)
 
@@ -665,12 +665,10 @@ def _clause_q(clause: TagFilterClause) -> Q:
 def filter_sessions(qs: QuerySet, tags: str | Sequence[str] | None = None) -> QuerySet:
     """Filter a ``ConversationSession`` queryset using the tag filter grammar.
 
-    Repeated terms are ANDed. Within one term, commas OR atoms together (or for
-    all-negated terms like ``-kind:ops,-kind:test``, exclude sessions matching
-    any of the negated atoms).
+    Repeated terms are ANDed. Within one term, commas OR individually evaluated
+    atoms together (each atom applies its own ``-`` negation before ORing).
     """
     clauses = parse_tag_filters(tags)
     for clause in clauses:
-        predicate = _clause_q(clause)
-        qs = qs.exclude(predicate) if clause.negated else qs.filter(predicate)
+        qs = qs.filter(_clause_q(clause))
     return qs

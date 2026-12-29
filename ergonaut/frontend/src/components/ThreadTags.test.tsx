@@ -197,6 +197,72 @@ describe('TagFilterControl & filtered pages', () => {
     })
     expect(calls.some(c => JSON.stringify(c).includes('kind:*'))).toBe(true)
   })
+
+  test('ignores stale async api.sessions responses on ThreadsPage', async () => {
+    const deferreds: Array<{ resolve: (rows: Session[]) => void }> = []
+    api.sessions = mock(
+      () =>
+        new Promise<Session[]>(resolve => {
+          deferreds.push({ resolve })
+        }),
+    ) as typeof api.sessions
+    api.botTags = mock(async () => hints) as typeof api.botTags
+
+    act(() => {
+      root.render(
+        <MemoryRouter initialEntries={['/threads?tag=first']}>
+          <ThreadsPage
+            user={user}
+            bots={[bot]}
+            sessions={[makeSession('base', { tags: ['other:1'] })]}
+            pins={{}}
+            state="ready"
+            onChange={async () => {}}
+          />
+        </MemoryRouter>,
+      )
+    })
+    expect(deferreds).toHaveLength(1)
+
+    const input = container.querySelector('input[aria-label="Filter by tag"]') as HTMLInputElement
+    setInput(input, 'second')
+    act(() => {
+      input.closest('form')!.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(deferreds).toHaveLength(2)
+
+    await act(async () => {
+      deferreds[1].resolve([makeSession('newer', { tags: ['second'] })])
+    })
+    expect(container.textContent).toContain('Thread newer')
+
+    await act(async () => {
+      deferreds[0].resolve([makeSession('stale', { tags: ['first'] })])
+    })
+    expect(container.textContent).toContain('Thread newer')
+    expect(container.textContent).not.toContain('Thread stale')
+
+    // Clearing all tags invalidates any in-flight request.
+    setInput(input, 'third')
+    act(() => {
+      input.closest('form')!.dispatchEvent(new win.Event('submit', { bubbles: true, cancelable: true }))
+    })
+    expect(deferreds).toHaveLength(3)
+
+    const removeButtons = Array.from(container.querySelectorAll('button[aria-label^="Remove tag filter "]'))
+    for (const btn of removeButtons) {
+      act(() => {
+        ;(btn as HTMLButtonElement).click()
+      })
+    }
+    expect(container.textContent).toContain('Thread base')
+
+    await act(async () => {
+      deferreds[2].resolve([makeSession('stale-after-clear', { tags: ['third'] })])
+    })
+    expect(container.textContent).toContain('Thread base')
+    expect(container.textContent).not.toContain('Thread stale-after-clear')
+  })
 })
 
 describe('InlineTagEditor (Chat)', () => {

@@ -81,10 +81,11 @@ terms and compiles them against `ConversationSession.tags` (using GIN `@>` /
 - **Exact**: `project:storytime` (or bare `urgent` for `value == ""`)
 - **Wildcard**: `project:*` (matches any active tag whose key is `project`)
 - **Negation**: `-kind:ops`, `-project:*` (excludes matching sessions)
-- **Comma OR within one term**: `project:storytime,project:pds` (or
-  `-kind:ops,-kind:test` to exclude sessions matching either; mixing positive
-  and negated atoms in one comma term is rejected)
-- **Repeated terms ANDed**: `["project:storytime", "-kind:ops"]`
+- **Comma OR within one term**: `project:storytime,project:pds` (or mixed
+  `kind:ops,-env:prod`, or `-kind:ops,-kind:test` which ORs the negated atoms:
+  matches sessions without `kind:ops` OR without `kind:test`)
+- **Repeated terms ANDed**: `["project:storytime", "-kind:ops"]` (or
+  `["-kind:ops", "-kind:test"]` to exclude both)
 
 Malformed expressions raise `TagError` (HTTP 400 in the API, `ToolError` in
 agent tools).

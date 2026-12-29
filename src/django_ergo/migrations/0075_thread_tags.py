@@ -4,55 +4,95 @@ import django.contrib.postgres.fields
 import django.contrib.postgres.indexes
 import django.db.models.deletion
 from django.conf import settings
-from django.db import migrations, models
+from django.db import migrations
+from django.db import models
 
 
 class Migration(migrations.Migration):
-
     dependencies = [
-        ('django_ergo', '0074_fireworks_metered_engine_type'),
+        ("django_ergo", "0074_fireworks_metered_engine_type"),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 
     operations = [
         migrations.CreateModel(
-            name='ThreadTag',
+            name="ThreadTag",
             fields=[
-                ('id', models.AutoField(auto_created=True, primary_key=True, serialize=False, verbose_name='ID')),
-                ('key', models.CharField(max_length=64)),
-                ('value', models.CharField(blank=True, default='', max_length=128)),
-                ('source', models.CharField(choices=[('user', 'User'), ('agent', 'Agent'), ('derived', 'Derived')], max_length=10)),
-                ('actor', models.CharField(blank=True, default='', max_length=120)),
-                ('reason', models.CharField(blank=True, default='', max_length=300)),
-                ('created_at', models.DateTimeField(auto_now_add=True)),
-                ('removed_at', models.DateTimeField(blank=True, default=None, null=True)),
-                ('removed_by', models.CharField(blank=True, default='', max_length=120)),
+                (
+                    "id",
+                    models.AutoField(
+                        auto_created=True,
+                        primary_key=True,
+                        serialize=False,
+                        verbose_name="ID",
+                    ),
+                ),
+                ("key", models.CharField(max_length=64)),
+                ("value", models.CharField(blank=True, default="", max_length=128)),
+                (
+                    "source",
+                    models.CharField(
+                        choices=[
+                            ("user", "User"),
+                            ("agent", "Agent"),
+                            ("derived", "Derived"),
+                        ],
+                        max_length=10,
+                    ),
+                ),
+                ("actor", models.CharField(blank=True, default="", max_length=120)),
+                ("reason", models.CharField(blank=True, default="", max_length=300)),
+                ("created_at", models.DateTimeField(auto_now_add=True)),
+                (
+                    "removed_at",
+                    models.DateTimeField(blank=True, default=None, null=True),
+                ),
+                (
+                    "removed_by",
+                    models.CharField(blank=True, default="", max_length=120),
+                ),
             ],
         ),
         migrations.AddField(
-            model_name='conversationsession',
-            name='tags',
-            field=django.contrib.postgres.fields.ArrayField(base_field=models.CharField(max_length=200), blank=True, default=list),
+            model_name="conversationsession",
+            name="tags",
+            field=django.contrib.postgres.fields.ArrayField(
+                base_field=models.CharField(max_length=200), blank=True, default=list
+            ),
         ),
         migrations.AddIndex(
-            model_name='conversationsession',
-            index=django.contrib.postgres.indexes.GinIndex(fields=['tags'], name='session_tags_gin'),
+            model_name="conversationsession",
+            index=django.contrib.postgres.indexes.GinIndex(
+                fields=["tags"], name="session_tags_gin"
+            ),
         ),
         migrations.AddField(
-            model_name='threadtag',
-            name='session',
-            field=models.ForeignKey(on_delete=django.db.models.deletion.CASCADE, related_name='thread_tags', to='django_ergo.conversationsession'),
+            model_name="threadtag",
+            name="session",
+            field=models.ForeignKey(
+                on_delete=django.db.models.deletion.CASCADE,
+                related_name="thread_tags",
+                to="django_ergo.conversationsession",
+            ),
         ),
         migrations.AddIndex(
-            model_name='threadtag',
-            index=models.Index(fields=['key', 'value'], name='django_ergo_key_c87607_idx'),
+            model_name="threadtag",
+            index=models.Index(
+                fields=["key", "value"], name="django_ergo_key_c87607_idx"
+            ),
         ),
         migrations.AddIndex(
-            model_name='threadtag',
-            index=models.Index(fields=['session', 'removed_at'], name='django_ergo_session_9857d9_idx'),
+            model_name="threadtag",
+            index=models.Index(
+                fields=["session", "removed_at"], name="django_ergo_session_9857d9_idx"
+            ),
         ),
         migrations.AddConstraint(
-            model_name='threadtag',
-            constraint=models.UniqueConstraint(condition=models.Q(('removed_at__isnull', True)), fields=('session', 'key', 'value'), name='unique_active_thread_tag'),
+            model_name="threadtag",
+            constraint=models.UniqueConstraint(
+                condition=models.Q(("removed_at__isnull", True)),
+                fields=("session", "key", "value"),
+                name="unique_active_thread_tag",
+            ),
         ),
     ]

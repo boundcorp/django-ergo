@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import type { Bot, Session, SidebarPin, TagHints, User } from '../api'
 import { api } from '../api'
@@ -35,6 +35,7 @@ export function ThreadsPage({
   const [filteredSessions, setFilteredSessions] = useState<Session[] | null>(null)
   const [tagError, setTagError] = useState('')
   const [botHints, setBotHints] = useState<TagHints | null>(null)
+  const requestIdRef = useRef(0)
 
   const updateFilters = useCallback(
     (nextBot: string, nextTags: string[]) => {
@@ -49,6 +50,7 @@ export function ThreadsPage({
   )
 
   const loadFiltered = useCallback(async () => {
+    const requestId = ++requestIdRef.current
     if (!activeTags.length) {
       setFilteredSessions(null)
       setTagError('')
@@ -56,15 +58,20 @@ export function ThreadsPage({
     }
     try {
       const rows = await api.sessions({ bot, tag: activeTags })
+      if (requestId !== requestIdRef.current) return
       setFilteredSessions(rows)
       setTagError('')
     } catch (e) {
+      if (requestId !== requestIdRef.current) return
       setTagError(e instanceof Error ? e.message : String(e))
     }
   }, [bot, tagKey])
 
   useEffect(() => {
     void loadFiltered()
+    return () => {
+      requestIdRef.current += 1
+    }
   }, [loadFiltered])
 
   useEffect(() => {
