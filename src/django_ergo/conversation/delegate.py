@@ -131,6 +131,39 @@ def owner_matches(user, owner: str) -> bool:
     return owner in names
 
 
+def _non_bot_attachment_refusal(
+    non_bot_attachments: list,
+    own_ref: str,
+    attributed_user_sequences: list[int],
+) -> tuple[str, bool]:
+    """Verify every non-bot attachment is a sealed owner upload or bound to an attributed user turn."""
+    from django_ergo.conversation.attachments import UPLOAD_ATTRIBUTION_KEY
+    from django_ergo.conversation.attachments import verified_upload_user_id
+    from django_ergo.conversation.models import AttachmentSource
+
+    attributed_sequence_set = set(attributed_user_sequences)
+    for attachment in non_bot_attachments:
+        meta = attachment.metadata if isinstance(attachment.metadata, dict) else {}
+        verified_uploader = verified_upload_user_id(attachment)
+        if attachment.source == AttachmentSource.UPLOAD:
+            if verified_uploader != own_ref:
+                return (
+                    "this chat contains user content with unverified authorship",
+                    True,
+                )
+            continue
+        if (
+            attachment.message_sequence is None
+            or attachment.message_sequence not in attributed_sequence_set
+        ):
+            return "this chat contains user content with unverified authorship", True
+        if (
+            UPLOAD_ATTRIBUTION_KEY in meta or "uploaded_as" in meta
+        ) and verified_uploader != own_ref:
+            return "this chat contains user content with unverified authorship", True
+    return "", False
+
+
 def owner_only_decision(  # noqa: C901, PLR0911, PLR0912
     session: ConversationSession, owner: str, *, bot_owner_only=None
 ) -> tuple[str, bool]:
@@ -204,6 +237,17 @@ def owner_only_decision(  # noqa: C901, PLR0911, PLR0912
             continue
         return f"this chat has another participant ({kind or 'unknown'})", False
 
+    from django_ergo.conversation.attachments import verified_upload_user_id
+    from django_ergo.conversation.models import AttachmentSource
+
+    non_bot_attachments = list(session.attachments.exclude(source=AttachmentSource.BOT))
+    if any(
+        (uploader := verified_upload_user_id(attachment)) is not None
+        and uploader != own_ref
+        for attachment in non_bot_attachments
+    ):
+        return "this chat has another participant (django_user)", False
+
     # Phase 2: fallback-eligible legacy/privacy provenance checks.
     if (session.metadata or {}).get("privacy_origin"):
         return "this chat has a private origin", True
@@ -239,16 +283,9 @@ def owner_only_decision(  # noqa: C901, PLR0911, PLR0912
     ):
         return "this chat contains user content with unverified authorship", True
 
-    # Positive attachment attribution: every non-bot attachment must be bound
-    # to a verified user message sequence (message_sequence=None uploads or
-    # orphaned/unattributed sequences fail closed to provenance fallback).
-    non_bot_attachments = session.attachments.exclude(source="bot")
-    if non_bot_attachments.filter(
-        Q(message_sequence__isnull=True)
-        | ~Q(message_sequence__in=attributed_user_sequences)
-    ).exists():
-        return "this chat contains user content with unverified authorship", True
-    return "", False
+    return _non_bot_attachment_refusal(
+        non_bot_attachments, own_ref, attributed_user_sequences
+    )
 
 
 def owner_only_refusal(

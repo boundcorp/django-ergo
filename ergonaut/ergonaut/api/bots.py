@@ -1547,6 +1547,22 @@ def queue_and_report(session: ConversationSession, **turn) -> dict:
     return latest_turn(session, queued=queued)
 
 
+def request_auth_method(request) -> str:
+    """Return the server-verified auth channel ('ergonaut_api_key', 'ergonaut_session', or '')."""
+    if getattr(request, "_ergonaut_auth_method", None) == "api_key":
+        return "ergonaut_api_key"
+    auth_user = getattr(request, "auth", None)
+    user = getattr(request, "user", None)
+    if (
+        user is not None
+        and getattr(user, "is_authenticated", False)
+        and auth_user is not None
+        and getattr(user, "pk", None) == getattr(auth_user, "pk", None)
+    ):
+        return "ergonaut_session"
+    return ""
+
+
 @router.post("/sessions/{session_id}/messages", response=TurnOut)
 async def send_message(request, session_id: str, data: MessageIn):
     session = await get_session(request, session_id)
@@ -1573,13 +1589,12 @@ async def send_message(request, session_id: str, data: MessageIn):
         author_id = (
             str(auth_user.pk) if auth_user is not None and getattr(auth_user, "is_authenticated", False) else None
         )
-        if getattr(request, "_ergonaut_auth_method", None) == "api_key":
+        auth_method = request_auth_method(request)
+        if auth_method == "ergonaut_api_key":
             return None, author_id, author_id
-        user = request.user
-        interactive_id = (
-            str(user.pk) if user.is_authenticated and auth_user is not None and user.pk == auth_user.pk else None
-        )
-        return interactive_id, author_id or interactive_id, None
+        if auth_method == "ergonaut_session":
+            return author_id, author_id, None
+        return None, author_id, None
 
     principal, author_user_id, api_key_user_id = await sync_to_async(auth_principals, thread_sensitive=True)()
     queued = await sync_to_async(queue_message)(
@@ -2501,6 +2516,8 @@ def upload_attachment(request, session_id: str, file: UploadedFile = File(...)):
         media_type=file.content_type if file.content_type not in ("", "application/octet-stream") else "",
         source="upload",
         metadata={"uploaded_by": request.auth.get_username()},
+        uploaded_by_user=request.auth,
+        authenticated_by=request_auth_method(request),
     )
     return attachment_out(row)
 
