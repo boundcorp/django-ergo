@@ -12,15 +12,19 @@ from typing import Any
 from django.apps import apps
 
 from django_ergo.async_tasks.reaper import reap_all_stale_tasks
+from django_ergo.async_tasks.types import CURRENT_CELERY_EXECUTION
 from django_ergo.async_tasks.types import CURRENT_CELERY_TASK_ID
 from django_ergo.async_tasks.types import AsyncTaskError
 from django_ergo.async_tasks.types import AsyncTaskStatus
+from django_ergo.async_tasks.types import CeleryExecutionContext
 from django_ergo.async_tasks.types import validate_task_name
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
 logger = logging.getLogger(__name__)
+
+CONTINUATION_HEADER = "django_ergo_continuation"
 
 try:
     from celery import current_app
@@ -42,6 +46,29 @@ class DispatchRequest:
     kwargs: dict[str, Any]
     task_id: str
     apply_options: Mapping[str, Any]
+    acks_late: bool = False
+    reject_on_worker_lost: bool = False
+    continuation: bool = False
+
+
+def _context_from_celery_task(task_self: Any) -> CeleryExecutionContext:
+    req = getattr(task_self, "request", None)
+    task_id = getattr(req, "id", None)
+    hostname = getattr(req, "hostname", None)
+    retries = int(getattr(req, "retries", 0) or 0)
+    is_eager = bool(getattr(req, "is_eager", False))
+    called_directly = bool(getattr(req, "called_directly", False))
+    headers = getattr(req, "headers", None) or {}
+    continuation = bool(headers.get(CONTINUATION_HEADER, False)) or retries > 0
+    retry_fn = None if called_directly else getattr(task_self, "retry", None)
+    return CeleryExecutionContext(
+        task_id=task_id,
+        hostname=hostname,
+        retries=retries,
+        is_eager=is_eager,
+        continuation=continuation,
+        retry_fn=retry_fn,
+    )
 
 
 def _execute_model_async_task(
@@ -50,7 +77,7 @@ def _execute_model_async_task(
     pk: Any,
     task_name: str,
     *args: Any,
-    celery_task_id: str | None = None,
+    execution_context: CeleryExecutionContext | None = None,
     **kwargs: Any,
 ) -> Any:
     """Resolve ``(app_label, model_name)`` and invoke ``async_<task_name>_run``."""
@@ -64,17 +91,22 @@ def _execute_model_async_task(
         )
         raise AsyncTaskError(msg)
 
-    token = CURRENT_CELERY_TASK_ID.set(celery_task_id)
+    ctx = execution_context or CeleryExecutionContext()
+    id_token = CURRENT_CELERY_TASK_ID.set(ctx.task_id)
+    ctx_token = CURRENT_CELERY_EXECUTION.set(ctx)
     try:
         return runner(pk, *args, **kwargs)
     finally:
-        CURRENT_CELERY_TASK_ID.reset(token)
+        CURRENT_CELERY_EXECUTION.reset(ctx_token)
+        CURRENT_CELERY_TASK_ID.reset(id_token)
 
 
 if shared_task is not None:
 
     @shared_task(
         bind=True,
+        acks_late=False,
+        reject_on_worker_lost=False,
         name="django_ergo.async_tasks.run_model_async_task",
     )
     def run_model_async_task(
@@ -87,14 +119,65 @@ if shared_task is not None:
         **kwargs: Any,
     ) -> Any:
         """Generic Celery task dispatching to ``Model.async_<task_name>_run``."""
-        celery_task_id = getattr(getattr(self, "request", None), "id", None)
         return _execute_model_async_task(
             app_label,
             model_name,
             pk,
             task_name,
             *args,
-            celery_task_id=celery_task_id,
+            execution_context=_context_from_celery_task(self),
+            **kwargs,
+        )
+
+    @shared_task(
+        bind=True,
+        acks_late=True,
+        reject_on_worker_lost=False,
+        name="django_ergo.async_tasks.run_model_async_task_acks_late",
+    )
+    def run_model_async_task_acks_late(
+        self: Any,
+        app_label: str,
+        model_name: str,
+        pk: Any,
+        task_name: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Generic Celery task (``acks_late=True``) dispatching to ``Model.async_<task_name>_run``."""
+        return _execute_model_async_task(
+            app_label,
+            model_name,
+            pk,
+            task_name,
+            *args,
+            execution_context=_context_from_celery_task(self),
+            **kwargs,
+        )
+
+    @shared_task(
+        bind=True,
+        acks_late=True,
+        reject_on_worker_lost=True,
+        name="django_ergo.async_tasks.run_model_async_task_idempotent",
+    )
+    def run_model_async_task_idempotent(
+        self: Any,
+        app_label: str,
+        model_name: str,
+        pk: Any,
+        task_name: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Generic Celery task for ``idempotent`` preset (``acks_late=True, reject_on_worker_lost=True``)."""
+        return _execute_model_async_task(
+            app_label,
+            model_name,
+            pk,
+            task_name,
+            *args,
+            execution_context=_context_from_celery_task(self),
             **kwargs,
         )
 
@@ -102,11 +185,20 @@ if shared_task is not None:
     def reap_stale_async_tasks(
         stale_after_seconds: float = 300.0,
         status: str = AsyncTaskStatus.TIMED_OUT,
+        worker_hostname: str | None = None,
+        queued_stale_after_seconds: float | None = None,
     ) -> dict[str, list[Any]]:
-        """Periodic Celery task reaping stale ``IN_PROGRESS`` model async tasks."""
+        """Periodic Celery task reaping stale ``IN_PROGRESS`` (and optionally ``QUEUED``) tasks."""
+        queued_stale_after = (
+            timedelta(seconds=queued_stale_after_seconds)
+            if queued_stale_after_seconds is not None
+            else None
+        )
         return reap_all_stale_tasks(
             stale_after=timedelta(seconds=stale_after_seconds),
             status=status,
+            worker_hostname=worker_hostname,
+            queued_stale_after=queued_stale_after,
         )
 
 else:
@@ -129,14 +221,59 @@ else:
             **kwargs,
         )
 
+    def run_model_async_task_acks_late(
+        app_label: str,
+        model_name: str,
+        pk: Any,
+        task_name: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Fallback acks_late runner when Celery is not installed."""
+        return _execute_model_async_task(
+            app_label,
+            model_name,
+            pk,
+            task_name,
+            *args,
+            **kwargs,
+        )
+
+    def run_model_async_task_idempotent(
+        app_label: str,
+        model_name: str,
+        pk: Any,
+        task_name: str,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Any:
+        """Fallback idempotent runner when Celery is not installed."""
+        return _execute_model_async_task(
+            app_label,
+            model_name,
+            pk,
+            task_name,
+            *args,
+            **kwargs,
+        )
+
     def reap_stale_async_tasks(
         stale_after_seconds: float = 300.0,
         status: str = AsyncTaskStatus.TIMED_OUT,
+        worker_hostname: str | None = None,
+        queued_stale_after_seconds: float | None = None,
     ) -> dict[str, list[Any]]:
         """Fallback reaper when Celery is not installed."""
+        queued_stale_after = (
+            timedelta(seconds=queued_stale_after_seconds)
+            if queued_stale_after_seconds is not None
+            else None
+        )
         return reap_all_stale_tasks(
             stale_after=timedelta(seconds=stale_after_seconds),
             status=status,
+            worker_hostname=worker_hostname,
+            queued_stale_after=queued_stale_after,
         )
 
 
@@ -147,18 +284,40 @@ def is_celery_eager() -> bool:
     return bool(getattr(current_app.conf, "task_always_eager", False))
 
 
+def select_celery_task(
+    *,
+    acks_late: bool = False,
+    reject_on_worker_lost: bool = False,
+) -> Any:
+    """Select the shared Celery task matching ``(acks_late, reject_on_worker_lost)``."""
+    if acks_late and reject_on_worker_lost:
+        return run_model_async_task_idempotent
+    if acks_late:
+        return run_model_async_task_acks_late
+    return run_model_async_task
+
+
 def dispatch_model_async_task(request: DispatchRequest) -> Any:
-    """Enqueue ``run_model_async_task`` via Celery ``apply_async``."""
+    """Enqueue the appropriate shared Celery task via ``apply_async``."""
     if shared_task is None:
         msg = (
             "Celery is required to dispatch async tasks. "
-            "Install 'django-ergo[async-tasks]' or pass a custom dispatcher."
+            "Install 'django-ergo[celery]' or pass a custom dispatcher."
         )
         raise AsyncTaskError(msg)
 
+    target_task = select_celery_task(
+        acks_late=request.acks_late,
+        reject_on_worker_lost=request.reject_on_worker_lost,
+    )
     options = dict(request.apply_options)
     options.pop("task_id", None)
-    return run_model_async_task.apply_async(
+    if request.continuation:
+        headers = dict(options.pop("headers", None) or {})
+        headers[CONTINUATION_HEADER] = True
+        options["headers"] = headers
+
+    return target_task.apply_async(
         args=[
             request.app_label,
             request.model_name,

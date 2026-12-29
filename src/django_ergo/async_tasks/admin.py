@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import TYPE_CHECKING
 from typing import Any
 
 from django.contrib import admin
 from django.contrib import messages
+from django.utils import timezone
 from django.utils.html import format_html
 
+from django_ergo.async_tasks.reaper import reap_stale_tasks
 from django_ergo.async_tasks.types import AsyncTaskAlreadyRunningError
 from django_ergo.async_tasks.types import AsyncTaskInvalidStateError
 from django_ergo.async_tasks.types import AsyncTaskStatus
@@ -21,6 +24,7 @@ if TYPE_CHECKING:
 
 _STATUS_COLORS: dict[str, str] = {
     AsyncTaskStatus.PENDING: "#6b7280",
+    AsyncTaskStatus.QUEUED: "#0891b2",
     AsyncTaskStatus.IN_PROGRESS: "#2563eb",
     AsyncTaskStatus.COMPLETED: "#16a34a",
     AsyncTaskStatus.FAILED: "#dc2626",
@@ -28,8 +32,20 @@ _STATUS_COLORS: dict[str, str] = {
     AsyncTaskStatus.TIMED_OUT: "#9333ea",
 }
 
+_RETRYABLE_ADMIN_STATUSES: frozenset[str] = frozenset(
+    {
+        AsyncTaskStatus.FAILED,
+        AsyncTaskStatus.TIMED_OUT,
+    }
+)
+
 _SECONDS_PER_MINUTE = 60
 _SECONDS_PER_HOUR = 3600
+_ERROR_PREVIEW_MAX_LEN = 120
+
+
+class AsyncTaskAdminMixin:
+    """Base class inherited by all admin mixins from ``make_async_task_admin_mixin``."""
 
 
 @dataclass(frozen=True)
@@ -37,17 +53,22 @@ class _AdminTaskSpec:
     task_name: str
     prefix: str
     label: str
+    stale_after: timedelta
     field_names: tuple[str, ...]
     start_action_name: str
     cancel_action_name: str
+    retry_failed_action_name: str
     reset_action_name: str
+    reap_action_name: str
 
     @property
-    def action_names(self) -> tuple[str, str, str]:
+    def action_names(self) -> tuple[str, str, str, str, str]:
         return (
             self.start_action_name,
             self.cancel_action_name,
+            self.retry_failed_action_name,
             self.reset_action_name,
+            self.reap_action_name,
         )
 
 
@@ -92,6 +113,47 @@ def _render_progress_display(obj: Any, spec: _AdminTaskSpec) -> str:
     if eta is not None:
         parts.append(f"ETA ~{_format_duration(eta)}")
     return " — ".join(parts)
+
+
+def _render_duration_display(obj: Any, spec: _AdminTaskSpec) -> str:
+    started = getattr(obj, f"{spec.prefix}_started_at", None)
+    if started is None:
+        return "—"
+    completed = getattr(obj, f"{spec.prefix}_completed_at", None)
+    end = completed if completed is not None else timezone.now()
+    return _format_duration(max(0.0, (end - started).total_seconds()))
+
+
+def _render_task_id_display(obj: Any, spec: _AdminTaskSpec) -> str:
+    task_id = getattr(obj, f"{spec.prefix}_task_id", None)
+    return str(task_id) if task_id else "—"
+
+
+def _render_error_preview(obj: Any, spec: _AdminTaskSpec) -> str:
+    raw = getattr(obj, f"{spec.prefix}_error", None)
+    if not raw:
+        tb = getattr(obj, f"{spec.prefix}_traceback", None) or ""
+        lines = [line.strip() for line in tb.splitlines() if line.strip()]
+        raw = lines[-1] if lines else ""
+    if not raw:
+        return "—"
+    compact = " ".join(str(raw).split())
+    if len(compact) <= _ERROR_PREVIEW_MAX_LEN:
+        return compact
+    return f"{compact[: _ERROR_PREVIEW_MAX_LEN - 1]}…"
+
+
+def _render_worker_hostname_display(obj: Any, spec: _AdminTaskSpec) -> str:
+    hostname = getattr(obj, f"{spec.prefix}_worker_hostname", "") or ""
+    return str(hostname) if hostname else "—"
+
+
+def _render_heartbeat_display(obj: Any, spec: _AdminTaskSpec) -> str:
+    hb = getattr(obj, f"{spec.prefix}_heartbeat_at", None)
+    if hb is None:
+        return "—"
+    local_hb = timezone.localtime(hb) if timezone.is_aware(hb) else hb
+    return local_hb.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _run_start_action(
@@ -149,6 +211,38 @@ def _run_cancel_action(
         )
 
 
+def _run_retry_failed_action(
+    model_admin: Any,
+    request: HttpRequest,
+    queryset: QuerySet[Any],
+    spec: _AdminTaskSpec,
+) -> None:
+    retried = 0
+    skipped = 0
+    for obj in queryset:
+        current_status = getattr(obj, f"{spec.prefix}_status", None)
+        if current_status not in _RETRYABLE_ADMIN_STATUSES:
+            skipped += 1
+            continue
+        try:
+            getattr(obj, f"{spec.prefix}_start")()
+            retried += 1
+        except (AsyncTaskAlreadyRunningError, AsyncTaskInvalidStateError):
+            skipped += 1
+    if retried:
+        model_admin.message_user(
+            request,
+            f"Retried {retried} failed {spec.label} task(s).",
+            level=messages.SUCCESS,
+        )
+    if skipped:
+        model_admin.message_user(
+            request,
+            f"Skipped {skipped} {spec.label} task(s) (not failed/timed out or not restartable).",
+            level=messages.INFO,
+        )
+
+
 def _run_reset_action(
     model_admin: Any,
     request: HttpRequest,
@@ -164,6 +258,81 @@ def _run_reset_action(
         f"Reset {count} {spec.label} task(s) to pending.",
         level=messages.SUCCESS,
     )
+
+
+def _run_reap_action(
+    model_admin: Any,
+    request: HttpRequest,
+    queryset: QuerySet[Any],
+    spec: _AdminTaskSpec,
+) -> None:
+    selected_pks = set(queryset.values_list("pk", flat=True))
+    if not selected_pks:
+        return
+    reaped = reap_stale_tasks(
+        queryset.model,
+        spec.task_name,
+        stale_after=spec.stale_after,
+        pks=selected_pks,
+    )
+    reaped_count = len(reaped)
+    skipped_count = len(selected_pks) - reaped_count
+    if reaped_count:
+        model_admin.message_user(
+            request,
+            f"Reaped {reaped_count} stale {spec.label} task(s).",
+            level=messages.SUCCESS,
+        )
+    if skipped_count:
+        model_admin.message_user(
+            request,
+            f"Skipped {skipped_count} {spec.label} task(s) "
+            "(not stale or not in progress).",
+            level=messages.INFO,
+        )
+
+
+def _build_admin_displays(spec: _AdminTaskSpec) -> dict[str, Any]:
+    prefix = spec.prefix
+    label = spec.label
+
+    @admin.display(description=f"{label} status", ordering=f"{prefix}_status")
+    def status_badge(self: Any, obj: Any) -> str:
+        return _render_status_badge(obj, spec)
+
+    @admin.display(description=f"{label} progress", ordering=f"{prefix}_progress_pct")
+    def progress_display(self: Any, obj: Any) -> str:
+        return _render_progress_display(obj, spec)
+
+    @admin.display(description=f"{label} duration", ordering=f"{prefix}_started_at")
+    def duration_display(self: Any, obj: Any) -> str:
+        return _render_duration_display(obj, spec)
+
+    @admin.display(description=f"{label} task ID", ordering=f"{prefix}_task_id")
+    def task_id_display(self: Any, obj: Any) -> str:
+        return _render_task_id_display(obj, spec)
+
+    @admin.display(description=f"{label} error")
+    def error_preview(self: Any, obj: Any) -> str:
+        return _render_error_preview(obj, spec)
+
+    @admin.display(description=f"{label} worker", ordering=f"{prefix}_worker_hostname")
+    def worker_hostname_display(self: Any, obj: Any) -> str:
+        return _render_worker_hostname_display(obj, spec)
+
+    @admin.display(description=f"{label} heartbeat", ordering=f"{prefix}_heartbeat_at")
+    def heartbeat_display(self: Any, obj: Any) -> str:
+        return _render_heartbeat_display(obj, spec)
+
+    return {
+        f"{prefix}_status_badge": status_badge,
+        f"{prefix}_progress_display": progress_display,
+        f"{prefix}_duration_display": duration_display,
+        f"{prefix}_task_id_display": task_id_display,
+        f"{prefix}_error_preview": error_preview,
+        f"{prefix}_worker_hostname_display": worker_hostname_display,
+        f"{prefix}_heartbeat_display": heartbeat_display,
+    }
 
 
 def _build_admin_actions(spec: _AdminTaskSpec) -> dict[str, Any]:
@@ -183,6 +352,14 @@ def _build_admin_actions(spec: _AdminTaskSpec) -> dict[str, Any]:
     ) -> None:
         _run_cancel_action(self, request, queryset, spec)
 
+    @admin.action(description=f"Retry failed selected {spec.label} tasks")
+    def action_retry_failed(
+        self: Any,
+        request: HttpRequest,
+        queryset: QuerySet[Any],
+    ) -> None:
+        _run_retry_failed_action(self, request, queryset, spec)
+
     @admin.action(description=f"Reset selected {spec.label} tasks")
     def action_reset(
         self: Any,
@@ -191,10 +368,20 @@ def _build_admin_actions(spec: _AdminTaskSpec) -> dict[str, Any]:
     ) -> None:
         _run_reset_action(self, request, queryset, spec)
 
+    @admin.action(description=f"Reap stale selected {spec.label} tasks")
+    def action_reap(
+        self: Any,
+        request: HttpRequest,
+        queryset: QuerySet[Any],
+    ) -> None:
+        _run_reap_action(self, request, queryset, spec)
+
     return {
         spec.start_action_name: action_start,
         spec.cancel_action_name: action_cancel,
+        spec.retry_failed_action_name: action_retry_failed,
         spec.reset_action_name: action_reset,
+        spec.reap_action_name: action_reap,
     }
 
 
@@ -218,16 +405,26 @@ def _merge_task_actions(
     return actions
 
 
-def make_async_task_admin_mixin(task_name: str) -> type:
+def make_async_task_admin_mixin(
+    task_name: str,
+    *,
+    stale_after: timedelta = timedelta(minutes=5),
+) -> type[AsyncTaskAdminMixin]:
     """Create a ``ModelAdmin`` mixin for monitoring and controlling an async task.
 
     Provides:
-    - ``async_{task_name}_status_badge``: color-coded HTML status badge
+    - ``async_{task_name}_status_badge``: color-coded HTML status badge (including ``QUEUED``)
     - ``async_{task_name}_progress_display``: percentage, progress text, and ETA
-    - ``get_async_{task_name}_readonly_fields()``: tuple of all 9 task fields
+    - ``async_{task_name}_duration_display``: elapsed/total run duration (or ``—``)
+    - ``async_{task_name}_task_id_display``: Celery task UUID (or ``—``)
+    - ``async_{task_name}_error_preview``: truncated error / traceback preview (or ``—``)
+    - ``async_{task_name}_worker_hostname_display``: executing worker hostname (or ``—``)
+    - ``async_{task_name}_heartbeat_display``: last heartbeat timestamp (or ``—``)
+    - Automatic readonly protection via ``get_readonly_fields()`` plus
+      ``get_async_{task_name}_readonly_fields()`` for all 10 task fields
     - ``get_async_{task_name}_fieldset()``: collapsible fieldset definition
-    - Admin actions to start, cancel, and reset selected rows safely (automatically
-      registered via ``get_actions`` so multiple task admin mixins compose cleanly).
+    - Safe admin actions to start, cancel, retry failed, reset, and reap stale rows
+      (automatically registered via ``get_actions`` so multiple task admin mixins compose).
     """
     clean_name = validate_task_name(task_name)
     prefix = f"async_{clean_name}"
@@ -236,11 +433,13 @@ def make_async_task_admin_mixin(task_name: str) -> type:
         task_name=clean_name,
         prefix=prefix,
         label=label,
+        stale_after=stale_after,
         field_names=(
             f"{prefix}_status",
             f"{prefix}_started_at",
             f"{prefix}_completed_at",
             f"{prefix}_heartbeat_at",
+            f"{prefix}_worker_hostname",
             f"{prefix}_task_id",
             f"{prefix}_error",
             f"{prefix}_traceback",
@@ -249,19 +448,22 @@ def make_async_task_admin_mixin(task_name: str) -> type:
         ),
         start_action_name=f"{prefix}_action_start",
         cancel_action_name=f"{prefix}_action_cancel",
+        retry_failed_action_name=f"{prefix}_action_retry_failed",
         reset_action_name=f"{prefix}_action_reset",
+        reap_action_name=f"{prefix}_action_reap",
     )
-
-    @admin.display(description=f"{label} status", ordering=f"{prefix}_status")
-    def status_badge(self: Any, obj: Any) -> str:
-        return _render_status_badge(obj, spec)
-
-    @admin.display(description=f"{label} progress", ordering=f"{prefix}_progress_pct")
-    def progress_display(self: Any, obj: Any) -> str:
-        return _render_progress_display(obj, spec)
 
     def get_readonly_task_fields(self: Any) -> tuple[str, ...]:
         return spec.field_names
+
+    def get_readonly_fields(
+        self: Any,
+        request: HttpRequest,
+        obj: Any = None,
+    ) -> tuple[str, ...]:
+        existing = tuple(super(mixin_cls, self).get_readonly_fields(request, obj))  # type: ignore[misc]
+        additions = tuple(f for f in spec.field_names if f not in existing)
+        return (*existing, *additions)
 
     def get_task_fieldset(
         self: Any,
@@ -287,12 +489,16 @@ def make_async_task_admin_mixin(task_name: str) -> type:
     attrs: dict[str, Any] = {
         "__module__": __name__,
         "__qualname__": class_name,
-        f"{prefix}_status_badge": status_badge,
-        f"{prefix}_progress_display": progress_display,
         f"get_{prefix}_readonly_fields": get_readonly_task_fields,
         f"get_{prefix}_fieldset": get_task_fieldset,
+        "get_readonly_fields": get_readonly_fields,
         "get_actions": get_actions,
+        **_build_admin_displays(spec),
         **_build_admin_actions(spec),
     }
-    mixin_cls = type(class_name, (), attrs)
+    mixin_cls: type[AsyncTaskAdminMixin] = type(
+        class_name,
+        (AsyncTaskAdminMixin,),
+        attrs,
+    )
     return mixin_cls
