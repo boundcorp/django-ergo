@@ -90,6 +90,32 @@ CONTINUITY_SUMMARY_CHARS = 400
 CONTINUITY_MAX_CHARS = 6000
 MAX_KEY_LENGTH = 100
 KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")
+BUILTIN_TABLE_STEPS = frozenset({"ergo.tables.query", "ergo.tables.aggregate"})
+TABLE_QUERY_ARGS = frozenset(
+    {
+        "table",
+        "filters",
+        "exclude",
+        "predicate",
+        "order_by",
+        "fields",
+        "limit",
+        "count_only",
+        "offset",
+    }
+)
+TABLE_AGGREGATE_ARGS = frozenset(
+    {
+        "table",
+        "filters",
+        "exclude",
+        "predicate",
+        "metrics",
+        "group_by",
+        "order_by",
+        "limit",
+    }
+)
 
 NAMES = {
     "jan": 1, "feb": 2, "mar": 3, "apr": 4, "may": 5, "jun": 6,
@@ -452,6 +478,10 @@ class Schedule:
             return Action.prompt(
                 name, message, item.get("to"), llm=item.get("llm", True)
             )
+        return Schedule._workflow_python_action(name, item)
+
+    @staticmethod
+    def _workflow_python_action(name: str, item: dict) -> Action:
         spec = str(item["python"])
         save_as = str(item.get("save_as") or "")
         if save_as and (
@@ -468,6 +498,13 @@ class Schedule:
             raise ScheduleError(msg)
         if spec == "ergo.models.check_available":
             return Action("python", function=spec, save_as=save_as, args=dict(args))
+        if spec in BUILTIN_TABLE_STEPS:
+            return Action(
+                "python",
+                function=spec,
+                save_as=save_as,
+                args=_validate_builtin_table_args(spec, args, ScheduleError),
+            )
         parsed = Action.run(name, spec, args)
         return Action(
             "python",
@@ -725,11 +762,130 @@ def continuity_text(bot: Bot, run, schedule: Schedule, exclude=()) -> str:
     return "\n".join(lines)
 
 
+def _validate_builtin_table_args(  # noqa: C901, PLR0912
+    spec: str, args: dict, error_cls: type[Exception]
+) -> dict:
+    """Validate built-in table step argument names and shapes."""
+    allowed = TABLE_QUERY_ARGS if spec == "ergo.tables.query" else TABLE_AGGREGATE_ARGS
+    unknown = set(args) - allowed
+    if unknown:
+        msg = f"{spec} got unexpected args: {', '.join(sorted(unknown))}"
+        raise error_cls(msg)
+    table = args.get("table")
+    if not isinstance(table, str) or not table.strip():
+        msg = f"{spec} requires a non-empty string 'table'"
+        raise error_cls(msg)
+    for key in ("filters", "exclude", "predicate"):
+        if key in args and args[key] is not None and not isinstance(args[key], dict):
+            msg = f"{spec} '{key}' must be a mapping"
+            raise error_cls(msg)
+    for key in ("order_by", "fields", "group_by"):
+        if key in allowed and key in args and args[key] is not None:
+            val = args[key]
+            if not isinstance(val, list) or not all(
+                isinstance(item, str) for item in val
+            ):
+                msg = f"{spec} '{key}' must be a list of strings"
+                raise error_cls(msg)
+            if key == "fields" and not val:
+                msg = f"{spec} 'fields' must not be empty"
+                raise error_cls(msg)
+    for key in ("limit", "offset"):
+        if key in allowed and key in args:
+            val = args[key]
+            if isinstance(val, bool) or not isinstance(val, int):
+                msg = f"{spec} '{key}' must be an integer"
+                raise error_cls(msg)
+    if (
+        "count_only" in allowed
+        and "count_only" in args
+        and not isinstance(args["count_only"], bool)
+    ):
+        msg = f"{spec} 'count_only' must be a boolean"
+        raise error_cls(msg)
+    if spec == "ergo.tables.aggregate":
+        metrics = args.get("metrics")
+        if not isinstance(metrics, dict) or not metrics:
+            msg = "ergo.tables.aggregate requires a non-empty mapping 'metrics'"
+            raise error_cls(msg)
+        if args.get("order_by") is not None and not args.get("group_by"):
+            msg = "ergo.tables.aggregate 'order_by' requires non-empty 'group_by'"
+            raise error_cls(msg)
+    return dict(args)
+
+
+def _run_tables_query(context: dict, **args) -> dict:
+    from django_ergo.bots.table_query import query as run_query
+
+    validated = _validate_builtin_table_args("ergo.tables.query", args, WorkflowError)
+    bot = context.get("bot")
+    if bot is None:
+        msg = "ergo.tables.query requires a bot in context"
+        raise WorkflowError(msg)
+    try:
+        model = bot.table(validated["table"])
+        result = run_query(
+            model,
+            filters=validated.get("filters"),
+            order_by=validated.get("order_by"),
+            limit=validated.get("limit", 20),
+            count_only=validated.get("count_only", False),
+            fields=validated.get("fields"),
+            offset=validated.get("offset", 0),
+            exclude=validated.get("exclude"),
+            predicate=validated.get("predicate"),
+        )
+    except (LookupError, ValueError) as exc:
+        raise WorkflowError(str(exc)) from exc
+    if validated.get("count_only", False):
+        return {
+            "count": result["count"],
+            "rows": [],
+            "has_more": False,
+            "next_offset": None,
+        }
+    return result
+
+
+def _run_tables_aggregate(context: dict, **args) -> dict:
+    from django_ergo.bots.table_query import aggregate as run_aggregate
+
+    validated = _validate_builtin_table_args(
+        "ergo.tables.aggregate", args, WorkflowError
+    )
+    bot = context.get("bot")
+    if bot is None:
+        msg = "ergo.tables.aggregate requires a bot in context"
+        raise WorkflowError(msg)
+    try:
+        model = bot.table(validated["table"])
+        return run_aggregate(
+            model,
+            metrics=validated["metrics"],
+            group_by=validated.get("group_by"),
+            filters=validated.get("filters"),
+            exclude=validated.get("exclude"),
+            predicate=validated.get("predicate"),
+            limit=validated.get("limit", 100),
+            order_by=validated.get("order_by"),
+        )
+    except (LookupError, ValueError) as exc:
+        raise WorkflowError(str(exc)) from exc
+
+
+BUILTIN_PYTHON_STEPS = {
+    "ergo.tables.query": _run_tables_query,
+    "ergo.tables.aggregate": _run_tables_aggregate,
+}
+
+
 def _run_python(bot, action, context):
     if action.function == "ergo.models.check_available" and not action.path:
         from django_ergo.bots.model_catalog import check_available
 
         function = check_available
+    elif not action.path and action.function in BUILTIN_PYTHON_STEPS:
+        function = BUILTIN_PYTHON_STEPS[action.function]
     else:
         function = getattr(bot.code(action.path), action.function, None)
         if not callable(function):

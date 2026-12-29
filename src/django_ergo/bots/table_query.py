@@ -11,11 +11,17 @@ from __future__ import annotations
 import base64
 import json
 import re
+from datetime import UTC
+from datetime import datetime
+from datetime import timedelta
 
 from django.core.exceptions import FieldDoesNotExist
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
+from django.utils.dateparse import parse_date
+from django.utils.dateparse import parse_datetime
 
 MAX_ROWS = 200
 MAX_OFFSET = 100_000
@@ -23,6 +29,29 @@ MAX_TERMS = 100
 MAX_DEPTH = 5
 MAX_PATH = 5
 MAX_METRICS = 20
+MAX_RELATIVE_DAYS = 36_500
+MAX_RELATIVE_DIGITS = 10
+SECONDS_PER_MINUTE = 60
+SECONDS_PER_HOUR = 3600
+SECONDS_PER_DAY = 86_400
+SECONDS_PER_WEEK = 7 * SECONDS_PER_DAY
+UNIT_TO_SECONDS = {
+    "m": SECONDS_PER_MINUTE,
+    "h": SECONDS_PER_HOUR,
+    "d": SECONDS_PER_DAY,
+    "w": SECONDS_PER_WEEK,
+}
+RELATIVE_DATE_LOOKUPS = frozenset({None, "exact", "gt", "gte", "lt", "lte", "range"})
+RELATIVE_TOKEN_RE = re.compile(
+    r"^(?:(?P<base>now|today)(?:(?P<sign>[+-])(?P<amount>\d+)(?P<unit>[mhdw]))?"
+    r"|(?P<bare_sign>[+-])(?P<bare_amount>\d+)(?P<bare_unit>[mhdw]))$"
+)
+
+
+class TableQueryError(ValueError):
+    """Invalid or out-of-bounds table query specification."""
+
+
 LOOKUPS = frozenset(
     {
         "exact",
@@ -170,6 +199,88 @@ def _json_value(value, depth=0, budget=None):
     raise ValueError(msg)
 
 
+def _utc_now() -> datetime:
+    now = timezone.now()
+    if timezone.is_naive(now):
+        now = timezone.make_aware(now, timezone.get_default_timezone())
+    return now.astimezone(UTC)
+
+
+def _parse_relative_token(token: str) -> tuple[str, timedelta, str | None]:
+    """Validate and parse a relative date/time token into (anchor, delta, unit)."""
+    match = RELATIVE_TOKEN_RE.fullmatch(token)
+    if not match:
+        msg = f"Invalid relative date/time token: {token!r}"
+        raise TableQueryError(msg)
+    if match.group("base"):
+        base = match.group("base")
+        sign = match.group("sign")
+        amount_str = match.group("amount")
+        unit = match.group("unit")
+    else:
+        base = "now"
+        sign = match.group("bare_sign")
+        amount_str = match.group("bare_amount")
+        unit = match.group("bare_unit")
+    if sign is None:
+        return base, timedelta(0), None
+    if len(amount_str) > MAX_RELATIVE_DIGITS:
+        msg = f"Relative date/time offset out of bounds: {token!r}"
+        raise TableQueryError(msg)
+    amount = int(amount_str)
+    if amount < 1:
+        msg = f"Relative date/time offset must be positive: {token!r}"
+        raise TableQueryError(msg)
+    seconds = amount * UNIT_TO_SECONDS[unit]
+    if seconds > MAX_RELATIVE_DAYS * SECONDS_PER_DAY:
+        msg = f"Relative date/time offset exceeds {MAX_RELATIVE_DAYS} days: {token!r}"
+        raise TableQueryError(msg)
+    delta = timedelta(seconds=seconds)
+    return base, (-delta if sign == "-" else delta), unit
+
+
+def _is_iso_date_or_datetime(value: str, *, is_datetime: bool) -> bool:
+    try:
+        if is_datetime and parse_datetime(value) is not None:
+            return True
+        return parse_date(value) is not None
+    except ValueError:
+        return False
+
+
+def _resolve_date_value(field: models.Field, value):
+    """Resolve relative date/time tokens for DateField/DateTimeField; preserve ISO strings."""
+    if not isinstance(value, str):
+        return value
+    is_datetime = isinstance(field, models.DateTimeField)
+    if RELATIVE_TOKEN_RE.fullmatch(value):
+        base, delta, unit = _parse_relative_token(value)
+        if not is_datetime and unit in {"m", "h"}:
+            msg = (
+                "Sub-day relative units ('m', 'h') are not supported for DateField; "
+                "use 'd' or 'w'"
+            )
+            raise TableQueryError(msg)
+        now = _utc_now()
+        if is_datetime:
+            anchor = (
+                now.replace(hour=0, minute=0, second=0, microsecond=0)
+                if base == "today"
+                else now
+            )
+        else:
+            anchor = now.date()
+        try:
+            return anchor + delta
+        except OverflowError as exc:
+            msg = f"Relative date/time value out of range: {value!r}"
+            raise TableQueryError(msg) from exc
+    if _is_iso_date_or_datetime(value, is_datetime=is_datetime):
+        return value
+    msg = f"Invalid date/time filter value: {value!r}"
+    raise TableQueryError(msg)
+
+
 def _conditions(model, value, budget):
     if not isinstance(value, dict) or len(value) > MAX_TERMS:
         msg = "Filters must be a bounded object"
@@ -180,7 +291,7 @@ def _conditions(model, value, budget):
         if budget[0] > MAX_TERMS:
             msg = "Too many predicate terms"
             raise ValueError(msg)
-        path, _, suffix = _path(model, key, lookup=True)
+        path, field, suffix = _path(model, key, lookup=True)
         if path in result:
             msg = f"Duplicate filter path: {key!r}"
             raise ValueError(msg)
@@ -194,7 +305,15 @@ def _conditions(model, value, budget):
         if suffix == "isnull" and not isinstance(item, bool):
             msg = "The isnull lookup requires a boolean"
             raise ValueError(msg)
-        result[path] = item
+        if isinstance(field, models.DateField) and suffix in RELATIVE_DATE_LOOKUPS:
+            resolved = (
+                [_resolve_date_value(field, elem) for elem in item]
+                if suffix == "range"
+                else _resolve_date_value(field, item)
+            )
+        else:
+            resolved = item
+        result[path] = resolved
     return Q(**result)
 
 
@@ -340,8 +459,50 @@ def query(  # noqa: PLR0913
     )
 
 
+def _aggregate_ordering(
+    model, groups: list[str], expressions: dict, order_by
+) -> list[str]:
+    """Validate and resolve aggregate order_by against grouped paths and metrics."""
+    if order_by is None:
+        return list(groups)
+    if not groups:
+        msg = "order_by requires group_by"
+        raise TableQueryError(msg)
+    if not isinstance(order_by, list) or len(order_by) > MAX_TERMS:
+        msg = "order_by must be a bounded list"
+        raise TableQueryError(msg)
+    ordering = []
+    for item in order_by:
+        if not isinstance(item, str):
+            msg = "Invalid ordering"
+            raise TableQueryError(msg)
+        descending = item.startswith("-")
+        target = item[1:] if descending else item
+        if target in expressions:
+            ordering.append(("-" if descending else "") + target)
+        else:
+            path, _, _ = _path(model, target)
+            if path not in groups:
+                msg = (
+                    "aggregate order_by must reference a metric or group_by field: "
+                    f"{item!r}"
+                )
+                raise TableQueryError(msg)
+            ordering.append(("-" if descending else "") + path)
+    seen = {item.lstrip("-") for item in ordering}
+    ordering.extend(group_path for group_path in groups if group_path not in seen)
+    return ordering or list(groups)
+
+
 def aggregate(  # noqa: PLR0913
-    model, metrics, group_by=None, filters=None, exclude=None, predicate=None, limit=100
+    model,
+    metrics,
+    group_by=None,
+    filters=None,
+    exclude=None,
+    predicate=None,
+    limit=100,
+    order_by=None,
 ):
     """Aggregate matching rows, optionally returning a bounded list of groups."""
     _model(model)
@@ -382,10 +543,11 @@ def aggregate(  # noqa: PLR0913
                 msg = f"{op} requires a numeric field"
                 raise ValueError(msg)
         expressions[alias] = METRICS[op](path)
+    ordering = _aggregate_ordering(model, groups, expressions, order_by)
     qs = _filtered(model, filters, exclude, predicate).order_by()
     if not groups:
         return _safe(qs.aggregate(**expressions))
-    rows = qs.values(*groups).annotate(**expressions).order_by(*groups)[:limit]
+    rows = qs.values(*groups).annotate(**expressions).order_by(*ordering)[:limit]
     return _safe(
         {
             "groups": [

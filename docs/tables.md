@@ -103,6 +103,36 @@ nested JSON filter values have depth and size limits. Equivalent lookup aliases
 cannot be specified twice in the same lookup object. Pagination uses the primary
 key as a tie-breaker; concurrent writes can still shift offsets.
 
+### Relative date/time filter tokens
+
+For `DateTimeField` and `DateField` lookups `exact` (or bare field name), `gt`,
+`gte`, `lt`, `lte`, and `range`, string values can use relative date/time tokens
+as well as standard ISO 8601 date/datetime strings:
+
+- Grammar (case-strict, no surrounding whitespace):
+  - `now`, `today`
+  - `now(+|-)<N><unit>`, `today(+|-)<N><unit>`
+  - `(+|-)<N><unit>` (anchored to `now` on `DateTimeField` and UTC `today` on `DateField`)
+  - Units: `m` (minutes), `h` (hours), `d` (days), `w` (weeks)
+- Resolution and bounds:
+  - `DateTimeField` resolves to an aware UTC `datetime` using
+    `django.utils.timezone.now()`; `today` resolves to start-of-day UTC
+    (`00:00:00+00:00`).
+  - `DateField` resolves to a UTC `date`. Sub-day units (`m`, `h`) are rejected
+    with `TableQueryError` (`ValueError`) on `DateField` — use `d` or `w`.
+  - `<N>` must be a positive integer (`>= 1`) and the total offset must not
+    exceed `36,500` days (~100 years). Zero offsets (such as `"-0d"`), unknown
+    units, trailing characters, and malformed tokens raise `TableQueryError`.
+  - Non-date fields (`CharField`, `TextField`, `IntegerField`, `JSONField`,
+    etc.) never interpret relative-looking strings such as `"-7d"` or `"today"`.
+  - Both elements of a 2-element `range` list may be relative tokens or ISO
+    strings, e.g. `["today-7d", "today"]` or `["2026-06-01T00:00:00Z", "now"]`.
+- Examples: `{"created_at__gte": "-90d"}`, `{"updated_at__lt": "now-24h"}`,
+  `{"created_at__gte": "-30m"}`, `{"due_on__range": ["today", "+7d"]}`,
+  `{"created_at__gte": "today-90d"}`.
+- Relative tokens work across `ergo_table_query`, `ergo_table_aggregate`, and
+  the `ergo.tables.query` / `ergo.tables.aggregate` workflow steps.
+
 For a goal journal, first query `StrategicGoal`, then call
 `ergo_table_add` with `{"table":"GoalProgress","values":{"goal_id":42,"notes":"Made progress"}}`.
 To page recent progress, call `ergo_table_query` with
