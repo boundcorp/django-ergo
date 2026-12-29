@@ -2,24 +2,43 @@
 
 from __future__ import annotations
 
+import collections.abc
+import contextlib
+import copy
 import datetime
 import decimal
+import difflib
 import enum
 import functools
 import hashlib
 import inspect
 import json
+import logging
 import re
 import secrets
 import sys
+import types
 import uuid
 from abc import ABC
 from abc import abstractmethod
 from contextvars import ContextVar
 from dataclasses import dataclass
+from dataclasses import field
 from dataclasses import is_dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from typing import Annotated
+from typing import Any
+from typing import Literal
+from typing import Union
+from typing import get_args
+from typing import get_origin
+from typing import get_type_hints
+
+from asgiref.sync import async_to_sync
+from asgiref.sync import sync_to_async
+
+logger = logging.getLogger(__name__)
 
 auto_approved = ContextVar("tool_auto_approved", default=False)
 authenticated_approval_batch = ContextVar("authenticated_approval_batch", default=None)
@@ -431,7 +450,11 @@ class AutoApproveDecision:
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterable
+
     from django_ergo.conversation.adapters import ToolAdapter
+    from django_ergo.conversation.images import ToolResult
     from django_ergo.conversation.structured import PreSeedCall
 
 
@@ -544,3 +567,824 @@ class Toolkit(ABC):
         Override in KB toolkits. Default returns empty list.
         """
         return []
+
+
+# ---------------------------------------------------------------------------
+# Bot-free @tool decorator, rich JSON Schema inference & FunctionToolkit
+# ---------------------------------------------------------------------------
+
+_JSON_TYPES: dict[Any, str] = {
+    str: "string",
+    int: "integer",
+    float: "number",
+    bool: "boolean",
+    list: "array",
+    dict: "object",
+}
+
+_ARRAY_ORIGINS = (
+    list,
+    set,
+    frozenset,
+    tuple,
+    collections.abc.Sequence,
+    collections.abc.MutableSequence,
+)
+_MAPPING_ORIGINS = (
+    dict,
+    collections.abc.Mapping,
+    collections.abc.MutableMapping,
+)
+
+_SPHINX_PARAM_RE = re.compile(r"^\s*:param\s+(?:[^:\s]+\s+)?(\w+)\s*:\s*(.+)$")
+_GOOGLE_SECTION_RE = re.compile(
+    r"^\s*(?:Args|Arguments|Parameters|Params)\s*:\s*$", re.IGNORECASE
+)
+_GOOGLE_END_SECTION_RE = re.compile(
+    r"^\s*(?:Returns?|Raises?|Yields?|Examples?|Notes?|Attributes?)\s*:\s*$",
+    re.IGNORECASE,
+)
+_GOOGLE_ENTRY_RE = re.compile(r"^(\s+)(\w+)(?:\s*\([^)]*\))?\s*:\s*(.*)$")
+
+
+def _parse_docstring_params(docstring: str | None) -> dict[str, str]:  # noqa: C901
+    """Extract parameter descriptions from Google-style or Sphinx-style docstrings."""
+    if not docstring:
+        return {}
+    descriptions: dict[str, str] = {}
+    lines = docstring.splitlines()
+    for line in lines:
+        match = _SPHINX_PARAM_RE.match(line)
+        if match:
+            descriptions.setdefault(match.group(1), match.group(2).strip())
+
+    in_section = False
+    base_indent: int | None = None
+    current_param: str | None = None
+    current_parts: list[str] = []
+
+    def _flush() -> None:
+        nonlocal current_param, current_parts
+        if current_param and current_parts:
+            descriptions.setdefault(current_param, " ".join(current_parts).strip())
+        current_param = None
+        current_parts = []
+
+    for line in lines:
+        if _GOOGLE_SECTION_RE.match(line):
+            _flush()
+            in_section = True
+            base_indent = None
+            continue
+        if not in_section:
+            continue
+        if not line.strip():
+            continue
+        if _GOOGLE_END_SECTION_RE.match(line):
+            _flush()
+            in_section = False
+            continue
+        indent = len(line) - len(line.lstrip())
+        if base_indent is not None and indent < base_indent:
+            _flush()
+            in_section = False
+            continue
+        entry = _GOOGLE_ENTRY_RE.match(line)
+        if entry and (base_indent is None or len(entry.group(1)) == base_indent):
+            _flush()
+            base_indent = len(entry.group(1))
+            current_param = entry.group(2)
+            text = entry.group(3).strip()
+            current_parts = [text] if text else []
+        elif current_param is not None and indent > (base_indent or 0):
+            current_parts.append(line.strip())
+    _flush()
+    return descriptions
+
+
+def _is_pydantic_model(hint: Any) -> bool:
+    if not isinstance(hint, type):
+        return False
+    from pydantic import BaseModel
+
+    return issubclass(hint, BaseModel)
+
+
+def _is_enum_type(hint: Any) -> bool:
+    return isinstance(hint, type) and issubclass(hint, enum.Enum)
+
+
+def _enum_json_schema(values: list[Any]) -> dict[str, Any]:
+    non_none = [v for v in values if v is not None]
+    has_none = len(non_none) != len(values)
+    inferred_type: str | None = None
+    if non_none:
+        if all(isinstance(v, bool) for v in non_none):
+            inferred_type = "boolean"
+        elif all(isinstance(v, int) and not isinstance(v, bool) for v in non_none):
+            inferred_type = "integer"
+        elif all(
+            isinstance(v, int | float) and not isinstance(v, bool) for v in non_none
+        ):
+            inferred_type = "number"
+        elif all(isinstance(v, str) for v in non_none):
+            inferred_type = "string"
+    schema: dict[str, Any] = {"enum": values}
+    if inferred_type is not None:
+        schema["type"] = [inferred_type, "null"] if has_none else inferred_type
+    return schema
+
+
+def _apply_annotated_metadata(
+    schema: dict[str, Any], metadata: tuple[Any, ...]
+) -> dict[str, Any]:
+    result = dict(schema)
+    items: list[Any] = []
+    for entry in metadata:
+        items.append(entry)
+        nested = getattr(entry, "metadata", None)
+        if isinstance(nested, list | tuple):
+            items.extend(nested)
+    is_array = result.get("type") == "array"
+    for item in items:
+        if isinstance(item, str):
+            result.setdefault("description", item)
+            continue
+        desc = getattr(item, "description", None)
+        if isinstance(desc, str) and desc:
+            result.setdefault("description", desc)
+        for attr, key in (
+            ("gt", "exclusiveMinimum"),
+            ("ge", "minimum"),
+            ("lt", "exclusiveMaximum"),
+            ("le", "maximum"),
+            ("multiple_of", "multipleOf"),
+            ("pattern", "pattern"),
+        ):
+            val = getattr(item, attr, None)
+            if val is not None:
+                result[key] = val
+        min_len = getattr(item, "min_length", None)
+        if min_len is not None:
+            result["minItems" if is_array else "minLength"] = min_len
+        max_len = getattr(item, "max_length", None)
+        if max_len is not None:
+            result["maxItems" if is_array else "maxLength"] = max_len
+    return result
+
+
+def parameter_schema(  # noqa: C901, PLR0911, PLR0912
+    hint: Any, *, defs: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Infer a JSON Schema object for a Python type annotation.
+
+    Supports Pydantic ``BaseModel``, ``Enum``, ``Literal``, ``Annotated``,
+    ``Optional``, ``Union``, ``list`` / ``Sequence`` / ``set`` / ``tuple``,
+    ``dict`` / ``Mapping``, and standard primitives.
+    """
+    if hint is Any or hint is object:
+        return {}
+    if hint is None or hint is type(None):
+        return {"type": "null"}
+
+    origin = get_origin(hint)
+    args = get_args(hint)
+
+    if origin is Annotated:
+        base = parameter_schema(args[0], defs=defs)
+        return _apply_annotated_metadata(base, args[1:])
+
+    if origin is Literal:
+        return _enum_json_schema(list(args))
+
+    if origin in (Union, types.UnionType):
+        has_none = type(None) in args
+        choices = [item for item in args if item is not type(None)]
+        if not choices:
+            return {"type": "null"}
+        if len(choices) == 1:
+            return parameter_schema(choices[0], defs=defs)
+        variants = [parameter_schema(item, defs=defs) for item in choices]
+        if has_none:
+            variants.append({"type": "null"})
+        return {"anyOf": variants}
+
+    if _is_pydantic_model(hint):
+        raw = dict(hint.model_json_schema())
+        if defs is not None and "$defs" in raw:
+            sub_defs = raw.pop("$defs")
+            if isinstance(sub_defs, dict):
+                defs.update(sub_defs)
+        return raw
+
+    if _is_enum_type(hint):
+        return _enum_json_schema([member.value for member in hint])
+
+    if origin in _ARRAY_ORIGINS or hint in (list, set, frozenset, tuple):
+        schema: dict[str, Any] = {"type": "array"}
+        if origin is tuple and args:
+            if len(args) == 2 and args[1] is Ellipsis:  # noqa: PLR2004
+                schema["items"] = parameter_schema(args[0], defs=defs)
+            else:
+                schema["prefixItems"] = [
+                    parameter_schema(item, defs=defs) for item in args
+                ]
+        else:
+            schema["items"] = parameter_schema(args[0], defs=defs) if args else {}
+        if origin in (set, frozenset) or hint in (set, frozenset):
+            schema["uniqueItems"] = True
+        return schema
+
+    if origin in _MAPPING_ORIGINS or hint is dict:
+        schema = {"type": "object"}
+        if len(args) == 2 and args[1] is not Any:  # noqa: PLR2004
+            schema["additionalProperties"] = parameter_schema(args[1], defs=defs)
+        return schema
+
+    return {"type": _JSON_TYPES.get(origin or hint, "string")}
+
+
+def _json_default(value: Any) -> tuple[bool, Any]:
+    if value is None:
+        return False, None
+    if isinstance(value, enum.Enum):
+        return True, value.value
+    if isinstance(value, bool | int | float | str):
+        return True, value
+    if _is_pydantic_model(type(value)):
+        return True, value.model_dump(mode="json")
+    if isinstance(value, list | tuple | dict):
+        with contextlib.suppress(TypeError, ValueError):
+            return True, json.loads(json.dumps(value))
+    return False, None
+
+
+def infer_parameters(
+    func: Callable,
+    *,
+    skip_first: bool = False,
+    include_defaults: bool = True,
+) -> tuple[dict[str, dict[str, Any]], list[str], dict[str, Any], dict[str, Any]]:
+    """Infer ``(properties, required, defs, param_types)`` from ``func``."""
+    signature = inspect.signature(func)
+    try:
+        hints = get_type_hints(func, include_extras=True)
+    except Exception:  # noqa: BLE001 — unresolvable annotations fall back to strings
+        hints = {}
+    doc_params = _parse_docstring_params(inspect.getdoc(func))
+    properties: dict[str, dict[str, Any]] = {}
+    required: list[str] = []
+    defs: dict[str, Any] = {}
+    param_types: dict[str, Any] = {}
+
+    params = list(signature.parameters.values())
+    if skip_first and params:
+        params = params[1:]
+    for param in params:
+        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+            continue
+        hint = hints.get(param.name, str)
+        param_types[param.name] = hint
+        prop = parameter_schema(hint, defs=defs)
+        if param.name in doc_params and "description" not in prop:
+            prop = {**prop, "description": doc_params[param.name]}
+        if param.default is inspect.Parameter.empty:
+            required.append(param.name)
+        elif include_defaults and "default" not in prop:
+            ok, default_val = _json_default(param.default)
+            if ok:
+                prop = {**prop, "default": default_val}
+        properties[param.name] = prop
+    return properties, required, defs, param_types
+
+
+@dataclass
+class ToolDef:
+    """Metadata and schema for a Python callable exposed as a tool."""
+
+    name: str
+    description: str
+    function: Callable
+    parameters: dict
+    required: list[str]
+    defs: dict[str, Any] = field(default_factory=dict)
+    requires_approval: bool = False
+    approval_preview: Callable | None = None
+    takes_context: bool = False
+    seed: bool = False
+    auto_approve: Callable | None = None
+    revalidate_pending: bool = False
+    repeat_safe: bool = False
+    param_types: dict[str, Any] = field(default_factory=dict)
+
+    def json_schema(self) -> dict[str, Any]:
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": self.parameters,
+            "required": self.required,
+        }
+        if self.defs:
+            schema["$defs"] = self.defs
+        return schema
+
+
+def _defaulted_names(tool_def: ToolDef) -> set[str]:
+    try:
+        params = inspect.signature(tool_def.function).parameters.values()
+    except (TypeError, ValueError):
+        return set()
+    return {p.name for p in params if p.default is not p.empty}
+
+
+def _accepted_names(tool_def: ToolDef) -> list[str]:
+    names = set(tool_def.parameters)
+    try:
+        params = list(inspect.signature(tool_def.function).parameters.values())
+    except (TypeError, ValueError):
+        return sorted(names)
+    if tool_def.takes_context and params:
+        params = params[1:]
+    names.update(
+        p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+    )
+    return sorted(names)
+
+
+def _unknown_arguments(tool_def: ToolDef, arguments: dict) -> list[str]:
+    try:
+        params = inspect.signature(tool_def.function).parameters.values()
+    except (TypeError, ValueError):
+        return []
+    if any(p.kind is p.VAR_KEYWORD for p in params):
+        return []
+    accepted = set(_accepted_names(tool_def))
+    return sorted(name for name in arguments if name not in accepted)
+
+
+def check_arguments(tool_def: ToolDef, arguments: dict) -> None:
+    """Refuse a call that can't bind, before the function runs."""
+    from django_ergo.conversation.tool_dispatch import ToolError
+
+    if not isinstance(arguments, dict):
+        msg = "arguments must be an object"
+        raise ToolError(
+            msg,
+            tool=tool_def.name,
+            category="invalid_arguments",
+            retryable=True,
+            state_changed="no",
+        )
+    defaulted = _defaulted_names(tool_def)
+    missing = [
+        name
+        for name in tool_def.required
+        if name not in arguments and name not in defaulted
+    ]
+    problems = []
+    fields: dict[str, Any] = {}
+    if missing:
+        problems.append(f"missing required argument(s): {', '.join(missing)}")
+        fields["missing"] = missing
+    unknown = _unknown_arguments(tool_def, arguments)
+    if unknown:
+        known = _accepted_names(tool_def)
+        notes = []
+        for name in unknown:
+            close = difflib.get_close_matches(name, known, n=1)
+            notes.append(f"{name} (did you mean {close[0]}?)" if close else name)
+        problems.append(f"unknown argument(s): {', '.join(notes)}")
+        fields["unknown"] = unknown
+    if problems:
+        if known_names := sorted(tool_def.parameters):
+            problems.append(f"{tool_def.name} takes: {', '.join(known_names)}")
+        raise ToolError(
+            "; ".join(problems),
+            tool=tool_def.name,
+            category="invalid_arguments",
+            retryable=True,
+            state_changed="no",
+            **fields,
+        )
+
+
+def _unwrap_annotation(hint: Any) -> Any:
+    while True:
+        origin = get_origin(hint)
+        if origin is Annotated:
+            hint = get_args(hint)[0]
+            continue
+        if origin in (Union, types.UnionType):
+            non_none = [a for a in get_args(hint) if a is not type(None)]
+            if len(non_none) == 1:
+                hint = non_none[0]
+                continue
+        return hint
+
+
+def _coerce_value(hint: Any, value: Any, *, tool_name: str, param_name: str) -> Any:  # noqa: C901, PLR0911
+    if value is None or hint is None:
+        return value
+    target = _unwrap_annotation(hint)
+    if _is_pydantic_model(target):
+        if isinstance(value, target):
+            return value
+        from pydantic import ValidationError
+
+        from django_ergo.conversation.tool_dispatch import ToolError
+
+        try:
+            return target.model_validate(value)
+        except ValidationError as exc:
+            msg = f"invalid argument {param_name!r}: {exc}"
+            raise ToolError(
+                msg,
+                tool=tool_name,
+                category="invalid_arguments",
+                retryable=True,
+                state_changed="no",
+            ) from exc
+    if _is_enum_type(target):
+        if isinstance(value, target):
+            return value
+        from django_ergo.conversation.tool_dispatch import ToolError
+
+        try:
+            return target(value)
+        except ValueError as exc:
+            msg = f"invalid argument {param_name!r}: {exc}"
+            raise ToolError(
+                msg,
+                tool=tool_name,
+                category="invalid_arguments",
+                retryable=True,
+                state_changed="no",
+            ) from exc
+    origin = get_origin(target)
+    if origin in (list, tuple, set) and isinstance(value, list):
+        elem_args = get_args(target)
+        if elem_args and elem_args[0] is not Ellipsis:
+            coerced_items = [
+                _coerce_value(
+                    elem_args[0], item, tool_name=tool_name, param_name=param_name
+                )
+                for item in value
+            ]
+            if origin is tuple:
+                return tuple(coerced_items)
+            if origin is set:
+                return set(coerced_items)
+            return coerced_items
+    return value
+
+
+def _coerce_arguments(tool_def: ToolDef, arguments: dict) -> dict:
+    if not tool_def.param_types:
+        return arguments
+    return {
+        key: _coerce_value(
+            tool_def.param_types.get(key),
+            value,
+            tool_name=tool_def.name,
+            param_name=key,
+        )
+        for key, value in arguments.items()
+    }
+
+
+def _format_tool_output(raw: Any) -> str | ToolResult:
+    from django_ergo.conversation.images import ToolResult
+    from django_ergo.conversation.images import as_tool_result
+
+    result = as_tool_result(raw)
+    if isinstance(result, str | ToolResult):
+        return result
+    if _is_pydantic_model(type(result)):
+        return result.model_dump_json()
+    return json.dumps(result, default=str)
+
+
+def build_tool_def(  # noqa: PLR0913
+    fn: Callable,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    parameters: dict | None = None,
+    required: list[str] | None = None,
+    requires_approval: bool = False,
+    auto_approve: Callable | None = None,
+    revalidate_pending: bool = False,
+    repeat_safe: bool = False,
+    approval_preview: Callable | None = None,
+    takes_context: bool = False,
+    seed: bool = False,
+    include_defaults: bool = True,
+    tool_cls: type[ToolDef] = ToolDef,
+) -> ToolDef:
+    """Build a ``ToolDef`` (or subclass) for ``fn`` with inferred or explicit schema."""
+    if parameters is not None:
+        props = parameters
+        req = list(parameters.keys()) if required is None else list(required)
+        defs: dict[str, Any] = {}
+        param_types: dict[str, Any] = {}
+    else:
+        props, req, defs, param_types = infer_parameters(
+            fn, skip_first=takes_context, include_defaults=include_defaults
+        )
+    fn_name = getattr(fn, "__name__", type(fn).__name__)
+    if seed and req:
+        msg = f"{fn_name}: a seeded tool can't have required parameters"
+        raise ValueError(msg)
+    return tool_cls(
+        name=name or fn_name,
+        description=description or (inspect.getdoc(fn) or fn_name),
+        function=fn,
+        parameters=props,
+        required=req,
+        defs=defs,
+        requires_approval=requires_approval,
+        auto_approve=auto_approve,
+        revalidate_pending=revalidate_pending,
+        repeat_safe=repeat_safe,
+        approval_preview=approval_preview,
+        takes_context=takes_context,
+        seed=seed,
+        param_types=param_types,
+    )
+
+
+def tool(  # noqa: PLR0913
+    func: Callable | None = None,
+    *,
+    name: str | None = None,
+    description: str | None = None,
+    parameters: dict | None = None,
+    required: list[str] | None = None,
+    requires_approval: bool = False,
+    auto_approve: Callable | None = None,
+    revalidate_pending: bool = False,
+    repeat_safe: bool = False,
+    approval_preview: Callable | None = None,
+    takes_context: bool = False,
+    seed: bool = False,
+):
+    """Mark a sync or async Python function as a bot-free tool.
+
+    Usable bare (``@tool``) or with options (``@tool(description="...")``).
+    Parameter JSON Schemas are inferred from type annotations including
+    Pydantic ``BaseModel``, ``Enum``, ``Literal``, ``Annotated``, ``Optional``,
+    ``Union``, standard collections, defaults, and docstrings.
+    """
+
+    def decorate(fn: Callable) -> Callable:
+        fn.__ergo_tool__ = build_tool_def(
+            fn,
+            name=name,
+            description=description,
+            parameters=parameters,
+            required=required,
+            requires_approval=requires_approval,
+            auto_approve=auto_approve,
+            revalidate_pending=revalidate_pending,
+            repeat_safe=repeat_safe,
+            approval_preview=approval_preview,
+            takes_context=takes_context,
+            seed=seed,
+            include_defaults=True,
+        )
+        return fn
+
+    return decorate(func) if func is not None else decorate
+
+
+async def _await_value(awaitable: Any) -> Any:
+    return await awaitable
+
+
+class FunctionToolkit(Toolkit):
+    """A bot-free ``Toolkit`` built from ``@tool`` / ``ToolDef`` Python callables.
+
+    Accepts either ``ToolDef`` objects or Python callables (decorated with
+    ``@tool`` / ``@bot_tool`` or plain annotated functions) and supports both
+    sync and async callables.
+    """
+
+    def __init__(
+        self,
+        tools: Iterable[ToolDef | Callable],
+        context: Any = None,
+        *,
+        seed: list[str] | None = None,
+    ):
+        resolved: list[ToolDef] = []
+        for item in tools:
+            if isinstance(item, ToolDef):
+                resolved.append(item)
+            elif callable(item):
+                existing = getattr(item, "__ergo_tool__", None) or getattr(
+                    item, "__bot_tool__", None
+                )
+                if existing is None:
+                    tool(item)
+                    existing = item.__ergo_tool__
+                resolved.append(existing)
+            else:
+                msg = f"Expected ToolDef or callable, got {type(item).__name__}"
+                raise TypeError(msg)
+        self.tools = {t.name: t for t in resolved}
+        if len(self.tools) != len(resolved):
+            msg = "Duplicate tool names"
+            raise ValueError(msg)
+        self.context = context
+        if seed is None:
+            seed = [t.name for t in resolved if t.seed]
+        self.seed = [name for name in seed if name in self.tools]
+
+    def pre_seeds(self):
+        from django_ergo.conversation.structured import PreSeedCall
+
+        return [
+            PreSeedCall(
+                name,
+                {},
+                lambda arguments, name=name: self.execute_tool(name, arguments),
+            )
+            for name in self.seed
+        ]
+
+    @classmethod
+    def from_functions(
+        cls, functions: Iterable[Callable], context: Any = None
+    ) -> FunctionToolkit:
+        return cls(functions, context)
+
+    def has_tool(self, tool_name: str) -> bool:
+        return tool_name in self.tools
+
+    def requires_approval(self, tool_name: str) -> bool:
+        return self.tools[tool_name].requires_approval
+
+    def repeat_safe(self, tool_name: str) -> bool:
+        t = self.tools.get(tool_name)
+        return bool(t and t.repeat_safe is True and not t.requires_approval)
+
+    def supports_pending_revalidation(self, tool_name: str) -> bool:
+        t = self.tools.get(tool_name)
+        return bool(
+            t and t.requires_approval and t.auto_approve and t.revalidate_pending
+        )
+
+    def _plugin_revision_payload(self) -> dict | None:
+        plugin = getattr(self, "plugin", None)
+        if plugin is None:
+            return None
+        plugin_cls = type(plugin)
+        plugin_methods = {}
+        plugin_sources = []
+        for cls in plugin_cls.__mro__:
+            if cls is object:
+                continue
+            if src := _module_source_sha256(cls.__module__, cls):
+                plugin_sources.append([f"{cls.__module__}.{cls.__qualname__}", src])
+            if cls.__module__ == "django_ergo.bots.plugins":
+                continue
+            for attr_name, attr_val in sorted(vars(cls).items()):
+                if attr_name.startswith("__"):
+                    continue
+                if callable(attr_val) and attr_name not in plugin_methods:
+                    plugin_methods[attr_name] = callable_fingerprint(attr_val)
+        return {
+            "name": getattr(plugin, "name", ""),
+            "type": f"{plugin_cls.__module__}.{plugin_cls.__qualname__}",
+            "config": getattr(plugin, "config", None),
+            "sources": plugin_sources,
+            "methods": plugin_methods,
+        }
+
+    def tool_revision(self, tool_name: str) -> str:
+        t = self.tools.get(tool_name)
+        if t is None:
+            return ""
+        payload = {
+            "toolkit": f"{type(self).__module__}.{type(self).__qualname__}",
+            "tool_name": t.name,
+            "description": t.description,
+            "schema": t.json_schema(),
+            "requires_approval": bool(t.requires_approval),
+            "repeat_safe": bool(t.repeat_safe),
+            "revalidate_pending": bool(t.revalidate_pending),
+            "takes_context": bool(t.takes_context),
+            "fn": callable_fingerprint(t.function),
+            "auto_approve": callable_fingerprint(t.auto_approve),
+            "approval_preview": callable_fingerprint(t.approval_preview),
+            "plugin": self._plugin_revision_payload(),
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), default=str
+        )
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    async def auto_approve(
+        self, tool_name: str, arguments: dict, tool_id: str
+    ) -> bool | AutoApproveDecision:
+        t = self.tools.get(tool_name)
+        if t is None or not t.requires_approval or t.auto_approve is None:
+            return False
+        try:
+            reviewed = copy.deepcopy(arguments)
+            if inspect.iscoroutinefunction(t.auto_approve):
+                verdict = await t.auto_approve(
+                    self.context, tool_name, reviewed, tool_id
+                )
+            else:
+                verdict = await sync_to_async(t.auto_approve, thread_sensitive=True)(
+                    self.context, tool_name, reviewed, tool_id
+                )
+                if inspect.isawaitable(verdict):
+                    verdict = await verdict
+            if reviewed != arguments:
+                return False
+            if isinstance(verdict, AutoApproveDecision):
+                return verdict
+            return verdict is True
+        except Exception:  # noqa: BLE001 — review failures require human approval
+            logger.warning("Automatic tool review failed")
+            return False
+
+    def approval_preview(
+        self, tool_name: str, arguments: dict
+    ) -> ApprovalPreview | None:
+        t = self.tools[tool_name]
+        if t.approval_preview is None:
+            return None
+        args = [self.context] if t.takes_context else []
+        preview = t.approval_preview(*args, **(arguments or {}))
+        return (
+            preview
+            if isinstance(preview, ApprovalPreview)
+            else ApprovalPreview(str(preview))
+        )
+
+    def get_tools_schema(self, adapter: ToolAdapter) -> list[dict]:
+        from django_ergo.conversation.adapters import OpenAIToolAdapter
+
+        schemas = []
+        for t in self.tools.values():
+            if isinstance(adapter, OpenAIToolAdapter):
+                schemas.append(
+                    {
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": t.json_schema(),
+                        },
+                    }
+                )
+            else:
+                schemas.append(
+                    {
+                        "name": t.name,
+                        "description": t.description,
+                        "input_schema": t.json_schema(),
+                    }
+                )
+        return schemas
+
+    def _prepare_call(
+        self, tool_name: str, arguments: dict
+    ) -> tuple[ToolDef, list, dict]:
+        t = self.tools.get(tool_name)
+        if t is None:
+            msg = f"Unknown tool: {tool_name}"
+            raise ValueError(msg)
+        arguments = arguments or {}
+        check_arguments(t, arguments)
+        coerced = _coerce_arguments(t, arguments)
+        args = [self.context] if t.takes_context else []
+        return t, args, coerced
+
+    def execute_tool(self, tool_name: str, arguments: dict) -> str | ToolResult:
+        t, args, coerced = self._prepare_call(tool_name, arguments)
+        if inspect.iscoroutinefunction(t.function):
+            raw = async_to_sync(t.function)(*args, **coerced)
+        else:
+            raw = t.function(*args, **coerced)
+            if inspect.isawaitable(raw):
+                raw = async_to_sync(_await_value)(raw)
+        return _format_tool_output(raw)
+
+    async def aexecute_tool(self, tool_name: str, arguments: dict) -> str | ToolResult:
+        """Async-native tool execution for sync and async tool callables."""
+        t, args, coerced = self._prepare_call(tool_name, arguments)
+        if inspect.iscoroutinefunction(t.function):
+            raw = await t.function(*args, **coerced)
+        else:
+            raw = await sync_to_async(t.function, thread_sensitive=True)(
+                *args, **coerced
+            )
+            if inspect.isawaitable(raw):
+                raw = await raw
+        return _format_tool_output(raw)
+
+    def render_overview(self) -> str:
+        return ""

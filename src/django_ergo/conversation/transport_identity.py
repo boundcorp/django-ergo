@@ -17,6 +17,18 @@ KEY_ENVS = {
 }
 
 
+def _host_key_env(kind: str) -> str:
+    if kind == "google":
+        from django_ergo.conversation.engines.google_wire import host_gemini_key_env
+
+        return host_gemini_key_env()
+    if kind == "claude":
+        from django_ergo.conversation.engines.claude_api import host_anthropic_key_env
+
+        return host_anthropic_key_env()
+    return ""
+
+
 def identity(kind, transport, config, *, key_env="", account="", model=""):  # noqa: PLR0913
     """Never inspect, hash, log or return a secret value."""
     endpoint = (
@@ -35,6 +47,8 @@ def identity(kind, transport, config, *, key_env="", account="", model=""):  # n
         msg = "Guarded endpoint must not contain URL credentials, query or fragment"
         raise ValueError(msg)
     source = key_env or config.get("api_key_env")
+    if not source and not config.get("api_key"):
+        source = _host_key_env(kind)
     if not source:
         defaults = KEY_ENVS.get(kind, [])
         source = next(

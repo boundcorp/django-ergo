@@ -64,6 +64,8 @@ around each single HTTP attempt, with its client's automatic retries off.
 
 from __future__ import annotations
 
+import contextlib
+from contextvars import ContextVar
 from dataclasses import dataclass
 from dataclasses import field
 from decimal import Decimal
@@ -87,6 +89,29 @@ if TYPE_CHECKING:
 LEDGER_PREFIX = "grant:"
 # Per message, on top of the request's byte count (role and turn markers).
 MESSAGE_OVERHEAD_TOKENS = 16
+ZERO_CASH_DENY_REASON = "Zero-cash mode is active; paid model dispatch is disabled"
+
+_zero_cash_mode: ContextVar[bool] = ContextVar("ergo_zero_cash_mode", default=False)
+
+
+def is_zero_cash_mode() -> bool:
+    """Return True when the active execution context forbids paid model dispatch."""
+    return bool(_zero_cash_mode.get())
+
+
+@contextlib.contextmanager
+def zero_cash_mode(enabled: bool = True):
+    """Context manager that hard-refuses paid dispatch while active.
+
+    When enabled, ``paid_dispatch_problem()``, ``check_unguarded_dispatch()``,
+    ``reserve()``, and ``MeteredGuard.call()`` refuse before any external
+    HTTP/SDK call is made.
+    """
+    token = _zero_cash_mode.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _zero_cash_mode.reset(token)
 
 
 class SpendDenied(SpendCapError):  # noqa: N818
@@ -670,6 +695,8 @@ def reserve(  # noqa: PLR0913, PLR0912, PLR0915, C901
     from django_ergo.conversation.models import InferenceRequest
     from django_ergo.conversation.models import SpendGrant
 
+    if is_zero_cash_mode():
+        raise SpendDenied(ZERO_CASH_DENY_REASON)
     ref = f"{provider}/{model}"
     if amount is None:
         msg = (
@@ -704,7 +731,9 @@ def reserve(  # noqa: PLR0913, PLR0912, PLR0915, C901
                 problem = f"the spend grant doesn't cover {ref}"
             elif output_tokens is not None and output_tokens > terms.max_output_tokens:
                 problem = f"the output ceiling is now {terms.max_output_tokens} tokens"
-            elif launch and "iso_week_utc" in terms.limits:
+            elif launch and (
+                weekly.WEEKLY in terms.limits or weekly.ROLLING_7D in terms.limits
+            ):
                 problem = (
                     "recurring API funding does not authorize paid coding launches"
                 )
@@ -737,7 +766,9 @@ def reserve(  # noqa: PLR0913, PLR0912, PLR0915, C901
             weekly_fields = weekly.reservation_context(
                 identity,
                 amount,
-                required=weekly.WEEKLY in terms.limits,
+                required=(
+                    weekly.WEEKLY in terms.limits or weekly.ROLLING_7D in terms.limits
+                ),
                 now=reservation_time,
             )
             limits = [
@@ -846,7 +877,9 @@ def _finish(pk, **fields) -> None:
 
 
 def paid_dispatch_problem(*, legacy: bool = False) -> str:
-    """Fail closed if the persistent latch cannot be read (e.g. old schema)."""
+    """Fail closed if zero-cash mode is active or the persistent latch cannot be read."""
+    if is_zero_cash_mode():
+        return ZERO_CASH_DENY_REASON
     from django.db import DatabaseError
 
     from django_ergo.conversation.models import PaidDispatchState
@@ -900,6 +933,8 @@ def _daily_transcription_spent_usd() -> Decimal:
 
 async def check_unguarded_dispatch():
     """Legacy SDK sends are permitted only before first pool activation."""
+    if is_zero_cash_mode():
+        raise SpendDenied(ZERO_CASH_DENY_REASON)
     problem = await sync_to_async(paid_dispatch_problem, thread_sensitive=True)(
         legacy=True
     )
@@ -1092,7 +1127,7 @@ class MeteredGuard:
             msg = "Engine transport/account differs from the selected authority; rebuild the engine"
             raise SpendDenied(msg)
 
-    async def call(  # noqa: C901, PLR0915
+    async def call(  # noqa: C901, PLR0912, PLR0915
         self,
         kwargs: dict,
         adapter: SpendAdapter | str,
@@ -1104,6 +1139,8 @@ class MeteredGuard:
         from django_ergo.conversation.models import InferenceOutcome
         from django_ergo.conversation.structured import current_call
 
+        if is_zero_cash_mode():
+            raise SpendDenied(ZERO_CASH_DENY_REASON)
         if self.deny_reason:
             raise SpendDenied(self.deny_reason)
         if isinstance(adapter, str):
