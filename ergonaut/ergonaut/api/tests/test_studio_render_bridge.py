@@ -10,9 +10,11 @@ import ipaddress
 import json
 import logging
 import secrets
+import selectors
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -4395,29 +4397,86 @@ with recovery._sweep_lock() as acquired:
         time.sleep(hold_s)
     print(json.dumps({"pid": os.getpid(), "acquired": bool(acquired)}))
 """
-    mp_procs = [
-        subprocess.Popen(
-            [sys.executable, "-c", mp_pg_script, "0.8"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=proc_env,
+    mp_procs = []
+    stderr_files = []
+    outputs = {}
+    try:
+        with selectors.DefaultSelector() as selector:
+            for _ in range(4):
+                stderr_file = tempfile.TemporaryFile()
+                stderr_files.append(stderr_file)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", mp_pg_script, "0.8"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=stderr_file,
+                    env=proc_env,
+                )
+                mp_procs.append(proc)
+                outputs[proc] = b""
+                selector.register(proc.stdout, selectors.EVENT_READ, proc)
+
+            def diagnostics():
+                details = []
+                for proc, err_file in zip(mp_procs, stderr_files):
+                    err_file.flush()
+                    err_file.seek(0)
+                    details.append(
+                        f"pid={proc.pid}, rc={proc.poll()}, stdout={outputs[proc]!r}, stderr={err_file.read()!r}"
+                    )
+                return "\n".join(details)
+
+            deadline = time.monotonic() + 20
+            while selector.get_map():
+                remaining = deadline - time.monotonic()
+                assert remaining > 0, f"PG children timed out at READY barrier:\n{diagnostics()}"
+                events = selector.select(remaining)
+                assert events, f"PG children timed out at READY barrier:\n{diagnostics()}"
+                for key, _ in events:
+                    proc = key.data
+                    chunk = os.read(key.fd, 4096)
+                    assert chunk, f"PG child exited before READY:\n{diagnostics()}"
+                    outputs[proc] += chunk
+                    if b"\n" in outputs[proc]:
+                        assert outputs[proc].split(b"\n", 1)[0].strip() == b"READY", (
+                            f"PG child failed before barrier:\n{diagnostics()}"
+                        )
+                        selector.unregister(key.fileobj)
+
+        for proc in mp_procs:
+            proc.stdin.write(b"GO\n")
+            proc.stdin.flush()
+        mp_outs = []
+        for proc in mp_procs:
+            try:
+                out, _ = proc.communicate(timeout=20)
+            except subprocess.TimeoutExpired as exc:
+                outputs[proc] += exc.output or b""
+                pytest.fail(f"PG child timed out after GO:\n{diagnostics()}")
+            outputs[proc] += out
+            assert proc.returncode == 0, f"PG child failed:\n{diagnostics()}"
+            try:
+                mp_outs.append(json.loads(outputs[proc].strip().splitlines()[-1]))
+            except (ValueError, IndexError) as exc:
+                pytest.fail(f"Invalid PG child output: {exc}\n{diagnostics()}")
+        assert sum(1 for item in mp_outs if item["acquired"]) == 1, (
+            f"Expected 1 PG winner, got {mp_outs}\n{diagnostics()}"
         )
-        for _ in range(4)
-    ]
-    for proc in mp_procs:
-        ready = proc.stdout.readline().strip()
-        assert ready == "READY", f"PG child failed before barrier: {ready!r}, err={proc.stderr.read()}"
-    for proc in mp_procs:
-        proc.stdin.write("GO\n")
-        proc.stdin.flush()
-    mp_outs = []
-    for proc in mp_procs:
-        out, err = proc.communicate(timeout=20)
-        assert proc.returncode == 0, f"PG child failed (rc={proc.returncode}): {err}"
-        mp_outs.append(json.loads(out.strip().splitlines()[-1]))
-    assert sum(1 for item in mp_outs if item["acquired"]) == 1, f"Expected 1 PG winner, got {mp_outs}"
+    finally:
+        for proc in mp_procs:
+            if proc.poll() is None:
+                proc.terminate()
+        for proc in mp_procs:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+            for pipe in (proc.stdin, proc.stdout):
+                if pipe is not None:
+                    pipe.close()
+        for stderr_file in stderr_files:
+            stderr_file.close()
     assert _pg_advisory_lock_pids(recovery.SWEEP_ADVISORY_LOCK_KEY) == []
 
 

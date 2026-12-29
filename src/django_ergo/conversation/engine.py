@@ -29,15 +29,11 @@ def client_without_sdk_retries(
 
     Always enforces ``max_retries=0`` under a spend guard or when outer retries
     are disabled. Otherwise only reconfigures clients that expose a positive
-    integer ``max_retries`` (e.g. a pre-built Anthropic/OpenAI SDK client with
+    integer ``max_retries``, including ``True`` (e.g. a pre-built SDK client with
     default ``max_retries=2``), avoiding ``with_options`` on test mocks/fakes.
     """
     max_retries = getattr(client, "max_retries", 0)
-    has_sdk_retries = (
-        isinstance(max_retries, int)
-        and not isinstance(max_retries, bool)
-        and max_retries > 0
-    )
+    has_sdk_retries = isinstance(max_retries, int) and max_retries > 0
     if (
         spend_guard is not None
         or (not automatic_request_retries.get() and transport_type == "api")
