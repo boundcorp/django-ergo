@@ -2,6 +2,7 @@ import json
 
 import pytest
 from django.core.management import call_command
+from django.test import override_settings
 
 from tests.table_upgrade_fixtures import table_upgrade_bot  # noqa: F401
 
@@ -440,3 +441,202 @@ def test_relative_date_token_validation_and_aggregate_ordering(dated_bot):
         aggregate(
             event, {"n": {"op": "count"}}, group_by=["title"], order_by=["priority"]
         )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_ergo_table_aggregate_tool_supports_order_by(dated_bot):
+    from datetime import UTC
+    from datetime import date
+    from datetime import datetime
+
+    from django_ergo.bots.runtime import Bot
+    from django_ergo.bots.tables import table_tools
+    from django_ergo.bots.tools import FunctionToolkit
+
+    folder, engine = dated_bot
+    call_command("ergo_bot_makemigrations", str(folder), "--name", "events")
+    call_command("ergo_bot_migrate", str(folder))
+    [event] = Bot.load(folder, engine_factory=lambda: engine).tables
+
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=UTC).replace(tzinfo=None)
+    event.objects.create(title="a", due_on=date(2026, 6, 15), happened_at=now)
+    event.objects.create(title="b", due_on=date(2026, 6, 15), happened_at=now)
+    event.objects.create(title="b", due_on=date(2026, 6, 15), happened_at=now)
+
+    tools = table_tools([event])
+    agg_tool = next(t for t in tools if t.name == "ergo_table_aggregate")
+    assert agg_tool.parameters["order_by"]["type"] == "array"
+    assert agg_tool.parameters["order_by"]["items"] == {"type": "string"}
+
+    toolkit = FunctionToolkit(tools)
+    desc = json.loads(
+        toolkit.execute_tool(
+            "ergo_table_aggregate",
+            {
+                "table": "Event",
+                "metrics": {"n": {"op": "count"}},
+                "group_by": ["title"],
+                "order_by": ["-n"],
+            },
+        )
+    )
+    assert desc == {"groups": [{"title": "b", "n": 2}, {"title": "a", "n": 1}]}
+
+    asc = json.loads(
+        toolkit.execute_tool(
+            "ergo_table_aggregate",
+            {
+                "table": "Event",
+                "metrics": {"n": {"op": "count"}},
+                "group_by": ["title"],
+                "order_by": ["title"],
+            },
+        )
+    )
+    assert asc == {"groups": [{"title": "a", "n": 1}, {"title": "b", "n": 2}]}
+
+
+@pytest.fixture
+def sqlite_event_model(django_db_blocker):
+    from django.apps import apps
+    from django.db import connections
+    from django.db import models
+    from django.db.backends.sqlite3.base import DatabaseWrapper
+
+    from django_ergo.bots.tables import _LOADING
+    from django_ergo.bots.tables import BotTable
+
+    label = "ergo_bot_sqlite_tz_test"
+    apps.all_models[label].clear()
+    apps.clear_cache()
+    token = _LOADING.set(label)
+    try:
+
+        class SqliteEvent(BotTable):
+            title = models.CharField(max_length=100)
+            due_on = models.DateField(null=True, blank=True)
+            happened_at = models.DateTimeField()
+    finally:
+        _LOADING.reset(token)
+
+    sqlite_config = connections.configure_settings(
+        {"default": {"ENGINE": "django.db.backends.sqlite3", "NAME": ":memory:"}}
+    )["default"]
+    sqlite_conn = DatabaseWrapper(sqlite_config, "default")
+    had_default = hasattr(connections._connections, "default")
+    prev_conn = getattr(connections._connections, "default", None)
+    connections["default"] = sqlite_conn
+    try:
+        with django_db_blocker.unblock():
+            with sqlite_conn.schema_editor() as editor:
+                editor.create_model(SqliteEvent)
+            assert connections["default"].vendor == "sqlite"
+            yield SqliteEvent
+    finally:
+        with django_db_blocker.unblock():
+            sqlite_conn.close()
+        if had_default:
+            connections["default"] = prev_conn
+        else:
+            del connections["default"]
+        apps.all_models[label].clear()
+        apps.clear_cache()
+
+
+@override_settings(USE_TZ=False)
+@pytest.mark.parametrize(
+    ("time_zone", "local_now", "utc_midnight_local"),
+    [
+        ("UTC", (2026, 6, 15, 14, 30), (2026, 6, 15, 0, 0)),
+        ("America/New_York", (2026, 6, 15, 10, 30), (2026, 6, 14, 20, 0)),
+    ],
+)
+def test_relative_date_tokens_sqlite_use_tz_false(
+    sqlite_event_model, monkeypatch, time_zone, local_now, utc_midnight_local
+):
+    from datetime import UTC
+    from datetime import date
+    from datetime import datetime
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from django_ergo.bots.table_query import _resolve_date_value
+    from django_ergo.bots.table_query import aggregate
+    from django_ergo.bots.table_query import query
+
+    with override_settings(TIME_ZONE=time_zone):
+        fixed_local_now = datetime(*local_now, tzinfo=UTC).replace(tzinfo=None)
+        expected_today = datetime(*utc_midnight_local, tzinfo=UTC).replace(tzinfo=None)
+        monkeypatch.setattr(timezone, "now", lambda: fixed_local_now)
+
+        field = sqlite_event_model._meta.get_field("happened_at")
+        resolved_now = _resolve_date_value(field, "now")
+        resolved_today = _resolve_date_value(field, "today")
+        assert timezone.is_naive(resolved_now)
+        assert timezone.is_naive(resolved_today)
+        assert resolved_now == fixed_local_now
+        assert resolved_today == expected_today
+        assert _resolve_date_value(
+            sqlite_event_model._meta.get_field("due_on"), "today"
+        ) == date(2026, 6, 15)
+
+        for title, due_on, happened_at in (
+            ("old", date(2026, 3, 1), fixed_local_now - timedelta(days=100)),
+            ("within_90d", date(2026, 3, 18), fixed_local_now - timedelta(days=89)),
+            ("within_7d", date(2026, 6, 9), resolved_today - timedelta(days=6)),
+            ("within_24h", date(2026, 6, 15), fixed_local_now - timedelta(hours=2)),
+            ("future", date(2026, 6, 17), fixed_local_now + timedelta(days=2)),
+        ):
+            sqlite_event_model.objects.create(
+                title=title, due_on=due_on, happened_at=happened_at
+            )
+
+        res_90d = query(
+            sqlite_event_model,
+            filters={"happened_at__gte": "-90d"},
+            order_by=["happened_at"],
+            fields=["title"],
+        )
+        assert res_90d == {
+            "count": 4,
+            "rows": [
+                {"title": "within_90d"},
+                {"title": "within_7d"},
+                {"title": "within_24h"},
+                {"title": "future"},
+            ],
+            "has_more": False,
+            "next_offset": None,
+        }
+        assert query(
+            sqlite_event_model,
+            filters={"happened_at__gte": "now-24h"},
+            exclude={"happened_at__gt": "now"},
+            fields=["title"],
+        )["rows"] == [{"title": "within_24h"}]
+        assert query(
+            sqlite_event_model,
+            filters={"happened_at__gte": "today"},
+            order_by=["happened_at"],
+            fields=["title"],
+        )["rows"] == [{"title": "within_24h"}, {"title": "future"}]
+        assert query(
+            sqlite_event_model,
+            filters={"happened_at__range": ["today-7d", "now"]},
+            order_by=["happened_at"],
+            fields=["title"],
+        )["rows"] == [{"title": "within_7d"}, {"title": "within_24h"}]
+
+        assert aggregate(
+            sqlite_event_model,
+            {"n": {"op": "count"}},
+            filters={"happened_at__gte": "-90d"},
+        ) == {"n": 4}
+        assert aggregate(
+            sqlite_event_model,
+            {"n": {"op": "count"}},
+            group_by=["title"],
+            filters={"happened_at__range": ["today-7d", "today"]},
+            order_by=["title"],
+        ) == {"groups": [{"title": "within_7d", "n": 1}]}

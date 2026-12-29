@@ -15,6 +15,7 @@ from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 
+from django.conf import settings
 from django.core.exceptions import FieldDoesNotExist
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import models
@@ -271,10 +272,13 @@ def _resolve_date_value(field: models.Field, value):
         else:
             anchor = now.date()
         try:
-            return anchor + delta
+            resolved = anchor + delta
         except OverflowError as exc:
             msg = f"Relative date/time value out of range: {value!r}"
             raise TableQueryError(msg) from exc
+        if is_datetime and not settings.USE_TZ:
+            return timezone.make_naive(resolved, timezone.get_default_timezone())
+        return resolved
     if _is_iso_date_or_datetime(value, is_datetime=is_datetime):
         return value
     msg = f"Invalid date/time filter value: {value!r}"

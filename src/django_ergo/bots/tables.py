@@ -710,6 +710,11 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:  # noqa: C901
                 "description": 'Lookup object or {"and":[...]}, {"or":[...]}, {"not":{...}}.',
             },
             "limit": {"type": "integer"},
+            "order_by": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": 'Metric or group_by field names, e.g. ["-n"].',
+            },
         },
         required=["table", "metrics"],
     )
@@ -722,12 +727,20 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:  # noqa: C901
         exclude: dict | None = None,
         predicate: dict | None = None,
         limit: int = 100,
+        order_by: list | None = None,
     ) -> Any:
         check_access(ctx)
         from django_ergo.bots.table_query import aggregate as run_aggregate
 
         return run_aggregate(
-            lookup(table), metrics, group_by, filters, exclude, predicate, limit
+            lookup(table),
+            metrics,
+            group_by,
+            filters,
+            exclude,
+            predicate,
+            limit,
+            order_by,
         )
 
     @bot_tool(

@@ -70,7 +70,7 @@ fields, then offers:
 | --- | --- |
 | `ergo_table_schema(table)` | field metadata, writable names, related tables and declared unique keys; default values are never returned |
 | `ergo_table_query(table, filters, order_by, limit, count_only, fields, offset, exclude, predicate)` | validated lookups, projection and deterministic pages of at most 200 rows; returns total `count`, `rows`, `has_more`, `next_offset` |
-| `ergo_table_aggregate(table, metrics, group_by, filters, exclude, predicate, limit)` | bounded count, sum, avg, min and max summaries |
+| `ergo_table_aggregate(table, metrics, group_by, filters, exclude, predicate, limit, order_by)` | bounded count, sum, avg, min and max summaries |
 | `ergo_table_batch(table, operations)` | atomic add, update and unique-key upsert of at most 100 operations |
 | `ergo_table_add(table, values)` | add a validated row |
 | `ergo_table_update(table, id, values)` | change fields of one row |
@@ -116,8 +116,10 @@ as well as standard ISO 8601 date/datetime strings:
   - Units: `m` (minutes), `h` (hours), `d` (days), `w` (weeks)
 - Resolution and bounds:
   - `DateTimeField` resolves to an aware UTC `datetime` using
-    `django.utils.timezone.now()`; `today` resolves to start-of-day UTC
-    (`00:00:00+00:00`).
+    `django.utils.timezone.now()` when `USE_TZ=True`, or a naive `datetime` in
+    the configured default timezone when `USE_TZ=False`; `today` resolves to
+    start-of-day UTC (`00:00:00+00:00`, or its naive equivalent in the default
+    timezone when `USE_TZ=False`).
   - `DateField` resolves to a UTC `date`. Sub-day units (`m`, `h`) are rejected
     with `TableQueryError` (`ValueError`) on `DateField` — use `d` or `w`.
   - `<N>` must be a positive integer (`>= 1`) and the total offset must not
