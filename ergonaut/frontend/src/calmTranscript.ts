@@ -590,6 +590,22 @@ export function buildCalmLayout(params: {
       if (current) {
         current.lines.add(message.line)
         if (validMsgTs != null) current.timestamps.push(validMsgTs)
+      } else {
+        if (made.has(message.line) && !placedMadeLines.has(message.line)) {
+          placedMadeLines.add(message.line)
+          pushSlot(message.line, {
+            kind: 'bot_files',
+            key: `made-${message.line}`,
+            line: message.line,
+            files: made.get(message.line)!,
+          })
+        }
+        for (const c of compactions) {
+          if (c.upto_sequence === message.line && !placedCompactionIds.has(c.id)) {
+            placedCompactionIds.add(c.id)
+            pushSlot(message.line, { kind: 'compaction', key: `compact-${c.id}`, compaction: c })
+          }
+        }
       }
       continue
     }
@@ -635,6 +651,12 @@ export function buildCalmLayout(params: {
           break
         }
         case 'tool_use': {
+          if (pending.has(block.id)) {
+            // CRITICAL SAFETY RULE: pending human approval MUST stay visible inline outside any collapsed disclosure!
+            finalizeRun(validMsgTs, false)
+            inlinePartIndices.push(bi)
+            break
+          }
           if (block.name === REPLY_TOOL || block.name === INTERIM_TOOL) {
             if (results.get(block.id)?.is_error) break
             if (isRevisionUse(block)) {
@@ -643,12 +665,6 @@ export function buildCalmLayout(params: {
               if (loadedReplies.has(target) || !results.has(block.id)) break
             }
             finalizeRun(validMsgTs, true)
-            inlinePartIndices.push(bi)
-            break
-          }
-          if (pending.has(block.id)) {
-            // CRITICAL SAFETY RULE: pending human approval MUST stay visible inline outside any collapsed disclosure!
-            finalizeRun(validMsgTs, false)
             inlinePartIndices.push(bi)
             break
           }

@@ -410,9 +410,12 @@ function WorkerRun({
   )
 }
 
+const HoistedToolImagesContext = createContext(false)
+
 /** A tool call: a card for work sent to another chat, otherwise the call itself. */
 function ToolCall({ use, result, pending }: { use: ToolUse; result?: ToolResult; pending: boolean }) {
   const { durations, folded } = useContext(FoldContext)
+  const imagesHoisted = useContext(HoistedToolImagesContext)
   if (THREAD_TOOLS[use.name]) return <MessagingCall use={use} result={result} pending={pending} />
   return (
     <>
@@ -423,7 +426,7 @@ function ToolCall({ use, result, pending }: { use: ToolUse; result?: ToolResult;
         duration={durations.get(use.id)}
         compact={folded.has(use.id)}
       />
-      <ToolImages result={result} />
+      {!imagesHoisted && <ToolImages result={result} />}
     </>
   )
 }
@@ -860,6 +863,7 @@ function ContextToggle({ text }: { text: string }) {
 }
 
 type PartEnv = {
+  calm: boolean
   results: Map<string, ToolResult>
   pending: Set<string>
   replies: string[]
@@ -947,6 +951,9 @@ function renderBlock(message: Message, block: Block, blocks: Block[], env: PartE
     case 'context':
       return <ContextToggle text={block.text} />
     case 'tool_use': {
+      if (env.calm && pending.has(block.id) && (block.name === REPLY_TOOL || block.name === INTERIM_TOOL)) {
+        return <ToolCall use={block} result={results.get(block.id)} pending />
+      }
       if (block.name === REPLY_TOOL || block.name === INTERIM_TOOL) {
         // A rejected reply was retried; the accepted one follows.
         if (results.get(block.id)?.is_error) return null
@@ -1326,8 +1333,7 @@ export function Transcript({
   const chatMessages = useMemo(() => toChatMessages(messages), [messages])
   const contexts = useMemo(() => contextPlacement(messages, calls), [messages, calls])
   const [openFolds, setOpenFolds] = useState<Set<string>>(new Set())
-  const [workOverrides, setWorkOverrides] = useState<Record<string, boolean>>({})
-  const lastHighlightRef = useRef<number | null>(null)
+  const [workOverrides, setWorkOverrides] = useState<Record<string, { open: boolean; highlight: number | null }>>({})
   const results = new Map<string, ToolResult>()
   for (const message of messages)
     for (const block of message.blocks) if (block.type === 'tool_result') results.set(block.tool_use_id, block)
@@ -1381,7 +1387,7 @@ export function Transcript({
   }
   const revisions = replyRevisions(messages, results)
   const loadedReplies = new Set(messages.flatMap(m => m.blocks.filter(isReplyUse).map(b => b.id)))
-  const env: PartEnv = { results, pending, replies, revisions, loadedReplies }
+  const env: PartEnv = { calm, results, pending, replies, revisions, loadedReplies }
 
   const calmLayout = useMemo(
     () =>
@@ -1405,33 +1411,16 @@ export function Transcript({
     [calm, messages, calls, compactions, files, complete, sent, workers, voiceSessions, sessions],
   )
 
-  useEffect(() => {
-    if (effectiveHighlight === lastHighlightRef.current) return
-    lastHighlightRef.current = effectiveHighlight
-    if (effectiveHighlight == null || !calmLayout) return
-    setWorkOverrides(prev => {
-      let changed = false
-      const next = { ...prev }
-      for (const slots of calmLayout.values()) {
-        for (const slot of slots) {
-          if (slot.kind === 'work' && slot.run.lines.has(effectiveHighlight) && next[slot.run.id] === false) {
-            delete next[slot.run.id]
-            changed = true
-          }
-        }
-      }
-      return changed ? next : prev
-    })
-  }, [effectiveHighlight, calmLayout])
-
   const isWorkOpen = (run: WorkRun): boolean => {
-    if (run.id in workOverrides) return workOverrides[run.id]
-    return effectiveHighlight != null && run.lines.has(effectiveHighlight)
+    const override = workOverrides[run.id]
+    const highlighted = effectiveHighlight != null && run.lines.has(effectiveHighlight)
+    if (override && !(highlighted && !override.open && override.highlight !== effectiveHighlight)) return override.open
+    return highlighted
   }
 
   const toggleWork = (run: WorkRun) => {
     const currentlyOpen = isWorkOpen(run)
-    setWorkOverrides(prev => ({ ...prev, [run.id]: !currentlyOpen }))
+    setWorkOverrides(prev => ({ ...prev, [run.id]: { open: !currentlyOpen, highlight: effectiveHighlight } }))
   }
 
   // Parts: every Ergonaut block is drawn by its own card (renderBlock); the package supplies the list, keys and slots.
@@ -1456,20 +1445,21 @@ export function Transcript({
             if (slot.kind === 'work') {
               const open = isWorkOpen(slot.run)
               return (
-                <WorkDisclosure
-                  key={slot.run.id}
-                  run={slot.run}
-                  open={open}
-                  onToggle={() => toggleWork(slot.run)}
-                  now={now}
-                >
-                  <WorkTimeline
-                    run={slot.run}
-                    env={env}
-                    folds={{ ...EMPTY_FOLDS, durations }}
-                    highlight={effectiveHighlight}
-                  />
-                </WorkDisclosure>
+                <Fragment key={slot.run.id}>
+                  <WorkDisclosure run={slot.run} open={open} onToggle={() => toggleWork(slot.run)} now={now}>
+                    <HoistedToolImagesContext.Provider value>
+                      <WorkTimeline
+                        run={slot.run}
+                        env={env}
+                        folds={{ ...EMPTY_FOLDS, durations }}
+                        highlight={effectiveHighlight}
+                      />
+                    </HoistedToolImagesContext.Provider>
+                  </WorkDisclosure>
+                  {slot.run.toolUses.map(use => (
+                    <ToolImages key={use.id} result={results.get(use.id)} />
+                  ))}
+                </Fragment>
               )
             }
             if (slot.kind === 'bot_files') {

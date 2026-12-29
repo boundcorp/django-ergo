@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { act, createElement } from 'react'
+import { act, createElement, useLayoutEffect } from 'react'
 import type { Root } from 'react-dom/client'
 import { Window } from 'happy-dom'
 import { MemoryRouter } from 'react-router-dom'
@@ -494,6 +494,108 @@ describe('Transcript calm mode', () => {
     })
     expect(disclosures()[0].getAttribute('aria-expanded')).toBe('true')
     expect(container.querySelector('#m-1')?.className).toContain('message-target')
+  })
+
+  test('preserves files and compactions on pure result lines with and without an open run', () => {
+    const file = (id: string, created_at: string): AttachmentFile => ({
+      id,
+      filename: `${id}.md`,
+      kind: 'document',
+      media_type: 'text/markdown',
+      size: 12,
+      created_at,
+      source: 'bot',
+    })
+    const messages = [
+      toolUseMsg(0, [{ id: 'a', name: 'read_file' }], '2026-06-01T10:00:00Z'),
+      toolResultMsg(1, [{ id: 'a' }], '2026-06-01T10:00:01Z'),
+      replyMsg(2, 'reply', 'Done', '2026-06-01T10:00:03Z'),
+      toolResultMsg(3, [{ id: 'reply' }], '2026-06-01T10:00:04Z'),
+      textMsg(4, 'user', 'Next', '2026-06-01T10:00:06Z'),
+    ]
+    renderTranscript({
+      messages,
+      files: [file('during', '2026-06-01T10:00:02Z'), file('after', '2026-06-01T10:00:05Z')],
+      compactions: [1, 3].map(line => ({
+        id: `c${line}`,
+        upto_sequence: line,
+        message_count: line,
+        reason: '',
+        created_at: '',
+      })),
+    })
+    expect(disclosures()[0].getAttribute('aria-expanded')).toBe('false')
+    for (const label of [
+      'during.md',
+      'after.md',
+      'Earlier messages summarized (1 messages)',
+      'Earlier messages summarized (3 messages)',
+    ])
+      expect(container.textContent?.split(label)).toHaveLength(2)
+    act(() => disclosures()[0].click())
+    expect(container.textContent?.split('during.md')).toHaveLength(2)
+    expect(container.textContent?.split('Earlier messages summarized (1 messages)')).toHaveLength(2)
+  })
+
+  test('tool result images remain visible when work is collapsed without duplicates when expanded', () => {
+    renderTranscript({
+      messages: [
+        toolUseMsg(0, [{ id: 'image-tool', name: 'render' }]),
+        toolResultMsg(1, [
+          { id: 'image-tool', content: [{ type: 'image_ref', attachment_id: 'pic', name: 'result.png' }] },
+        ]),
+      ],
+    })
+    expect(container.querySelectorAll('img[alt="result.png"]')).toHaveLength(1)
+    act(() => disclosures()[0].click())
+    expect(container.querySelectorAll('img[alt="result.png"]')).toHaveLength(1)
+  })
+
+  test('a new highlight restores a collapsed anchor before parent layout effects run', () => {
+    const messages = [toolUseMsg(1, [{ id: 'a', name: 'read_file' }]), toolUseMsg(2, [{ id: 'b', name: 'read_file' }])]
+    let found = false
+    function Parent({ highlight }: { highlight: number }) {
+      useLayoutEffect(() => {
+        found = !!document.getElementById(`m-${highlight}`)
+      }, [highlight])
+      return createElement(Transcript, { messages, calls: [], highlight })
+    }
+    const render = (highlight: number) =>
+      act(() =>
+        root.render(
+          createElement(
+            MemoryRouter,
+            null,
+            createElement(MarkdownReaderOwner, null, createElement(Parent, { highlight })),
+          ),
+        ),
+      )
+    render(1)
+    act(() => disclosures()[0].click())
+    expect(container.querySelector('#m-2')).toBeNull()
+    render(2)
+    expect(found).toBe(true)
+    act(() => disclosures()[0].click())
+    expect(container.querySelector('#m-2')).toBeNull()
+  })
+
+  test('pending reply revisions remain visible as approval cards', () => {
+    const messages = [
+      toolUseMsg(1, [
+        { id: 'pending-reply', name: 'send_reply', input: { update_reply_id: 'earlier', text: 'revision' } },
+      ]),
+    ]
+    renderTranscript({
+      messages,
+      calls: [
+        makeCall({
+          status: 'awaiting_approval',
+          pending_approvals: [{ id: 'pending-reply', name: 'send_reply', input: {} }],
+        }),
+      ],
+    })
+    expect(container.textContent).toContain('needs approval')
+    expect(container.querySelector('button[title="send_reply"]')).not.toBeNull()
   })
 
   test('shows live streaming work disclosure and uses theme-aware dark/light semantic classes', () => {
