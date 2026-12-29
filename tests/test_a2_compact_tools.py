@@ -773,3 +773,16 @@ def test_portfolio_tool_oversized_page_keeps_coverage(monkeypatch):
     result = json.loads(output, parse_constant=lambda value: pytest.fail(value))
     assert result["coverage"]["threads"]["returned"] == len(result["threads"])
     assert result["coverage"]["threads"]["next_offset"] == 4 + len(result["threads"])
+
+
+def test_wide_nested_dictionary_shrinks_without_losing_top_level_keys():
+    import json
+
+    from django_ergo.conversation.toolkit import _enforce_max_output_bytes
+
+    value = {"rows": {f"key{i}": "x" for i in range(2500)}, "next_offset": 8}
+    result = _enforce_max_output_bytes(json.dumps(value), 4096)
+    parsed = json.loads(result, parse_constant=lambda value: pytest.fail(value))
+    assert len(result.encode()) <= 4096
+    assert 0 < len(parsed["rows"]) < 2500
+    assert parsed["next_offset"] == 8

@@ -401,7 +401,7 @@ def _safe(value):
     return json.loads(json.dumps(value, cls=_Encoder, allow_nan=False))
 
 
-def query(  # noqa: C901, PLR0912, PLR0913
+def query(  # noqa: C901, PLR0912, PLR0913, PLR0915
     model,
     filters=None,
     order_by=None,
@@ -469,7 +469,11 @@ def query(  # noqa: C901, PLR0912, PLR0913
                 "original_rows": len(rows),
                 "returned_rows": size,
                 "max_output_bytes": max_output_bytes,
-                "note": f"Continue with offset={next_offset}, or use narrower fields or a smaller limit.",
+                "note": (
+                    f"Continue with offset={next_offset}, or use narrower fields or a smaller limit."
+                    if next_offset is not None
+                    else "Use narrower filters, fields, or a smaller limit."
+                ),
             }
         return _safe(result)
 
@@ -478,7 +482,7 @@ def query(  # noqa: C901, PLR0912, PLR0913
         from django_ergo.conversation.toolkit import _json_dumps
 
         if len(_json_dumps(result).encode("utf-8")) > max_output_bytes:
-            lo, hi, best = 1, len(rows) - 1, 1
+            lo, hi, best = 1, len(rows) - 1, 0
             while lo <= hi:
                 mid = (lo + hi) // 2
                 if (
@@ -488,6 +492,9 @@ def query(  # noqa: C901, PLR0912, PLR0913
                     best, lo = mid, mid + 1
                 else:
                     hi = mid - 1
+            if best == 0:
+                msg = f"Row at offset={offset} exceeds max_output_bytes={max_output_bytes}; select narrower fields."
+                raise TableQueryError(msg)
             result = page(best, truncated=True)
     return result
 

@@ -1405,6 +1405,16 @@ def _shrink_list_action(target_list: list) -> Callable[[], bool]:
     return _action
 
 
+def _shrink_nested_dict_action(target: dict) -> Callable[[], bool]:
+    def _action() -> bool:
+        keys = [key for key in target if key != "_truncation"]
+        for key in keys[max(1, len(keys) // 2) :]:
+            del target[key]
+        return True
+
+    return _action
+
+
 def _shrink_str_action(
     parent: dict | list, key_or_index: str | int, value: str, cur_bytes: int
 ) -> Callable[[], bool]:
@@ -1439,6 +1449,14 @@ def _iter_shrink_candidates(
                     )
                 stack.append(val)
             elif isinstance(val, dict):
+                if sum(key != "_truncation" for key in val) > 1:
+                    yield (
+                        len(_json_dumps(val).encode("utf-8"))
+                        - max(
+                            len(_json_dumps(v).encode("utf-8")) for v in val.values()
+                        ),
+                        _shrink_nested_dict_action(val),
+                    )
                 stack.append(val)
             elif isinstance(val, str):
                 cur_bytes = len(val.encode("utf-8"))

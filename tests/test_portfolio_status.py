@@ -634,3 +634,54 @@ def test_browser_session_is_not_an_active_worker(world):
     task.status = "completed"
     task.save()
     assert orchestrator.thread_status(session)["state"] == "idle"
+
+
+def test_oversized_single_thread_compacts_and_advances():
+    result = {
+        "threads": [
+            {
+                "session_id": "123",
+                "title": "x" * 40000,
+                "recorded": {"waiting_on_approval_of": ["x" * 200] * 180},
+            }
+        ],
+        "coverage": {"threads": {"returned": 1, "truncated": True, "next_offset": 8}},
+        "errors": {},
+        "partial": False,
+    }
+    out = snapshot.bound_portfolio_status(result, 32768, 7)
+    assert len(json.dumps(out).encode()) <= 32768
+    assert out["threads"][0]["detail_truncated"] is True
+    assert out["coverage"]["threads"]["returned"] == 1
+    assert out["coverage"]["threads"]["next_offset"] == 8
+
+
+def test_tiny_limit_never_returns_nonadvancing_cursor():
+    result = {
+        "threads": [{"session_id": "123", "title": "x" * 40000}],
+        "coverage": {"threads": {"returned": 1, "truncated": True, "next_offset": 8}},
+        "errors": {},
+        "partial": False,
+    }
+    out = snapshot.bound_portfolio_status(result, 10, 7)
+    assert "next_offset" not in out["coverage"]["threads"]
+    assert "offset=7" in out["errors"]["threads"]
+    assert out["partial"] is True
+
+
+def test_thread_with_many_approval_labels_advances(world, monkeypatch):
+    ctx = ctx_for(world, "boundcorp")
+    for i in range(10):
+        thread(world, "design", f"thread {i}")
+    labels = [f"{i:03d}" + "x" * 197 for i in range(180)]
+    monkeypatch.setattr(
+        snapshot, "_blocked_on", lambda ids, *args, **kwargs: dict.fromkeys(ids, labels)
+    )
+    out = snapshot.portfolio_status(
+        ctx, sources=["threads"], limit=1, offset=7, include_details=False
+    )
+    out = snapshot.bound_portfolio_status(out, 32768, 7)
+    assert len(json.dumps(out).encode()) <= 32768
+    assert len(out["threads"]) == out["coverage"]["threads"]["returned"] == 1
+    assert out["coverage"]["threads"]["next_offset"] == 8
+    assert len(out["threads"][0]["recorded"]["waiting_on_approval_of"]) == 10

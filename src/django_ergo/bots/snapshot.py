@@ -163,9 +163,9 @@ def chat_kind(session: ConversationSession) -> str:
 def session_ref(session: ConversationSession, *, include_link: bool = True) -> dict:
     ref = {
         "session_id": str(session.id),
-        "bot": session.bot_name,
+        "bot": _clip(session.bot_name, 200),
         "kind": chat_kind(session),
-        "title": messaging.label(session),
+        "title": _clip(messaging.label(session), 200),
     }
     if include_link:
         ref["link"] = SESSION_LINK.format(id=session.id)
@@ -319,7 +319,7 @@ def _thread_row(
     summary_limit = SUMMARY_CHARS if include_details else COMPACT_SUMMARY_CHARS
     evidence_limit = EVIDENCE_CHARS if include_details else COMPACT_EVIDENCE_CHARS
     summary = _clip(session.compaction, summary_limit) or None
-    tags = list(getattr(session, "tags", None) or [])
+    tags = [_clip(tag, 100) for tag in (getattr(session, "tags", None) or [])[:20]]
     row = {
         **session_ref(session),
         "state": state,
@@ -330,14 +330,17 @@ def _thread_row(
             "workers_running": signals["workers"].get(sid, 0),
             "asks_user": session.reply_type == "question",
             "pending_approval": state == "waiting_for_approval",
-            "waiting_on_approval_of": blocked.get(sid, []),
+            "waiting_on_approval_of": [
+                _clip(label, 120)
+                for label in blocked.get(sid, [])[: 20 if include_details else 10]
+            ],
         },
         "summary": summary,
         "summary_at": _iso(session.compaction_at),
         "tags": tags,
         "latest_reply": (
             {
-                "type": session.reply_type or "message",
+                "type": _clip(session.reply_type, 100) or "message",
                 "text": _clip(session.reply_text, evidence_limit),
                 "at": _iso(session.reply_at),
             }
@@ -346,7 +349,7 @@ def _thread_row(
         ),
     }
     if meta.get("started_by_label"):
-        row["started_by"] = str(meta["started_by_label"])
+        row["started_by"] = _clip(meta["started_by_label"], 200)
     if sid == current.id:
         row["you_are_here"] = True
     return row
@@ -403,11 +406,14 @@ def _resolved(  # noqa: PLR0913
     rows = []
     for session in _annotated(qs).order_by("-updated_at", "id")[:limit]:
         meta = session.metadata or {}
-        tags_list = list(getattr(session, "tags", None) or [])
+        tags_list = [
+            _clip(tag, 100) for tag in (getattr(session, "tags", None) or [])[:20]
+        ]
         row = {
             **session_ref(session),
-            "resolved_at": meta.get("archived_at") or _iso(session.updated_at),
-            "resolved_by": meta.get("resolved_by"),
+            "resolved_at": _clip(meta.get("archived_at"), 100)
+            or _iso(session.updated_at),
+            "resolved_by": _clip(meta.get("resolved_by"), 200) or None,
             "resolved_summary": _clip(meta.get("resolved_summary"), summary_limit)
             or None,
             "tags": tags_list,
@@ -475,7 +481,7 @@ def _workers(
             "id": str(w.id),
             "owner": session_ref(w.session),
             "title": _clip(w.title, title_limit),
-            "kind": w.function.partition(":")[0],
+            "kind": _clip(w.function.partition(":")[0], 100),
             "status": w.status,
             "progress": _clip(w.progress, progress_limit) or None,
             "has_error": bool(w.error),
@@ -535,12 +541,12 @@ def _pull_requests(
         meta = row.metadata or {}
         entry = by_url.get(row.url)
         if entry is None:
-            state = str(meta.get("state") or "")
-            checks = str(meta.get("checks") or "")
-            checked_at = meta.get("checked_at")
+            state = _clip(meta.get("state"), 100)
+            checks = _clip(meta.get("checks"), 200)
+            checked_at = _clip(meta.get("checked_at"), 100)
             entry = by_url[row.url] = {
-                "url": row.url,
-                "repo": meta.get("repo") or "",
+                "url": _clip(row.url, 2048),
+                "repo": _clip(meta.get("repo"), 255),
                 "number": meta.get("number"),
                 "title": _clip(meta.get("title"), title_limit) or None,
                 "state": state or "unknown",
@@ -582,10 +588,10 @@ def _attachments(
     rows = [
         {
             "id": str(a.id),
-            "filename": a.filename,
-            "media_type": a.media_type,
+            "filename": _clip(a.filename, 255),
+            "media_type": _clip(a.media_type, 255),
             "size": a.size,
-            "source": a.source,
+            "source": _clip(a.source, 255),
             "updated_at": _iso(a.updated_at),
             "chat": session_ref(a.session),
             "link": ATTACHMENT_LINK.format(id=a.id) if a.file else None,
@@ -710,18 +716,56 @@ def bound_portfolio_status(result: dict, max_bytes: int, offset: int) -> dict:
         "note": "Use offset for more threads, compact details, or narrower limits and sources.",
     }
     coverage = result["coverage"]
+    compacted = set()
     while size() > max_bytes:
         candidates = [source for source in coverage if result.get(source)]
         if not candidates:
             break
-        source = max(
-            candidates, key=lambda name: len(_json_dumps(result[name]).encode("utf-8"))
-        )
-        result[source].pop()
+        multiple = [source for source in candidates if len(result[source]) > 1]
+        if multiple:
+            source = max(
+                multiple,
+                key=lambda name: len(_json_dumps(result[name]).encode("utf-8")),
+            )
+            result[source].pop()
+        else:
+            source = next(
+                (name for name in candidates if name != "threads"), candidates[0]
+            )
+            if source not in compacted:
+                row = result[source][0]
+                identity = (
+                    "id",
+                    "session_id",
+                    "bot",
+                    "kind",
+                    "title",
+                    "label",
+                    "link",
+                    "state",
+                    "last_activity",
+                    "you_are_here",
+                )
+                result[source][0] = {
+                    key: _clip(value, 200) if isinstance(value, str) else value
+                    for key, value in row.items()
+                    if key in identity
+                }
+                result[source][0]["detail_truncated"] = True
+                compacted.add(source)
+            else:
+                result[source].pop()
         coverage[source]["returned"] = len(result[source])
         coverage[source]["truncated"] = True
         if source == "threads":
-            coverage[source]["next_offset"] = max(int(offset or 0), 0) + len(
-                result[source]
-            )
+            if result[source]:
+                coverage[source]["next_offset"] = max(int(offset or 0), 0) + len(
+                    result[source]
+                )
+            else:
+                coverage[source].pop("next_offset", None)
+                result.setdefault("errors", {})["threads"] = (
+                    f"Row at offset={offset} exceeds max_output_bytes={max_bytes}."
+                )
+                result["partial"] = True
     return result
