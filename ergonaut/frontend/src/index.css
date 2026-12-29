@@ -178,6 +178,11 @@ body {
   color: transparent !important;
   caret-color: var(--color-ink);
 }
+.composer-dictation-masked::placeholder,
+.dark .composer-dictation-masked::placeholder {
+  color: transparent !important;
+  opacity: 0 !important;
+}
 :where(button, input, select, textarea):disabled {
   cursor: not-allowed;
 }

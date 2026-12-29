@@ -42,7 +42,7 @@ function NewThreadComposer({ name, onChange, userId }: { name: string; onChange:
       mounted.current = false
     }
   }, [draftKey])
-  const { setText, submit, voiceActive, voice, dictation } = useComposerVoice({
+  const { setText, displayText, onComposerChange, submit, voiceActive, voice, dictation } = useComposerVoice({
     draftKey,
     text,
     setText: saveText,
@@ -182,9 +182,9 @@ function NewThreadComposer({ name, onChange, userId }: { name: string; onChange:
           <textarea
             autoFocus
             ref={composer}
-            value={text}
+            value={displayText}
             disabled={busy}
-            onChange={e => setText(e.target.value)}
+            onChange={e => onComposerChange(e.target.value)}
             onPaste={e => {
               const pasted = Array.from(e.clipboardData.files)
               if (pasted.length) {
@@ -200,7 +200,7 @@ function NewThreadComposer({ name, onChange, userId }: { name: string; onChange:
             }}
             rows={4}
             aria-label="First message"
-            placeholder="What's this thread about?"
+            placeholder={dictation.preview.trim() ? '' : "What's this thread about?"}
             className={`block w-full resize-none rounded-card border border-stroke bg-raised px-4 py-3 focus:outline-none${
               dictation.preview.trim() ? ' composer-dictation-masked' : ''
             }`}
@@ -223,7 +223,13 @@ function NewThreadComposer({ name, onChange, userId }: { name: string; onChange:
             + Attach
           </button>
           {voiceSession?.bot === name && (
-            <ComposerVoice key={draftKey} sessionId={voiceSession.id} disabled={busy} {...voice} />
+            <ComposerVoice
+              key={draftKey}
+              sessionId={voiceSession.id}
+              contextScope="bot_only"
+              disabled={busy}
+              {...voice}
+            />
           )}
           <button
             disabled={busy || (!text.trim() && !files.length && !voiceActive)}

@@ -52,8 +52,55 @@ function joinSpeechSegments(left: string, right: string): string {
   return `${a} ${b}`
 }
 
-function dictationSeparator(before: string, incoming: string): string {
+function dictationLeadingSeparator(before: string, incoming: string): string {
   return before && !/\s$/.test(before) && !/^\s/.test(incoming) ? ' ' : ''
+}
+
+function dictationTrailingSeparator(chunk: string, after: string): string {
+  return after && !/\s$/.test(chunk) && !/^[.,!?;:)\]}\s]/.test(after) ? ' ' : ''
+}
+
+function displayModel({ text, anchor, preview }: DictationState) {
+  anchor = Math.max(0, Math.min(anchor, text.length))
+  const before = text.slice(0, anchor)
+  const after = text.slice(anchor)
+  const previewSpan = preview.trim()
+    ? dictationLeadingSeparator(before, preview) + preview + dictationTrailingSeparator(preview, after)
+    : ''
+  return {
+    before,
+    after,
+    preview,
+    previewSpan,
+    displayText: before + previewSpan + after,
+    span: previewSpan ? { start: anchor, end: anchor + previewSpan.length } : null,
+  }
+}
+
+// A minimal replacement, biased toward the native caret when repeated characters are ambiguous.
+function composerEdit(previous: string, next: string, caret?: number) {
+  let start = 0
+  while (start < previous.length && start < next.length && previous[start] === next[start]) start++
+  let end = previous.length
+  let nextEnd = next.length
+  while (end > start && nextEnd > start && previous[end - 1] === next[nextEnd - 1]) {
+    end--
+    nextEnd--
+  }
+  const removed = end - start
+  const added = nextEnd - start
+  if (caret !== undefined) {
+    const candidate = Math.max(0, Math.min(start, caret - added))
+    if (
+      previous.slice(0, candidate) + next.slice(candidate, candidate + added) + previous.slice(candidate + removed) ===
+      next
+    ) {
+      start = candidate
+      end = start + removed
+      nextEnd = start + added
+    }
+  }
+  return { start, end, inserted: next.slice(start, nextEnd) }
 }
 
 const recordingTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/mpeg', 'audio/wav']
@@ -98,6 +145,7 @@ type Entry = {
   finalizer: RefObject<VoiceFinalizer | null>
   container: HTMLDivElement
   sessionId: string
+  contextScope?: 'session' | 'bot_only'
   disabled: boolean
   active: boolean
   pending: { mode: 'send' | 'interrupt'; send: Send; delivering: boolean; sending?: boolean; message?: string } | null
@@ -215,6 +263,7 @@ export function ComposerVoiceProvider({ children }: { children: ReactNode }) {
             {entry.sessionId && (
               <VoiceRecorder
                 sessionId={entry.sessionId}
+                contextScope={entry.contextScope}
                 accountId={entry.accountId}
                 disabled={entry.disabled}
                 background={!entry.mounted}
@@ -245,15 +294,19 @@ export function ComposerVoiceProvider({ children }: { children: ReactNode }) {
                 }}
                 onText={transcript => {
                   const input = entry.mounted ? entry.composer.current : null
-                  const start = input?.selectionStart ?? entry.selection
+                  const start = Math.max(0, Math.min(entry.anchor, entry.text.length))
                   entry.preview = ''
                   if (!transcript) {
                     notify(entry)
                     return
                   }
                   const before = entry.text.slice(0, start)
-                  const separator = dictationSeparator(before, transcript)
-                  updateText(entry, current => current.slice(0, start) + separator + transcript + current.slice(start))
+                  const separator = dictationLeadingSeparator(before, transcript)
+                  const trailing = dictationTrailingSeparator(transcript, entry.text.slice(start))
+                  updateText(
+                    entry,
+                    current => current.slice(0, start) + separator + transcript + trailing + current.slice(start),
+                  )
                   entry.selection = start + separator.length + transcript.length
                   entry.anchor = entry.selection
                   if (input)
@@ -410,12 +463,79 @@ export function useComposerVoice({
     }
   }, [current, draftKey, owner])
 
-  function setText(value: string | ((current: string) => string)) {
-    updateText(current, value)
-    if (current.active) {
-      const input = current.mounted ? current.composer.current : null
-      current.anchor = Math.min(input?.selectionStart ?? current.text.length, current.text.length)
+  const model = displayModel(current)
+  const previousModel = useRef(model)
+  const editSelection = useRef<[number, number] | null>(null)
+  // Read the old DOM selection before React replaces its controlled value.
+  const el = composer.current
+  const selection = el && document.activeElement === el ? [el.selectionStart, el.selectionEnd] : null
+  useLayoutEffect(() => {
+    const previous = previousModel.current
+    previousModel.current = model
+    if (!el) return
+    if (editSelection.current) {
+      el.setSelectionRange(...editSelection.current)
+      editSelection.current = null
+      return
     }
+    if (!selection || previous.preview === model.preview) return
+    const oldStart = previous.span?.start ?? previous.before.length
+    const oldEnd = previous.span?.end ?? oldStart
+    const newEnd = model.span?.end ?? model.before.length
+    const shift = (position: number) => {
+      if (position < oldStart) return position
+      if (position <= oldEnd) return newEnd
+      return position + model.previewSpan.length - previous.previewSpan.length
+    }
+    el.setSelectionRange(shift(selection[0]), shift(selection[1]))
+  })
+
+  function setText(value: string | ((current: string) => string)) {
+    const next = typeof value === 'function' ? value(current.text) : value
+    current.anchor = Math.max(0, Math.min(current.anchor, next.length))
+    updateText(current, next)
+  }
+  function onComposerChange(nextDisplay: string) {
+    const previous = displayModel(current)
+    const { start, end, inserted } = composerEdit(previous.displayText, nextDisplay, composer.current?.selectionStart)
+    const span = previous.span
+    let next: string
+    if (!span) {
+      if (current.active && start <= current.anchor) {
+        current.anchor = start + inserted.length + Math.max(0, current.anchor - end)
+      }
+      next = nextDisplay
+    } else if (end <= span.start) {
+      const before = previous.before.slice(0, start) + inserted + previous.before.slice(end)
+      current.anchor = before.length
+      next = before + previous.after
+    } else if (start >= span.end) {
+      next =
+        previous.before + previous.after.slice(0, start - span.end) + inserted + previous.after.slice(end - span.end)
+      current.anchor = previous.before.length
+    } else {
+      const before = previous.before.slice(0, Math.min(start, span.start)) + inserted
+      next = before + previous.after.slice(Math.max(0, end - span.end))
+      current.anchor = before.length
+      if (inserted)
+        requestAnimationFrame(() => {
+          composer.current?.setSelectionRange(before.length, before.length)
+        })
+    }
+    current.anchor = Math.max(0, Math.min(current.anchor, next.length))
+    const input = composer.current
+    const normalized = displayModel({ text: next, preview: current.preview, anchor: current.anchor })
+    if (span && input && normalized.displayText !== nextDisplay) {
+      if (start >= span.end) {
+        const shift = normalized.previewSpan.length - previous.previewSpan.length
+        editSelection.current = [input.selectionStart + shift, input.selectionEnd + shift]
+      } else if (end > span.start && inserted) {
+        editSelection.current = [current.anchor, current.anchor]
+      } else {
+        editSelection.current = [input.selectionStart, input.selectionEnd]
+      }
+    }
+    updateText(current, next)
   }
   async function submit(mode: 'send' | 'interrupt' = 'send') {
     if (current.pending) return
@@ -435,6 +555,8 @@ export function useComposerVoice({
   }
   return {
     setText,
+    displayText: model.displayText,
+    onComposerChange,
     submit,
     voiceActive: current.active,
     voice: { entry: current },
@@ -446,10 +568,21 @@ export function useComposerVoice({
   }
 }
 
-export function ComposerVoice({ sessionId, disabled, entry }: { sessionId: string; disabled: boolean; entry: Entry }) {
+export function ComposerVoice({
+  sessionId,
+  disabled,
+  entry,
+  contextScope = 'session',
+}: {
+  sessionId: string
+  disabled: boolean
+  entry: Entry
+  contextScope?: 'session' | 'bot_only'
+}) {
   const owner = useContext(VoiceOwner)!
   const slot = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
+    entry.contextScope = contextScope
     entry.sessionId = sessionId
     entry.disabled = disabled
     if (slot.current) slot.current.appendChild(entry.container)
@@ -458,7 +591,7 @@ export function ComposerVoice({ sessionId, disabled, entry }: { sessionId: strin
       if (owner.entries.get(entry.key) === entry) owner.dock.current?.appendChild(entry.container)
       else entry.container.remove()
     }
-  }, [entry, sessionId, disabled, owner])
+  }, [entry, sessionId, disabled, contextScope, owner])
   return (
     <div>
       <div ref={slot} />
@@ -530,16 +663,12 @@ export function ComposerDictationOverlay({
       return
     }
     const limit = maxHeight ?? (window.matchMedia('(max-width: 640px)').matches ? 128 : 200)
-    const nextHeight = Math.min(Math.max(el.scrollHeight, mirror.scrollHeight), limit)
+    const nextHeight = Math.min(el.scrollHeight, limit)
     if (nextHeight > 0) {
       el.style.height = `${nextHeight}px`
       sizedByOverlay.current = true
     }
-    if (mirror.scrollHeight > mirror.clientHeight) {
-      mirror.scrollTop = mirror.scrollHeight - mirror.clientHeight
-    } else {
-      mirror.scrollTop = el.scrollTop
-    }
+    mirror.scrollTop = el.scrollTop
     const syncScroll = () => {
       if (mirrorRef.current && textarea.current) mirrorRef.current.scrollTop = textarea.current.scrollTop
     }
@@ -548,11 +677,7 @@ export function ComposerDictationOverlay({
   }, [active, dictation.anchor, dictation.preview, dictation.text, maxHeight, textarea])
 
   if (!active) return null
-  const anchor = Math.max(0, Math.min(dictation.anchor, dictation.text.length))
-  const before = dictation.text.slice(0, anchor)
-  const after = dictation.text.slice(anchor)
-  const separator = dictationSeparator(before, dictation.preview)
-  const needsTrailingBreak = after.endsWith('\n') || (!after && dictation.preview.endsWith('\n'))
+  const { before, after, previewSpan } = displayModel(dictation)
   return (
     <div
       ref={mirrorRef}
@@ -564,13 +689,11 @@ export function ComposerDictationOverlay({
         {before}
       </span>
       <span className="text-muted" data-dictation-preview="true">
-        {separator}
-        {dictation.preview}
+        {previewSpan}
       </span>
       <span className="text-ink" data-dictation-suffix="true">
         {after}
       </span>
-      {needsTrailingBreak ? '\u200b' : null}
     </div>
   )
 }
@@ -586,6 +709,7 @@ export function VoiceRecorder({
   onCancel,
   accountId = null,
   background = false,
+  contextScope = 'session',
 }: {
   sessionId: string
   disabled: boolean
@@ -597,6 +721,7 @@ export function VoiceRecorder({
   onActive?: (active: boolean) => void
   onCancel?: () => void
   background?: boolean
+  contextScope?: 'session' | 'bot_only'
 }) {
   const [config, setConfig] = useState<Config | null>(null)
   const [phase, setPhase] = useState<Phase>('idle')
@@ -634,7 +759,10 @@ export function VoiceRecorder({
     phaseRef.current = next
     setPhase(next)
     onActive?.(next !== 'idle')
-    if (next === 'error') finish(false)
+    if (next === 'error') {
+      onPreviewRef.current?.('')
+      finish(false)
+    }
   }
 
   function beginFinalization() {
@@ -920,7 +1048,7 @@ export function VoiceRecorder({
         if (account.id !== accountId)
           throw new Error('The signed-in account changed. Restore it before retrying transcription.')
       }
-      const result = await api.transcribeVoice(sessionId, blob, controller.signal)
+      const result = await api.transcribeVoice(sessionId, blob, controller.signal, { contextScope })
       if (generation.current !== token) return
       if (!result.text.trim()) throw new Error('No speech was detected. Retry or dismiss this recording.')
       onTextRef.current(result.text)

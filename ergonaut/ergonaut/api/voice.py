@@ -78,7 +78,7 @@ def _authorize(request, session_id):
     return session
 
 
-def build_voice_transcription_prompt(session) -> str | None:
+def build_voice_transcription_prompt(session, *, include_session_context: bool = True) -> str | None:
     """Build a concise, sanitized chat-context prompt strictly scoped to ``session``."""
     if session is None:
         return None
@@ -87,9 +87,17 @@ def build_voice_transcription_prompt(session) -> str | None:
     if bot_label:
         header_parts.append(f"Bot: {bot_label}")
 
-    meta = getattr(session, "metadata", None) or {}
-    raw_title = getattr(session, "user_title", None) or meta.get("title") or ""
-    if not raw_title and bot_label and roles.is_main(session):
+    if not include_session_context:
+        return sanitize_transcription_prompt(" | ".join(header_parts))
+
+    meta = getattr(session, "metadata", None)
+    meta = meta if isinstance(meta, dict) else {}
+    user_title = getattr(session, "user_title", None)
+    meta_title = meta.get("title")
+    raw_title = (user_title if isinstance(user_title, str) else "") or (
+        meta_title if isinstance(meta_title, str) else ""
+    )
+    if not raw_title and bot_label and meta.get("bot_role") == roles.MAIN:
         raw_title = "Main"
     title = sanitize_transcription_prompt(raw_title, max_chars=120)
     if title:
@@ -99,7 +107,7 @@ def build_voice_transcription_prompt(session) -> str | None:
     excerpts: list[str] = []
     if getattr(session, "pk", None):
         recent_rows = list(
-            SessionMessage.objects.filter(session_id=session.pk)
+            SessionMessage.objects.filter(session_id=session.pk, role__in=("user", "assistant"))
             .prefetch_related(
                 Prefetch(
                     "content_blocks",
@@ -458,7 +466,12 @@ def voice_transcribe(request, session_id: str):
         else:
             chunks = _chunks(data, demuxer, duration)
 
-        prompt = build_voice_transcription_prompt(session)
+        raw_scope = (request.POST.get("context_scope") or "session").strip().lower()
+        try:
+            prompt = build_voice_transcription_prompt(session, include_session_context=(raw_scope == "session"))
+        except Exception:  # Optional context must never prevent transcription.
+            logger.warning("Could not build voice transcription context", exc_info=True)
+            prompt = None
 
         async def transcribe():
             semaphore = asyncio.Semaphore(CHUNK_CONCURRENCY)

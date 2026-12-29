@@ -243,7 +243,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
     onChange()
   }
   const composer = useRef<HTMLTextAreaElement>(null)
-  const { setText, submit, voiceActive, voice, dictation } = useComposerVoice({
+  const { setText, displayText, onComposerChange, submit, voiceActive, voice, dictation } = useComposerVoice({
     draftKey: id,
     text,
     setText: saveText,
@@ -456,10 +456,9 @@ export function Chat({ onChange }: { onChange: () => void }) {
     if (!el) return
     const max = window.matchMedia('(max-width: 640px)').matches ? 128 : 200
     el.style.height = 'auto'
-    const mirror = el.parentElement?.querySelector<HTMLElement>('[data-dictation-overlay="true"]')
-    const needed = mirror ? Math.max(el.scrollHeight, mirror.scrollHeight) : el.scrollHeight
+    const needed = el.scrollHeight
     el.style.height = `${Math.min(needed, max)}px`
-  }, [text, detail, dictation.preview])
+  }, [displayText, detail])
 
   // ?pin=<url>&name=<name> (from the sidebar) opens that pin. Declared after the effect above,
   // which resets the viewer when the chat changes, so it runs second.
@@ -1335,8 +1334,8 @@ export function Chat({ onChange }: { onChange: () => void }) {
             send: 'chat-send flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-canvas disabled:opacity-40',
             pending: 'flex flex-wrap gap-2 pb-1',
           }}
-          draft={text}
-          onDraftChange={setText}
+          draft={displayText}
+          onDraftChange={onComposerChange}
           attachments={outgoing.map(toAttachment)}
           onAttachmentsChange={list => setOutgoing(list.map(fromAttachment))}
           onAttach={attach}
@@ -1352,15 +1351,17 @@ export function Chat({ onChange }: { onChange: () => void }) {
           onStop={stop}
           stopDisabled={stopping}
           placeholder={
-            closed
-              ? 'This session is closed'
-              : waiting.length
-                ? 'Answer the approval first'
-                : archived
-                  ? 'Resolved: sending a message reopens it'
-                  : running
-                    ? 'Steer the bot: your message joins this turn'
-                    : 'Message the bot'
+            dictation.preview.trim()
+              ? ''
+              : closed
+                ? 'This session is closed'
+                : waiting.length
+                  ? 'Answer the approval first'
+                  : archived
+                    ? 'Resolved: sending a message reopens it'
+                    : running
+                      ? 'Steer the bot: your message joins this turn'
+                      : 'Message the bot'
           }
           buttons={{ send: 'Send', stop: 'Stop', attach: 'Attach images, PDFs or other files' }}
           titles={{

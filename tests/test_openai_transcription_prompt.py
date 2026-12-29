@@ -24,6 +24,9 @@ def _mock_transcription_client():
     ("raw", "expected"),
     [
         (None, None),
+        (123, None),
+        ({"k": "v"}, None),
+        ([], None),
         ("", None),
         ("   \t\n\r  ", None),
         ("\x00\x07\x1f\x7f", None),

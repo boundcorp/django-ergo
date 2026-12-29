@@ -116,7 +116,7 @@ def sanitize_transcription_prompt(
     max_chars: int = MAX_TRANSCRIPTION_PROMPT_CHARS,
 ) -> str | None:
     """Strip/collapse control characters and bound transcription prompt length."""
-    if prompt is None or max_chars <= 0:
+    if not isinstance(prompt, str) or max_chars <= 0:
         return None
     cleaned = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in prompt)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()

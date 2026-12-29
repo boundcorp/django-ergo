@@ -148,3 +148,83 @@ def test_post_voice_passes_session_context_prompt_and_preserves_empty_behavior(
     )
     assert client.post(f"/api/sessions/{other_session.id}/voice", {"audio": audio()}).status_code == 404
     assert not transcribe.called
+
+
+@pytest.mark.parametrize("metadata", [[], 123, None, {"title": 123}, {"title": {"k": "v"}}])
+@pytest.mark.parametrize("invalid", [123, {"k": "v"}])
+def test_prompt_ignores_malformed_optional_fields(metadata, invalid):
+    session = SimpleNamespace(pk=None, bot_name=invalid, user_title=invalid, metadata=metadata)
+    assert voice.build_voice_transcription_prompt(session) is None
+
+
+def test_bot_only_prompt_never_queries_session_messages(db, django_assert_num_queries):
+    session = SimpleNamespace(pk=123, bot_name="devbox", user_title="Main", metadata={"title": "Private"})
+    with django_assert_num_queries(0):
+        assert voice.build_voice_transcription_prompt(session, include_session_context=False) == "Bot: devbox"
+
+
+def test_prompt_excludes_untrusted_roles(db, django_user_model):
+    user = django_user_model.objects.create_user("prompt-roles")
+    session = ConversationSession.objects.create(user=user, bot_name="devbox", engine_type="openai")
+    _add_message(session, 1, "user", "public words")
+    _add_message(session, 2, "assistant", "public reply")
+    _add_message(session, 3, "system", "SYSTEM_SECRET")
+    _add_message(session, 4, "tool", "TOOL_SECRET")
+    prompt = voice.build_voice_transcription_prompt(session)
+    assert "User: public words" in prompt
+    assert "Assistant: public reply" in prompt
+    assert "SECRET" not in prompt
+
+
+@pytest.mark.parametrize("scope", [None, "session", "bot_only", "unknown", " BOT_ONLY "])
+def test_post_voice_context_scope_and_prompt_failure(test_user, settings, monkeypatch, scope):
+    user, client = test_user
+    settings.VOICE_TRANSCRIPTION_ENABLED = True
+    settings.VOICE_TRANSCRIPTION_PER_MINUTE = 10
+    settings.VOICE_TRANSCRIPTION_PER_DAY = 100
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setattr(voice, "_duration", lambda *_: 1.0)
+    transcribe = AsyncMock(return_value=SimpleNamespace(text="spoken", usage=None))
+    monkeypatch.setattr(voice, "openai_transcription", transcribe)
+    session = ConversationSession.objects.create(user=user, bot_name="devbox", user_title="Main", engine_type="openai")
+    _add_message(session, 1, "user", "MAIN_PRIVATE_MESSAGE")
+
+    def post():
+        data = {"audio": SimpleUploadedFile("voice.wav", b"RIFF\0\0\0\0WAVEdata", content_type="audio/wav")}
+        if scope is not None:
+            data["context_scope"] = scope
+        return client.post(f"/api/sessions/{session.id}/voice", data)
+
+    assert post().status_code == 200
+    prompt = transcribe.call_args.kwargs["prompt"]
+    if scope in (None, "session"):
+        assert "Thread: Main" in prompt
+        assert "MAIN_PRIVATE_MESSAGE" in prompt
+    else:
+        assert prompt == "Bot: devbox"
+
+    def broken_context(*args, **kwargs):
+        raise ValueError("bad optional context")
+
+    monkeypatch.setattr(voice, "build_voice_transcription_prompt", broken_context)
+    transcribe.reset_mock()
+    response = post()
+    assert response.status_code == 200
+    assert response.json() == {"text": "spoken"}
+    assert "prompt" not in transcribe.call_args.kwargs
+
+
+@pytest.mark.parametrize("metadata", [["bad"], [], 123, None, {"title": 123}, {"title": {"k": "v"}}])
+def test_prompt_keeps_valid_bot_with_malformed_metadata(metadata):
+    session = SimpleNamespace(pk=None, bot_name="devbox", user_title=None, metadata=metadata)
+    assert voice.build_voice_transcription_prompt(session) == "Bot: devbox"
+
+
+@pytest.mark.parametrize("invalid", [123, {"k": "v"}])
+def test_prompt_keeps_valid_optional_fields_when_other_fields_are_invalid(invalid):
+    session = SimpleNamespace(pk=None, bot_name=invalid, user_title="Valid title", metadata=None)
+    assert voice.build_voice_transcription_prompt(session) == "Thread: Valid title"
+    session.bot_name = "devbox"
+    session.user_title = invalid
+    session.metadata = {"title": "Fallback"}
+    assert voice.build_voice_transcription_prompt(session) == "Bot: devbox | Thread: Fallback"
