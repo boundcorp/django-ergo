@@ -87,6 +87,7 @@ class ExecutionLease:
     run_id: str
     claim_token: str
     task_id: str | None = None
+    retry_generation: int = 0
 
 
 CURRENT_CELERY_TASK_ID: ContextVar[str | None] = ContextVar(

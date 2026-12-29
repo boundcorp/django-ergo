@@ -86,8 +86,29 @@ def _to_pascal_case(name: str) -> str:
     return "".join(part.capitalize() for part in name.split("_") if part)
 
 
-def _make_owner_token() -> str:
+def _make_owner_token(retry_generation: int = 0) -> str:
+    gen = max(0, int(retry_generation))
+    if gen > 0:
+        return f"{CLAIM_TOKEN_OWNER_PREFIX}{gen}:{uuid.uuid4().hex}"
     return f"{CLAIM_TOKEN_OWNER_PREFIX}{uuid.uuid4().hex}"
+
+
+def _parse_retry_generation(claim_token: str | None) -> int:
+    if not claim_token:
+        return 0
+    if claim_token.startswith(CLAIM_TOKEN_RETRY_PENDING_PREFIX):
+        raw_gen = claim_token[len(CLAIM_TOKEN_RETRY_PENDING_PREFIX) :]
+    elif claim_token.startswith(CLAIM_TOKEN_OWNER_PREFIX):
+        rest = claim_token[len(CLAIM_TOKEN_OWNER_PREFIX) :]
+        if ":" not in rest:
+            return 0
+        raw_gen, _, _ = rest.partition(":")
+    else:
+        return 0
+    try:
+        return max(0, int(raw_gen))
+    except ValueError:
+        return 0
 
 
 def _mark_dispatch_execution_entered() -> None:
@@ -827,8 +848,14 @@ def _claim_continuation_delivery(  # noqa: PLR0913 - explicit claim CAS argument
     resolved_hostname: str,
     now: datetime,
     expected_claim_token: str = CLAIM_TOKEN_PENDING,
+    retry_generation: int = 0,
 ) -> str | None:
-    new_claim_token = _make_owner_token()
+    effective_gen = max(
+        0,
+        int(retry_generation),
+        _parse_retry_generation(expected_claim_token),
+    )
+    new_claim_token = _make_owner_token(retry_generation=effective_gen)
     fallback_run_id = uuid.uuid4().hex
     filters: dict[str, Any] = {
         "pk": pk,
@@ -907,7 +934,12 @@ def _try_reclaim_idempotent_redelivery(  # noqa: PLR0913 - explicit reclaim inpu
             }
         )
     )
-    new_claim_token = _make_owner_token()
+    header_app_retries = exec_ctx.effective_app_retries if exec_ctx is not None else 0
+    reclaimed_retry_generation = max(
+        header_app_retries,
+        _parse_retry_generation(prior_claim),
+    )
+    new_claim_token = _make_owner_token(retry_generation=reclaimed_retry_generation)
     fallback_run_id = uuid.uuid4().hex
     reclaimed = cls.objects.filter(
         expired_q,
@@ -1022,6 +1054,7 @@ def _claim_for_execution(  # noqa: PLR0913 - explicit claim identity and mode
             resolved_hostname=resolved_hostname,
             now=now,
             expected_claim_token=expected_claim_token,
+            retry_generation=app_retries,
         )
     else:
         claim_token = _claim_initial_delivery(
@@ -1247,6 +1280,8 @@ def _should_retry_exception(
     spec: AsyncTaskSpec,
     exc: Exception,
     exec_ctx: CeleryExecutionContext | None,
+    *,
+    effective_app_retries: int | None = None,
 ) -> bool:
     if spec.max_retries <= 0 or not spec.retry_on:
         return False
@@ -1254,7 +1289,12 @@ def _should_retry_exception(
         return False
     if exec_ctx is None or exec_ctx.retry_fn is None:
         return False
-    if exec_ctx.effective_app_retries >= spec.max_retries:
+    current_app_retries = (
+        exec_ctx.effective_app_retries
+        if effective_app_retries is None
+        else max(0, int(effective_app_retries))
+    )
+    if current_app_retries >= spec.max_retries:
         return False
     return not _is_cancel_requested_task(instance, spec)
 
@@ -1475,14 +1515,21 @@ def _invoke_celery_retry(
     spec: AsyncTaskSpec,
     exec_ctx: CeleryExecutionContext,
     exc: Exception,
+    *,
+    effective_app_retries: int | None = None,
 ) -> Any:
     assert exec_ctx.retry_fn is not None
-    next_app_retries = exec_ctx.effective_app_retries + 1
+    current_app_retries = (
+        exec_ctx.effective_app_retries
+        if effective_app_retries is None
+        else max(0, int(effective_app_retries))
+    )
+    next_app_retries = current_app_retries + 1
     next_headers = dict(exec_ctx.headers)
     next_headers[APP_RETRIES_HEADER] = next_app_retries
     if exec_ctx.lease_deferrals > 0:
         next_headers[LEASE_DEFERRALS_HEADER] = exec_ctx.lease_deferrals
-    remaining_app_retries = max(1, spec.max_retries - exec_ctx.effective_app_retries)
+    remaining_app_retries = max(1, spec.max_retries - current_app_retries)
     celery_max_retries = exec_ctx.retries + remaining_app_retries
     if exec_ctx.is_eager:
         return exec_ctx.retry_fn(
@@ -1571,12 +1618,18 @@ def _run_task(  # noqa: PLR0911,PLR0913 - orchestrates full guarded run lifecycl
             logger.warning("Row %s(%s) disappeared or lost claim after claim", path, pk)
             return None
 
+        durable_retry_generation = _parse_retry_generation(claim_token)
         lease = ExecutionLease(
             run_id=getattr(instance, spec.run_id_field) or "",
             claim_token=claim_token,
             task_id=getattr(instance, spec.task_id_field),
+            retry_generation=durable_retry_generation,
         )
         _set_active_lease(instance, spec.task_name, lease)
+        effective_app_retries = max(
+            exec_ctx.effective_app_retries if exec_ctx is not None else 0,
+            durable_retry_generation,
+        )
 
         worker_hostname = (
             getattr(instance, spec.worker_hostname_field) or resolve_worker_hostname()
@@ -1594,7 +1647,13 @@ def _run_task(  # noqa: PLR0911,PLR0913 - orchestrates full guarded run lifecycl
         try:
             result = getattr(instance, f"{spec.prefix}_run_async_impl")(*args, **kwargs)
         except Exception as exc:
-            if _should_retry_exception(instance, spec, exc, exec_ctx):
+            if _should_retry_exception(
+                instance,
+                spec,
+                exc,
+                exec_ctx,
+                effective_app_retries=effective_app_retries,
+            ):
                 assert exec_ctx is not None
                 if not _prepare_retry_handoff(
                     cls,
@@ -1602,7 +1661,7 @@ def _run_task(  # noqa: PLR0911,PLR0913 - orchestrates full guarded run lifecycl
                     spec,
                     worker_hostname,
                     lease,
-                    next_app_retry=exec_ctx.effective_app_retries + 1,
+                    next_app_retry=effective_app_retries + 1,
                 ):
                     logger.info(
                         "Skipping retry for %s(%s): run ownership lost",
@@ -1614,7 +1673,12 @@ def _run_task(  # noqa: PLR0911,PLR0913 - orchestrates full guarded run lifecycl
                 stop_event = None
                 heartbeat_thread = None
                 lock_id = None
-                return _invoke_celery_retry(spec, exec_ctx, exc)
+                return _invoke_celery_retry(
+                    spec,
+                    exec_ctx,
+                    exc,
+                    effective_app_retries=effective_app_retries,
+                )
             _mark_failed(cls, instance, spec, exc, lease=lease)
             raise
     finally:
@@ -1625,6 +1689,54 @@ def _run_task(  # noqa: PLR0911,PLR0913 - orchestrates full guarded run lifecycl
 
     _finalize_completed(cls, instance, spec, lease=lease)
     return result
+
+
+def _lease_control_filters(
+    pk: Any,
+    spec: AsyncTaskSpec,
+    lease: ExecutionLease,
+) -> dict[str, Any]:
+    return {
+        "pk": pk,
+        spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+        spec.run_id_field: lease.run_id,
+        spec.claim_token_field: lease.claim_token,
+        spec.task_id_field: lease.task_id,
+    }
+
+
+def _lease_matches_row(
+    row: models.Model,
+    spec: AsyncTaskSpec,
+    lease: ExecutionLease,
+) -> bool:
+    return (
+        getattr(row, spec.status_field) == AsyncTaskStatus.IN_PROGRESS
+        and (getattr(row, spec.run_id_field) or "") == lease.run_id
+        and (getattr(row, spec.claim_token_field) or "") == lease.claim_token
+        and getattr(row, spec.task_id_field) == lease.task_id
+    )
+
+
+def _resolve_cancel_target(
+    locked: models.Model,
+    spec: AsyncTaskSpec,
+    lease: ExecutionLease | None,
+    cancellable: tuple[str, ...],
+) -> tuple[dict[str, Any], str | None] | None:
+    if lease is not None:
+        if not _lease_matches_row(locked, spec, lease):
+            return None
+        return _lease_control_filters(locked.pk, spec, lease), lease.task_id
+    if getattr(locked, spec.status_field) not in cancellable:
+        return None
+    cancelled_task_id = getattr(locked, spec.task_id_field)
+    filters = {
+        "pk": locked.pk,
+        f"{spec.status_field}__in": cancellable,
+        spec.task_id_field: cancelled_task_id,
+    }
+    return filters, cancelled_task_id
 
 
 def _cancel_task(  # noqa: PLR0913 - mirrors cancel() explicit parameters
@@ -1647,24 +1759,23 @@ def _cancel_task(  # noqa: PLR0913 - mirrors cancel() explicit parameters
         AsyncTaskStatus.QUEUED,
         AsyncTaskStatus.IN_PROGRESS,
     )
+    lease = _get_active_lease(instance, spec.task_name)
 
     with transaction.atomic():
         locked = cls.objects.select_for_update().filter(pk=instance.pk).first()
         if locked is None:
             return False
-        if getattr(locked, spec.status_field) not in cancellable:
+        target = _resolve_cancel_target(locked, spec, lease, cancellable)
+        if target is None:
             return False
-        cancelled_task_id = getattr(locked, spec.task_id_field)
+        cancel_filters, cancelled_task_id = target
         cancel_values = {
             spec.status_field: AsyncTaskStatus.CANCELLED,
             spec.completed_at_field: now,
             spec.error_field: clean_reason,
             spec.claim_token_field: "",
         }
-        updated = cls.objects.filter(
-            pk=instance.pk,
-            **{f"{spec.status_field}__in": cancellable},
-        ).update(**cancel_values)
+        updated = cls.objects.filter(**cancel_filters).update(**cancel_values)
         if not updated:
             return False
 
@@ -1702,13 +1813,31 @@ def _cancel_task(  # noqa: PLR0913 - mirrors cancel() explicit parameters
     return True
 
 
-def _reset_task(instance: models.Model, spec: AsyncTaskSpec) -> None:
+def _reset_task(instance: models.Model, spec: AsyncTaskSpec) -> bool:
     values = _reset_values(spec, task_id=None)
+    lease = _get_active_lease(instance, spec.task_name)
+    if lease is not None:
+        if instance.pk is None:
+            return False
+        updated = (
+            type(instance)
+            .objects.filter(**_lease_control_filters(instance.pk, spec, lease))
+            .update(**values)
+        )
+        if not updated:
+            return False
+        _sync_fields(instance, values)
+        _clear_handoff_auth(instance, spec.task_name)
+        _reset_progress_state(instance, spec.task_name)
+        return True
     if instance.pk is not None:
-        type(instance).objects.filter(pk=instance.pk).update(**values)
+        updated = type(instance).objects.filter(pk=instance.pk).update(**values)
+        if not updated:
+            return False
     _sync_fields(instance, values)
     _clear_handoff_auth(instance, spec.task_name)
     _reset_progress_state(instance, spec.task_name)
+    return True
 
 
 def _on_progress_task(  # noqa: PLR0913 - explicit progress debounce controls
@@ -1914,8 +2043,8 @@ def _build_control_methods(spec: AsyncTaskSpec) -> dict[str, Any]:
     def is_cancelled(self: models.Model) -> bool:
         return _is_cancel_requested_task(self, spec)
 
-    def reset(self: models.Model) -> None:
-        _reset_task(self, spec)
+    def reset(self: models.Model) -> bool:
+        return _reset_task(self, spec)
 
     @classmethod
     def recover_stale_cls(  # noqa: PLR0913 - mirrors reap_stale_tasks keyword options

@@ -3113,6 +3113,8 @@ def _invoke_bound_idempotent_delivery(  # noqa: PLR0913 - explicit Celery delive
 def _make_retryable_idempotent_job_model(
     attempt_events: list[int],
     fail_before_success: dict[str, int],
+    *,
+    on_attempt: Any = None,
 ) -> type[models.Model]:
     class RetryableIdempotentJob(
         make_async_task_mixin(
@@ -3133,7 +3135,10 @@ def _make_retryable_idempotent_job_model(
             return self.title
 
         def async_sync_run_async_impl(self) -> str:
-            attempt_events.append(len(attempt_events) + 1)
+            attempt_num = len(attempt_events) + 1
+            attempt_events.append(attempt_num)
+            if callable(on_attempt):
+                on_attempt(self, attempt_num)
             if fail_before_success["remaining"] > 0:
                 fail_before_success["remaining"] -= 1
                 msg = "transient upstream error"
@@ -3284,5 +3289,468 @@ def test_round2_p2_app_retry_exhaustion_after_prior_lease_deferrals():
         job.refresh_from_db()
         assert job.async_sync_status == AsyncTaskStatus.FAILED
         assert job.async_sync_error == "transient upstream error"
+    finally:
+        _cleanup_test_models([model_cls], [(model_cls, "sync")])
+
+
+class _WorkerLostCrash(BaseException):
+    """Simulates abrupt worker loss (SIGKILL/OOM) bypassing Exception handlers."""
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round3_p1_stale_execution_cannot_cancel_revoke_or_reset_successor(
+    job_models,
+):
+    job_cls, events, behavior = job_models
+    job = job_cls.objects.create(title="stale-cancel-reset-after-continue")
+    captured_old: list[Any] = []
+    cont_tid_holder: list[str] = []
+
+    def _impl(instance: Any, worker_tag: str = "") -> str:
+        if worker_tag == "A":
+            captured_old.append(instance)
+            next_tid = instance.async_work_continue("B", dispatcher=lambda **_: None)
+            cont_tid_holder.append(next_tid)
+            return "A-handed-off"
+        return "B-finished"
+
+    behavior["on_impl"] = _impl
+    tid_a = job.async_work_start("A", dispatcher=lambda **_: None)
+    tasks_module._execute_model_async_task(
+        "django_ergo",
+        "asynctestjob",
+        job.pk,
+        "work",
+        "A",
+        execution_context=tasks_module.CeleryExecutionContext(
+            task_id=tid_a,
+            hostname="pod-a",
+            called_directly=False,
+        ),
+    )
+    assert len(captured_old) == 1
+    assert len(cont_tid_holder) == 1
+    old = captured_old[0]
+    cont_tid = cont_tid_holder[0]
+
+    # Successor claims IN_PROGRESS with its own task_id and owner token
+    assert (
+        job_cls.async_work_mark_in_progress(
+            job.pk,
+            continuation=True,
+            task_id=cont_tid,
+            worker_hostname="pod-b",
+        )
+        is True
+    )
+    job.refresh_from_db()
+    successor_snapshot = (
+        job.async_work_status,
+        job.async_work_task_id,
+        job.async_work_run_id,
+        job.async_work_claim_token,
+        job.async_work_worker_hostname,
+    )
+    assert successor_snapshot[0] == AsyncTaskStatus.IN_PROGRESS
+    assert successor_snapshot[1] == cont_tid
+
+    # Stale worker sees cancel_requested == True, but cancel & reset MUST be fenced
+    assert old.async_work_is_cancel_requested() is True
+    revoked: list[tuple[str, bool, str]] = []
+    assert (
+        old.async_work_cancel(
+            reason="stale-worker-cancel",
+            terminate=False,
+            revoker=lambda tid, **kw: revoked.append(
+                (tid, kw["terminate"], kw["signal"])
+            ),
+        )
+        is False
+    )
+    assert revoked == []
+    assert events["cancelled"] == []
+
+    job.refresh_from_db()
+    assert (
+        job.async_work_status,
+        job.async_work_task_id,
+        job.async_work_run_id,
+        job.async_work_claim_token,
+        job.async_work_worker_hostname,
+    ) == successor_snapshot
+
+    assert old.async_work_reset() is False
+    job.refresh_from_db()
+    assert (
+        job.async_work_status,
+        job.async_work_task_id,
+        job.async_work_run_id,
+        job.async_work_claim_token,
+        job.async_work_worker_hostname,
+    ) == successor_snapshot
+
+    # Even after successor finishes and reaches terminal COMPLETED, stale old.reset() refuses
+    job_cls.objects.filter(pk=job.pk).update(
+        async_work_status=AsyncTaskStatus.COMPLETED,
+        async_work_claim_token="",
+        async_work_completed_at=timezone.now(),
+    )
+    assert old.async_work_reset() is False
+    job.refresh_from_db()
+    assert job.async_work_status == AsyncTaskStatus.COMPLETED
+    assert job.async_work_task_id == cont_tid
+
+    # Fresh external instance (no active lease) can still reset cleanly
+    fresh = job_cls.objects.get(pk=job.pk)
+    assert fresh.async_work_reset() is True
+    job.refresh_from_db()
+    assert job.async_work_status == AsyncTaskStatus.PENDING
+    assert job.async_work_task_id is None
+    assert job.async_work_claim_token == ""
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round3_p1_active_self_cancel_and_external_control_preserve_semantics(
+    job_models,
+):
+    job_cls, events, behavior = job_models
+    job = job_cls.objects.create(title="self-cancel-and-external")
+    captured_a: list[Any] = []
+    revoked: list[str] = []
+
+    def _self_cancel_impl(instance: Any, tag: str = "") -> str:
+        if tag == "A":
+            captured_a.append(instance)
+            assert (
+                instance.async_work_cancel(
+                    reason="self-stop",
+                    terminate=False,
+                    revoker=lambda tid, **_: revoked.append(tid),
+                )
+                is True
+            )
+            return "A-self-cancelled"
+        return "B-ok"
+
+    behavior["on_impl"] = _self_cancel_impl
+    tid_a = job.async_work_start("A", dispatcher=lambda **_: None)
+    tasks_module._execute_model_async_task(
+        "django_ergo",
+        "asynctestjob",
+        job.pk,
+        "work",
+        "A",
+        execution_context=tasks_module.CeleryExecutionContext(
+            task_id=tid_a,
+            hostname="pod-a",
+            called_directly=False,
+        ),
+    )
+    assert revoked == [tid_a]
+    assert events["cancelled"] == [(job.pk, "self-stop")]
+    job.refresh_from_db()
+    assert job.async_work_status == AsyncTaskStatus.CANCELLED
+
+    # Start successor run B; stale worker A cannot cancel or reset run B
+    external = job_cls.objects.get(pk=job.pk)
+    tid_b = external.async_work_start("B", dispatcher=lambda **_: None)
+    assert (
+        job_cls.async_work_mark_in_progress(
+            job.pk,
+            task_id=tid_b,
+            worker_hostname="pod-b",
+        )
+        is True
+    )
+    old_a = captured_a[0]
+    assert (
+        old_a.async_work_cancel(
+            reason="stale-a",
+            terminate=False,
+            revoker=lambda tid, **_: revoked.append(tid),
+        )
+        is False
+    )
+    assert old_a.async_work_reset() is False
+    assert revoked == [tid_a]
+    job.refresh_from_db()
+    assert (job.async_work_status, job.async_work_task_id) == (
+        AsyncTaskStatus.IN_PROGRESS,
+        tid_b,
+    )
+
+    # Fresh external instance cancels run B and revokes tid_b, then resets cleanly
+    fresh_ops = job_cls.objects.get(pk=job.pk)
+    assert (
+        fresh_ops.async_work_cancel(
+            reason="ops-stop",
+            terminate=False,
+            revoker=lambda tid, **_: revoked.append(tid),
+        )
+        is True
+    )
+    assert revoked == [tid_a, tid_b]
+    job.refresh_from_db()
+    assert (job.async_work_status, job.async_work_error) == (
+        AsyncTaskStatus.CANCELLED,
+        "ops-stop",
+    )
+
+    assert fresh_ops.async_work_reset() is True
+    job.refresh_from_db()
+    assert (job.async_work_status, job.async_work_task_id) == (
+        AsyncTaskStatus.PENDING,
+        None,
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round3_p1_stale_custom_handoff_cannot_cancel_or_reset_successor(
+    job_models,
+):
+    job_cls, _, behavior = job_models
+    handoff_job = job_cls.objects.create(title="stale-after-custom-handoff")
+    captured_h: list[Any] = []
+    handoff_tids: list[str] = []
+
+    def _handoff_impl(instance: Any) -> Any:
+        captured_h.append(instance)
+        return AsyncTaskContinuation(
+            dispatch=lambda: handoff_tids.append(
+                instance.async_work_continue(dispatcher=lambda **_: None)
+            )
+        )
+
+    behavior["on_impl"] = _handoff_impl
+    tid_h1 = handoff_job.async_work_start(dispatcher=lambda **_: None)
+    tasks_module._execute_model_async_task(
+        "django_ergo",
+        "asynctestjob",
+        handoff_job.pk,
+        "work",
+        execution_context=tasks_module.CeleryExecutionContext(
+            task_id=tid_h1,
+            hostname="pod-h1",
+            called_directly=False,
+        ),
+    )
+    tid_h2 = handoff_tids[0]
+    assert (
+        job_cls.async_work_mark_in_progress(
+            handoff_job.pk,
+            continuation=True,
+            task_id=tid_h2,
+            worker_hostname="pod-h2",
+        )
+        is True
+    )
+    handoff_revoked: list[str] = []
+    old_h = captured_h[0]
+    assert old_h.async_work_is_cancel_requested() is True
+    assert (
+        old_h.async_work_cancel(
+            terminate=False,
+            revoker=lambda tid, **_: handoff_revoked.append(tid),
+        )
+        is False
+    )
+    assert old_h.async_work_reset() is False
+    assert handoff_revoked == []
+    handoff_job.refresh_from_db()
+    assert (handoff_job.async_work_status, handoff_job.async_work_task_id) == (
+        AsyncTaskStatus.IN_PROGRESS,
+        tid_h2,
+    )
+
+
+def _deliver_retryable_sync_original(
+    pk: Any,
+    task_id: str,
+    hostname: str,
+    retry_fn: Any,
+) -> Any:
+    return tasks_module._execute_model_async_task(
+        "django_ergo",
+        "retryableidempotentjob",
+        pk,
+        "sync",
+        execution_context=tasks_module.CeleryExecutionContext(
+            task_id=task_id,
+            hostname=hostname,
+            retries=0,
+            lease_deferrals=0,
+            app_retries=0,
+            is_eager=False,
+            called_directly=False,
+            continuation=False,
+            retry_fn=retry_fn,
+        ),
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round3_p2_retry_budget_capped_across_repeated_pre_publication_crashes():
+    attempt_events: list[int] = []
+    fail_before_success = {"remaining": 10}
+    model_cls = _make_retryable_idempotent_job_model(
+        attempt_events,
+        fail_before_success,
+    )
+    _register_test_models([model_cls])
+    try:
+        job = model_cls.objects.create(title="pre-publish-crash-budget")
+        tid = job.async_sync_start(dispatcher=lambda **_: None)
+        retry_calls: list[dict[str, Any]] = []
+
+        def _crash_before_publish(**retry_kwargs: Any) -> Any:
+            retry_calls.append(retry_kwargs)
+            msg = "worker died before broker publish"
+            raise _WorkerLostCrash(msg)
+
+        # Attempt 1 (initial): persists retry_pending:1 then crashes before publish
+        with pytest.raises(_WorkerLostCrash):
+            _deliver_retryable_sync_original(
+                job.pk, tid, "pod-crash-1", _crash_before_publish
+            )
+        job.refresh_from_db()
+        assert (job.async_sync_status, job.async_sync_claim_token) == (
+            AsyncTaskStatus.IN_PROGRESS,
+            "retry_pending:1",
+        )
+        assert retry_calls[-1]["headers"]["django_ergo_app_retries"] == 1
+
+        # Attempt 2 (expired-lease reclaim with stale app_retries=0): advances to retry_pending:2
+        model_cls.objects.filter(pk=job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+        with pytest.raises(_WorkerLostCrash):
+            _deliver_retryable_sync_original(
+                job.pk, tid, "pod-crash-2", _crash_before_publish
+            )
+        job.refresh_from_db()
+        assert (job.async_sync_status, job.async_sync_claim_token) == (
+            AsyncTaskStatus.IN_PROGRESS,
+            "retry_pending:2",
+        )
+        assert retry_calls[-1]["headers"]["django_ergo_app_retries"] == 2
+
+        # Attempt 3 (expired-lease reclaim with stale app_retries=0): exhausts budget -> FAILED
+        model_cls.objects.filter(pk=job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+        with pytest.raises(ConnectionError, match="transient upstream error"):
+            _deliver_retryable_sync_original(
+                job.pk, tid, "pod-crash-3", _crash_before_publish
+            )
+        job.refresh_from_db()
+        assert (
+            job.async_sync_status,
+            job.async_sync_claim_token,
+            job.async_sync_error,
+        ) == (AsyncTaskStatus.FAILED, "", "transient upstream error")
+        assert attempt_events == [1, 2, 3]
+        assert len(retry_calls) == 2
+
+        # Subsequent redelivery of original message does NOT run a 4th attempt
+        assert (
+            _deliver_retryable_sync_original(
+                job.pk, tid, "pod-crash-4", _crash_before_publish
+            )
+            is None
+        )
+        assert attempt_events == [1, 2, 3]
+    finally:
+        _cleanup_test_models([model_cls], [(model_cls, "sync")])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round3_p2_mid_run_crash_after_reclaim_preserves_durable_retry_generation():
+    attempt_events: list[int] = []
+    fail_before_success = {"remaining": 10}
+    observed_tokens: list[str] = []
+
+    def _on_attempt(instance: Any, attempt_num: int) -> None:
+        observed_tokens.append(instance.async_sync_claim_token)
+        if attempt_num == 2:
+            # Crash mid-execution after reclaiming retry_pending:1, before _prepare_retry_handoff
+            msg = "mid-run crash during recovered attempt"
+            raise _WorkerLostCrash(msg)
+
+    model_cls = _make_retryable_idempotent_job_model(
+        attempt_events,
+        fail_before_success,
+        on_attempt=_on_attempt,
+    )
+    _register_test_models([model_cls])
+    try:
+        job = model_cls.objects.create(title="mid-run-crash-preserves-gen")
+        tid = job.async_sync_start(dispatcher=lambda **_: None)
+
+        def _crash_before_publish(**_: Any) -> Any:
+            msg = "pre-publish crash"
+            raise _WorkerLostCrash(msg)
+
+        # 1. Attempt 1 fails -> writes retry_pending:1 -> crashes before publish
+        with pytest.raises(_WorkerLostCrash, match="pre-publish crash"):
+            _deliver_retryable_sync_original(
+                job.pk, tid, "pod-1", _crash_before_publish
+            )
+        job.refresh_from_db()
+        assert job.async_sync_claim_token == "retry_pending:1"
+
+        # 2. Lease expires -> Attempt 2 reclaims retry_pending:1 (owner:1:...) and crashes mid-run
+        model_cls.objects.filter(pk=job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+        with pytest.raises(_WorkerLostCrash, match="mid-run crash"):
+            _deliver_retryable_sync_original(
+                job.pk, tid, "pod-2", _crash_before_publish
+            )
+        job.refresh_from_db()
+        assert job.async_sync_status == AsyncTaskStatus.IN_PROGRESS
+        assert job.async_sync_claim_token.startswith("owner:1:")
+        mid_crash_token = job.async_sync_claim_token
+
+        # 3. Lease expires -> Attempt 3 reclaims owner:1:... preserving generation >= 1
+        #    When ConnectionError is raised, it advances directly to retry_pending:2 (NOT 1!)
+        model_cls.objects.filter(pk=job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+        scheduled_calls: list[dict[str, Any]] = []
+        with pytest.raises(CeleryRetry):
+            _invoke_bound_idempotent_delivery(
+                "retryableidempotentjob",
+                job.pk,
+                tid,
+                retries=0,
+                headers={},
+                scheduled_calls=scheduled_calls,
+                hostname="pod-3",
+            )
+        job.refresh_from_db()
+        assert job.async_sync_claim_token == "retry_pending:2"
+        assert observed_tokens[2].startswith("owner:1:")
+        assert observed_tokens[2] != mid_crash_token
+        published = scheduled_calls[-1]
+        assert published["headers"]["django_ergo_app_retries"] == 2
+
+        # 4. Published retry #2 claims retry_pending:2 -> exhausts budget -> FAILED
+        with pytest.raises(ConnectionError, match="transient upstream error"):
+            _invoke_bound_idempotent_delivery(
+                "retryableidempotentjob",
+                job.pk,
+                tid,
+                retries=published["retries"],
+                headers=dict(published["headers"]),
+                scheduled_calls=scheduled_calls,
+                hostname="pod-4",
+            )
+        job.refresh_from_db()
+        assert (job.async_sync_status, job.async_sync_claim_token) == (
+            AsyncTaskStatus.FAILED,
+            "",
+        )
+        assert observed_tokens[3].startswith("owner:2:")
+        assert len(scheduled_calls) == 1
     finally:
         _cleanup_test_models([model_cls], [(model_cls, "sync")])
