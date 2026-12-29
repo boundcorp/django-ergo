@@ -6,6 +6,7 @@ import { api } from '../api'
 import { ago } from '../time'
 import { BotBadge } from './BotIcon'
 import { PrChip } from './Threads'
+import { TagChips } from './ThreadTags'
 
 // Threads by status: the sidebar's slim list under each bot, and the full Threads page.
 
@@ -126,12 +127,14 @@ export function ThreadGroups({
   scope,
   full,
   onChange,
+  onTagClick,
   after,
 }: {
   sessions: Session[]
   scope: string
   full?: boolean
   onChange?: () => void
+  onTagClick?: (tag: string) => void
   after?: (session: Session) => ReactNode // under a slim row (the sidebar shows its pinned files)
 }) {
   const [open, toggle] = useOpenGroups(scope)
@@ -185,7 +188,7 @@ export function ThreadGroups({
               <div id={`${scope}-${group.key}-rows`} className={full ? 'border-t border-stroke' : ''}>
                 {visible.map(session =>
                   full ? (
-                    <FullRow key={session.id} session={session} onPinned={onChange} />
+                    <FullRow key={session.id} session={session} onPinned={onChange} onTagClick={onTagClick} />
                   ) : (
                     <Fragment key={session.id}>
                       <SlimRow session={session} />
@@ -238,6 +241,11 @@ export function SlimRow({ session }: { session: Session }) {
       <span className="min-w-0 flex-1">
         <span className={`block truncate ${resolved(session) ? 'text-muted' : ''}`}>{session.title}</span>
         {!resolved(session) && <StatusLine session={session} />}
+        {!!session.tags?.length && (
+          <span className="mt-0.5 block">
+            <TagChips tags={session.tags} max={2} compact />
+          </span>
+        )}
       </span>
       <span className="shrink-0 self-start pt-0.5 text-[11px] font-normal text-muted">
         {shortAgo(activity(session))}
@@ -246,8 +254,16 @@ export function SlimRow({ session }: { session: Session }) {
   )
 }
 
-/** A Threads page row: bot, title, status line, PR and worker chips, time, and a pin. */
-export function FullRow({ session, onPinned }: { session: Session; onPinned?: () => void }) {
+/** A Threads page row: bot, title, status line, tag chips, PR and worker chips, time, and a pin. */
+export function FullRow({
+  session,
+  onPinned,
+  onTagClick,
+}: {
+  session: Session
+  onPinned?: () => void
+  onTagClick?: (tag: string) => void
+}) {
   const [pinned, setPinned] = useState(!!session.pinned)
   const [pinning, setPinning] = useState(false)
   const [pinError, setPinError] = useState(false)
@@ -276,6 +292,11 @@ export function FullRow({ session, onPinned }: { session: Session; onPinned?: ()
         {!done && (
           <span className="mt-1 block">
             <StatusLine session={session} />
+          </span>
+        )}
+        {!!session.tags?.length && (
+          <span className="mt-1.5 block">
+            <TagChips tags={session.tags} max={4} onClick={onTagClick} />
           </span>
         )}
       </Link>

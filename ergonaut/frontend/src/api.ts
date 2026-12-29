@@ -52,7 +52,28 @@ export type Session = {
   pool_rolled_from?: string // set when a rollover moved this chat's pool
   pool_route?: { pool?: string; pool_label?: string; route?: string; billing?: string; mode?: string }
   pool_refusal?: PoolRefusal | null // what the chat is stopped on, with the next choices
+  tags?: string[] // open key-value tags ("key:value" or bare "key")
 }
+
+export type TagValueHint = { value: string; description: string }
+export type TagKeyHint = {
+  key: string
+  description: string
+  exclusive: boolean
+  open: boolean | null
+  values: TagValueHint[]
+}
+export type TagHints = { strict: boolean; keys: TagKeyHint[] }
+export type ThreadTagEntry = {
+  key: string
+  value: string
+  tag: string
+  source: string
+  actor: string
+  reason: string
+  created_at: string
+}
+export type SessionTagsResult = { id: string; tags: string[]; entries: ThreadTagEntry[] }
 
 export type SessionSearchResult = {
   id: string
@@ -778,6 +799,7 @@ export type BotDetail = Bot & {
   }[]
   tables?: { name: string; description: string; rows: number | null }[]
   pages?: { path: string; url: string; exists: boolean }[]
+  tags?: TagHints
   jobs?: {
     id: number
     name: string
@@ -1283,10 +1305,21 @@ export const api = {
   kbs: (bot: string) => request<KB[]>('GET', `/bots/${bot}/kbs`),
   kbArticle: (bot: string, kb: string, path: string) =>
     request<KBArticle>('GET', `/bots/${bot}/kbs/${kb}/article?path=${encodeURIComponent(path)}`),
-  sessions: (params: { bot?: string; q?: string; status?: string } = {}) => {
-    const query = new URLSearchParams(Object.entries(params).filter(([, v]) => v) as [string, string][])
+  sessions: (params: { bot?: string; q?: string; status?: string; tag?: string | string[] } = {}) => {
+    const query = new URLSearchParams()
+    if (params.bot) query.set('bot', params.bot)
+    if (params.q) query.set('q', params.q)
+    if (params.status) query.set('status', params.status)
+    const tags = Array.isArray(params.tag) ? params.tag : params.tag ? [params.tag] : []
+    for (const tag of tags) {
+      if (tag) query.append('tag', tag)
+    }
     return request<Session[]>('GET', `/sessions?${query}`)
   },
+  botTags: (bot: string) => request<TagHints>('GET', `/bots/${encodeURIComponent(bot)}/tags`),
+  setSessionTags: (id: string, tags: string[]) => request<SessionTagsResult>('POST', `/sessions/${id}/tags`, { tags }),
+  patchSessionTags: (id: string, body: { add?: string[]; remove?: string[]; reason?: string }) =>
+    request<SessionTagsResult>('PATCH', `/sessions/${id}/tags`, body),
   searchSessions: (q: string) =>
     request<SessionSearchResult[]>('GET', `/bots/session-search?q=${encodeURIComponent(q)}`),
   activeWorkers: () => request<Worker[]>('GET', '/workers'),

@@ -29,6 +29,7 @@ from django_ergo.bots import archival, messaging, recurring_wakes, webhooks
 from django_ergo.bots.pages import text_page, view_kind
 from django_ergo.bots.registry import may_use
 from django_ergo.bots.runtime import Bot
+from django_ergo.bots.tags import TagError, TagHints, active_tag_entries, filter_sessions, set_tags, tag_hints_for
 from django_ergo.bots.todos import get_todos
 from django_ergo.bots.wakes import pending_wakes
 from django_ergo.conversation import roles
@@ -46,7 +47,7 @@ from django_ergo.conversation.models import (
     Worker,
 )
 from django_ergo.protected_env import scrubbed_env
-from ninja import File, Router, Schema, UploadedFile
+from ninja import File, Query, Router, Schema, UploadedFile
 from ninja.errors import HttpError
 from pydantic import field_validator
 
@@ -105,6 +106,40 @@ class SkillOut(Schema):
     always_in: list[str] = []  # chats (and "threads") that load it from the start
 
 
+class TagValueHintOut(Schema):
+    value: str
+    description: str = ""
+
+
+class TagKeyHintOut(Schema):
+    key: str
+    description: str = ""
+    exclusive: bool = False
+    open: bool | None = None
+    values: list[TagValueHintOut] = []
+
+
+class TagHintsOut(Schema):
+    strict: bool = False
+    keys: list[TagKeyHintOut] = []
+
+
+class ThreadTagOut(Schema):
+    key: str
+    value: str = ""
+    tag: str
+    source: str
+    actor: str = ""
+    reason: str = ""
+    created_at: datetime
+
+
+class SessionTagsOut(Schema):
+    id: str
+    tags: list[str]
+    entries: list[ThreadTagOut]
+
+
 class BotDetailOut(BotOut):
     engine: str
     model: str
@@ -119,6 +154,7 @@ class BotDetailOut(BotOut):
     jobs: list[dict] = []
     tables: list[dict] = []
     pages: list[dict] = []
+    tags: TagHintsOut = TagHintsOut()
 
 
 class SessionOut(Schema):
@@ -156,6 +192,7 @@ class SessionOut(Schema):
     workers_running: int = 0
     workers_total: int = 0
     prs: list[dict] = []
+    tags: list[str] = []
     # Model pools (django_ergo.bots.pools): this chat's own pool ("" = the user's
     # default or preferred order), its last routed pool/route, and the refusal
     # it is stopped on (pool exhausted, budget, ...), with the next choices.
@@ -693,6 +730,7 @@ def session_out(session: ConversationSession) -> dict:
         "pool_rolled_from": meta.get("pool_rolled_from") or "",
         "pool_route": meta.get("pool_route") or {},
         "pool_refusal": meta.get("pool_refusal"),
+        "tags": list(getattr(session, "tags", None) or []),
         **resolution(session),
         **threads_by_status(session),
     }
@@ -1144,12 +1182,23 @@ def search_sessions(request, q: str = ""):
 
 
 @router.get("/sessions", response=list[SessionOut])
-def list_sessions(request, bot: str = "", q: str = "", status: str = ""):
+def list_sessions(
+    request,
+    bot: str = "",
+    q: str = "",
+    status: str = "",
+    tag: list[str] = Query(default=[]),  # noqa: B008
+):
     qs = navigation_sessions(request.auth)
     if bot:
         qs = qs.filter(bot_name=bot)
     if status:
         qs = qs.filter(status=status)
+    if tag:
+        try:
+            qs = filter_sessions(qs, tag)
+        except TagError as exc:
+            raise HttpError(400, str(exc)) from None
     if q:
         qs = qs.filter(
             Q(messages__content_blocks__text__icontains=q)
@@ -1270,8 +1319,16 @@ async def bot_detail(request, bot: str):
         "jobs": await sync_to_async(jobs_out)(found),
         "tables": await sync_to_async(tables_out)(found),
         "pages": pages_out(found),
+        "tags": tag_hints_for(found).to_dict(),
         **await sync_to_async(_tools_and_skills)(found, request.auth),
     }
+
+
+@router.get("/bots/{bot}/tags", response=TagHintsOut)
+async def bot_tag_hints(request, bot: str):
+    """Optional tag autocomplete hints from bot.yaml / ergonaut.yaml."""
+    found = get_bot(bot, request.auth)
+    return tag_hints_for(found).to_dict()
 
 
 @router.post("/bots/{bot}/threads", response=SessionOut)
@@ -2163,6 +2220,67 @@ async def pin_session(request, session_id: str, data: PinSessionIn):
     await ConversationSession.objects.filter(pk=session.pk).aupdate(metadata=metadata)
     session = await with_open_counts(ConversationSession.objects.filter(pk=session.pk)).select_related("user").aget()
     return await sync_to_async(session_out)(session)
+
+
+class SetTagsIn(Schema):
+    tags: list[str]
+
+
+class PatchTagsIn(Schema):
+    add: list[str] = []
+    remove: list[str] = []
+    reason: str = ""
+
+
+def _session_tag_hints(session: ConversationSession, user) -> TagHints:
+    bots = registry()
+    if session.bot_name not in bots:
+        return TagHints()
+    found = bots.get(session.bot_name)
+    if not may_use(found, user):
+        raise HttpError(404, f"No bot {session.bot_name!r}")
+    return tag_hints_for(found)
+
+
+@router.post("/sessions/{session_id}/tags", response=SessionTagsOut)
+async def set_session_tags(request, session_id: str, data: SetTagsIn):
+    """Replace this session's active tags as the user (``source='user'``)."""
+    session = await get_session(request, session_id)
+    hints = _session_tag_hints(session, request.auth)
+    try:
+        tags = await sync_to_async(set_tags)(
+            session,
+            add=data.tags,
+            replace=True,
+            source="user",
+            actor=request.auth.get_username(),
+            hints=hints,
+        )
+    except TagError as exc:
+        raise HttpError(400, str(exc)) from None
+    entries = await sync_to_async(active_tag_entries)(session)
+    return {"id": str(session.id), "tags": tags, "entries": entries}
+
+
+@router.patch("/sessions/{session_id}/tags", response=SessionTagsOut)
+async def patch_session_tags(request, session_id: str, data: PatchTagsIn):
+    """Add and/or remove tags on this session as the user (``source='user'``)."""
+    session = await get_session(request, session_id)
+    hints = _session_tag_hints(session, request.auth)
+    try:
+        tags = await sync_to_async(set_tags)(
+            session,
+            add=data.add,
+            remove=data.remove,
+            source="user",
+            actor=request.auth.get_username(),
+            reason=data.reason,
+            hints=hints,
+        )
+    except TagError as exc:
+        raise HttpError(400, str(exc)) from None
+    entries = await sync_to_async(active_tag_entries)(session)
+    return {"id": str(session.id), "tags": tags, "entries": entries}
 
 
 # -- knowledge bases ---------------------------------------------------------

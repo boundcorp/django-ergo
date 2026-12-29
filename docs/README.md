@@ -10,6 +10,7 @@
 | [Tools](tools.md)                       | `@bot_tool`, the tool context, secrets, approvals, images, background tasks, workers, toolkits      |
 | [Schedules](schedules.md)               | Cron, targets, Python/prompt workflows, conditions, model discovery and run audit                   |
 | [Recurring thread wakes](recurring-thread-wakes.md) | Finite recurring checks, quiet updates, quotas, pause/resume/cancel and durability |
+| [Thread tags](tags.md)                 | Open key-value thread tags, source precedence, filter grammar, API/tools and UI tagging |
 | [Memory and knowledge bases](memory.md) | Chat history, the `kb/` folder, prefetch, bots that take notes, other KBs                           |
 | [Data tables](tables.md)                | `BotTable` models, migrations, the `tables` skill, pages over tables                                |
 | [Attachments](attachments.md)           | Files in chats, the attachments plugin, images and audio                                            |

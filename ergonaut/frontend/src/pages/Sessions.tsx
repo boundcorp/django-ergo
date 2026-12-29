@@ -1,19 +1,61 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
-import type { Bot, Session } from '../api'
+import type { Bot, Session, TagHints } from '../api'
 import { api } from '../api'
+import { buildTagSuggestions, TagChips, TagFilterControl } from '../components/ThreadTags'
 import { ago } from '../time'
 
 export function Sessions({ bots }: { bots: Bot[] }) {
   const [q, setQ] = useState('')
   const [bot, setBot] = useState('')
   const [status, setStatus] = useState('')
+  const [tags, setTags] = useState<string[]>([])
   const [sessions, setSessions] = useState<Session[] | null>(null)
+  const [tagError, setTagError] = useState('')
+  const [botHints, setBotHints] = useState<TagHints | null>(null)
+  const tagKey = tags.join('\u0000')
 
   useEffect(() => {
-    const timer = setTimeout(() => api.sessions({ q, bot, status }).then(setSessions), 250)
-    return () => clearTimeout(timer)
-  }, [q, bot, status])
+    let cancelled = false
+    const timer = setTimeout(() => {
+      api
+        .sessions({ q, bot, status, tag: tags })
+        .then(rows => {
+          if (cancelled) return
+          setSessions(rows)
+          setTagError('')
+        })
+        .catch(e => {
+          if (cancelled) return
+          setTagError(e instanceof Error ? e.message : String(e))
+        })
+    }, 250)
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [q, bot, status, tagKey])
+
+  useEffect(() => {
+    if (!bot) {
+      setBotHints(null)
+      return
+    }
+    let cancelled = false
+    api
+      .botTags(bot)
+      .then(hints => {
+        if (!cancelled) setBotHints(hints)
+      })
+      .catch(() => {
+        if (!cancelled) setBotHints(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [bot])
+
+  const suggestions = useMemo(() => buildTagSuggestions(botHints, sessions ?? []), [botHints, sessions])
 
   const field =
     'rounded-card border border-stroke bg-raised px-4 py-3 text-sm text-ink focus-visible:outline-2 focus-visible:outline-accent'
@@ -22,9 +64,9 @@ export function Sessions({ bots }: { bots: Bot[] }) {
     <div className="page-content h-full overflow-y-auto">
       <h1 className="page-title">Session history</h1>
       <p className="page-lede mt-3">
-        Search message text, filter by bot or status, then open a session from its title.
+        Search message text, filter by bot, status, or tags, then open a session from its title.
       </p>
-      <div className="mb-6 mt-6 flex flex-wrap gap-4">
+      <div className="mb-3 mt-6 flex flex-wrap gap-4">
         <input
           value={q}
           onChange={e => setQ(e.target.value)}
@@ -63,6 +105,7 @@ export function Sessions({ bots }: { bots: Bot[] }) {
           ))}
         </div>
       </div>
+      <TagFilterControl value={tags} onChange={setTags} suggestions={suggestions} error={tagError} className="mb-6" />
       {sessions === null ? (
         <p className="text-zinc-500">Loading…</p>
       ) : !sessions.length ? (
@@ -73,6 +116,7 @@ export function Sessions({ bots }: { bots: Bot[] }) {
             <thead className="text-left text-xs text-zinc-500">
               <tr>
                 <th>Session</th>
+                <th>Tags</th>
                 <th>Bot</th>
                 <th>Kind</th>
                 <th>Person</th>
@@ -87,6 +131,15 @@ export function Sessions({ bots }: { bots: Bot[] }) {
                     <Link className="text-accent hover:underline" to={`/s/${s.id}`}>
                       {s.title}
                     </Link>
+                  </td>
+                  <td>
+                    <TagChips
+                      tags={s.tags}
+                      max={4}
+                      onClick={tag => {
+                        if (!tags.includes(tag)) setTags([...tags, tag])
+                      }}
+                    />
                   </td>
                   <td>{s.bot}</td>
                   <td className="capitalize">{s.role || '-'}</td>

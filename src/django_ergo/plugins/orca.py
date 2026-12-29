@@ -3447,6 +3447,37 @@ class OrcaPlugin(BotPlugin):
         found = data.get("project") if isinstance(data, dict) else None
         return found if isinstance(found, dict) else None
 
+    @staticmethod
+    def _derive_project_tag(ctx, project: dict) -> None:
+        """Best-effort stamp of ``project:<name>`` (derived) without overriding user/agent."""
+        session = getattr(ctx, "session", None)
+        if session is None:
+            return
+        confidence = str(project.get("confidence") or "").strip().lower()
+        remote = str(project.get("remote") or "").strip()
+        if confidence == "unresolved" or not remote:
+            return
+        name = str(project.get("name") or "").strip()
+        if not name:
+            name = remote.rstrip("/").rsplit("/", 1)[-1]
+        if not name:
+            return
+        try:
+            from django_ergo.bots.tags import derive_project_tag
+            from django_ergo.bots.tags import tag_hints_for
+
+            derive_project_tag(
+                session,
+                name,
+                hints=tag_hints_for(getattr(ctx, "bot", None)),
+            )
+        except Exception:  # noqa: BLE001 — tag derivation must never break usage/worker completion
+            log.warning(
+                "Couldn't derive project tag for worker %s",
+                getattr(getattr(ctx, "worker", None), "pk", None),
+                exc_info=True,
+            )
+
     def scan_usage(self, ctx, *, settled: bool = False) -> None:
         """Best-effort usage scan; failure leaves the last stored snapshot intact."""
         handle = (ctx.worker.args or {}).get("handle") or {}
@@ -3482,6 +3513,7 @@ class OrcaPlugin(BotPlugin):
             data = json.loads(proc.stdout)
             if isinstance(data, dict) and isinstance(data.get("project"), dict):
                 ctx.state["project"] = data["project"]
+                self._derive_project_tag(ctx, data["project"])
             models = data.get("models") if isinstance(data, dict) else None
             if not isinstance(models, dict):
                 log.warning(

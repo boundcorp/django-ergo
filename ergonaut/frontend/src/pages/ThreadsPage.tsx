@@ -1,8 +1,11 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import type { Bot, Session, SidebarPin, User } from '../api'
+import type { Bot, Session, SidebarPin, TagHints, User } from '../api'
+import { api } from '../api'
 import { DashboardWorkspace, DirectoryNotice } from '../components/DashboardWorkspace'
 import type { DirectoryState } from '../components/DashboardWorkspace'
 import { groupOf, ThreadGroups } from '../components/ThreadList'
+import { buildTagSuggestions, TagFilterControl } from '../components/ThreadTags'
 
 /** Include all threads and open main/named chats, preserving the dashboard's existing scope. */
 export function dashboardSessions(sessions: Session[], bot: string) {
@@ -27,11 +30,81 @@ export function ThreadsPage({
   const navigate = useNavigate()
   const [params, setParams] = useSearchParams()
   const bot = params.get('bot') || ''
-  const shown = dashboardSessions(sessions, bot)
+  const activeTags = params.getAll('tag').filter(Boolean)
+  const tagKey = activeTags.join('\u0000')
+  const [filteredSessions, setFilteredSessions] = useState<Session[] | null>(null)
+  const [tagError, setTagError] = useState('')
+  const [botHints, setBotHints] = useState<TagHints | null>(null)
+  const requestIdRef = useRef(0)
+
+  const updateFilters = useCallback(
+    (nextBot: string, nextTags: string[]) => {
+      const next = new URLSearchParams()
+      if (nextBot) next.set('bot', nextBot)
+      for (const t of nextTags) {
+        if (t) next.append('tag', t)
+      }
+      setParams(next)
+    },
+    [setParams],
+  )
+
+  const loadFiltered = useCallback(async () => {
+    const requestId = ++requestIdRef.current
+    if (!activeTags.length) {
+      setFilteredSessions(null)
+      setTagError('')
+      return
+    }
+    try {
+      const rows = await api.sessions({ bot, tag: activeTags })
+      if (requestId !== requestIdRef.current) return
+      setFilteredSessions(rows)
+      setTagError('')
+    } catch (e) {
+      if (requestId !== requestIdRef.current) return
+      setTagError(e instanceof Error ? e.message : String(e))
+    }
+  }, [bot, tagKey])
+
+  useEffect(() => {
+    void loadFiltered()
+    return () => {
+      requestIdRef.current += 1
+    }
+  }, [loadFiltered])
+
+  useEffect(() => {
+    if (!bot) {
+      setBotHints(null)
+      return
+    }
+    let cancelled = false
+    api
+      .botTags(bot)
+      .then(hints => {
+        if (!cancelled) setBotHints(hints)
+      })
+      .catch(() => {
+        if (!cancelled) setBotHints(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [bot])
+
+  const suggestions = useMemo(() => buildTagSuggestions(botHints, sessions), [botHints, sessions])
+  const baseSessions = activeTags.length ? (filteredSessions ?? []) : sessions
+  const shown = dashboardSessions(baseSessions, bot)
   const waiting = shown.filter(s => s.bucket === 'waiting').length
   const review = shown.filter(s => s.bucket === 'review').length
   const working = shown.filter(s => s.bucket === 'working').length
   const unread = shown.filter(s => s.unread).length
+
+  async function refreshAll() {
+    await Promise.all([onChange(), activeTags.length ? loadFiltered() : Promise.resolve()])
+  }
+
   return (
     <div className="page-content dashboard-page h-full overflow-y-auto">
       <header className="dashboard-header">
@@ -58,7 +131,7 @@ export function ThreadsPage({
           </a>
         </div>
       </header>
-      <DirectoryNotice state={state} onRetry={() => onChange().catch(() => {})} />
+      <DirectoryNotice state={state} onRetry={() => refreshAll().catch(() => {})} />
       {(state === 'ready' || shown.length > 0) && (
         <nav className="dashboard-overview" aria-label="Jump to loaded thread activity">
           {[
@@ -101,30 +174,55 @@ export function ThreadsPage({
               {bot || 'All bots'} <span className="text-sm font-normal text-muted">· {shown.length} conversations</span>
             </h2>
           </div>
-          <div className="dashboard-filters mb-5" role="group" aria-label="Filter threads by bot">
+          <div className="dashboard-filters mb-3" role="group" aria-label="Filter threads by bot">
             {['', ...bots.map(b => b.name)].map(choice => (
               <button
                 key={choice || 'all'}
                 type="button"
                 aria-pressed={bot === choice}
-                onClick={() => setParams(choice ? { bot: choice } : {})}
+                onClick={() => updateFilters(choice, activeTags)}
                 className={`dashboard-filter ${bot === choice ? 'border-accent bg-indigo-tint text-accent-soft' : 'border-stroke text-muted hover:bg-raised'}`}
               >
                 {choice || 'All bots'}
               </button>
             ))}
           </div>
+          <TagFilterControl
+            value={activeTags}
+            onChange={nextTags => updateFilters(bot, nextTags)}
+            suggestions={suggestions}
+            error={tagError}
+            className="mb-5"
+          />
           {shown.length ? (
-            <ThreadGroups sessions={shown} scope="page" full onChange={() => onChange().catch(() => {})} />
+            <ThreadGroups
+              sessions={shown}
+              scope="page"
+              full
+              onChange={() => refreshAll().catch(() => {})}
+              onTagClick={tag => {
+                if (!activeTags.includes(tag)) updateFilters(bot, [...activeTags, tag])
+              }}
+            />
           ) : state === 'ready' ? (
             <div className="surface-card p-6">
-              <h3 className="font-semibold">{bot ? `No threads with ${bot} yet` : 'A clear workspace'}</h3>
+              <h3 className="font-semibold">
+                {activeTags.length
+                  ? 'No threads match those tags'
+                  : bot
+                    ? `No threads with ${bot} yet`
+                    : 'A clear workspace'}
+              </h3>
               <p className="mt-2 text-sm text-muted">
-                Start a thread with a bot. Its progress, questions and pull requests will appear here.
+                {activeTags.length
+                  ? 'Adjust or clear the tag filters to see more threads.'
+                  : 'Start a thread with a bot. Its progress, questions and pull requests will appear here.'}
               </p>
-              <a href="#dashboard-start" className="dashboard-text-link mt-4 inline-flex">
-                Choose a bot →
-              </a>
+              {!activeTags.length && (
+                <a href="#dashboard-start" className="dashboard-text-link mt-4 inline-flex">
+                  Choose a bot →
+                </a>
+              )}
             </div>
           ) : null}
         </section>

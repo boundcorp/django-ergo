@@ -533,6 +533,7 @@ def _row(session: ConversationSession, current: ConversationSession) -> dict:
         "status": "resolved" if session.status == "completed" else session.status,
         "last_activity": session.updated_at.isoformat(timespec="seconds"),
         "open_requests": open_requests,
+        "tags": list(getattr(session, "tags", None) or []),
     }
     row.update(_session_metadata(session))
     status = thread_status(session)
@@ -617,6 +618,13 @@ def ergo_bot_list(ctx: ToolContext) -> str:
             "items": {"type": "string"},
             "description": "Only these parts: threads, resolved, workers, pull_requests, attachments (default all).",
         },
+        "tags": {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+            ],
+            "description": "Filter thread and resolved rows by tag expression or list of expressions (ANDed; comma inside one term is OR; supports key:value, key, key:*, -key:value, -key:*).",
+        },
     },
     required=[],
 )
@@ -628,6 +636,7 @@ def ergo_portfolio_status(  # noqa: PLR0913
     offset: int = 0,
     resolved_limit: int = 0,
     sources: list[str] | None = None,
+    tags: list[str] | str | None = None,
 ) -> dict:
     """One read-only STORED status snapshot of the user's work across the bots you can message: active chats and threads (with recorded state, stored summary and latest reply), recently resolved threads, workers, pull requests (stored check state; review state is "not stored") and recent files. It never calls GitHub, other bots or a model, so it is as fresh as what was last stored (see snapshot, coverage and freshness in the result). Use it first for "what's going on?" instead of listing and reading threads one by one."""
     from django_ergo.bots import snapshot
@@ -646,6 +655,7 @@ def ergo_portfolio_status(  # noqa: PLR0913
             offset=offset,
             resolved_limit=resolved_limit,
             sources=sources,
+            tags=tags,
         )
     except ValueError as exc:
         raise ToolError(str(exc)) from None
@@ -695,6 +705,13 @@ def ergo_self_health_metrics(
             "type": "boolean",
             "description": "Include resolved threads; defaults to false without a query and true with one.",
         },
+        "tags": {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+            ],
+            "description": "Filter by tag expression or list of expressions (ANDed; comma inside one term is OR; supports key:value, key, key:*, -key:value, -key:*).",
+        },
         "limit": {
             "type": "integer",
             "description": "Maximum results, newest activity first (default and maximum 50).",
@@ -702,15 +719,18 @@ def ergo_self_health_metrics(
     },
     required=[],
 )
-def ergo_thread_list(
+def ergo_thread_list(  # noqa: PLR0913
     ctx: ToolContext,
     bot: str = "",
     include_archived: bool | None = None,
     query: str = "",
+    tags: list[str] | str | None = None,
     limit: int = 50,
 ) -> list[dict]:
     """List chats and threads. Use query to find a specific thread, including resolved ones. To read a known thread id, use chat history directly."""
     from django_ergo.bots.policy_review import is_restricted_actor
+    from django_ergo.bots.tags import TagError
+    from django_ergo.bots.tags import filter_sessions
 
     target = _target(ctx, bot)
     words = query.split()
@@ -734,6 +754,11 @@ def ergo_thread_list(
                 | Q(metadata__chat__icontains=word)
                 | Q(search_id__istartswith=word)
             )
+    if tags is not None and tags not in ("", []):
+        try:
+            qs = filter_sessions(qs, tags)
+        except TagError as exc:
+            raise ToolError(str(exc)) from None
     from django_ergo.bots.delegate import delegate_bot_owner_only
     from django_ergo.bots.delegate import session_owner_only_refusal
     from django_ergo.bots.registry import privacy_readable
@@ -1635,6 +1660,117 @@ def ergo_thread_archive(ctx: ToolContext, thread_id: str = "", bot: str = "") ->
 @bot_tool(
     takes_context=True,
     parameters={
+        "thread_id": {
+            "type": "string",
+            "description": "Thread id to tag; empty for this thread.",
+        },
+        "bot": {
+            "type": "string",
+            "description": "Target bot name when tagging another bot's thread.",
+        },
+        "add": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Tags to add (e.g. ['project:storytime', 'kind:fix', 'urgent']).",
+        },
+        "remove": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Tags to remove (cannot remove user-set tags).",
+        },
+        "reason": {
+            "type": "string",
+            "description": "Short reason for the tag change.",
+        },
+    },
+    required=[],
+)
+def ergo_thread_tag(  # noqa: PLR0913 - bot tool parameters map directly to arguments
+    ctx: ToolContext,
+    thread_id: str = "",
+    bot: str = "",
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    reason: str = "",
+) -> dict:
+    """Add or remove open key-value tags on this thread or a thread in scope.
+
+    Agent tags cannot overwrite or remove tags set by a user.
+    """
+    from django_ergo.bots.delegate import delegate_bot_owner_only
+    from django_ergo.bots.delegate import session_owner_only_refusal
+    from django_ergo.bots.policy_review import is_restricted_actor
+    from django_ergo.bots.registry import privacy_readable
+    from django_ergo.bots.tags import TagError
+    from django_ergo.bots.tags import set_tags
+    from django_ergo.bots.tags import tag_hints_for
+
+    add_list = list(add or [])
+    remove_list = list(remove or [])
+    if not add_list and not remove_list:
+        msg = "Specify at least one tag in add or remove."
+        raise ToolError(msg)
+
+    if is_restricted_actor(ctx) and (
+        (thread_id and thread_id != str(ctx.session.id))
+        or (bot and bot != ctx.bot.name)
+    ):
+        msg = "Restricted actor turns can only tag the current thread."
+        raise ToolError(msg)
+
+    if not thread_id or (
+        thread_id == str(ctx.session.id) and (not bot or bot == ctx.bot.name)
+    ):
+        if bot and bot != ctx.bot.name:
+            msg = "Specify thread_id when tagging another bot's thread."
+            raise ToolError(msg)
+        target_bot = ctx.bot
+        thread = ctx.session
+    else:
+        try:
+            target_bot = _target(ctx, bot)
+            delegate_owner = str(
+                ((getattr(ctx, "turn", None) or {}).get("delegate_owner")) or ""
+            )
+            if delegate_owner and not delegate_bot_owner_only(
+                target_bot, delegate_owner
+            ):
+                msg = f"No thread {thread_id} in {target_bot.name}"
+                raise ToolError(msg)
+            thread = _session(target_bot, ctx, thread_id)
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+        registry = getattr(ctx.bot, "registry", None)
+        if not privacy_readable(ctx.bot, thread) or (
+            delegate_owner
+            and session_owner_only_refusal(thread, delegate_owner, registry=registry)
+        ):
+            msg = f"No thread {thread_id} in {target_bot.name}"
+            raise ToolError(msg)
+
+    try:
+        tags = set_tags(
+            thread,
+            add=add_list,
+            remove=remove_list,
+            source="agent",
+            actor=ctx.bot.name,
+            reason=reason,
+            hints=tag_hints_for(target_bot),
+        )
+    except TagError as exc:
+        raise _refused(str(exc), thread) from None
+
+    return {
+        **_session_metadata(thread),
+        "thread": _thread_key(thread),
+        "tags": tags,
+    }
+
+
+@bot_tool(
+    takes_context=True,
+    parameters={
         "message": {"type": "string", "description": "What you want to report or ask"},
         "to": {
             "type": "string",
@@ -1748,6 +1884,7 @@ def orchestrator_toolkit(ctx: ToolContext) -> FunctionToolkit:
         ergo_thread_stop,
         ergo_thread_resolve,
         ergo_thread_archive,
+        ergo_thread_tag,
     ]
     tools: list[BotTool] = [fn.__bot_tool__ for fn in functions]
     # The bots it can reach, and their chats, are in the "Bots and threads"
