@@ -40,7 +40,6 @@ Changelog = "https://github.com/boundcorp/django-ergo/blob/master/HISTORY.md"
 analysis-runner = ["pandas>=2.2,<3", "duckdb==1.4.4", "pyarrow>=18", "openpyxl>=3.1", "matplotlib>=3.8"]
 analysis-controller = ["kubernetes>=32,<38"]
 async-tasks = ["celery>=5.3"]
-celery = ["celery>=5.3"]
 legacy = ["psycopg[binary]", "pgvector", "openai<3", "httpx"]
 openai = ["openai<3", "httpx"]
 google = ["httpx"]
