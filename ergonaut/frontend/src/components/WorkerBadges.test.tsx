@@ -153,7 +153,7 @@ describe('WorkerBadges', () => {
 })
 
 describe('workers in the transcript', () => {
-  test('starts in a row collapse into one line of badges side by side, not a row each', async () => {
+  test('starts in a row collapse into the calm work disclosure and expand to one line of badges side by side', async () => {
     api.workerLog = async (_s: string, workerId: string) => ({
       id: workerId,
       title: '',
@@ -163,6 +163,10 @@ describe('workers in the transcript', () => {
       entries: [],
     })
     transcript(four())
+    expect(container.querySelectorAll('[data-testid="worker-run"]').length).toBe(0)
+    const disclosure = container.querySelector<HTMLButtonElement>('[data-testid="work-disclosure-toggle"]')!
+    expect(disclosure).not.toBeNull()
+    act(() => disclosure.click())
     const runs = container.querySelectorAll('[data-testid="worker-run"]')
     expect(runs.length).toBe(1)
     expect(runs[0].className).toContain('h-7')
@@ -187,8 +191,10 @@ describe('workers in the transcript', () => {
     )
   })
 
-  test('a lone start is one badge; text between starts splits the line', () => {
+  test('a lone start is one badge inside the disclosure; text between starts splits the line', () => {
     transcript([worker()])
+    expect(container.querySelectorAll('[data-testid="worker-run"]').length).toBe(0)
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="work-disclosure-toggle"]')!.click())
     expect(container.querySelectorAll('[data-testid="worker-run"]').length).toBe(1)
     expect(chips().length).toBe(1)
     const said: Message = {
@@ -198,6 +204,9 @@ describe('workers in the transcript', () => {
       blocks: [{ type: 'text', text: 'Now the rest.' }],
     }
     transcript(four(), [said])
+    const disclosures = container.querySelectorAll<HTMLButtonElement>('[data-testid="work-disclosure-toggle"]')
+    expect(disclosures).toHaveLength(2)
+    for (const d of disclosures) if (d.getAttribute('aria-expanded') === 'false') act(() => d.click())
     const runs = Array.from(container.querySelectorAll('[data-testid="worker-run"]'))
     expect(runs.map(r => r.querySelectorAll('[data-testid="worker-chip"]').length)).toEqual([1, 3])
   })

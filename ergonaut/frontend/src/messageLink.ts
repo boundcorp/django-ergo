@@ -9,8 +9,8 @@ export function messageLink(sessionId: string, line: number, origin = window.loc
   return `${origin}/s/${sessionId}#${messageAnchor(line)}`
 }
 
-/** The line a location hash (#m-12) points at, if it points at one. */
+/** The line a location hash (#m-12 or #msg-12) points at, if it points at one. */
 export function linkedLine(hash: string): number | null {
-  const match = /^#m-(\d+)$/.exec(hash)
+  const match = /^#m(?:sg)?-(\d+)$/.exec(hash)
   return match ? Number(match[1]) : null
 }

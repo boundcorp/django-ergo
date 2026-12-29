@@ -367,7 +367,7 @@ describe('transcript: Ergonaut cards render through the package slots', () => {
     expect(container.querySelector('[role=log]')).toBeNull() // Ergonaut owns the scroller; the package list is plain
   })
 
-  test('thread messaging calls, worker cards and tool calls keep their cards', async () => {
+  test('thread messaging calls, worker cards and tool calls collapse in calm mode and expand on click', async () => {
     const worker = { id: 'w1', title: 'Build the thing', status: 'running', progress: '' } as unknown as Worker
     detail.workers = [worker]
     detail.messages = [
@@ -398,16 +398,19 @@ describe('transcript: Ergonaut cards render through the package slots', () => {
     ]
     detail.calls = [call()]
     await mount()
-    const t = q('#m-1').textContent!
+    const disclosure = q('[data-testid="work-disclosure-toggle"]')
+    expect(disclosure.textContent).toContain('Coordinating with coder')
+    expect(container.textContent).not.toContain('files_read')
+    await click(disclosure)
+    const t = q('[data-testid="work-timeline"]').textContent!
     expect(t).toContain('Started thread')
     expect(t).toContain('Helper thread')
     expect(t).toContain('please help')
     expect(t).toContain('Build the thing') // worker card
     expect(t).toContain('files_read') // ordinary tool card
-    expect(q('#m-2').textContent).toBe('') // results are carried by their calls
   })
 
-  test('long tool runs fold; errors and calls waiting on approval stay visible; the fold opens', async () => {
+  test('internal tool calls and errors fold in calm mode while calls waiting on approval stay visible; the fold opens', async () => {
     const uses = Array.from({ length: 8 }, (_, i) => ({
       type: 'tool_use' as const,
       id: `c${i}`,
@@ -428,16 +431,22 @@ describe('transcript: Ergonaut cards render through the package slots', () => {
       }),
     ]
     await mount()
-    const t = q('#m-1').textContent!
-    // 8 calls, last 3 visible, the failed one (c1) and the one waiting on approval (c2) pinned: 8 - 3 - 2 = 3 folded
-    expect(t).toContain('3 more calls')
-    for (const name of ['tool_1', 'tool_2', 'tool_5', 'tool_6', 'tool_7']) expect(t).toContain(name)
-    expect(t).toContain('tool_0, tool_3, tool_4') // the fold's summary, not three cards
-    await click(button('+3 more calls'))
-    const open = q('#m-1').textContent!
-    expect(open).toContain('Hide 3 earlier calls')
-    expect(open).not.toContain('tool_0, tool_3, tool_4')
-    for (const name of ['tool_0', 'tool_3', 'tool_4']) expect(open).toContain(name)
+    // Pending approval (c2) ALWAYS stays visible inline outside the collapsed disclosure.
+    expect(q('#m-1').textContent).toContain('tool_2')
+    expect(q('#m-1').textContent).toContain('needs approval')
+    // Completed and failed calls (c0, c1 before c2; c3..c7 after c2) fold into calm disclosures.
+    const disclosures = [...container.querySelectorAll<HTMLButtonElement>('[data-testid="work-disclosure-toggle"]')]
+    expect(disclosures).toHaveLength(2)
+    expect(disclosures[0].textContent).toContain('Worked · 2 steps')
+    expect(disclosures[1].textContent).toContain('Worked · 5 steps')
+    expect(container.textContent).not.toContain('tool_0')
+    expect(container.textContent).not.toContain('tool_1')
+    expect(container.textContent).not.toContain('tool_7')
+    await click(disclosures[0])
+    await click(disclosures[1])
+    for (const name of ['tool_0', 'tool_1', 'tool_2', 'tool_3', 'tool_4', 'tool_5', 'tool_6', 'tool_7']) {
+      expect(container.textContent).toContain(name)
+    }
   })
 
   test('event, attributed and resumed messages and compaction dividers keep their cards', async () => {
