@@ -311,6 +311,61 @@ def _raise_start_rejected(
     raise AsyncTaskAlreadyRunningError(msg)
 
 
+def _raise_leased_start_rejected(
+    cls: type[models.Model],
+    pk: Any,
+    spec: AsyncTaskSpec,
+    lease: ExecutionLease,
+    *,
+    force: bool,
+) -> None:
+    if (
+        not force
+        and cls.objects.filter(**_lease_control_filters(pk, spec, lease)).exists()
+    ):
+        msg = (
+            f"Async task {task_path_for(cls, spec.task_name)}({pk}) is "
+            f"already active (status={AsyncTaskStatus.IN_PROGRESS}, "
+            f"task_id={lease.task_id})."
+        )
+        raise AsyncTaskAlreadyRunningError(msg)
+    msg = (
+        f"Async task {task_path_for(cls, spec.task_name)}({pk}) cannot start "
+        "(execution lease is no longer active or run ownership changed)."
+    )
+    raise AsyncTaskInvalidStateError(msg)
+
+
+def _apply_start_transition(  # noqa: PLR0913 - explicit atomic CAS start parameters
+    cls: type[models.Model],
+    pk: Any,
+    spec: AsyncTaskSpec,
+    queued_values: Mapping[str, Any],
+    *,
+    lease: ExecutionLease | None,
+    force: bool,
+) -> None:
+    if lease is not None:
+        updated = cls.objects.filter(
+            **_lease_control_filters(pk, spec, lease),
+        ).update(**queued_values)
+        if not updated:
+            _raise_leased_start_rejected(cls, pk, spec, lease, force=True)
+        return
+    if force:
+        updated = cls.objects.filter(pk=pk).update(**queued_values)
+    else:
+        allowed = (
+            STARTABLE_STATUSES if spec.allow_restart else (AsyncTaskStatus.PENDING,)
+        )
+        updated = cls.objects.filter(
+            pk=pk,
+            **{f"{spec.status_field}__in": allowed},
+        ).update(**queued_values)
+    if not updated:
+        _raise_start_rejected(cls, pk, spec)
+
+
 def _mark_dispatch_failed(  # noqa: PLR0913 - explicit DB CAS parameters
     cls: type[models.Model],
     instance: models.Model,
@@ -495,9 +550,13 @@ def _start_task(  # noqa: PLR0913 - public start() exposes explicit options clea
         )
         raise AsyncTaskInvalidStateError(msg)
 
+    pk = instance.pk
+    lease = _get_active_lease(instance, spec.task_name)
+    if lease is not None and not force:
+        _raise_leased_start_rejected(cls, pk, spec, lease, force=False)
+
     task_id, effective_options = _build_effective_apply_options(spec, apply_options)
     run_id = uuid.uuid4().hex
-    pk = instance.pk
 
     def _enqueue() -> Any:
         return _dispatch_with_failure_guard(
@@ -518,18 +577,14 @@ def _start_task(  # noqa: PLR0913 - public start() exposes explicit options clea
 
     with transaction.atomic():
         queued_values = _queued_values(spec, task_id=task_id, run_id=run_id)
-        if force:
-            updated = cls.objects.filter(pk=pk).update(**queued_values)
-        else:
-            allowed = (
-                STARTABLE_STATUSES if spec.allow_restart else (AsyncTaskStatus.PENDING,)
-            )
-            updated = cls.objects.filter(
-                pk=pk,
-                **{f"{spec.status_field}__in": allowed},
-            ).update(**queued_values)
-        if not updated:
-            _raise_start_rejected(cls, pk, spec)
+        _apply_start_transition(
+            cls,
+            pk,
+            spec,
+            queued_values,
+            lease=lease,
+            force=force,
+        )
         _sync_fields(instance, queued_values)
         _clear_handoff_auth(instance, spec.task_name)
         _reset_progress_state(instance, spec.task_name)

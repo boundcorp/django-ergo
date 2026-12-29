@@ -3754,3 +3754,369 @@ def test_round3_p2_mid_run_crash_after_reclaim_preserves_durable_retry_generatio
         assert len(scheduled_calls) == 1
     finally:
         _cleanup_test_models([model_cls], [(model_cls, "sync")])
+
+
+def _work_field_snapshot(job_cls: type[Any], pk: Any) -> dict[str, Any]:
+    spec = job_cls.async_work_get_spec()
+    row = job_cls.objects.get(pk=pk)
+    return {field: getattr(row, field) for field in spec.all_fields}
+
+
+def _assert_stale_start_fenced(
+    stale_instance: Any,
+    job_cls: type[Any],
+    pk: Any,
+) -> None:
+    expected = _work_field_snapshot(job_cls, pk)
+    dispatched: list[dict[str, Any]] = []
+
+    def _record_dispatch(**call: Any) -> None:
+        dispatched.append(call)
+
+    for do_refresh in (False, True):
+        if do_refresh:
+            stale_instance.refresh_from_db()
+        for force in (True, False):
+            for use_on_commit in (True, False):
+                with pytest.raises(AsyncTaskInvalidStateError):
+                    stale_instance.async_work_start(
+                        "stale-attempt",
+                        force=force,
+                        use_on_commit=use_on_commit,
+                        dispatcher=_record_dispatch,
+                    )
+                assert dispatched == []
+                assert _work_field_snapshot(job_cls, pk) == expected
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round4_p1_stale_worker_cannot_start_after_continuation_handoff(
+    job_models,
+):
+    job_cls, events, behavior = job_models
+    job = job_cls.objects.create(title="stale-start-after-continuation")
+    captured_old: list[Any] = []
+    cont_tid_holder: list[str] = []
+    b_entered = threading.Event()
+    b_release = threading.Event()
+
+    def _impl(instance: Any, tag: str = "") -> str:
+        if tag == "A":
+            captured_old.append(instance)
+            next_tid = instance.async_work_continue("B", dispatcher=lambda **_: None)
+            cont_tid_holder.append(next_tid)
+            return "A-handed-off"
+        instance.async_work_on_progress(60, text="B-running", force=True)
+        b_entered.set()
+        b_release.wait(timeout=10)
+        return "B-done"
+
+    behavior["on_impl"] = _impl
+    tid_a = job.async_work_start("A", dispatcher=lambda **_: None)
+    tasks_module._execute_model_async_task(
+        "django_ergo",
+        "asynctestjob",
+        job.pk,
+        "work",
+        "A",
+        execution_context=tasks_module.CeleryExecutionContext(
+            task_id=tid_a,
+            hostname="pod-a",
+            called_directly=False,
+        ),
+    )
+    old = captured_old[0]
+    cont_tid = cont_tid_holder[0]
+
+    # 1. Successor awaiting continuation delivery (claim_token == "pending"):
+    #    stale worker start(force=True/False) with or without refresh_from_db() is fenced
+    job.refresh_from_db()
+    assert (
+        job.async_work_status,
+        job.async_work_task_id,
+        job.async_work_claim_token,
+    ) == (AsyncTaskStatus.IN_PROGRESS, cont_tid, "pending")
+    _assert_stale_start_fenced(old, job_cls, job.pk)
+
+    # 2. Successor claims continuation and runs IN_PROGRESS:
+    #    stale worker start(force=True/False) with or without refresh_from_db() is fenced
+    def _run_successor() -> Any:
+        try:
+            return tasks_module._execute_model_async_task(
+                "django_ergo",
+                "asynctestjob",
+                job.pk,
+                "work",
+                "B",
+                execution_context=tasks_module.CeleryExecutionContext(
+                    task_id=cont_tid,
+                    hostname="pod-b",
+                    continuation=True,
+                    has_continuation_header=True,
+                    called_directly=False,
+                ),
+            )
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(_run_successor)
+        try:
+            assert b_entered.wait(timeout=5)
+            job.refresh_from_db()
+            assert job.async_work_status == AsyncTaskStatus.IN_PROGRESS
+            assert job.async_work_task_id == cont_tid
+            assert job.async_work_claim_token.startswith("owner:")
+            assert job.async_work_worker_hostname == "pod-b"
+
+            _assert_stale_start_fenced(old, job_cls, job.pk)
+        finally:
+            b_release.set()
+        assert future.result(timeout=5) == "B-done"
+
+    job.refresh_from_db()
+    assert (job.async_work_status, job.async_work_task_id) == (
+        AsyncTaskStatus.COMPLETED,
+        cont_tid,
+    )
+    assert events["completed"] == [job.pk]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round4_p1_stale_worker_cannot_start_after_terminal_or_reset_and_operator_can(
+    job_models,
+):
+    job_cls, _, behavior = job_models
+    job = job_cls.objects.create(title="stale-start-terminal-and-ops")
+    captured_old: list[Any] = []
+    handoff_tids: list[str] = []
+
+    def _handoff_impl(instance: Any) -> Any:
+        captured_old.append(instance)
+        return AsyncTaskContinuation(
+            dispatch=lambda: handoff_tids.append(
+                instance.async_work_continue(dispatcher=lambda **_: None)
+            )
+        )
+
+    behavior["on_impl"] = _handoff_impl
+    tid_a = job.async_work_start(dispatcher=lambda **_: None)
+    tasks_module._execute_model_async_task(
+        "django_ergo",
+        "asynctestjob",
+        job.pk,
+        "work",
+        execution_context=tasks_module.CeleryExecutionContext(
+            task_id=tid_a,
+            hostname="pod-a",
+            called_directly=False,
+        ),
+    )
+    old = captured_old[0]
+    cont_tid = handoff_tids[0]
+
+    # Fenced while custom-handoff successor is awaiting delivery
+    _assert_stale_start_fenced(old, job_cls, job.pk)
+
+    # Fenced across COMPLETED, FAILED, CANCELLED, TIMED_OUT, and reset PENDING
+    for target_status in (
+        AsyncTaskStatus.COMPLETED,
+        AsyncTaskStatus.FAILED,
+        AsyncTaskStatus.CANCELLED,
+        AsyncTaskStatus.TIMED_OUT,
+    ):
+        job_cls.objects.filter(pk=job.pk).update(
+            async_work_status=target_status,
+            async_work_claim_token="",
+            async_work_completed_at=timezone.now(),
+        )
+        _assert_stale_start_fenced(old, job_cls, job.pk)
+
+    fresh_reset = job_cls.objects.get(pk=job.pk)
+    assert fresh_reset.async_work_reset() is True
+    _assert_stale_start_fenced(old, job_cls, job.pk)
+
+    # Fresh operator instance (no execution lease) starts normally and force-starts over IN_PROGRESS
+    ops_dispatched: list[str] = []
+    fresh_ops = job_cls.objects.get(pk=job.pk)
+    ops_tid_1 = fresh_ops.async_work_start(
+        "ops-normal",
+        dispatcher=lambda **call: ops_dispatched.append(call["task_id"]),
+    )
+    assert ops_dispatched == [ops_tid_1]
+    assert (
+        job_cls.async_work_mark_in_progress(
+            job.pk,
+            task_id=ops_tid_1,
+            worker_hostname="pod-ops-1",
+        )
+        is True
+    )
+    fresh_ops_force = job_cls.objects.get(pk=job.pk)
+    ops_tid_2 = fresh_ops_force.async_work_start(
+        "ops-force",
+        force=True,
+        dispatcher=lambda **call: ops_dispatched.append(call["task_id"]),
+    )
+    assert ops_tid_2 not in (tid_a, cont_tid, ops_tid_1)
+    assert ops_dispatched == [ops_tid_1, ops_tid_2]
+    job.refresh_from_db()
+    assert (
+        job.async_work_status,
+        job.async_work_task_id,
+        job.async_work_claim_token,
+    ) == (AsyncTaskStatus.QUEUED, ops_tid_2, "")
+
+
+def _assert_post_self_requeue_in_impl_fenced(
+    instance: Any,
+    dispatched: list[dict[str, Any]],
+    revoked: list[str],
+) -> dict[str, Any]:
+    obs = {
+        "cancel_req_after": instance.async_work_is_cancel_requested(),
+        "cancel_after": instance.async_work_cancel(
+            reason="stale-cancel",
+            terminate=False,
+            revoker=lambda tid, **_: revoked.append(tid),
+        ),
+        "reset_after": instance.async_work_reset(),
+    }
+    with pytest.raises(AsyncTaskInvalidStateError):
+        instance.async_work_start(
+            "double-force",
+            force=True,
+            dispatcher=lambda **call: dispatched.append(call),
+        )
+    with pytest.raises(AsyncTaskInvalidStateError):
+        instance.async_work_start(
+            "stale-start",
+            force=False,
+            dispatcher=lambda **call: dispatched.append(call),
+        )
+    with pytest.raises(AsyncTaskInvalidStateError):
+        instance.async_work_continue(
+            "stale-cont",
+            dispatcher=lambda **call: dispatched.append(call),
+        )
+    instance.async_work_on_progress(88, text="stale-progress", force=True)
+    return obs
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round4_p1_active_worker_self_force_start_and_subsequent_fencing(
+    job_models,
+):
+    job_cls, events, behavior = job_models
+    job = job_cls.objects.create(title="active-self-force-start")
+    captured_a: list[Any] = []
+    dispatched: list[dict[str, Any]] = []
+    strict_dispatched: list[str] = []
+    revoked: list[str] = []
+    obs: dict[str, Any] = {}
+
+    def _impl(instance: Any, tag: str = "") -> str:
+        if tag != "A":
+            return "B-replacement-complete"
+        captured_a.append(instance)
+        obs["run_id_a"] = instance.async_work_run_id
+
+        # Different task mixin on the same model instance is NOT blocked by work's lease
+        obs["strict_tid"] = instance.async_strict_start(
+            dispatcher=lambda **call: strict_dispatched.append(call["task_id"]),
+        )
+
+        # Active worker calling start(force=False) raises AlreadyRunningError with no dispatch
+        with pytest.raises(AsyncTaskAlreadyRunningError):
+            instance.async_work_start(
+                "no-force",
+                force=False,
+                dispatcher=lambda **call: dispatched.append(call),
+            )
+        assert dispatched == []
+
+        # Active worker holding live lease force-requeues itself cleanly
+        obs["replacement_tid"] = instance.async_work_start(
+            "B",
+            force=True,
+            dispatcher=lambda **call: dispatched.append(call),
+        )
+        obs.update(
+            _assert_post_self_requeue_in_impl_fenced(instance, dispatched, revoked)
+        )
+        return "A-returned-after-self-requeue"
+
+    behavior["on_impl"] = _impl
+    tid_a = job.async_work_start("A", dispatcher=lambda **_: None)
+    tasks_module._execute_model_async_task(
+        "django_ergo",
+        "asynctestjob",
+        job.pk,
+        "work",
+        "A",
+        execution_context=tasks_module.CeleryExecutionContext(
+            task_id=tid_a,
+            hostname="pod-a",
+            called_directly=False,
+        ),
+    )
+
+    replacement_tid = obs["replacement_tid"]
+    assert replacement_tid != tid_a
+    assert strict_dispatched == [obs["strict_tid"]]
+    assert [call["task_id"] for call in dispatched] == [replacement_tid]
+    assert (obs["cancel_req_after"], obs["cancel_after"], obs["reset_after"]) == (
+        True,
+        False,
+        False,
+    )
+    assert (revoked, events["completed"], events["cancelled"]) == ([], [], [])
+
+    # Replacement row remained cleanly QUEUED (A's return did not finalize COMPLETED)
+    job.refresh_from_db()
+    assert (
+        job.async_work_status,
+        job.async_work_task_id,
+        job.async_work_claim_token,
+        job.async_work_progress_pct,
+    ) == (AsyncTaskStatus.QUEUED, replacement_tid, "", 0)
+    assert job.async_work_run_id != obs["run_id_a"]
+
+    # Retained stale worker instance A remains fenced (before and after refresh_from_db)
+    old_a = captured_a[0]
+    _assert_stale_start_fenced(old_a, job_cls, job.pk)
+    assert (
+        old_a.async_work_cancel(
+            reason="post-return-stale",
+            terminate=False,
+            revoker=lambda tid, **_: revoked.append(tid),
+        )
+        is False
+    )
+    assert old_a.async_work_reset() is False
+    assert revoked == []
+
+    # Replacement run claims and completes cleanly
+    result = tasks_module._execute_model_async_task(
+        "django_ergo",
+        "asynctestjob",
+        job.pk,
+        "work",
+        "B",
+        execution_context=tasks_module.CeleryExecutionContext(
+            task_id=replacement_tid,
+            hostname="pod-b",
+            called_directly=False,
+        ),
+    )
+    assert result == "B-replacement-complete"
+    job.refresh_from_db()
+    assert (job.async_work_status, job.async_work_task_id) == (
+        AsyncTaskStatus.COMPLETED,
+        replacement_tid,
+    )
+    assert events["completed"] == [job.pk]
+
+    # Even after replacement completes, stale worker A remains completely fenced
+    _assert_stale_start_fenced(old_a, job_cls, job.pk)
+    assert old_a.async_work_reset() is False
