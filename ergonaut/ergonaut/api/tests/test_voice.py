@@ -75,6 +75,7 @@ def test_transcription_is_ephemeral_and_configurable(setup_voice, settings, monk
     assert transcribe.call_args.kwargs == {
         "model": "gpt-4o-mini-transcribe",
         "request_timeout": settings.VOICE_TRANSCRIPTION_TIMEOUT,
+        "prompt": "Bot: test",
     }
     assert ConversationAttachment.objects.count() == 0
     assert not list(tmp_path.iterdir())

@@ -7,6 +7,54 @@ import { writeDraft } from '../draft'
 
 type Config = { enabled: boolean; max_duration: number }
 type Phase = 'idle' | 'permission' | 'recording' | 'processing' | 'error'
+export type DictationState = { text: string; preview: string; anchor: number }
+
+type SpeechRecognitionResultItem = {
+  readonly isFinal?: boolean
+  readonly 0?: { readonly transcript?: string }
+}
+type SpeechRecognitionResultListLike = {
+  readonly length: number
+  readonly [index: number]: SpeechRecognitionResultItem | undefined
+}
+type SpeechRecognitionEventLike = {
+  readonly results?: SpeechRecognitionResultListLike
+}
+type SpeechRecognitionErrorEventLike = {
+  readonly error?: string
+}
+type SpeechRecognitionInstance = {
+  continuous: boolean
+  interimResults: boolean
+  lang: string
+  onresult: ((event: SpeechRecognitionEventLike) => void) | null
+  onerror: ((event: SpeechRecognitionErrorEventLike) => void) | null
+  onend: (() => void) | null
+  start: () => void
+  stop: () => void
+  abort?: () => void
+}
+type SpeechRecognitionConstructor = new () => SpeechRecognitionInstance
+
+function getSpeechRecognitionCtor(): SpeechRecognitionConstructor | undefined {
+  const win = window as unknown as {
+    SpeechRecognition?: SpeechRecognitionConstructor
+    webkitSpeechRecognition?: SpeechRecognitionConstructor
+  }
+  return win.SpeechRecognition || win.webkitSpeechRecognition
+}
+
+function joinSpeechSegments(left: string, right: string): string {
+  const a = left.trim()
+  const b = right.trim()
+  if (!a) return b
+  if (!b) return a
+  return `${a} ${b}`
+}
+
+function dictationSeparator(before: string, incoming: string): string {
+  return before && !/\s$/.test(before) && !/^\s/.test(incoming) ? ' ' : ''
+}
 
 const recordingTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/mpeg', 'audio/wav']
 const acceptedTypes = [
@@ -41,6 +89,8 @@ type Entry = {
   origin: string
   text: string
   selection: number
+  anchor: number
+  preview: string
   mounted: boolean
   saveText: SetText
   onSend: Send
@@ -171,22 +221,41 @@ export function ComposerVoiceProvider({ children }: { children: ReactNode }) {
                 finalizer={entry.finalizer}
                 onActive={active => {
                   entry.active = active
+                  if (!active) entry.preview = ''
+                  notify(entry)
+                }}
+                onStart={() => {
+                  const input = entry.mounted ? entry.composer.current : null
+                  entry.selection = input?.selectionStart ?? entry.selection
+                  entry.anchor = Math.min(entry.selection, entry.text.length)
+                  entry.preview = ''
+                  notify(entry)
+                }}
+                onPreview={preview => {
+                  if (entry.preview === preview) return
+                  entry.preview = preview
                   notify(entry)
                 }}
                 onCancel={() => {
                   if (entry.pending?.sending) return
                   entry.pending = null
                   entry.error = ''
+                  entry.preview = ''
                   notify(entry)
                 }}
                 onText={transcript => {
                   const input = entry.mounted ? entry.composer.current : null
                   const start = input?.selectionStart ?? entry.selection
-                  if (!transcript) return
+                  entry.preview = ''
+                  if (!transcript) {
+                    notify(entry)
+                    return
+                  }
                   const before = entry.text.slice(0, start)
-                  const separator = before && !/\s$/.test(before) && !/^\s/.test(transcript) ? ' ' : ''
+                  const separator = dictationSeparator(before, transcript)
                   updateText(entry, current => current.slice(0, start) + separator + transcript + current.slice(start))
                   entry.selection = start + separator.length + transcript.length
+                  entry.anchor = entry.selection
                   if (input)
                     requestAnimationFrame(() => {
                       if (entry.mounted && entry.composer.current === input) {
@@ -292,6 +361,8 @@ export function useComposerVoice({
       origin: location.pathname + location.search,
       text,
       selection: text.length,
+      anchor: text.length,
+      preview: '',
       mounted: false,
       saveText,
       onSend,
@@ -341,6 +412,10 @@ export function useComposerVoice({
 
   function setText(value: string | ((current: string) => string)) {
     updateText(current, value)
+    if (current.active) {
+      const input = current.mounted ? current.composer.current : null
+      current.anchor = Math.min(input?.selectionStart ?? current.text.length, current.text.length)
+    }
   }
   async function submit(mode: 'send' | 'interrupt' = 'send') {
     if (current.pending) return
@@ -363,6 +438,11 @@ export function useComposerVoice({
     submit,
     voiceActive: current.active,
     voice: { entry: current },
+    dictation: {
+      text: current.text,
+      preview: current.preview,
+      anchor: current.anchor,
+    } satisfies DictationState,
   }
 }
 
@@ -424,10 +504,83 @@ function PendingSendRecovery({ entry }: { entry: Entry }) {
   )
 }
 
+export function ComposerDictationOverlay({
+  dictation,
+  textarea,
+  className = '',
+  maxHeight,
+}: {
+  dictation: DictationState
+  textarea: RefObject<HTMLTextAreaElement | null>
+  className?: string
+  maxHeight?: number
+}) {
+  const mirrorRef = useRef<HTMLDivElement>(null)
+  const sizedByOverlay = useRef(false)
+  const active = dictation.preview.trim().length > 0
+
+  useLayoutEffect(() => {
+    const el = textarea.current
+    const mirror = mirrorRef.current
+    if (!active || !el || !mirror) {
+      if (sizedByOverlay.current && el) {
+        el.style.height = ''
+        sizedByOverlay.current = false
+      }
+      return
+    }
+    const limit = maxHeight ?? (window.matchMedia('(max-width: 640px)').matches ? 128 : 200)
+    const nextHeight = Math.min(Math.max(el.scrollHeight, mirror.scrollHeight), limit)
+    if (nextHeight > 0) {
+      el.style.height = `${nextHeight}px`
+      sizedByOverlay.current = true
+    }
+    if (mirror.scrollHeight > mirror.clientHeight) {
+      mirror.scrollTop = mirror.scrollHeight - mirror.clientHeight
+    } else {
+      mirror.scrollTop = el.scrollTop
+    }
+    const syncScroll = () => {
+      if (mirrorRef.current && textarea.current) mirrorRef.current.scrollTop = textarea.current.scrollTop
+    }
+    el.addEventListener('scroll', syncScroll)
+    return () => el.removeEventListener('scroll', syncScroll)
+  }, [active, dictation.anchor, dictation.preview, dictation.text, maxHeight, textarea])
+
+  if (!active) return null
+  const anchor = Math.max(0, Math.min(dictation.anchor, dictation.text.length))
+  const before = dictation.text.slice(0, anchor)
+  const after = dictation.text.slice(anchor)
+  const separator = dictationSeparator(before, dictation.preview)
+  const needsTrailingBreak = after.endsWith('\n') || (!after && dictation.preview.endsWith('\n'))
+  return (
+    <div
+      ref={mirrorRef}
+      aria-hidden="true"
+      data-dictation-overlay="true"
+      className={`pointer-events-none absolute inset-0 overflow-y-auto whitespace-pre-wrap break-words ${className}`}
+    >
+      <span className="text-ink" data-dictation-committed="true">
+        {before}
+      </span>
+      <span className="text-muted" data-dictation-preview="true">
+        {separator}
+        {dictation.preview}
+      </span>
+      <span className="text-ink" data-dictation-suffix="true">
+        {after}
+      </span>
+      {needsTrailingBreak ? '\u200b' : null}
+    </div>
+  )
+}
+
 export function VoiceRecorder({
   sessionId,
   disabled,
   onText,
+  onStart,
+  onPreview,
   finalizer,
   onActive,
   onCancel,
@@ -437,6 +590,8 @@ export function VoiceRecorder({
   sessionId: string
   disabled: boolean
   onText: (text: string) => void
+  onStart?: () => void
+  onPreview?: (preview: string) => void
   finalizer?: RefObject<VoiceFinalizer | null>
   accountId?: string | null
   onActive?: (active: boolean) => void
@@ -452,6 +607,12 @@ export function VoiceRecorder({
   const wakeRetry = useRef(false)
   const stream = useRef<MediaStream | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
+  const recognition = useRef<SpeechRecognitionInstance | null>(null)
+  const archivedSpeech = useRef('')
+  const speechDisabled = useRef(false)
+  const speechErrored = useRef(false)
+  const speechRestarts = useRef(0)
+  const speechErrorRestarts = useRef(0)
   const upload = useRef<AbortController | null>(null)
   const audio = useRef<Blob | null>(null)
   const timer = useRef<number | undefined>(undefined)
@@ -461,6 +622,10 @@ export function VoiceRecorder({
   const restoreFocus = useRef(false)
   const onTextRef = useRef(onText)
   onTextRef.current = onText
+  const onStartRef = useRef(onStart)
+  onStartRef.current = onStart
+  const onPreviewRef = useRef(onPreview)
+  onPreviewRef.current = onPreview
   const phaseRef = useRef<Phase>('idle')
   const completion = useRef<{ promise: Promise<boolean>; resolve: (ready: boolean) => void } | null>(null)
   const stopRequested = useRef(false)
@@ -486,10 +651,116 @@ export function VoiceRecorder({
     completion.current = null
   }
 
+  function stopSpeechRecognition({ abort = false, clearPreview = false } = {}) {
+    const activeRecognition = recognition.current
+    recognition.current = null
+    if (activeRecognition) {
+      activeRecognition.onresult = null
+      activeRecognition.onerror = null
+      activeRecognition.onend = null
+      try {
+        if (abort && typeof activeRecognition.abort === 'function') activeRecognition.abort()
+        else activeRecognition.stop()
+      } catch {
+        // Ignore SpeechRecognition teardown errors; MediaRecorder state owns capture.
+      }
+    }
+    if (clearPreview) {
+      archivedSpeech.current = ''
+      onPreviewRef.current?.('')
+    }
+  }
+
+  function startSpeechRecognition(token: number) {
+    const Recognition = getSpeechRecognitionCtor()
+    if (
+      !Recognition ||
+      generation.current !== token ||
+      stopRequested.current ||
+      speechDisabled.current ||
+      recorder.current?.state !== 'recording'
+    ) {
+      return
+    }
+    try {
+      const rec = new Recognition()
+      recognition.current = rec
+      rec.continuous = true
+      rec.interimResults = true
+      if (navigator.language) rec.lang = navigator.language
+      let instanceFinal = ''
+      let instanceInterim = ''
+      rec.onresult = event => {
+        if (recognition.current !== rec || generation.current !== token || stopRequested.current) return
+        const results = event.results
+        if (!results) return
+        let finalText = ''
+        let interimText = ''
+        for (let i = 0; i < results.length; i++) {
+          const item = results[i]
+          const transcript = item?.[0]?.transcript ?? ''
+          if (!transcript.trim()) continue
+          if (item?.isFinal) finalText = joinSpeechSegments(finalText, transcript)
+          else interimText = joinSpeechSegments(interimText, transcript)
+        }
+        instanceFinal = finalText
+        instanceInterim = interimText
+        speechErrored.current = false
+        const combined = joinSpeechSegments(archivedSpeech.current, joinSpeechSegments(instanceFinal, instanceInterim))
+        onPreviewRef.current?.(combined)
+      }
+      rec.onerror = event => {
+        if (recognition.current !== rec || generation.current !== token) return
+        speechErrored.current = true
+        const code = event?.error ?? ''
+        if (code === 'not-allowed' || code === 'service-not-allowed' || code === 'audio-capture') {
+          speechDisabled.current = true
+        }
+      }
+      rec.onend = () => {
+        if (recognition.current !== rec) return
+        recognition.current = null
+        archivedSpeech.current = joinSpeechSegments(
+          archivedSpeech.current,
+          joinSpeechSegments(instanceFinal, instanceInterim),
+        )
+        instanceFinal = ''
+        instanceInterim = ''
+        if (
+          generation.current !== token ||
+          stopRequested.current ||
+          speechDisabled.current ||
+          recorder.current?.state !== 'recording'
+        ) {
+          return
+        }
+        if (speechErrored.current) {
+          speechErrorRestarts.current += 1
+          if (speechErrorRestarts.current > 3) {
+            speechDisabled.current = true
+            return
+          }
+        } else {
+          speechRestarts.current += 1
+          if (speechRestarts.current > 20) {
+            speechDisabled.current = true
+            return
+          }
+        }
+        startSpeechRecognition(token)
+      }
+      rec.start()
+    } catch {
+      recognition.current = null
+      speechDisabled.current = true
+    }
+  }
+
   function finalize() {
     if (phaseRef.current === 'idle') return Promise.resolve(true)
     if (phaseRef.current === 'error') return Promise.resolve(false)
     stopRequested.current = true
+    stopSpeechRecognition({ abort: false, clearPreview: false })
     const token = generation.current
     const pending = completion.current!.promise.then(ready => ready && generation.current === token)
     releaseWakeLock()
@@ -562,6 +833,7 @@ export function VoiceRecorder({
     onCancel?.()
     generation.current++
     finish(false)
+    stopSpeechRecognition({ abort: true, clearPreview: true })
     upload.current?.abort()
     upload.current = null
     const active = recorder.current
@@ -594,6 +866,7 @@ export function VoiceRecorder({
     () => () => {
       generation.current++
       finish(false)
+      stopSpeechRecognition({ abort: true, clearPreview: true })
       upload.current?.abort()
       const active = recorder.current
       recorder.current = null
@@ -665,8 +938,14 @@ export function VoiceRecorder({
 
   async function start() {
     if (phaseRef.current !== 'idle' && phaseRef.current !== 'error') return
+    onStartRef.current?.()
     beginFinalization()
     stopRequested.current = false
+    archivedSpeech.current = ''
+    speechDisabled.current = false
+    speechErrored.current = false
+    speechRestarts.current = 0
+    speechErrorRestarts.current = 0
     const token = ++generation.current
     setError('')
     audio.current = null
@@ -695,11 +974,13 @@ export function VoiceRecorder({
       active.onerror = () => {
         if (generation.current !== token) return
         recordingFailed = true
+        stopSpeechRecognition({ abort: true, clearPreview: false })
         release()
         if (active.state !== 'inactive') active.stop()
       }
       active.onstop = () => {
         if (generation.current !== token) return
+        stopSpeechRecognition({ abort: false, clearPreview: false })
         release()
         recorder.current = null
         const actualType = active.mimeType || mimeType
@@ -730,6 +1011,7 @@ export function VoiceRecorder({
       }
       active.start(1000)
       changePhase('recording')
+      if (!stopRequested.current) startSpeechRecognition(token)
       void acquireWakeLock(token)
       const started = Date.now()
       timer.current = window.setInterval(() => {
@@ -807,10 +1089,22 @@ export function VoiceRecorder({
           aria-label="Stop recording"
           title="Stop recording"
           aria-pressed="true"
-          className={buttonClass}
+          className={`${buttonClass} text-red-500`}
           onClick={() => void finalize()}
         >
-          <span aria-hidden="true" className="h-3 w-3 rounded-full bg-red-500 motion-safe:animate-pulse" />
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            aria-hidden="true"
+            className="motion-safe:animate-pulse"
+          >
+            <path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" />
+          </svg>
         </button>
       ) : phase === 'error' ? (
         <span

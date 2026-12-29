@@ -36,7 +36,12 @@ import { ActivityStrip } from '../components/ActivityStrip'
 import Files from '../components/Files'
 import { DebugShortcut } from '../components/DebugShortcut'
 import { IllustrateDialog } from '../components/IllustrateDialog'
-import { ComposerVoice, useComposerAttachments, useComposerVoice } from '../components/VoiceRecorder'
+import {
+  ComposerDictationOverlay,
+  ComposerVoice,
+  useComposerAttachments,
+  useComposerVoice,
+} from '../components/VoiceRecorder'
 import Markdown from '../components/Markdown'
 import ModelPicker, { EffortSlider, modelLabel, useBotModels } from '../components/ModelPicker'
 import { PoolPicker, PoolRefusalBanner } from '../components/Pools'
@@ -238,7 +243,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
     onChange()
   }
   const composer = useRef<HTMLTextAreaElement>(null)
-  const { setText, submit, voiceActive, voice } = useComposerVoice({
+  const { setText, submit, voiceActive, voice, dictation } = useComposerVoice({
     draftKey: id,
     text,
     setText: saveText,
@@ -451,8 +456,10 @@ export function Chat({ onChange }: { onChange: () => void }) {
     if (!el) return
     const max = window.matchMedia('(max-width: 640px)').matches ? 128 : 200
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, max)}px`
-  }, [text, detail])
+    const mirror = el.parentElement?.querySelector<HTMLElement>('[data-dictation-overlay="true"]')
+    const needed = mirror ? Math.max(el.scrollHeight, mirror.scrollHeight) : el.scrollHeight
+    el.style.height = `${Math.min(needed, max)}px`
+  }, [text, detail, dictation.preview])
 
   // ?pin=<url>&name=<name> (from the sidebar) opens that pin. Declared after the effect above,
   // which resets the viewer when the chat changes, so it runs second.
@@ -1321,8 +1328,9 @@ export function Chat({ onChange }: { onChange: () => void }) {
             row: 'chat-composer-row flex items-end gap-1',
             attach:
               'chat-attach flex h-8 w-8 shrink-0 items-center justify-center rounded-control text-xl leading-none text-mint hover:bg-raised disabled:opacity-50',
-            input:
-              'min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-1 py-1.5 leading-snug focus:outline-none',
+            input: `min-w-0 flex-1 resize-none overflow-y-auto bg-transparent px-1 py-1.5 leading-snug focus:outline-none${
+              dictation.preview.trim() ? ' composer-dictation-masked' : ''
+            }`,
             stop: 'chat-stop h-8 shrink-0 rounded-control border border-stroke bg-raised px-2 text-xs disabled:opacity-50',
             send: 'chat-send flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-canvas disabled:opacity-40',
             pending: 'flex flex-wrap gap-2 pb-1',
@@ -1392,6 +1400,9 @@ export function Chat({ onChange }: { onChange: () => void }) {
             </span>
           )}
           afterInput={<ComposerVoice sessionId={id} disabled={closed || !!waiting.length} {...voice} />}
+          inputOverlay={
+            <ComposerDictationOverlay dictation={dictation} textarea={composer} className="px-1 py-1.5 leading-snug" />
+          }
           actions={
             running && (!!text.trim() || !!outgoing.length || voiceActive) ? (
               <button

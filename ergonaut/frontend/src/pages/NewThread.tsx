@@ -3,7 +3,12 @@ import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
 import { api } from '../api'
 import { useDraft } from '../draft'
 import ModelPicker, { useBotModels } from '../components/ModelPicker'
-import { ComposerVoice, useComposerAttachments, useComposerVoice } from '../components/VoiceRecorder'
+import {
+  ComposerDictationOverlay,
+  ComposerVoice,
+  useComposerAttachments,
+  useComposerVoice,
+} from '../components/VoiceRecorder'
 
 // Start a thread by writing its first message (with files). The thread gets a title from the
 // message right away, and a generated one (new_thread_metadata) a moment later.
@@ -37,7 +42,7 @@ function NewThreadComposer({ name, onChange, userId }: { name: string; onChange:
       mounted.current = false
     }
   }, [draftKey])
-  const { setText, submit, voiceActive, voice } = useComposerVoice({
+  const { setText, submit, voiceActive, voice, dictation } = useComposerVoice({
     draftKey,
     text,
     setText: saveText,
@@ -173,30 +178,40 @@ function NewThreadComposer({ name, onChange, userId }: { name: string; onChange:
         }}
       >
         <input ref={picker} type="file" multiple hidden onChange={e => add(e.target.files)} />
-        <textarea
-          autoFocus
-          ref={composer}
-          value={text}
-          disabled={busy}
-          onChange={e => setText(e.target.value)}
-          onPaste={e => {
-            const pasted = Array.from(e.clipboardData.files)
-            if (pasted.length) {
-              e.preventDefault()
-              add(pasted)
-            }
-          }}
-          onKeyDown={e => {
-            if (e.key === 'Enter' && !e.shiftKey) {
-              e.preventDefault()
-              void submit()
-            }
-          }}
-          rows={4}
-          aria-label="First message"
-          placeholder="What's this thread about?"
-          className="block w-full resize-none rounded-card border border-stroke bg-raised px-4 py-3 focus:outline-none"
-        />
+        <div className="relative">
+          <textarea
+            autoFocus
+            ref={composer}
+            value={text}
+            disabled={busy}
+            onChange={e => setText(e.target.value)}
+            onPaste={e => {
+              const pasted = Array.from(e.clipboardData.files)
+              if (pasted.length) {
+                e.preventDefault()
+                add(pasted)
+              }
+            }}
+            onKeyDown={e => {
+              if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault()
+                void submit()
+              }
+            }}
+            rows={4}
+            aria-label="First message"
+            placeholder="What's this thread about?"
+            className={`block w-full resize-none rounded-card border border-stroke bg-raised px-4 py-3 focus:outline-none${
+              dictation.preview.trim() ? ' composer-dictation-masked' : ''
+            }`}
+          />
+          <ComposerDictationOverlay
+            dictation={dictation}
+            textarea={composer}
+            className="border border-transparent px-4 py-3"
+            maxHeight={240}
+          />
+        </div>
         <div className="mt-3 flex items-center gap-3 border-t border-stroke pt-3">
           <button
             type="button"
