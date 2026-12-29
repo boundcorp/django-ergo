@@ -9,9 +9,11 @@ describe('message links', () => {
 
   it('reads the line back from the hash', () => {
     expect(linkedLine('#m-12')).toBe(12)
+    expect(linkedLine('#msg-12')).toBe(12)
     expect(linkedLine('#m-0')).toBe(0)
     expect(linkedLine('')).toBeNull()
     expect(linkedLine('#m-')).toBeNull()
+    expect(linkedLine('#msg-')).toBeNull()
     expect(linkedLine('#other')).toBeNull()
   })
 })

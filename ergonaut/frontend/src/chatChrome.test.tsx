@@ -25,6 +25,7 @@ test('an exited question shows as needing a new run on the worker badge', () => 
       MemoryRouter,
       null,
       createElement(Transcript, {
+        calm: false,
         calls: [],
         workers: [worker],
         messages: [

@@ -26,7 +26,7 @@ function renderTool(
       blocks: [{ type: 'tool_result', tool_use_id: 'call', content: JSON.stringify(content), is_error: isError }],
     })
   return renderToStaticMarkup(
-    createElement(MemoryRouter, null, createElement(Transcript, { messages, calls: [], sessionId, sent })),
+    createElement(MemoryRouter, null, createElement(Transcript, { messages, calls: [], sessionId, sent, calm: false })),
   )
 }
 

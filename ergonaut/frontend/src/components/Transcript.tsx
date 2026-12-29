@@ -1,6 +1,6 @@
-import { Fragment, createContext, useContext, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Fragment, createContext, useContext, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Transcript as ChatTranscript, type RenderMessage, type RenderPart } from '@ergo/chat-ui'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import type {
   AttachmentFile,
   Block,
@@ -21,27 +21,36 @@ import { WorkerBadges } from './WorkerBadges'
 import { ToolCard, copyText } from './ToolCard'
 import { pretty, resultText } from '../toolFormat'
 import { clock } from '../time'
-import { messageAnchor, messageLink } from '../messageLink'
+import { linkedLine, messageAnchor, messageLink } from '../messageLink'
 import { contextPlacement } from '../contextPlacement'
 import { eventSummary } from '../eventSummary'
 import { ContextPanel, CompactionDivider } from './ContextPanel'
 import { AttachmentView, MediaGallery, isAudio, resolveFiles } from './MediaGallery'
 import type { MediaItem } from './MediaGallery'
 import { VoiceSessionCard } from './VoiceSessionCard'
+import {
+  INTERIM_TOOL,
+  REPLY_TOOL,
+  SEND_TOOLS,
+  THREAD_TOOLS,
+  WORKER_TOOLS,
+  buildCalmLayout,
+  echoesReply,
+  fromThread,
+  isHumanTurnMessage,
+  isRevisionUse,
+  objectValue,
+  shortId,
+  textValue,
+  workRunLabel,
+  type Interim,
+  type ToolResult,
+  type ToolUse,
+  type WorkEntry,
+  type WorkRun,
+} from '../calmTranscript'
 
 export { AttachmentView, isAudio }
-
-// Messaging calls stay visible even in long runs of tool calls.
-const SEND_TOOLS: Record<string, true> = { ergo_thread_send: true, ergo_message_up: true, ergo_thread_forward: true }
-const THREAD_TOOLS: Record<string, true> = {
-  ...SEND_TOOLS,
-  ergo_thread_list: true,
-  ergo_thread_resolve: true,
-  ergo_thread_archive: true,
-  ergo_thread_stop: true,
-  ergo_bot_list: true,
-}
-const WORKER_TOOLS = new Set(['ergo_agent_start', 'orca_start_worker', 'ergo_worker_start'])
 
 // What the transcript knows about the chat's delegated work (from the session API).
 type Delegated = {
@@ -198,27 +207,7 @@ function resultJson(result?: ToolResult): Record<string, unknown> | null {
   }
 }
 
-function objectValue(value: unknown): Record<string, unknown> {
-  if (typeof value === 'string') {
-    try {
-      value = JSON.parse(value)
-    } catch {
-      return {}
-    }
-  }
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
-}
-
-function textValue(value: unknown): string {
-  return typeof value === 'string' ? value : ''
-}
-
-const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-/** A session id is too long for a chip; names such as "main" pass through. */
-function shortId(value: string): string {
-  return SESSION_ID.test(value) ? value.slice(0, 8) : value
-}
+// Helper functions (objectValue, textValue, shortId) imported from ../calmTranscript.
 
 function Preview({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false)
@@ -257,7 +246,7 @@ function MessagingCall({ use, result, pending }: { use: ToolUse; result?: ToolRe
   const id =
     textValue(data.session_id) ||
     textValue(data.thread_id) ||
-    (SESSION_ID.test(inputId) ? inputId : '') ||
+    (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(inputId) ? inputId : '') ||
     (ownResolve ? current : '')
   const title =
     textValue(data.title) ||
@@ -445,23 +434,6 @@ function BotMarkdown({ text }: { text: string }) {
   return <Markdown text={known.size ? linkThreads(text, known) : text} />
 }
 
-type ToolResult = Extract<Block, { type: 'tool_result' }>
-type ToolUse = Extract<Block, { type: 'tool_use' }>
-
-const REPLY_TOOL = 'send_reply'
-// Chats with reply updates on (django_ergo.conversation.reply_updates): a reply posted or revised mid-turn.
-const INTERIM_TOOL = 'ergo_interim_reply'
-
-/** A call that shows as a reply bubble: send_reply, or an interim reply that appends. */
-function isReplyUse(block: Block): block is ToolUse {
-  return (
-    block.type === 'tool_use' &&
-    ((block.name === REPLY_TOOL && !(block.input as { update_reply_id?: string })?.update_reply_id) ||
-      (block.name === INTERIM_TOOL && (block.input as Interim)?.action === 'append'))
-  )
-}
-
-type Interim = Reply & { action?: string; reply_id?: string; revision?: number }
 type Revision = { reply: Reply; message: Message; id: string; revision?: number }
 
 function receipt(
@@ -511,11 +483,12 @@ export function replyRevisions(messages: Message[], results: Map<string, ToolRes
   return revisions
 }
 
-/** A call that revises another reply (accepted or not). */
-function isRevisionUse(block: ToolUse): boolean {
-  const input = (block.input ?? {}) as Interim & { update_reply_id?: string }
+/** A call that shows as a reply bubble: send_reply, or an interim reply that appends. */
+function isReplyUse(block: Block): block is ToolUse {
   return (
-    (block.name === INTERIM_TOOL && input.action !== 'append') || (block.name === REPLY_TOOL && !!input.update_reply_id)
+    block.type === 'tool_use' &&
+    ((block.name === REPLY_TOOL && !(block.input as { update_reply_id?: string })?.update_reply_id) ||
+      (block.name === INTERIM_TOOL && (block.input as Interim)?.action === 'append'))
   )
 }
 
@@ -678,11 +651,7 @@ function ReplyBubble({
   )
 }
 
-// Ergo also stores each ChatReply as plain assistant text (for engines that
-// replay history); the reply bubble already shows it.
-function echoesReply(text: string, replies: string[]): boolean {
-  return replies.some(r => text === r || text.startsWith(`${r}\n\nSuggested replies:`))
-}
+// echoesReply imported from ../calmTranscript.
 
 // "YOU · 10:42 🔗": who wrote a message, when, and a link to it.
 function RoleLabel({
@@ -1038,18 +1007,7 @@ function ToolImages({ result }: { result?: ToolResult }) {
   )
 }
 
-// Before structured author/provenance fields existed, messages from another
-// chat were stored with this model-context header. Keep those rows visibly
-// inbound rather than mistaking their user role for the session owner.
-const THREAD_HEADER =
-  /^\[(Message|Reply|Report) from (.+?) \(thread [0-9a-f-]+\)(?:\. [^\]]*| to your message: “([^”]*)”)\]\n\n([\s\S]*)$/
-
-function fromThread(text: string) {
-  const match = THREAD_HEADER.exec(text)
-  if (!match) return null
-  const kind = match[1].toLowerCase() as 'message' | 'reply' | 'report'
-  return { kind, who: match[2], about: match[3] ?? '', body: match[4] }
-}
+// fromThread imported from ../calmTranscript.
 
 function CallHeader({ call }: { call: Call }) {
   const [detail, setDetail] = useState<unknown>(null)
@@ -1126,17 +1084,227 @@ function uniqueToolIds(messages: Message[]): Message[] {
   }))
 }
 
+const EMPTY_FOLDS: Folds = {
+  hidden: new Set(),
+  folded: new Set(),
+  rows: new Map(),
+  durations: new Map(),
+  toggle: () => {},
+  workerRuns: new Map(),
+  inWorkerRun: new Set(),
+}
+
+function blockPartKey(block: Block, index: number): string {
+  if (block.type === 'tool_use') return `tool:${block.id}`
+  if (block.type === 'attachment') return `att:${block.id ?? index}`
+  return `${block.type}:${index}`
+}
+
+function useLiveClock(active: boolean): number | undefined {
+  const [now, setNow] = useState<number | undefined>(() => (active ? Date.now() : undefined))
+  useEffect(() => {
+    if (!active) return
+    setNow(Date.now())
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [active])
+  return now
+}
+
+function WorkDisclosure({
+  run,
+  open,
+  onToggle,
+  now: givenNow,
+  children,
+}: {
+  run: WorkRun
+  open: boolean
+  onToggle: () => void
+  now?: number
+  children: ReactNode
+}) {
+  const panelId = useId()
+  const liveNow = useLiveClock(run.isLive && run.startedAt != null && givenNow === undefined)
+  const now = givenNow ?? liveNow
+  const { text } = workRunLabel(run, now)
+  return (
+    <div
+      className="mt-3"
+      data-testid="work-disclosure"
+      data-work-state={run.isLive ? 'running' : 'done'}
+      data-work-steps={run.stepCount}
+    >
+      <button
+        type="button"
+        data-testid="work-disclosure-toggle"
+        aria-expanded={open}
+        aria-controls={panelId}
+        onClick={onToggle}
+        className="inline-flex max-w-full items-center gap-1.5 rounded-full px-2 py-0.5 text-left text-xs text-muted transition-colors hover:bg-raised hover:text-ink"
+      >
+        {run.isLive && (
+          <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent motion-safe:animate-pulse" />
+        )}
+        <span className="truncate font-medium">{text}</span>
+        <span aria-hidden="true" className={`shrink-0 transition-transform ${open ? 'rotate-90' : ''}`}>
+          ›
+        </span>
+      </button>
+      {open && (
+        <div
+          id={panelId}
+          data-testid="work-timeline"
+          className="mt-1.5 flex flex-col gap-1.5 border-l-2 border-stroke pl-3"
+        >
+          {children}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function WorkTimeline({
+  run,
+  env,
+  folds,
+  highlight,
+}: {
+  run: WorkRun
+  env: PartEnv
+  folds: Folds
+  highlight: number | null
+}) {
+  const { results, pending } = env
+  type TimelineItem =
+    | { kind: 'call_header'; key: string; call: Call }
+    | { kind: 'worker_run'; key: string; line: number; uses: ToolUse[]; lines: number[] }
+    | { kind: 'message_entry'; key: string; line: number; entries: WorkEntry[] }
+
+  const items: TimelineItem[] = []
+  let workerBatch: { line: number; uses: ToolUse[]; lines: number[] } | null = null
+  const flushWorkerBatch = () => {
+    if (!workerBatch) return
+    items.push({
+      kind: 'worker_run',
+      key: `worker-${workerBatch.uses[0].id}`,
+      line: workerBatch.line,
+      uses: workerBatch.uses,
+      lines: workerBatch.lines,
+    })
+    workerBatch = null
+  }
+
+  const pushMessageEntry = (line: number, entry: WorkEntry) => {
+    const last = items[items.length - 1]
+    if (last && last.kind === 'message_entry' && last.line === line) {
+      last.entries.push(entry)
+    } else {
+      items.push({ kind: 'message_entry', key: `msg-${line}-${items.length}`, line, entries: [entry] })
+    }
+  }
+
+  for (const entry of run.entries) {
+    if (entry.kind === 'call_header') {
+      flushWorkerBatch()
+      items.push({ kind: 'call_header', key: `call-${entry.call.id}`, call: entry.call })
+      continue
+    }
+    if (entry.kind === 'block' && entry.block.type === 'tool_use' && WORKER_TOOLS.has(entry.block.name)) {
+      if (!workerBatch) {
+        workerBatch = { line: entry.message.line, uses: [entry.block], lines: [entry.message.line] }
+      } else {
+        workerBatch.uses.push(entry.block)
+        if (!workerBatch.lines.includes(entry.message.line)) workerBatch.lines.push(entry.message.line)
+      }
+      continue
+    }
+    if (entry.kind === 'block' && (entry.block.type === 'thinking' || entry.block.type === 'context') && workerBatch) {
+      pushMessageEntry(entry.message.line, entry)
+      continue
+    }
+    flushWorkerBatch()
+    pushMessageEntry(entry.message.line, entry)
+  }
+  flushWorkerBatch()
+
+  const anchoredLines = new Set<number>()
+  const claimAnchor = (line: number): string | undefined => {
+    if (anchoredLines.has(line)) return undefined
+    anchoredLines.add(line)
+    return messageAnchor(line)
+  }
+
+  return (
+    <>
+      {items.map(item => {
+        if (item.kind === 'call_header') return <CallHeader key={item.key} call={item.call} />
+        if (item.kind === 'worker_run') {
+          const targeted = highlight != null && item.lines.includes(highlight)
+          return (
+            <div
+              key={item.key}
+              id={claimAnchor(item.line)}
+              className={`w-full max-w-[85%] ${targeted ? 'message-target' : ''}`}
+            >
+              <WorkerRun uses={item.uses} results={results} pending={pending} />
+            </div>
+          )
+        }
+        const targeted = highlight === item.line
+        return (
+          <div
+            key={item.key}
+            id={claimAnchor(item.line)}
+            className={`flex flex-col items-start gap-1 ${targeted ? 'message-target' : ''}`}
+          >
+            {item.entries.map((entry, idx) => {
+              if (entry.kind === 'event') return <EventMessage key={`evt-${idx}`} message={entry.message} />
+              if (entry.kind === 'resume')
+                return (
+                  <div
+                    key={`res-${idx}`}
+                    className="self-center text-xs text-zinc-500"
+                    title={entry.message.blocks[0]?.type === 'text' ? entry.message.blocks[0].text : undefined}
+                  >
+                    ↻ Resumed after: {entry.reason}
+                  </div>
+                )
+              if (entry.kind === 'context_panel') return <ContextPanel key={`ctx-${entry.call.id}`} call={entry.call} />
+              if (entry.kind === 'block') {
+                return (
+                  <Fragment key={blockPartKey(entry.block, entry.blockIndex)}>
+                    {renderBlock(entry.message, entry.block, entry.message.blocks, env, folds)}
+                  </Fragment>
+                )
+              }
+              return null
+            })}
+          </div>
+        )
+      })}
+      {highlight != null && run.lines.has(highlight) && !anchoredLines.has(highlight) && (
+        <div id={messageAnchor(highlight)} className="message-target" />
+      )}
+    </>
+  )
+}
+
+const EMPTY_ARRAY: never[] = []
+
 export function Transcript({
   messages: rawMessages,
   calls,
-  files = [],
+  files = EMPTY_ARRAY,
   complete = true,
-  sent = [],
-  workers = [],
-  compactions = [],
+  sent = EMPTY_ARRAY,
+  workers = EMPTY_ARRAY,
+  compactions = EMPTY_ARRAY,
   sessionId = '',
   highlight = null,
-  voiceSessions = [],
+  voiceSessions = EMPTY_ARRAY,
+  calm = true,
+  now,
 }: {
   messages: Message[]
   calls: Call[]
@@ -1148,12 +1316,18 @@ export function Transcript({
   workers?: Worker[]
   voiceSessions?: RealtimeVoiceSession[]
   highlight?: number | null // the line a link points at (#m-<line>)
+  calm?: boolean // default true: collapse internal turn work into a single quiet disclosure row
+  now?: number
 }) {
   const { sessions } = useContext(DirectoryContext)
+  const location = useLocation()
+  const effectiveHighlight = highlight ?? linkedLine(location.hash)
   const messages = useMemo(() => uniqueToolIds(rawMessages), [rawMessages])
   const chatMessages = useMemo(() => toChatMessages(messages), [messages])
   const contexts = useMemo(() => contextPlacement(messages, calls), [messages, calls])
   const [openFolds, setOpenFolds] = useState<Set<string>>(new Set())
+  const [workOverrides, setWorkOverrides] = useState<Record<string, boolean>>({})
+  const lastHighlightRef = useRef<number | null>(null)
   const results = new Map<string, ToolResult>()
   for (const message of messages)
     for (const block of message.blocks) if (block.type === 'tool_result') results.set(block.tool_use_id, block)
@@ -1188,10 +1362,15 @@ export function Transcript({
     ]),
   }
   const sentFrom = sentNotes(messages, calls, results, delegated.cards)
+  const durations = toolDurations(messages)
   const folds: Folds = {
-    ...foldRuns(messages, results, pending, starts, replies, openFolds),
-    ...workerStartRuns(messages, starts),
-    durations: toolDurations(messages),
+    ...(calm
+      ? { hidden: new Set(), folded: new Set(), rows: new Map(), workerRuns: new Map(), inWorkerRun: new Set() }
+      : {
+          ...foldRuns(messages, results, pending, starts, replies, openFolds),
+          ...workerStartRuns(messages, starts),
+        }),
+    durations,
     toggle: key =>
       setOpenFolds(open => {
         const next = new Set(open)
@@ -1204,8 +1383,60 @@ export function Transcript({
   const loadedReplies = new Set(messages.flatMap(m => m.blocks.filter(isReplyUse).map(b => b.id)))
   const env: PartEnv = { results, pending, replies, revisions, loadedReplies }
 
+  const calmLayout = useMemo(
+    () =>
+      calm
+        ? buildCalmLayout({
+            messages,
+            calls,
+            results,
+            pending,
+            replies,
+            starts,
+            loadedReplies,
+            made,
+            contexts,
+            compactions,
+            voiceBefore,
+            known: delegated.known,
+            cards: delegated.cards,
+          })
+        : null,
+    [calm, messages, calls, compactions, files, complete, sent, workers, voiceSessions, sessions],
+  )
+
+  useEffect(() => {
+    if (effectiveHighlight === lastHighlightRef.current) return
+    lastHighlightRef.current = effectiveHighlight
+    if (effectiveHighlight == null || !calmLayout) return
+    setWorkOverrides(prev => {
+      let changed = false
+      const next = { ...prev }
+      for (const slots of calmLayout.values()) {
+        for (const slot of slots) {
+          if (slot.kind === 'work' && slot.run.lines.has(effectiveHighlight) && next[slot.run.id] === false) {
+            delete next[slot.run.id]
+            changed = true
+          }
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [effectiveHighlight, calmLayout])
+
+  const isWorkOpen = (run: WorkRun): boolean => {
+    if (run.id in workOverrides) return workOverrides[run.id]
+    return effectiveHighlight != null && run.lines.has(effectiveHighlight)
+  }
+
+  const toggleWork = (run: WorkRun) => {
+    const currentlyOpen = isWorkOpen(run)
+    setWorkOverrides(prev => ({ ...prev, [run.id]: !currentlyOpen }))
+  }
+
   // Parts: every Ergonaut block is drawn by its own card (renderBlock); the package supplies the list, keys and slots.
   const renderPart: RenderPart = (_part, { message, index }) => {
+    if (calm) return null
     const meta = adapterMeta(message)
     return renderBlock(meta.source, meta.blocks[index], meta.blocks, env, folds)
   }
@@ -1213,6 +1444,90 @@ export function Transcript({
   // sent-to notes, files a bot made, context panels, compaction dividers, voice sessions).
   const renderMessage: RenderMessage = (chat, { parts }) => {
     const message = adapterMeta(chat).source
+    if (calm && calmLayout) {
+      const slots = calmLayout.get(message.line)
+      if (!slots || !slots.length) return null
+      return (
+        <Fragment>
+          {slots.map((slot, slotIdx) => {
+            if (slot.kind === 'voice') {
+              return slot.voices.map(voice => <VoiceSessionCard key={voice.id} session={voice} />)
+            }
+            if (slot.kind === 'work') {
+              const open = isWorkOpen(slot.run)
+              return (
+                <WorkDisclosure
+                  key={slot.run.id}
+                  run={slot.run}
+                  open={open}
+                  onToggle={() => toggleWork(slot.run)}
+                  now={now}
+                >
+                  <WorkTimeline
+                    run={slot.run}
+                    env={env}
+                    folds={{ ...EMPTY_FOLDS, durations }}
+                    highlight={effectiveHighlight}
+                  />
+                </WorkDisclosure>
+              )
+            }
+            if (slot.kind === 'bot_files') {
+              return (
+                <div key={slot.key} className="mt-2">
+                  <BotFiles files={slot.files} />
+                </div>
+              )
+            }
+            if (slot.kind === 'compaction') {
+              return <CompactionDivider key={slot.key} compaction={slot.compaction} sessionId={sessionId} />
+            }
+            const msg = slot.message
+            const body =
+              slot.renderMode === 'event' ? (
+                <EventMessage message={msg} />
+              ) : slot.renderMode === 'attributed' ? (
+                <AttributedMessage message={msg} />
+              ) : slot.partIndices.length ? (
+                <div className={`flex flex-col gap-1 ${msg.role === 'user' ? 'items-end' : 'items-start'}`}>
+                  {slot.partIndices.map(bi => (
+                    <Fragment key={blockPartKey(msg.blocks[bi], bi)}>
+                      {renderBlock(msg, msg.blocks[bi], msg.blocks, env, { ...EMPTY_FOLDS, durations })}
+                    </Fragment>
+                  ))}
+                </div>
+              ) : null
+            const isHuman = slot.turnIndex != null && isHumanTurnMessage(msg)
+            return (
+              <div
+                key={slot.key}
+                id={slot.showAnchor ? messageAnchor(msg.line) : undefined}
+                data-turn-index={isHuman ? slot.turnIndex! : undefined}
+                data-message-role={msg.role}
+                className={`empty:hidden ${slotIdx > 0 ? 'mt-2' : toolsOnly(msg) ? 'mt-2' : 'mt-6'} ${slot.showAnchor && effectiveHighlight === msg.line ? 'message-target' : ''}`}
+              >
+                {body}
+                {slot.showSentFrom && sentFrom.has(msg.line) && (
+                  <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
+                    ↪ Sent to
+                    {sentFrom.get(msg.line)!.map(card => (
+                      <ThreadLink key={card.message_id} id={card.thread.id}>
+                        {card.thread.title}
+                      </ThreadLink>
+                    ))}
+                  </div>
+                )}
+                {slot.showContext && contexts.has(msg.line) && <ContextPanel call={contexts.get(msg.line)!} />}
+                {(slot.compactions ?? []).map(c => (
+                  <CompactionDivider key={c.id} compaction={c} sessionId={sessionId} />
+                ))}
+              </div>
+            )
+          })}
+        </Fragment>
+      )
+    }
+
     const body =
       message.author?.kind === 'system' || message.provenance?.kind === 'event' ? (
         <EventMessage message={message} />
@@ -1228,7 +1543,8 @@ export function Transcript({
         ))}
         <div
           id={messageAnchor(message.line)}
-          className={`empty:hidden ${toolsOnly(message) && !starts.has(message.line) ? 'mt-1.5' : 'mt-6'} ${highlight === message.line ? 'message-target' : ''}`}
+          data-message-role={message.role}
+          className={`empty:hidden ${toolsOnly(message) && !starts.has(message.line) ? 'mt-1.5' : 'mt-6'} ${effectiveHighlight === message.line ? 'message-target' : ''}`}
         >
           {starts.has(message.line) && <CallHeader call={starts.get(message.line)!} />}
           {body}

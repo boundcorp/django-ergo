@@ -195,6 +195,10 @@ test('intervening tool calls keep their cards, results and open state through up
     result(8, 't2', 'tool-two-result'),
   ]
   render([...initial, ...tools])
+  // In calm mode, intervening tool calls start collapsed behind work disclosures.
+  const disclosures = [...container.querySelectorAll<HTMLButtonElement>('[data-testid="work-disclosure-toggle"]')]
+  expect(disclosures).toHaveLength(2)
+  for (const d of disclosures) act(() => d.click())
   const node = bubbles()[0]
   const toolNode = container.querySelector('#m-3')!
   const toggle = toolNode.querySelector('button[aria-expanded]') as HTMLButtonElement
@@ -211,6 +215,9 @@ test('intervening tool calls keep their cards, results and open state through up
   expect(container.querySelector('#m-3')).toBe(toolNode)
   expect(toggle.getAttribute('aria-expanded')).toBe('true')
   const check = () => {
+    for (const d of container.querySelectorAll<HTMLButtonElement>('[data-testid="work-disclosure-toggle"]')) {
+      if (d.getAttribute('aria-expanded') === 'false') act(() => d.click())
+    }
     expect(bubbles().map(b => b.getAttribute('data-reply-id'))).toEqual(['i1', 'i2'])
     expect(container.querySelectorAll('#m-3')).toHaveLength(1)
     expect(container.querySelectorAll('#m-7')).toHaveLength(1)
