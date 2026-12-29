@@ -187,7 +187,7 @@ class PagesPlugin(BotPlugin):
             "filename": row.filename,
             "title": meta.get("title", ""),
             "blocks": meta.get("blocks"),
-            "source": read_text(row),
+            "source": read_text(row, limit=self.max_bytes),
         }
 
     def preview(self, ctx: ToolContext, page: str = "", source: str = "") -> dict:
@@ -207,7 +207,10 @@ class PagesPlugin(BotPlugin):
             source = path.read_text()
         else:
             row = self.page_row(ctx, page)
-            source, title = read_text(row), (row.metadata or {}).get("title", "")
+            source, title = (
+                read_text(row, limit=self.max_bytes),
+                (row.metadata or {}).get("title", ""),
+            )
         return self.check(ctx, source, title)
 
     def pin(
@@ -280,7 +283,7 @@ class PagesPlugin(BotPlugin):
         ) -> dict:
             return plugin.write(ctx, filename, title, blocks, source, pin)
 
-        @bot_tool(name="ergo_page_get", takes_context=True)
+        @bot_tool(name="ergo_page_get", takes_context=True, max_output_bytes=None)
         def get(ctx: ToolContext, attachment_id: str) -> dict:
             """A page in this chat: its title, blocks (if written from blocks) and source."""
             return plugin.get(ctx, attachment_id)

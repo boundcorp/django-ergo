@@ -239,6 +239,15 @@ def test_pages_plugin_writes_previews_and_pins(realty_bot):
         == "{{ table('Nope') }}"
     )
 
+    source = "x" * 60000
+    large = toolkit.execute_tool(
+        "ergo_page_write", {"filename": "large.jhtml", "source": source, "pin": False}
+    )
+    assert (
+        toolkit.execute_tool("ergo_page_get", {"attachment_id": large["id"]})["source"]
+        == source
+    )
+
     preview = toolkit.execute_tool("ergo_page_preview", {"page": "pages/board.jhtml"})
     assert preview["ok"] and "2 houses" in preview["preview"]
     with pytest.raises(ValueError, match="No page"):

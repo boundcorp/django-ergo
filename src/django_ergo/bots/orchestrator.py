@@ -652,7 +652,9 @@ def ergo_portfolio_status(  # noqa: PLR0913
         raise ToolError(msg)
 
     try:
-        return snapshot.portfolio_status(
+        from django_ergo.conversation.toolkit import DEFAULT_MAX_OUTPUT_BYTES
+
+        result = snapshot.portfolio_status(
             ctx,
             bot=bot,
             lookback_hours=lookback_hours,
@@ -663,6 +665,7 @@ def ergo_portfolio_status(  # noqa: PLR0913
             tags=tags,
             include_details=include_details,
         )
+        return snapshot.bound_portfolio_status(result, DEFAULT_MAX_OUTPUT_BYTES, offset)
     except ValueError as exc:
         raise ToolError(str(exc)) from None
 

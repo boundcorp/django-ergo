@@ -193,7 +193,7 @@ def introspection_toolkit(bot: Bot, ctx):
         _require_unrestricted()
         return list_files(bot, path)
 
-    @bot_tool(name="ergo_self_read")
+    @bot_tool(name="ergo_self_read", max_output_bytes=None)
     def self_read(path: str, start_line: int = 1, max_lines: int = MAX_LINES) -> str:
         """Read a file from your bot folder (e.g. "bot.yaml", "tools/x.py"), or Ergo's source with an ergo: path (e.g. "ergo:plugins/attachments.py"). Long files come in pieces of up to 400 lines; pass start_line to read on."""
         _require_unrestricted()

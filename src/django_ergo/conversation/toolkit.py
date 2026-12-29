@@ -1124,7 +1124,7 @@ _MIN_CONTAINER_BYTES = 2
 
 
 def _json_dumps(value: Any, *, compact: bool = False) -> str:
-    kwargs: dict[str, Any] = {"default": str, "ensure_ascii": False}
+    kwargs: dict[str, Any] = {"default": str, "ensure_ascii": False, "allow_nan": False}
     if compact:
         kwargs["separators"] = (",", ":")
     try:
@@ -1133,7 +1133,9 @@ def _json_dumps(value: Any, *, compact: bool = False) -> str:
         # Python 3.11+ raises ValueError when int > sys.get_int_max_str_digits() (4300).
         import pydantic_core
 
-        return pydantic_core.to_json(value, fallback=str).decode("utf-8")
+        return pydantic_core.to_json(value, fallback=str, inf_nan_mode="null").decode(
+            "utf-8"
+        )
 
 
 def _truncate_utf8(text: str, max_bytes: int) -> str:
@@ -1371,6 +1373,7 @@ def _truncate_multi_item_list(
 def _truncate_json_list(
     value: list, meta: dict[str, Any], *, orig_bytes: int, max_bytes: int
 ) -> str:
+    # An empty array requires two bytes; 0 is the smallest valid JSON fallback.
     if max_bytes < _MIN_CONTAINER_BYTES:
         return "0"
     if not value:
@@ -1516,6 +1519,11 @@ def _truncate_json_output(value: Any, *, orig_bytes: int, max_bytes: int) -> str
     )
 
 
+def _reject_non_standard_json_constant(value: str) -> None:
+    msg = f"Non-standard JSON constant: {value}"
+    raise ValueError(msg)
+
+
 def _enforce_max_output_bytes(
     text: str,
     max_bytes: int,
@@ -1529,7 +1537,7 @@ def _enforce_max_output_bytes(
     parsed = structured_value
     if parsed is _UNSET:
         try:
-            parsed = json.loads(text)
+            parsed = json.loads(text, parse_constant=_reject_non_standard_json_constant)
         except (ValueError, TypeError):
             stripped = text.strip()
             if stripped.lstrip("-").isdigit() and len(stripped.lstrip("-")) > 0:

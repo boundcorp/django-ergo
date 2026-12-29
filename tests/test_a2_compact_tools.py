@@ -698,3 +698,78 @@ def test_ergo_portfolio_status_compact_defaults_and_controls(tmp_path):
     assert bare_compact["resolved"]
     assert bare_compact["resolved"][0]["tags"] == []
     assert "link" in bare_compact["resolved"][0]
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_nonfinite_values_are_strict_json(value):
+    from django_ergo.conversation.toolkit import _json_dumps
+
+    def reject(constant):
+        raise AssertionError(constant)
+
+    assert json.loads(_json_dumps({"value": value}), parse_constant=reject) == {
+        "value": None
+    }
+
+
+@pytest.mark.parametrize("value", ["Infinity", "NaN"])
+def test_nonstandard_json_constants_are_plain_text(value):
+    from django_ergo.conversation.toolkit import _enforce_max_output_bytes
+
+    assert _enforce_max_output_bytes(f" {value} ", 3) == "[tr"
+
+
+@pytest.mark.parametrize("cap", [1, 2, 3, 10, 50, 200])
+@pytest.mark.parametrize("items", [["x" * 500], ["x" * 500, "y" * 500]])
+def test_list_caps_are_strict_json(cap, items):
+    from django_ergo.conversation.toolkit import _format_tool_output
+
+    result = _format_tool_output(items, max_output_bytes=cap)
+    assert len(result.encode()) <= cap
+    value = json.loads(result, parse_constant=lambda value: pytest.fail(value))
+    if cap >= 2:
+        assert isinstance(value, list)
+
+
+def test_portfolio_truncation_updates_coverage():
+    from django_ergo.conversation.toolkit import _json_dumps
+
+    result = {
+        "threads": [{"text": "x" * 5000} for _ in range(20)],
+        "workers": [{"text": "y" * 5000} for _ in range(4)],
+        "coverage": {
+            "threads": {"status": "ok", "returned": 20, "truncated": False},
+            "workers": {"status": "ok", "returned": 4, "truncated": False},
+        },
+    }
+    result = snapshot.bound_portfolio_status(result, DEFAULT_MAX_OUTPUT_BYTES, 7)
+    assert len(_json_dumps(result).encode()) <= DEFAULT_MAX_OUTPUT_BYTES
+    for source in ("threads", "workers"):
+        assert result["coverage"][source]["returned"] == len(result[source])
+    assert result["coverage"]["threads"]["next_offset"] == 7 + len(result["threads"])
+
+
+def test_portfolio_tool_oversized_page_keeps_coverage(monkeypatch):
+    from django_ergo.bots import policy_review
+
+    monkeypatch.setattr(policy_review, "is_restricted_actor", lambda ctx: False)
+    monkeypatch.setattr(
+        snapshot,
+        "portfolio_status",
+        lambda *args, **kwargs: {
+            "threads": [{"id": i, "body": "x" * 5000} for i in range(30)],
+            "coverage": {
+                "threads": {"status": "ok", "returned": 30, "truncated": False}
+            },
+        },
+    )
+    kit = FunctionToolkit.from_functions(
+        [orchestrator.ergo_portfolio_status], ToolContext()
+    )
+    output = kit.execute_tool(
+        "ergo_portfolio_status", {"offset": 4, "include_details": True}
+    )
+    assert len(output.encode()) <= DEFAULT_MAX_OUTPUT_BYTES
+    result = json.loads(output, parse_constant=lambda value: pytest.fail(value))
+    assert result["coverage"]["threads"]["returned"] == len(result["threads"])
+    assert result["coverage"]["threads"]["next_offset"] == 4 + len(result["threads"])

@@ -45,6 +45,7 @@ class AnalysisPlugin(BotPlugin):
 
         @bot_tool(
             name="ergo_analysis_status",
+            max_output_bytes=None,
             description="Poll a job from this session, or cancel it. Terminal means pod has been reaped.",
             takes_context=True,
         )

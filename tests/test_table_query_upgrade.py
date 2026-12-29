@@ -640,3 +640,39 @@ def test_relative_date_tokens_sqlite_use_tz_false(
             filters={"happened_at__range": ["today-7d", "today"]},
             order_by=["title"],
         ) == {"groups": [{"title": "within_7d", "n": 1}]}
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("width", [4000, 40000])
+def test_query_byte_limit_preserves_page_offsets(table_upgrade_bot, width):  # noqa: F811
+    from django_ergo.bots.runtime import Bot
+    from django_ergo.bots.table_query import query
+    from django_ergo.conversation.toolkit import DEFAULT_MAX_OUTPUT_BYTES
+    from django_ergo.conversation.toolkit import _format_tool_output
+
+    folder, engine = table_upgrade_bot
+    call_command("ergo_bot_makemigrations", str(folder))
+    call_command("ergo_bot_migrate", str(folder))
+    [house] = Bot.load(folder, engine_factory=lambda: engine).tables
+    for i in range(20):
+        house.objects.create(address=str(i), tags={"data": "x" * width})
+    offset = 0
+    addresses = []
+    while True:
+        page = query(
+            house,
+            fields=["address", "tags"],
+            limit=20,
+            offset=offset,
+            max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
+        )
+        output = _format_tool_output(page, max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES)
+        assert len(output.encode()) <= DEFAULT_MAX_OUTPUT_BYTES
+        value = json.loads(output, parse_constant=lambda value: pytest.fail(value))
+        addresses.extend(row["address"] for row in value["rows"])
+        next_offset = value["next_offset"]
+        if next_offset is None:
+            break
+        assert next_offset == offset + len(value["rows"])
+        offset = next_offset
+    assert addresses == [str(i) for i in range(20)]

@@ -693,3 +693,35 @@ def portfolio_status(  # noqa: PLR0913
     result["errors"] = errors
     result["partial"] = bool(errors)
     return result
+
+
+def bound_portfolio_status(result: dict, max_bytes: int, offset: int) -> dict:
+    """Trim source pages before serialization so coverage describes delivered rows."""
+    from django_ergo.conversation.toolkit import _json_dumps
+
+    def size():
+        return len(_json_dumps(result).encode("utf-8"))
+
+    if size() <= max_bytes:
+        return result
+    result["_truncation"] = {
+        "truncated": True,
+        "max_output_bytes": max_bytes,
+        "note": "Use offset for more threads, compact details, or narrower limits and sources.",
+    }
+    coverage = result["coverage"]
+    while size() > max_bytes:
+        candidates = [source for source in coverage if result.get(source)]
+        if not candidates:
+            break
+        source = max(
+            candidates, key=lambda name: len(_json_dumps(result[name]).encode("utf-8"))
+        )
+        result[source].pop()
+        coverage[source]["returned"] = len(result[source])
+        coverage[source]["truncated"] = True
+        if source == "threads":
+            coverage[source]["next_offset"] = max(int(offset or 0), 0) + len(
+                result[source]
+            )
+    return result
