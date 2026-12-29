@@ -184,6 +184,7 @@ DEFAULT_PRICES: dict[str, dict[str, float]] = {
     "gemini-3-flash-preview": {"input": 0.50, "output": 3.00, "cache_read": 0.05},
     "gemini-4-neon": {"input": 3.00, "output": 15.00, "cache_read": 0.15},
     "gemini-4-hydrogen": {"input": 1.50, "output": 7.50, "cache_read": 0.075},
+    "gemini-decision-2": {"input": 0.10, "output": 0.0},
     "gpt-6-sol": {
         "long_context": {"threshold": 272_000, "input": 2, "output": 1.5},
         "input": 2.00,

@@ -1202,6 +1202,37 @@ except ImportError:
     pass
 
 
+try:
+    from django_ergo.decisions.models import DecisionCall
+
+    @admin.register(DecisionCall)
+    class DecisionCallAdmin(admin.ModelAdmin):
+        list_display = [
+            "kind",
+            "ok",
+            "model",
+            "user",
+            "input_tokens",
+            "estimated_cost_usd",
+            "latency_ms",
+            "error_code",
+            "http_status",
+            "created_at",
+        ]
+        list_filter = ["kind", "ok", "model", "error_code"]
+        search_fields = ["kind", "rubric_hash", "error_code", "error_message"]
+        readonly_fields = [f.name for f in DecisionCall._meta.fields]  # noqa: SLF001
+
+        def has_add_permission(self, request):
+            return False
+
+        def has_change_permission(self, request, obj=None):
+            return False
+
+except ImportError:
+    pass
+
+
 # Custom admin site configuration
 admin.site.site_header = "Django Ergo Administration"
 admin.site.site_title = "Django Ergo Admin"

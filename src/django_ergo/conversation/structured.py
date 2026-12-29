@@ -152,6 +152,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 DEFAULT_OUTPUT_TOOL = "submit_output"
+MAX_VALIDATION_RETRIES = 10
 # Seconds to wait before each retry of a transient API failure.
 RETRY_DELAYS = (1, 2, 4)
 MAX_ERROR_CHARS = 4000
@@ -263,6 +264,9 @@ class StructuredCallSpec:
     # turn ends with a reply instead of TURN_LIMITED.
     wrap_up: bool = False
     max_tokens: int | None = None
+    # Optional cap on output validation retries (0..MAX_VALIDATION_RETRIES).
+    # None preserves legacy behavior (bounded only by max_turns).
+    max_validation_retries: int | None = None
     output_tool_name: str = DEFAULT_OUTPUT_TOOL
     # Turns a plain-text answer into the output tool's arguments. With it, a
     # response that ends in text instead of the output tool is taken as the
@@ -284,6 +288,18 @@ class StructuredCallSpec:
         if self.response_model is not None and self.output_parser is not None:
             msg = "Pass response_model or output_parser, not both"
             raise StructuredCallError(msg)
+        if self.max_validation_retries is not None:
+            if (
+                isinstance(self.max_validation_retries, bool)
+                or not isinstance(self.max_validation_retries, int)
+                or self.max_validation_retries < 0
+                or self.max_validation_retries > MAX_VALIDATION_RETRIES
+            ):
+                msg = (
+                    "max_validation_retries must be an integer between 0 and "
+                    f"{MAX_VALIDATION_RETRIES}"
+                )
+                raise StructuredCallError(msg)
 
     def parse_text(self, text: str) -> Any:
         parser = self.output_parser or json.loads
@@ -398,6 +414,7 @@ class StructuredOutputToolkit(Toolkit):
         self.tool_name = tool_name
         self.check = check
         self.accepted: BaseModel | None = None
+        self.validation_failures: int = 0
 
     def has_tool(self, tool_name: str) -> bool:
         return tool_name == self.tool_name
@@ -432,6 +449,7 @@ class StructuredOutputToolkit(Toolkit):
         try:
             parsed = self.response_model.model_validate(arguments)
         except ValidationError as e:
+            self.validation_failures += 1
             msg = (
                 f"Output failed validation: {e}. "
                 f"Fix the errors and call {self.tool_name} again."
@@ -439,7 +457,11 @@ class StructuredOutputToolkit(Toolkit):
             raise ValueError(msg) from e
         if self.check is not None:
             # The spec's own rule (a ValueError goes back to the model).
-            self.check(parsed)
+            try:
+                self.check(parsed)
+            except ValueError:
+                self.validation_failures += 1
+                raise
         self.accepted = parsed
         return OUTPUT_ACCEPTED
 
@@ -1142,9 +1164,23 @@ def _observed(call: StructuredCall):
         )
 
 
+@contextlib.contextmanager
+def _scoped_max_tokens(engine: Engine, max_tokens: int | None):
+    """Temporarily apply spec.max_tokens to a caller-supplied engine and restore it."""
+    if max_tokens is None or not hasattr(engine, "max_tokens"):
+        yield
+        return
+    previous = engine.max_tokens
+    engine.max_tokens = max_tokens
+    try:
+        yield
+    finally:
+        engine.max_tokens = previous
+
+
 async def _loop(run: _Run) -> StructuredCallResult:
     """Run the call to its end; a crash marks it FAILED instead of leaving it in progress."""
-    with _observed(run.call):
+    with _observed(run.call), _scoped_max_tokens(run.engine, run.spec.max_tokens):
         return await _loop_inner(run)
 
 
@@ -1180,6 +1216,7 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
     parsed = None
     approvals: list[PendingApproval] = []
     finished = False
+    text_validation_failures = 0
     while call.turns_used < max_turns:
         if await run.steer():
             _stop(call)
@@ -1374,6 +1411,21 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
                 parsed = await _accept(run)
                 finished = True
                 break
+            if (
+                run.submit is not None
+                and spec.max_validation_retries is not None
+                and run.submit.validation_failures > spec.max_validation_retries
+            ):
+                _fail(
+                    call,
+                    (
+                        f"Output failed validation {run.submit.validation_failures} "
+                        f"time(s) (limit: {spec.max_validation_retries} retries)"
+                    ),
+                    "validation",
+                )
+                finished = True
+                break
             continue
 
         if stop in _MAX_TOKENS_STOPS:
@@ -1413,6 +1465,21 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
         try:
             parsed = spec.parse_text(text)
         except Exception as e:  # noqa: BLE001 — fed back to the model
+            text_validation_failures += 1
+            if (
+                spec.max_validation_retries is not None
+                and text_validation_failures > spec.max_validation_retries
+            ):
+                _fail(
+                    call,
+                    (
+                        f"Output failed validation {text_validation_failures} "
+                        f"time(s) (limit: {spec.max_validation_retries} retries): {e}"
+                    ),
+                    "validation",
+                )
+                finished = True
+                break
             await transcript.append_user(
                 f"Your response failed validation: {e}. "
                 "Please correct your output and try again.",

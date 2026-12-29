@@ -26,6 +26,11 @@ DEFAULTS = {
     # OpenAI Configuration
     "OPENAI_API_KEY": None,  # Can be overridden by environment variable
     "OPENAI_MODEL": "gpt-6-luna",
+    # Google / Decisions API Configuration (optional; falls back to GEMINI_API_KEY / GOOGLE_API_KEY)
+    "DECISIONS_API_KEY": None,
+    "GOOGLE_API_KEY": None,
+    # Optional tier -> model overrides for django_ergo.assistants.Assistant
+    "ASSISTANT_TIER_MODELS": {},
     # Ignored by reasoning models (GPT-5, GPT-6, o-series), which reject it.
     "OPENAI_TEMPERATURE": 0.7,
     "OPENAI_MAX_TOKENS": None,
