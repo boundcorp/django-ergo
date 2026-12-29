@@ -38,6 +38,7 @@
 | Doc                                                           | Covers                                                                    |
 | ------------------------------------------------------------- | ------------------------------------------------------------------------- |
 | [Structured calls](structured-calls.md)                       | `StructuredCall`, typed responses with tools, revisions                   |
+| [Async tasks](async-tasks.md)                                 | Celery-only model mixin, generic dispatcher, stale-task reaper, admin     |
 | [Lifecycle events](lifecycle-events.md)                       | Opt-in event ledger, evidence reports, retention and rollout              |
 | [Cost ledger](cost-ledger.md)                                 | Passive economic observations, idempotency, settlement projections and adapter coverage |
 | [Compaction](compaction.md)                                   | Session compaction modes and summaries                                    |
