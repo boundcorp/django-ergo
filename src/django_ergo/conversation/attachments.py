@@ -29,6 +29,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import mimetypes
@@ -43,6 +44,7 @@ from typing import NoReturn
 
 from django.core.files.base import ContentFile
 from django.core.files.base import File
+from django.utils.crypto import salted_hmac
 
 from django_ergo.conversation.epub import EPUB_MEDIA_TYPE
 from django_ergo.conversation.epub import is_epub
@@ -416,6 +418,106 @@ def is_text(media_type: str) -> bool:
     return media_type.startswith("text/") or media_type in TEXT_MEDIA_TYPES
 
 
+UPLOAD_ATTRIBUTION_KEY = "uploader_attribution"
+UPLOAD_ATTRIBUTION_VERSION = "v1"
+UPLOAD_AUTHENTICATED_BY = frozenset({"ergonaut_session", "ergonaut_api_key"})
+
+
+def _upload_attribution_seal(
+    *,
+    attachment_id: str,
+    session_id: str,
+    user_id: str,
+    authenticated_by: str,
+    source: str,
+) -> str:
+    """Domain-separated HMAC seal binding an uploaded attachment to its server-verified uploader."""
+    payload = json.dumps(
+        {
+            "attachment_id": str(attachment_id),
+            "session_id": str(session_id),
+            "user_id": str(user_id),
+            "authenticated_by": str(authenticated_by),
+            "source": str(source),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    mac = salted_hmac(
+        f"django_ergo.conversation.attachments.{UPLOAD_ATTRIBUTION_VERSION}",
+        payload,
+        algorithm="sha256",
+    ).hexdigest()
+    return f"{UPLOAD_ATTRIBUTION_VERSION}:{mac}"
+
+
+def stamp_upload_attribution(
+    row: ConversationAttachment,
+    *,
+    user,
+    authenticated_by: str,
+) -> bool:
+    """Record server-derived uploader ownership on a ``source='upload'`` attachment row."""
+    if (
+        row.source != "upload"
+        or row.session_id is None
+        or row.id is None
+        or user is None
+        or getattr(user, "pk", None) is None
+        or not getattr(user, "is_authenticated", False)
+        or authenticated_by not in UPLOAD_AUTHENTICATED_BY
+    ):
+        return False
+    user_id = str(user.pk)
+    seal = _upload_attribution_seal(
+        attachment_id=str(row.id),
+        session_id=str(row.session_id),
+        user_id=user_id,
+        authenticated_by=authenticated_by,
+        source=row.source,
+    )
+    meta = dict(row.metadata) if isinstance(row.metadata, dict) else {}
+    meta[UPLOAD_ATTRIBUTION_KEY] = {
+        "kind": "django_user",
+        "ref": user_id,
+        "authenticated_by": authenticated_by,
+        "seal": seal,
+    }
+    row.metadata = meta
+    return True
+
+
+def verified_upload_user_id(row: ConversationAttachment) -> str | None:
+    """Return the verified Django user id for an upload (or upload-derived message attachment), or None."""
+    meta = row.metadata if isinstance(row.metadata, dict) else {}
+    if row.source == "upload":
+        attachment_id = str(row.id or "")
+        sealed_source = "upload"
+    elif row.source == "message" and "uploaded_as" in meta:
+        attachment_id = str(meta.get("uploaded_as") or "")
+        sealed_source = "upload"
+    else:
+        return None
+    if not attachment_id or row.session_id is None:
+        return None
+    attr = meta.get(UPLOAD_ATTRIBUTION_KEY)
+    if not isinstance(attr, dict) or attr.get("kind") != "django_user":
+        return None
+    ref = str(attr.get("ref") or "")
+    auth_by = str(attr.get("authenticated_by") or "")
+    seal = str(attr.get("seal") or "")
+    if not ref or auth_by not in UPLOAD_AUTHENTICATED_BY or not seal:
+        return None
+    expected = _upload_attribution_seal(
+        attachment_id=attachment_id,
+        session_id=str(row.session_id),
+        user_id=ref,
+        authenticated_by=auth_by,
+        source=sealed_source,
+    )
+    return ref if hmac.compare_digest(expected, seal) else None
+
+
 def save_session_file(  # noqa: PLR0913
     session: ConversationSession,
     filename: str,
@@ -424,12 +526,19 @@ def save_session_file(  # noqa: PLR0913
     media_type: str = "",
     source: str = "upload",
     metadata: dict | None = None,
+    uploaded_by_user=None,
+    authenticated_by: str = "",
 ) -> ConversationAttachment:
     """Store a file in a session, not tied to any message. ``data`` may be a
     Django ``File`` (an upload), which is streamed rather than read whole."""
     from django_ergo.conversation.models import ConversationAttachment
 
     media_type = media_type or guess_media_type(filename)
+    clean_metadata = (
+        {k: v for k, v in metadata.items() if k != UPLOAD_ATTRIBUTION_KEY}
+        if isinstance(metadata, dict)
+        else {}
+    )
     row = ConversationAttachment(
         session=session,
         message_sequence=None,
@@ -437,9 +546,13 @@ def save_session_file(  # noqa: PLR0913
         media_type=media_type,
         filename=Path(filename).name or "file",
         source=source,
-        metadata=metadata or {},
+        metadata=clean_metadata,
     )
     _store(row, data)
+    if uploaded_by_user is not None and authenticated_by and source == "upload":
+        stamp_upload_attribution(
+            row, user=uploaded_by_user, authenticated_by=authenticated_by
+        )
     row.save()
     return row
 

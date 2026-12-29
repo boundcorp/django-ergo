@@ -3093,3 +3093,353 @@ def test_parent_chat_request_exposes_approval_call_id_for_delegated_child_approv
     assert evidence["call_id"] == str(call.pk)
     assert evidence["decisions"] == {pending[0]["id"]: True}
     assert len(queued) == 1
+
+
+def _install_delegated_devbox(tmp_path, settings, monkeypatch, *, fallback="none"):
+    from pathlib import Path
+
+    from django_ergo.bots.providers import Providers
+    from django_ergo.bots.registry import BotRegistry
+    from django_ergo.bots.runtime import Bot
+    from django_ergo.conversation.models import ProviderUsage, UsageSync
+
+    owner_name = "cook"
+    fake_agy = Path(__file__).resolve().parents[5] / "tests" / "fixtures" / "fake_agy.py"
+    command = tmp_path / "agy"
+    command.write_text(f'#!/bin/sh\nexec {sys.executable} {fake_agy} "$@"\n')
+    command.chmod(0o755)
+
+    bot_dir = tmp_path / "devbox"
+    (bot_dir / "tools").mkdir(parents=True, exist_ok=True)
+    (bot_dir / "agents.md").write_text("You are devbox.")
+    (bot_dir / "tools" / "pantry.py").write_text(textwrap.dedent(TOOLS))
+    (bot_dir / "bot.yaml").write_text(
+        textwrap.dedent(
+            f"""\
+            name: devbox
+            description: Devbox test bot
+            engine: {{type: claude, config: {{model: claude-test}}}}
+            tools: [tools/pantry.py]
+            chats: {{main: {{skills: [pantry]}}}}
+            delegate:
+              agent: antigravity
+              enabled: true
+              owner: {owner_name}
+              model: gemini-4-neon-high
+              timeout_seconds: 20
+              fallback: {fallback}
+            permissions: {{users: [{owner_name}]}}
+            """
+        )
+    )
+    providers = Providers.from_dict(
+        {
+            "providers": {
+                "claude": {"type": "claude", "transport": "api"},
+                "google-ai": {"type": "antigravity", "transport": "cli"},
+            }
+        }
+    )
+    bot = Bot.load(bot_dir)
+    registry = BotRegistry()
+    registry.providers = providers
+    registry.add(bot)
+    webhooks.set_registry(registry)
+
+    settings.MEDIA_ROOT = str(tmp_path / "media")
+    settings.DJANGO_ERGO = {
+        **getattr(settings, "DJANGO_ERGO", {}),
+        "AGY_DELEGATE_ENABLED": True,
+        "AGY_DELEGATE_COMMAND": str(command),
+    }
+    UsageSync.objects.update_or_create(
+        pk=1,
+        defaults={"accounts": {"antigravity": {"error": "", "fetched_at": time.time()}}},
+    )
+    ProviderUsage.objects.update_or_create(
+        provider="google-ai",
+        defaults={"windows": {"five_hour": {"used": 10.0}, "weekly": {"used": 5.0}}},
+    )
+
+    plan_path = tmp_path / "plan.json"
+    log_path = tmp_path / "agy.log"
+    monkeypatch.setenv("FAKE_AGY_PLAN", str(plan_path))
+    monkeypatch.setenv("FAKE_AGY_LOG", str(log_path))
+
+    def set_plan(*steps):
+        plan_path.write_text(json.dumps(list(steps)))
+
+    def agy_runs():
+        if not log_path.exists():
+            return []
+        entries = [json.loads(line) for line in log_path.read_text().splitlines() if line.strip()]
+        return [entry for entry in entries if "argv" in entry]
+
+    return bot, set_plan, agy_runs
+
+
+@pytest.mark.django_db(transaction=True)
+def test_agy_delegate_attach_and_send_via_api_key_and_session(client, cook, settings, tmp_path, monkeypatch):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from django.test import Client
+    from django_ergo.conversation.models import ConversationAttachment, ConversationSession, StructuredCall
+
+    from ergonaut.apps.bots import tasks
+    from ergonaut.apps.users.models import ApiKey
+
+    try:
+        _bot, set_plan, agy_log = _install_delegated_devbox(tmp_path, settings, monkeypatch)
+        session_id = post(client, "/api/bots/devbox/root").json()["id"]
+
+        # (a1) Owner API key (ergonaut-remote send --attach <file>) succeeds on agy.
+        _, key = ApiKey.issue(cook, "ergonaut-remote")
+        api = Client()
+        upload_api = api.post(
+            f"/api/sessions/{session_id}/attachments",
+            {"file": SimpleUploadedFile("trace.txt", b"voice v2 log", content_type="text/plain")},
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        )
+        assert upload_api.status_code == 200, upload_api.content
+        att_api_id = upload_api.json()["id"]
+
+        set_plan({"call": "send_reply", "arguments": {"type": "message", "text": "Got API key attachment."}})
+        send_api = api.post(
+            f"/api/sessions/{session_id}/messages",
+            json.dumps({"text": "Inspect trace", "attachment_ids": [att_api_id]}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        )
+        assert send_api.status_code == 200, send_api.content
+        assert send_api.json()["error"] == "", send_api.json()
+        assert send_api.json()["text"] == "Got API key attachment."
+
+        session = ConversationSession.objects.get(pk=session_id)
+        first_call = StructuredCall.objects.filter(session=session, kind="chat_reply").latest("created_at")
+        assert first_call.status == "completed"
+        assert first_call.engine_type == "antigravity"
+        assert "delegate_skipped" not in (first_call.metadata or {})
+        assert len(agy_log()) == 1
+        assert not session.attachments.filter(source="upload").exists()
+        bound_api = session.attachments.get(filename="trace.txt")
+        assert bound_api.source == "message"
+        assert bound_api.message_sequence is not None
+        assert session.messages.get(sequence=bound_api.message_sequence).author["authenticated_by"] == (
+            "ergonaut_api_key"
+        )
+
+        # (a2) Interactive owner session attach + send also succeeds on agy.
+        upload_web = client.post(
+            f"/api/sessions/{session_id}/attachments",
+            {"file": SimpleUploadedFile("ui.txt", b"ui upload", content_type="text/plain")},
+        )
+        assert upload_web.status_code == 200, upload_web.content
+        att_web_id = upload_web.json()["id"]
+
+        set_plan({"call": "send_reply", "arguments": {"type": "message", "text": "Got web attachment."}})
+        send_web = post(
+            client,
+            f"/api/sessions/{session_id}/messages",
+            {"text": "Inspect UI upload", "attachment_ids": [att_web_id]},
+        )
+        assert send_web.status_code == 200, send_web.content
+        assert send_web.json()["text"] == "Got web attachment."
+
+        second_call = StructuredCall.objects.filter(session=session, kind="chat_reply").latest("created_at")
+        assert second_call.status == "completed"
+        assert second_call.engine_type == "antigravity"
+        assert len(agy_log()) == 2
+        assert not session.attachments.filter(source="upload").exists()
+        bound_web = session.attachments.get(filename="ui.txt")
+        assert bound_web.source == "message"
+        assert bound_web.message_sequence is not None
+        assert session.messages.get(sequence=bound_web.message_sequence).author["authenticated_by"] == (
+            "ergonaut_session"
+        )
+
+        # (a3) Queued async turn (CELERY_TASK_ALWAYS_EAGER=False) followed by run_turn
+        #      binds message_sequence and cleans up the upload row with zero orphans.
+        settings.CELERY_TASK_ALWAYS_EAGER = False
+        monkeypatch.setattr(tasks.run_turn, "delay", lambda *args: None)
+        upload_q = api.post(
+            f"/api/sessions/{session_id}/attachments",
+            {"file": SimpleUploadedFile("queued.txt", b"queued upload", content_type="text/plain")},
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        )
+        assert upload_q.status_code == 200
+        send_q = api.post(
+            f"/api/sessions/{session_id}/messages",
+            json.dumps({"text": "Queued attachment", "attachment_ids": [upload_q.json()["id"]]}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        )
+        assert send_q.status_code == 200
+        assert send_q.json()["queued"] is True
+        # Upload exists at message_sequence=None before worker runs; must not fail owner_only_decision.
+        assert ConversationAttachment.objects.filter(session=session, source="upload").count() == 1
+
+        set_plan({"call": "send_reply", "arguments": {"type": "message", "text": "Got queued attachment."}})
+        tasks.run_turn(session_id)
+        third_call = StructuredCall.objects.filter(session=session, kind="chat_reply").latest("created_at")
+        assert third_call.status == "completed"
+        assert third_call.engine_type == "antigravity"
+        assert len(agy_log()) == 3
+        assert not session.attachments.filter(source="upload").exists()
+        bound_q = session.attachments.get(filename="queued.txt")
+        assert bound_q.source == "message"
+        assert bound_q.message_sequence is not None
+    finally:
+        webhooks.set_registry(load_registry)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_agy_delegate_non_owner_and_spoofed_uploads_fail_closed(
+    client, cook, admin_user, settings, tmp_path, monkeypatch
+):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from django.test import Client
+    from django_ergo.conversation.attachments import UPLOAD_ATTRIBUTION_KEY
+    from django_ergo.conversation.delegate import owner_only_decision
+    from django_ergo.conversation.models import ConversationAttachment, ConversationSession, StructuredCall
+
+    try:
+        _bot, set_plan, agy_log = _install_delegated_devbox(tmp_path, settings, monkeypatch, fallback="engine")
+        session_id = post(client, "/api/bots/devbox/root").json()["id"]
+        session = ConversationSession.objects.get(pk=session_id)
+
+        # Non-owner superuser uploads a file to owner's session.
+        admin_client = Client()
+        admin_client.force_login(admin_user)
+        admin_upload = admin_client.post(
+            f"/api/sessions/{session_id}/attachments",
+            {"file": SimpleUploadedFile("admin.txt", b"by admin", content_type="text/plain")},
+        )
+        assert admin_upload.status_code == 200, admin_upload.content
+
+        reason, fallback_allowed = owner_only_decision(session, "cook")
+        assert "another participant (django_user)" in reason
+        assert fallback_allowed is False
+
+        # Hard refusal blocks agy and never falls back to Claude.
+        set_plan({"call": "send_reply", "arguments": {"type": "message", "text": "Must not run."}})
+        resp = post(client, f"/api/sessions/{session_id}/messages", {"text": "Hello"})
+        assert resp.status_code == 200
+        last_call = StructuredCall.objects.filter(session=session, kind="chat_reply").latest("created_at")
+        assert last_call.status == "failed"
+        assert last_call.error_category == "policy"
+        assert "another participant (django_user)" in last_call.error
+        assert agy_log() == []
+
+        # Clean session with spoofed uploader_attribution metadata still fails closed.
+        clean = ConversationSession.objects.create(user=cook, bot_name="devbox", metadata={"bot_role": "thread"})
+        ConversationAttachment.objects.create(
+            session=clean,
+            source="upload",
+            kind="document",
+            media_type="text/plain",
+            filename="spoof.txt",
+            metadata={
+                "uploaded_by": cook.username,
+                UPLOAD_ATTRIBUTION_KEY: {
+                    "kind": "django_user",
+                    "ref": str(cook.pk),
+                    "authenticated_by": "ergonaut_api_key",
+                    "seal": "v1:forged",
+                },
+            },
+        )
+        r_spoof, fb_spoof = owner_only_decision(clean, "cook")
+        assert "unverified authorship" in r_spoof
+        assert fb_spoof is True
+    finally:
+        webhooks.set_registry(load_registry)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_agy_delegate_pending_upload_after_refusal_or_failure_does_not_poison_session(
+    client, cook, settings, tmp_path, monkeypatch
+):
+    from django.core.files.uploadedfile import SimpleUploadedFile
+    from django.test import Client
+    from django_ergo.conversation.models import ConversationSession, ProviderUsage, StructuredCall
+
+    from ergonaut.apps.users.models import ApiKey
+
+    try:
+        bot, set_plan, agy_log = _install_delegated_devbox(tmp_path, settings, monkeypatch, fallback="none")
+        session_id = post(client, "/api/bots/devbox/root").json()["id"]
+        _, key = ApiKey.issue(cook, "ergonaut-remote")
+        api = Client()
+
+        upload = api.post(
+            f"/api/sessions/{session_id}/attachments",
+            {"file": SimpleUploadedFile("notes.txt", b"pending notes", content_type="text/plain")},
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        )
+        assert upload.status_code == 200
+        att_id = upload.json()["id"]
+
+        # 1. Quota refusal while sending with the upload: upload stays valid, agy does not run.
+        ProviderUsage.objects.filter(provider="google-ai").update(
+            windows={"five_hour": {"used": 99.0}, "weekly": {"used": 5.0}}
+        )
+        set_plan({"call": "send_reply", "arguments": {"type": "message", "text": "Should not run"}})
+        refused = api.post(
+            f"/api/sessions/{session_id}/messages",
+            json.dumps({"text": "Try during quota halt", "attachment_ids": [att_id]}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        )
+        assert refused.status_code == 200
+        session = ConversationSession.objects.get(pk=session_id)
+        call1 = StructuredCall.objects.filter(session=session, kind="chat_reply").latest("created_at")
+        assert call1.status == "failed"
+        assert call1.error_category == "policy"
+        assert agy_log() == []
+        assert session.attachments.filter(id=att_id, source="upload", message_sequence__isnull=True).exists()
+
+        # 2. Runtime error while the valid pending upload exists: does not poison future turns.
+        from datetime import timedelta
+
+        StructuredCall.objects.filter(pk=call1.pk).update(created_at=timezone.now() - timedelta(minutes=5))
+        ProviderUsage.objects.filter(provider="google-ai").update(
+            windows={"five_hour": {"used": 10.0}, "weekly": {"used": 5.0}}
+        )
+        orig_ask = bot.ask
+
+        async def fail_once(*args, **kwargs):
+            raise RuntimeError("transient runtime error")
+
+        monkeypatch.setattr(bot, "ask", fail_once)
+        errored = api.post(
+            f"/api/sessions/{session_id}/messages",
+            json.dumps({"text": "Try during runtime error", "attachment_ids": [att_id]}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        )
+        assert errored.status_code == 200
+        call2 = StructuredCall.objects.filter(session=session, kind="chat_reply").latest("created_at")
+        assert call2.status == "failed"
+        assert "transient runtime error" in call2.error
+        assert session.attachments.filter(id=att_id, source="upload", message_sequence__isnull=True).exists()
+
+        # 3. Subsequent turn succeeds cleanly on agy and binds the pending upload.
+        monkeypatch.setattr(bot, "ask", orig_ask)
+        set_plan({"call": "send_reply", "arguments": {"type": "message", "text": "Succeeded after recovery."}})
+        ok = api.post(
+            f"/api/sessions/{session_id}/messages",
+            json.dumps({"text": "Retry with attachment", "attachment_ids": [att_id]}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        )
+        assert ok.status_code == 200
+        assert ok.json()["text"] == "Succeeded after recovery."
+        call3 = StructuredCall.objects.filter(session=session, kind="chat_reply").latest("created_at")
+        assert call3.status == "completed"
+        assert call3.engine_type == "antigravity"
+        assert len(agy_log()) == 1
+        assert not session.attachments.filter(source="upload").exists()
+        bound = session.attachments.get(filename="notes.txt")
+        assert bound.source == "message"
+        assert bound.message_sequence is not None
+    finally:
+        webhooks.set_registry(load_registry)

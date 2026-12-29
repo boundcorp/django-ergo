@@ -4710,3 +4710,230 @@ async def test_delegate_resume_with_non_delegate_engine_raises_structured_call_e
     assert any(
         str(call.pk) in msg and "engine_not_delegated" in msg for msg in warnings
     ), warnings
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_owner_sealed_upload_passes_for_api_key_and_session(tmp_path, agy):
+    from django_ergo.conversation.attachments import UPLOAD_ATTRIBUTION_KEY
+    from django_ergo.conversation.attachments import save_session_file
+    from django_ergo.conversation.delegate import owner_only_decision
+
+    await sync(quota)()
+    bot = load_bot(tmp_path / "ficsit", FICSIT_FALLBACK_YAML)
+    owner = await User.objects.acreate(username=OWNER, email=OWNER)
+
+    for auth_by in ("ergonaut_api_key", "ergonaut_session"):
+        session = await bot.create_session(owner, title=f"Upload {auth_by}")
+        row = await sync(save_session_file)(
+            session,
+            "note.txt",
+            b"owner upload bytes",
+            source="upload",
+            metadata={
+                "uploaded_by": OWNER,
+                UPLOAD_ATTRIBUTION_KEY: {"kind": "django_user", "seal": "ignored"},
+            },
+            uploaded_by_user=owner,
+            authenticated_by=auth_by,
+        )
+        assert row.metadata[UPLOAD_ATTRIBUTION_KEY]["authenticated_by"] == auth_by
+        assert row.metadata[UPLOAD_ATTRIBUTION_KEY]["seal"] != "ignored"
+        assert await sync(owner_only_decision)(session, OWNER) == ("", False)
+
+        agy.plan(reply(f"Handled {auth_by}."))
+        res = await bot.ask(
+            session,
+            "Check this file",
+            author={
+                "kind": "django_user",
+                "ref": str(owner.pk),
+                "authenticated_by": auth_by,
+            },
+        )
+        assert res.call.status == StructuredCallStatus.COMPLETED
+        assert res.call.engine_type == "antigravity"
+        assert "delegate_skipped" not in (res.call.metadata or {})
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_non_owner_and_spoofed_or_unattributed_uploads_fail_closed(tmp_path):
+    from django_ergo.conversation.attachments import UPLOAD_ATTRIBUTION_KEY
+    from django_ergo.conversation.attachments import Attachment
+    from django_ergo.conversation.attachments import save_attachments
+    from django_ergo.conversation.attachments import save_session_file
+    from django_ergo.conversation.delegate import owner_only_decision
+    from django_ergo.conversation.models import ConversationAttachment
+
+    bot = load_bot(tmp_path / "ficsit", FICSIT_FALLBACK_YAML)
+    owner = await User.objects.acreate(username=OWNER, email=OWNER)
+    other = await User.objects.acreate(
+        username="other-admin@example.com", email="other-admin@example.com"
+    )
+
+    # Caller-supplied attribution metadata without server credentials is stripped.
+    spoof_strip_sess = await bot.create_session(owner, title="Strip spoof")
+    stripped = await sync(save_session_file)(
+        spoof_strip_sess,
+        "spoof.txt",
+        b"data",
+        source="upload",
+        metadata={
+            "uploaded_by": OWNER,
+            UPLOAD_ATTRIBUTION_KEY: {
+                "kind": "django_user",
+                "ref": str(owner.pk),
+                "authenticated_by": "ergonaut_session",
+                "seal": "forged",
+            },
+        },
+    )
+    assert UPLOAD_ATTRIBUTION_KEY not in (stripped.metadata or {})
+    assert (
+        "unverified authorship"
+        in (await sync(owner_only_decision)(spoof_strip_sess, OWNER))[0]
+    )
+
+    # Legacy username-only metadata, forged seals, and cross-session copied seals fail closed.
+    valid_sess = await bot.create_session(owner, title="Valid source")
+    valid_row = await sync(save_session_file)(
+        valid_sess,
+        "real.txt",
+        b"real",
+        source="upload",
+        uploaded_by_user=owner,
+        authenticated_by="ergonaut_api_key",
+    )
+    for label, meta in (
+        ("legacy_username_only", {"uploaded_by": OWNER}),
+        (
+            "forged_seal",
+            {
+                UPLOAD_ATTRIBUTION_KEY: {
+                    "kind": "django_user",
+                    "ref": str(owner.pk),
+                    "authenticated_by": "ergonaut_api_key",
+                    "seal": "v1:deadbeef",
+                }
+            },
+        ),
+        ("copied_cross_session_seal", dict(valid_row.metadata)),
+    ):
+        bad_sess = await bot.create_session(owner, title=label)
+        await ConversationAttachment.objects.acreate(
+            session=bad_sess,
+            source="upload",
+            kind="document",
+            media_type="text/plain",
+            filename=f"{label}.txt",
+            metadata=meta,
+        )
+        r, fb = await sync(owner_only_decision)(bad_sess, OWNER)
+        assert "unverified authorship" in r, label
+        assert fb is True, label
+
+    # Non-owner uploaded attachment is a hard django_user violation (no fallback).
+    wrong_user_sess = await bot.create_session(owner, title="Wrong uploader")
+    wrong_user_sess.metadata = {"privacy_origin": ["personal"]}
+    await wrong_user_sess.asave(update_fields=["metadata"])
+    await sync(save_session_file)(
+        wrong_user_sess,
+        "other.txt",
+        b"from other",
+        source="upload",
+        uploaded_by_user=other,
+        authenticated_by="ergonaut_session",
+    )
+    r_wrong, fb_wrong = await sync(owner_only_decision)(wrong_user_sess, OWNER)
+    assert "another participant (django_user)" in r_wrong
+    assert fb_wrong is False
+
+    # Message-bound attachments carrying upload provenance without a valid seal fail closed.
+    msg_sess = await bot.create_session(owner, title="Message upload check")
+    owner_msg = await add_message(
+        msg_sess,
+        "user",
+        [{"block_type": "text", "text": "hello"}],
+        author={"kind": "django_user", "ref": str(owner.pk)},
+    )
+    await save_attachments(
+        msg_sess,
+        owner_msg.sequence,
+        [
+            Attachment(
+                media_type="text/plain",
+                data=b"x",
+                filename="x.txt",
+                metadata={"uploaded_as": "fake-id"},
+            )
+        ],
+    )
+    r_msg, fb_msg = await sync(owner_only_decision)(msg_sess, OWNER)
+    assert "unverified authorship" in r_msg
+    assert fb_msg is True
+
+    # source="message" with message_sequence=None fails closed even with sealed metadata.
+    null_msg_sess = await bot.create_session(owner, title="Null message sequence")
+    await ConversationAttachment.objects.acreate(
+        session=null_msg_sess,
+        source="message",
+        message_sequence=None,
+        kind="document",
+        media_type="text/plain",
+        filename="orphan.txt",
+        metadata=dict(valid_row.metadata),
+    )
+    r_null, fb_null = await sync(owner_only_decision)(null_msg_sess, OWNER)
+    assert "unverified authorship" in r_null
+    assert fb_null is True
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_valid_owner_pending_upload_does_not_poison_after_refusal_or_error(
+    tmp_path, agy
+):
+    from django_ergo.conversation.attachments import save_session_file
+
+    await sync(quota)(used=99.0)
+    bot = load_bot(tmp_path / "ficsit", FICSIT_YAML)
+    session = await owner_chat(bot)
+    owner = await sync(lambda: session.user)()
+    await sync(save_session_file)(
+        session,
+        "pending.txt",
+        b"owner pending file",
+        source="upload",
+        uploaded_by_user=owner,
+        authenticated_by="ergonaut_api_key",
+    )
+
+    # First turn refuses due to quota while the valid owner upload is still at message_sequence=None.
+    agy.plan(reply("Should not run while quota exhausted."))
+    refused = await bot.ask(
+        session,
+        "First try",
+        author={
+            "kind": "django_user",
+            "ref": str(owner.pk),
+            "authenticated_by": "ergonaut_api_key",
+        },
+    )
+    assert refused.call.status == StructuredCallStatus.FAILED
+    assert refused.call.error_category == "policy"
+    assert agy.log() == []
+
+    # Quota recovers: the valid pending upload must NOT poison future turns on agy.
+    await sync(quota)(used=5.0)
+    agy.plan(reply("Recovered and ran on agy."))
+    ok = await bot.ask(
+        session,
+        "Second try",
+        author={
+            "kind": "django_user",
+            "ref": str(owner.pk),
+            "authenticated_by": "ergonaut_api_key",
+        },
+    )
+    assert ok.call.status == StructuredCallStatus.COMPLETED
+    assert ok.call.engine_type == "antigravity"
+    assert ok.text == "Recovered and ran on agy."
+    assert len([entry for entry in agy.log() if "argv" in entry]) == 1

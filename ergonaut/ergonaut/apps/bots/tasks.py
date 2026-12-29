@@ -382,7 +382,7 @@ class InboxControl:
 
     def finish(self) -> None:
         """Remove uploads the turn has stored copies of."""
-        remove_uploads(self.uploads)
+        remove_persisted_uploads(self.session, self.uploads)
         self.uploads = []
 
     async def check(self):
@@ -465,6 +465,19 @@ def remove_uploads(rows) -> None:
     for row in rows:
         row.file.delete(save=False)
         row.delete()
+
+
+def remove_persisted_uploads(session, rows) -> None:
+    """Remove upload rows only once their message-bound copies have been persisted."""
+    if not rows:
+        return
+    persisted_ids = set(
+        session.attachments.filter(
+            source="message",
+            metadata__uploaded_as__in=[str(row.id) for row in rows],
+        ).values_list("metadata__uploaded_as", flat=True)
+    )
+    remove_uploads([row for row in rows if str(row.id) in persisted_ids])
 
 
 def notify(session_id) -> None:
@@ -686,7 +699,7 @@ def answer_approval(
                 async_to_sync(bot.resume)(session, approve, control=control)
             finally:
                 authenticated_approval_batch.reset(token)
-            remove_uploads(control.uploads)
+                remove_persisted_uploads(session, control.uploads)
     except Exception as exc:
         logger.exception("Turn for session %s failed", session_id)
         record_failure(session, None, exc)
@@ -710,10 +723,11 @@ def answer_inbox(session) -> None:
             if not items:
                 return
             message, attachment_ids = combine(items)
+            uploads = []
+            control = InboxControl(session)
             try:
                 bot = loaded_bot(session)
                 attachments, uploads = take_uploads(session, attachment_ids)
-                control = InboxControl(session)
                 async_to_sync(bot.ask)(
                     session,
                     message,
@@ -721,11 +735,11 @@ def answer_inbox(session) -> None:
                     author=authenticated_author(items, session),
                     control=control,
                 )
-                remove_uploads([*uploads, *control.uploads])
             except Exception as exc:
                 logger.exception("Turn for session %s failed", session_id)
                 record_failure(session, message, exc)
             finally:
+                remove_persisted_uploads(session, [*uploads, *control.uploads])
                 notify(session_id)
 
 
@@ -1604,7 +1618,7 @@ def recover_delegate_approval(self, session_id: str, call_id: str) -> None:
             try:
                 async_to_sync(bot.recover_delegate_approval)(session, call, control=control)
             finally:
-                remove_uploads(control.uploads)
+                remove_persisted_uploads(session, control.uploads)
                 notify(session_id)
     queue_waiting(session_id)
 
