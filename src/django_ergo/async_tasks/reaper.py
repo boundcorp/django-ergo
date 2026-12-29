@@ -42,19 +42,22 @@ def _reap_candidates(  # noqa: PLR0913 - internal helper mirrors explicit reaper
     status_field = f"{prefix}_status"
     completed_at_field = f"{prefix}_completed_at"
     error_field = f"{prefix}_error"
+    claim_token_field = f"{prefix}_claim_token"
+    field_names = {f.name for f in model_meta(model_cls).get_fields()}
+    reap_updates: dict[str, Any] = {
+        status_field: target_status,
+        completed_at_field: current_time,
+        error_field: reason,
+    }
+    if claim_token_field in field_names:
+        reap_updates[claim_token_field] = ""
 
     candidate_pks = list(
         model_cls.objects.filter(filter_q).values_list("pk", flat=True)
     )
     reaped_pks: list[Any] = []
     for pk in candidate_pks:
-        updated = model_cls.objects.filter(filter_q, pk=pk).update(
-            **{
-                status_field: target_status,
-                completed_at_field: current_time,
-                error_field: reason,
-            }
-        )
+        updated = model_cls.objects.filter(filter_q, pk=pk).update(**reap_updates)
         if not updated:
             continue
         reaped_pks.append(pk)

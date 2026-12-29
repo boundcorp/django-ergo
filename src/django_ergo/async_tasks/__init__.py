@@ -29,9 +29,11 @@ from django_ergo.async_tasks.types import AsyncTaskAlreadyRunningError
 from django_ergo.async_tasks.types import AsyncTaskContinuation
 from django_ergo.async_tasks.types import AsyncTaskError
 from django_ergo.async_tasks.types import AsyncTaskInvalidStateError
+from django_ergo.async_tasks.types import AsyncTaskLeaseActiveError
 from django_ergo.async_tasks.types import AsyncTaskPreset
 from django_ergo.async_tasks.types import AsyncTaskSpec
 from django_ergo.async_tasks.types import AsyncTaskStatus
+from django_ergo.async_tasks.types import ExecutionLease
 from django_ergo.async_tasks.types import advisory_lock_id
 from django_ergo.async_tasks.types import resolve_worker_hostname
 from django_ergo.async_tasks.types import strip_nul
@@ -48,9 +50,11 @@ __all__ = [
     "AsyncTaskContinuation",
     "AsyncTaskError",
     "AsyncTaskInvalidStateError",
+    "AsyncTaskLeaseActiveError",
     "AsyncTaskPreset",
     "AsyncTaskSpec",
     "AsyncTaskStatus",
+    "ExecutionLease",
     "advisory_lock_id",
     "get_registered_async_tasks",
     "make_async_task_admin_mixin",

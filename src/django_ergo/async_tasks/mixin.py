@@ -19,31 +19,42 @@ from django.db import models
 from django.db import transaction
 from django.db.models import Case
 from django.db.models import F
+from django.db.models import Q
 from django.db.models import Value
 from django.db.models import When
 from django.db.models.functions import Coalesce
+from django.db.models.functions import Greatest
 from django.utils import timezone
 
 from django_ergo.async_tasks.reaper import reap_stale_tasks
 from django_ergo.async_tasks.registry import TASK_NAME_ATTR
 from django_ergo.async_tasks.types import ACTIVE_STATUSES
+from django_ergo.async_tasks.types import CLAIM_TOKEN_HANDOFF
+from django_ergo.async_tasks.types import CLAIM_TOKEN_MAX_LENGTH
+from django_ergo.async_tasks.types import CLAIM_TOKEN_OWNER_PREFIX
+from django_ergo.async_tasks.types import CLAIM_TOKEN_PENDING
 from django_ergo.async_tasks.types import CURRENT_CELERY_EXECUTION
 from django_ergo.async_tasks.types import CURRENT_CELERY_TASK_ID
+from django_ergo.async_tasks.types import CURRENT_DISPATCH_EXECUTION_FLAG
+from django_ergo.async_tasks.types import DEFAULT_LEASE_TIMEOUT_SECONDS
 from django_ergo.async_tasks.types import DEFAULT_PROGRESS_MIN_INTERVAL_SECONDS
 from django_ergo.async_tasks.types import DEFAULT_PROGRESS_MIN_PCT_DELTA
 from django_ergo.async_tasks.types import EXECUTION_PRESETS
 from django_ergo.async_tasks.types import MAX_PROGRESS_PCT
 from django_ergo.async_tasks.types import MIN_PROGRESS_PCT
+from django_ergo.async_tasks.types import RUN_ID_MAX_LENGTH
 from django_ergo.async_tasks.types import STARTABLE_STATUSES
 from django_ergo.async_tasks.types import TERMINAL_STATUSES
 from django_ergo.async_tasks.types import WORKER_HOSTNAME_MAX_LENGTH
 from django_ergo.async_tasks.types import AsyncTaskAlreadyRunningError
 from django_ergo.async_tasks.types import AsyncTaskContinuation
 from django_ergo.async_tasks.types import AsyncTaskInvalidStateError
+from django_ergo.async_tasks.types import AsyncTaskLeaseActiveError
 from django_ergo.async_tasks.types import AsyncTaskPreset
 from django_ergo.async_tasks.types import AsyncTaskSpec
 from django_ergo.async_tasks.types import AsyncTaskStatus
 from django_ergo.async_tasks.types import CeleryExecutionContext
+from django_ergo.async_tasks.types import ExecutionLease
 from django_ergo.async_tasks.types import advisory_lock_id
 from django_ergo.async_tasks.types import model_meta
 from django_ergo.async_tasks.types import resolve_worker_hostname
@@ -61,11 +72,54 @@ logger = logging.getLogger(__name__)
 
 _IN_PROCESS_LOCKS_GUARD = threading.Lock()
 _IN_PROCESS_LOCKS: set[int] = set()
+_PROGRESS_STORE_LOCK = threading.Lock()
 _PROGRESS_STATE_ATTR = "_django_ergo_progress_state"
+_ACTIVE_LEASE_ATTR = "_django_ergo_active_leases"
+_MIN_RECLAIM_BACKOFF_SECONDS = 0.5
 
 
 def _to_pascal_case(name: str) -> str:
     return "".join(part.capitalize() for part in name.split("_") if part)
+
+
+def _make_owner_token() -> str:
+    return f"{CLAIM_TOKEN_OWNER_PREFIX}{uuid.uuid4().hex}"
+
+
+def _mark_dispatch_execution_entered() -> None:
+    flag = CURRENT_DISPATCH_EXECUTION_FLAG.get()
+    if flag is not None:
+        flag[0] = True
+
+
+def _get_active_lease(
+    instance: models.Model,
+    task_name: str,
+) -> ExecutionLease | None:
+    store = getattr(instance, _ACTIVE_LEASE_ATTR, None)
+    if isinstance(store, dict):
+        lease = store.get(task_name)
+        if isinstance(lease, ExecutionLease):
+            return lease
+    return None
+
+
+def _set_active_lease(
+    instance: models.Model,
+    task_name: str,
+    lease: ExecutionLease,
+) -> None:
+    store = getattr(instance, _ACTIVE_LEASE_ATTR, None)
+    if not isinstance(store, dict):
+        store = {}
+        setattr(instance, _ACTIVE_LEASE_ATTR, store)
+    store[task_name] = lease
+
+
+def _clear_active_lease(instance: models.Model, task_name: str) -> None:
+    store = getattr(instance, _ACTIVE_LEASE_ATTR, None)
+    if isinstance(store, dict):
+        store.pop(task_name, None)
 
 
 def _sync_fields(instance: models.Model, values: Mapping[str, Any]) -> None:
@@ -73,26 +127,40 @@ def _sync_fields(instance: models.Model, values: Mapping[str, Any]) -> None:
         setattr(instance, field_name, value)
 
 
-def _get_progress_state(instance: models.Model, task_name: str) -> dict[str, Any]:
-    store = getattr(instance, _PROGRESS_STATE_ATTR, None)
-    if not isinstance(store, dict):
-        store = {}
-        setattr(instance, _PROGRESS_STATE_ATTR, store)
-    return store.setdefault(
-        task_name,
-        {
-            "last_flush_mono": None,
-            "last_flushed_pct": None,
-            "dirty": False,
-            "dirty_text": False,
-        },
-    )
+def _get_progress_state(
+    instance: models.Model,
+    spec: AsyncTaskSpec,
+) -> dict[str, Any]:
+    with _PROGRESS_STORE_LOCK:
+        store = getattr(instance, _PROGRESS_STATE_ATTR, None)
+        if not isinstance(store, dict):
+            store = {}
+            setattr(instance, _PROGRESS_STATE_ATTR, store)
+        state = store.get(spec.task_name)
+        if state is None:
+            raw_pct = getattr(instance, spec.progress_pct_field, MIN_PROGRESS_PCT)
+            initial_pct = max(
+                MIN_PROGRESS_PCT,
+                min(MAX_PROGRESS_PCT, int(raw_pct or MIN_PROGRESS_PCT)),
+            )
+            state = {
+                "lock": threading.Lock(),
+                "max_pct": initial_pct,
+                "last_flush_mono": None,
+                "last_flushed_pct": None,
+                "dirty": False,
+                "dirty_text": False,
+                "pending_text": None,
+            }
+            store[spec.task_name] = state
+        return state
 
 
 def _reset_progress_state(instance: models.Model, task_name: str) -> None:
-    store = getattr(instance, _PROGRESS_STATE_ATTR, None)
-    if isinstance(store, dict):
-        store.pop(task_name, None)
+    with _PROGRESS_STORE_LOCK:
+        store = getattr(instance, _PROGRESS_STATE_ATTR, None)
+        if isinstance(store, dict):
+            store.pop(task_name, None)
 
 
 def _reset_values(
@@ -111,10 +179,17 @@ def _reset_values(
         spec.traceback_field: None,
         spec.progress_pct_field: MIN_PROGRESS_PCT,
         spec.progress_text_field: None,
+        spec.run_id_field: "",
+        spec.claim_token_field: "",
     }
 
 
-def _queued_values(spec: AsyncTaskSpec, *, task_id: str) -> dict[str, Any]:
+def _queued_values(
+    spec: AsyncTaskSpec,
+    *,
+    task_id: str,
+    run_id: str,
+) -> dict[str, Any]:
     return {
         spec.status_field: AsyncTaskStatus.QUEUED,
         spec.started_at_field: None,
@@ -126,6 +201,8 @@ def _queued_values(spec: AsyncTaskSpec, *, task_id: str) -> dict[str, Any]:
         spec.traceback_field: None,
         spec.progress_pct_field: MIN_PROGRESS_PCT,
         spec.progress_text_field: None,
+        spec.run_id_field: run_id,
+        spec.claim_token_field: "",
     }
 
 
@@ -194,11 +271,13 @@ def _mark_dispatch_failed(  # noqa: PLR0913 - explicit DB CAS parameters
     *,
     expected_statuses: tuple[str, ...],
     task_id: str | None = None,
+    run_id: str | None = None,
+    expected_claim_token: str | None = None,
 ) -> bool:
     """Atomically mark an un-claimed or continuing row FAILED after dispatch failure.
 
     Returns True when this call transitioned the row to FAILED, False if the row
-    already transitioned (e.g. an eager worker ran and recorded its own outcome).
+    was deleted, cancelled, superseded, or already claimed.
     """
     fail_now = timezone.now()
     error_text = strip_nul(str(exc)) or type(exc).__name__
@@ -208,6 +287,7 @@ def _mark_dispatch_failed(  # noqa: PLR0913 - explicit DB CAS parameters
         spec.completed_at_field: fail_now,
         spec.error_field: error_text,
         spec.traceback_field: tb_text,
+        spec.claim_token_field: "",
     }
     filters: dict[str, Any] = {
         "pk": pk,
@@ -215,6 +295,10 @@ def _mark_dispatch_failed(  # noqa: PLR0913 - explicit DB CAS parameters
     }
     if task_id is not None:
         filters[spec.task_id_field] = task_id
+    if run_id:
+        filters[spec.run_id_field] = run_id
+    if expected_claim_token is not None:
+        filters[spec.claim_token_field] = expected_claim_token
     updated = cls.objects.filter(**filters).update(**fail_values)
     if updated:
         _sync_fields(instance, fail_values)
@@ -250,6 +334,8 @@ def _dispatch_with_failure_guard(  # noqa: PLR0913 - bundles dispatch and error 
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
     task_id: str,
+    run_id: str,
+    expected_claim_token: str,
     effective_options: dict[str, Any],
     continuation: bool,
     expected_statuses: tuple[str, ...],
@@ -257,6 +343,8 @@ def _dispatch_with_failure_guard(  # noqa: PLR0913 - bundles dispatch and error 
 ) -> Any:
     meta = model_meta(cls)
     path = task_path_for(cls, spec.task_name)
+    execution_flag = [False]
+    flag_token = CURRENT_DISPATCH_EXECUTION_FLAG.set(execution_flag)
     try:
         if dispatcher is not None:
             dispatch_kwargs: dict[str, Any] = {
@@ -293,6 +381,9 @@ def _dispatch_with_failure_guard(  # noqa: PLR0913 - bundles dispatch and error 
             ),
         )
     except Exception as exc:
+        if execution_flag[0]:
+            _safe_refresh_task_fields(instance, spec)
+            raise
         try:
             marked = _mark_dispatch_failed(
                 cls,
@@ -302,6 +393,8 @@ def _dispatch_with_failure_guard(  # noqa: PLR0913 - bundles dispatch and error 
                 exc,
                 expected_statuses=expected_statuses,
                 task_id=task_id,
+                run_id=run_id,
+                expected_claim_token=expected_claim_token,
             )
         except Exception:
             logger.exception(
@@ -320,8 +413,18 @@ def _dispatch_with_failure_guard(  # noqa: PLR0913 - bundles dispatch and error 
                 task_id,
             )
             return None
+        logger.warning(
+            "Failed to dispatch async task %s(%s) [task_id=%s]; row was already "
+            "deleted, cancelled, or superseded (0 rows updated)",
+            path,
+            pk,
+            task_id,
+            exc_info=True,
+        )
         _safe_refresh_task_fields(instance, spec)
-        raise
+        return None
+    finally:
+        CURRENT_DISPATCH_EXECUTION_FLAG.reset(flag_token)
 
 
 def _start_task(  # noqa: PLR0913 - public start() exposes explicit options cleanly
@@ -344,6 +447,7 @@ def _start_task(  # noqa: PLR0913 - public start() exposes explicit options clea
         raise AsyncTaskInvalidStateError(msg)
 
     task_id, effective_options = _build_effective_apply_options(spec, apply_options)
+    run_id = uuid.uuid4().hex
     pk = instance.pk
 
     def _enqueue() -> Any:
@@ -355,6 +459,8 @@ def _start_task(  # noqa: PLR0913 - public start() exposes explicit options clea
             args=args,
             kwargs=kwargs,
             task_id=task_id,
+            run_id=run_id,
+            expected_claim_token="",
             effective_options=effective_options,
             continuation=False,
             expected_statuses=(AsyncTaskStatus.PENDING, AsyncTaskStatus.QUEUED),
@@ -362,7 +468,7 @@ def _start_task(  # noqa: PLR0913 - public start() exposes explicit options clea
         )
 
     with transaction.atomic():
-        queued_values = _queued_values(spec, task_id=task_id)
+        queued_values = _queued_values(spec, task_id=task_id, run_id=run_id)
         if force:
             updated = cls.objects.filter(pk=pk).update(**queued_values)
         else:
@@ -376,6 +482,7 @@ def _start_task(  # noqa: PLR0913 - public start() exposes explicit options clea
         if not updated:
             _raise_start_rejected(cls, pk, spec)
         _sync_fields(instance, queued_values)
+        _clear_active_lease(instance, spec.task_name)
         _reset_progress_state(instance, spec.task_name)
         if use_on_commit:
             transaction.on_commit(_enqueue)
@@ -384,6 +491,37 @@ def _start_task(  # noqa: PLR0913 - public start() exposes explicit options clea
         _enqueue()
 
     return task_id
+
+
+def _continuation_owner_filters(
+    instance: models.Model,
+    spec: AsyncTaskSpec,
+) -> tuple[dict[str, Any], str]:
+    lease = _get_active_lease(instance, spec.task_name)
+    if lease is not None:
+        return (
+            {
+                "pk": instance.pk,
+                spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+                spec.run_id_field: lease.run_id,
+                spec.claim_token_field: lease.claim_token,
+            },
+            lease.run_id,
+        )
+
+    inst_claim = getattr(instance, spec.claim_token_field, "") or ""
+    inst_run_id = getattr(instance, spec.run_id_field, "") or ""
+    filters: dict[str, Any] = {
+        "pk": instance.pk,
+        spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+    }
+    if inst_run_id:
+        filters[spec.run_id_field] = inst_run_id
+    if inst_claim.startswith(CLAIM_TOKEN_OWNER_PREFIX):
+        filters[spec.claim_token_field] = inst_claim
+    else:
+        filters[f"{spec.claim_token_field}__in"] = ("", CLAIM_TOKEN_HANDOFF)
+    return filters, inst_run_id
 
 
 def _continue_task(  # noqa: PLR0913 - mirrors continue() explicit options
@@ -411,24 +549,27 @@ def _continue_task(  # noqa: PLR0913 - mirrors continue() explicit options
         countdown=countdown,
     )
     pk = instance.pk
+    owner_filters, run_id = _continuation_owner_filters(instance, spec)
 
-    # Record next task_id while staying IN_PROGRESS so cancel() can revoke the pending batch.
-    updated = cls.objects.filter(
-        pk=pk,
-        **{spec.status_field: AsyncTaskStatus.IN_PROGRESS},
-    ).update(
+    # Atomically consume active owner/handoff state into pending expected delivery.
+    now = timezone.now()
+    updated = cls.objects.filter(**owner_filters).update(
         **{
             spec.task_id_field: task_id,
-            spec.heartbeat_at_field: timezone.now(),
+            spec.claim_token_field: CLAIM_TOKEN_PENDING,
+            spec.heartbeat_at_field: now,
         }
     )
     if not updated:
         msg = (
-            f"Async task {task_path_for(cls, spec.task_name)}({pk}) is not "
-            "IN_PROGRESS and cannot enqueue a continuation."
+            f"Async task {task_path_for(cls, spec.task_name)}({pk}) cannot enqueue "
+            "a continuation (not IN_PROGRESS or run ownership changed)."
         )
         raise AsyncTaskInvalidStateError(msg)
     setattr(instance, spec.task_id_field, task_id)
+    setattr(instance, spec.claim_token_field, CLAIM_TOKEN_PENDING)
+    setattr(instance, spec.heartbeat_at_field, now)
+    _clear_active_lease(instance, spec.task_name)
 
     def _enqueue_next() -> Any:
         return _dispatch_with_failure_guard(
@@ -439,6 +580,8 @@ def _continue_task(  # noqa: PLR0913 - mirrors continue() explicit options
             args=args,
             kwargs=kwargs,
             task_id=task_id,
+            run_id=run_id,
+            expected_claim_token=CLAIM_TOKEN_PENDING,
             effective_options=effective_options,
             continuation=True,
             expected_statuses=(AsyncTaskStatus.IN_PROGRESS,),
@@ -475,17 +618,58 @@ def _release_advisory_lock(lock_id: int) -> None:
         _IN_PROCESS_LOCKS.discard(lock_id)
 
 
-def _try_enter_advisory_lock(
+def _defer_active_lease(  # noqa: PLR0913 - explicit lease deferral context
     cls: type[models.Model],
     pk: Any,
     spec: AsyncTaskSpec,
     *,
-    expected_status: str,
+    delivery_task_id: str,
+    exec_ctx: CeleryExecutionContext | None,
+    last_activity: datetime | None,
+    now: datetime,
+) -> Any:
+    path = task_path_for(cls, spec.task_name)
+    lease_td = timedelta(seconds=spec.lease_timeout)
+    if last_activity is not None:
+        remaining = (last_activity + lease_td - now).total_seconds()
+        countdown = max(
+            _MIN_RECLAIM_BACKOFF_SECONDS,
+            min(remaining, spec.lease_timeout),
+        )
+    else:
+        countdown = max(_MIN_RECLAIM_BACKOFF_SECONDS, min(30.0, spec.lease_timeout))
+
+    msg = (
+        f"Async task {path}({pk}) [task_id={delivery_task_id}] still has an "
+        f"active worker lease; deferring redelivery by {countdown:.1f}s."
+    )
+    lease_exc = AsyncTaskLeaseActiveError(msg)
+    _mark_dispatch_execution_entered()
+    if exec_ctx is not None and exec_ctx.retry_fn is not None and not exec_ctx.is_eager:
+        raise exec_ctx.retry_fn(
+            exc=lease_exc,
+            countdown=countdown,
+            max_retries=None,
+        ) from lease_exc
+    raise lease_exc
+
+
+def _try_enter_advisory_lock(  # noqa: PLR0913 - explicit lock & redelivery parameters
+    cls: type[models.Model],
+    pk: Any,
+    spec: AsyncTaskSpec,
+    *,
+    expected_statuses: tuple[str, ...],
+    delivery_task_id: str | None = None,
+    exec_ctx: CeleryExecutionContext | None = None,
 ) -> tuple[bool, int | None]:
     if spec.advisory_lock_key is None:
         return True, None
     instance = cls.objects.filter(pk=pk).first()
-    if instance is None or getattr(instance, spec.status_field) != expected_status:
+    if (
+        instance is None
+        or getattr(instance, spec.status_field) not in expected_statuses
+    ):
         return False, None
     raw_key = (
         spec.advisory_lock_key(instance)
@@ -494,6 +678,25 @@ def _try_enter_advisory_lock(
     )
     lock_id = advisory_lock_id(str(raw_key))
     if not _acquire_advisory_lock(lock_id):
+        if (
+            spec.reject_on_worker_lost
+            and delivery_task_id
+            and getattr(instance, spec.status_field) == AsyncTaskStatus.IN_PROGRESS
+            and getattr(instance, spec.task_id_field) == delivery_task_id
+        ):
+            last_activity = getattr(instance, spec.heartbeat_at_field) or getattr(
+                instance,
+                spec.started_at_field,
+            )
+            _defer_active_lease(
+                cls,
+                pk,
+                spec,
+                delivery_task_id=delivery_task_id,
+                exec_ctx=exec_ctx,
+                last_activity=last_activity,
+                now=timezone.now(),
+            )
         logger.warning(
             "Skipping %s(%s): advisory lock %r (%s) is already held",
             task_path_for(cls, spec.task_name),
@@ -505,27 +708,178 @@ def _try_enter_advisory_lock(
     return True, lock_id
 
 
-def _mark_in_progress(  # noqa: PLR0913 - explicit claim identity and continuation flag
+def _resolve_claim_identity(
+    *,
+    task_id: str | None,
+    exec_ctx: CeleryExecutionContext | None,
+    allow_direct: bool,
+) -> tuple[str | None, bool, bool]:
+    """Return ``(delivery_task_id, is_direct_mode, refused)`` for worker claiming."""
+    is_celery_delivery = exec_ctx is not None and not exec_ctx.called_directly
+    delivery_task_id = (
+        task_id
+        if task_id is not None
+        else (
+            (exec_ctx.task_id if exec_ctx is not None else None)
+            or CURRENT_CELERY_TASK_ID.get()
+        )
+    )
+    if is_celery_delivery and not delivery_task_id:
+        return None, False, True
+    if delivery_task_id:
+        return delivery_task_id, False, False
+    is_direct = allow_direct or exec_ctx is None or exec_ctx.called_directly
+    return None, is_direct, not is_direct
+
+
+def _claim_initial_delivery(  # noqa: PLR0913 - explicit claim CAS arguments
     cls: type[models.Model],
     pk: Any,
     spec: AsyncTaskSpec,
     *,
-    continuation: bool = False,
-    task_id: str | None = None,
-    worker_hostname: str | None = None,
-) -> bool:
-    now = timezone.now()
-    ctx = CURRENT_CELERY_EXECUTION.get()
-    resolved_task_id = (
-        task_id
-        or (ctx.task_id if ctx is not None else None)
-        or CURRENT_CELERY_TASK_ID.get()
-    )
-    resolved_hostname = resolve_worker_hostname(worker_hostname)
+    delivery_task_id: str | None,
+    is_direct: bool,
+    resolved_hostname: str,
+    now: datetime,
+) -> str | None:
+    new_claim_token = _make_owner_token()
+    fallback_run_id = uuid.uuid4().hex
+    filters: dict[str, Any] = {
+        "pk": pk,
+        spec.status_field: AsyncTaskStatus.QUEUED,
+        spec.claim_token_field: "",
+    }
+    if not is_direct:
+        filters[spec.task_id_field] = delivery_task_id
 
-    if continuation:
-        updates: dict[str, Any] = {
+    updates: dict[str, Any] = {
+        spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+        spec.claim_token_field: new_claim_token,
+        spec.run_id_field: Case(
+            When(**{spec.run_id_field: ""}, then=Value(fallback_run_id)),
+            default=F(spec.run_id_field),
+            output_field=models.CharField(),
+        ),
+        spec.started_at_field: now,
+        spec.heartbeat_at_field: now,
+        spec.worker_hostname_field: resolved_hostname,
+        spec.completed_at_field: None,
+        spec.error_field: None,
+        spec.traceback_field: None,
+        spec.progress_pct_field: MIN_PROGRESS_PCT,
+        spec.progress_text_field: None,
+    }
+    claimed = cls.objects.filter(**filters).update(**updates)
+    return new_claim_token if claimed > 0 else None
+
+
+def _claim_continuation_delivery(  # noqa: PLR0913 - explicit claim CAS arguments
+    cls: type[models.Model],
+    pk: Any,
+    spec: AsyncTaskSpec,
+    *,
+    delivery_task_id: str | None,
+    is_direct: bool,
+    resolved_hostname: str,
+    now: datetime,
+) -> str | None:
+    new_claim_token = _make_owner_token()
+    fallback_run_id = uuid.uuid4().hex
+    filters: dict[str, Any] = {
+        "pk": pk,
+        spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+        spec.claim_token_field: CLAIM_TOKEN_PENDING,
+    }
+    if not is_direct:
+        filters[spec.task_id_field] = delivery_task_id
+
+    updates: dict[str, Any] = {
+        spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+        spec.claim_token_field: new_claim_token,
+        spec.run_id_field: Case(
+            When(**{spec.run_id_field: ""}, then=Value(fallback_run_id)),
+            default=F(spec.run_id_field),
+            output_field=models.CharField(),
+        ),
+        spec.started_at_field: Coalesce(
+            F(spec.started_at_field),
+            Value(now, output_field=models.DateTimeField()),
+        ),
+        spec.heartbeat_at_field: now,
+        spec.worker_hostname_field: resolved_hostname,
+        spec.completed_at_field: None,
+        spec.error_field: None,
+        spec.traceback_field: None,
+    }
+    claimed = cls.objects.filter(**filters).update(**updates)
+    return new_claim_token if claimed > 0 else None
+
+
+def _try_reclaim_idempotent_redelivery(  # noqa: PLR0913 - explicit reclaim inputs
+    cls: type[models.Model],
+    pk: Any,
+    spec: AsyncTaskSpec,
+    *,
+    delivery_task_id: str,
+    resolved_hostname: str,
+    exec_ctx: CeleryExecutionContext | None,
+    now: datetime,
+) -> str | None:
+    row = (
+        cls.objects.filter(pk=pk)
+        .values(
+            spec.status_field,
+            spec.task_id_field,
+            spec.claim_token_field,
+            spec.heartbeat_at_field,
+            spec.started_at_field,
+        )
+        .first()
+    )
+    if (
+        row is None
+        or row[spec.status_field] != AsyncTaskStatus.IN_PROGRESS
+        or row[spec.task_id_field] != delivery_task_id
+    ):
+        return None
+    prior_claim = row[spec.claim_token_field] or ""
+    if prior_claim in (CLAIM_TOKEN_PENDING, CLAIM_TOKEN_HANDOFF):
+        return None
+
+    cutoff = now - timedelta(seconds=spec.lease_timeout)
+    expired_q = (
+        Q(**{f"{spec.heartbeat_at_field}__lt": cutoff})
+        | Q(
+            **{
+                f"{spec.heartbeat_at_field}__isnull": True,
+                f"{spec.started_at_field}__lt": cutoff,
+            }
+        )
+        | Q(
+            **{
+                f"{spec.heartbeat_at_field}__isnull": True,
+                f"{spec.started_at_field}__isnull": True,
+            }
+        )
+    )
+    new_claim_token = _make_owner_token()
+    fallback_run_id = uuid.uuid4().hex
+    reclaimed = cls.objects.filter(
+        expired_q,
+        pk=pk,
+        **{
             spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+            spec.task_id_field: delivery_task_id,
+            spec.claim_token_field: prior_claim,
+        },
+    ).update(
+        **{
+            spec.claim_token_field: new_claim_token,
+            spec.run_id_field: Case(
+                When(**{spec.run_id_field: ""}, then=Value(fallback_run_id)),
+                default=F(spec.run_id_field),
+                output_field=models.CharField(),
+            ),
             spec.started_at_field: Coalesce(
                 F(spec.started_at_field),
                 Value(now, output_field=models.DateTimeField()),
@@ -536,43 +890,137 @@ def _mark_in_progress(  # noqa: PLR0913 - explicit claim identity and continuati
             spec.error_field: None,
             spec.traceback_field: None,
         }
-        if resolved_task_id:
-            updates[spec.task_id_field] = resolved_task_id
-        claimed = cls.objects.filter(
-            pk=pk,
-            **{spec.status_field: AsyncTaskStatus.IN_PROGRESS},
-        ).update(**updates)
-        return claimed > 0
-
-    updates = {
-        spec.status_field: AsyncTaskStatus.IN_PROGRESS,
-        spec.started_at_field: now,
-        spec.heartbeat_at_field: now,
-        spec.worker_hostname_field: resolved_hostname,
-        spec.completed_at_field: None,
-        spec.error_field: None,
-        spec.traceback_field: None,
-        spec.progress_pct_field: MIN_PROGRESS_PCT,
-        spec.progress_text_field: None,
-    }
-    if resolved_task_id:
-        updates[spec.task_id_field] = Case(
-            When(
-                **{f"{spec.task_id_field}__isnull": True},
-                then=Value(resolved_task_id),
-            ),
-            When(
-                **{spec.task_id_field: ""},
-                then=Value(resolved_task_id),
-            ),
-            default=F(spec.task_id_field),
-            output_field=models.CharField(),
+    )
+    if reclaimed > 0:
+        logger.info(
+            "Reclaimed expired lease for idempotent task %s(%s) [task_id=%s]",
+            task_path_for(cls, spec.task_name),
+            pk,
+            delivery_task_id,
         )
-    claimed = cls.objects.filter(
-        pk=pk,
-        **{spec.status_field: AsyncTaskStatus.QUEUED},
-    ).update(**updates)
-    return claimed > 0
+        return new_claim_token
+
+    current = (
+        cls.objects.filter(pk=pk)
+        .values(
+            spec.status_field,
+            spec.task_id_field,
+            spec.claim_token_field,
+            spec.heartbeat_at_field,
+            spec.started_at_field,
+        )
+        .first()
+    )
+    if (
+        current is not None
+        and current[spec.status_field] == AsyncTaskStatus.IN_PROGRESS
+        and current[spec.task_id_field] == delivery_task_id
+        and (current[spec.claim_token_field] or "")
+        not in (CLAIM_TOKEN_PENDING, CLAIM_TOKEN_HANDOFF)
+    ):
+        last_activity = (
+            current[spec.heartbeat_at_field] or current[spec.started_at_field]
+        )
+        _defer_active_lease(
+            cls,
+            pk,
+            spec,
+            delivery_task_id=delivery_task_id,
+            exec_ctx=exec_ctx,
+            last_activity=last_activity,
+            now=now,
+        )
+    return None
+
+
+def _claim_for_execution(  # noqa: PLR0913 - explicit claim identity and mode
+    cls: type[models.Model],
+    pk: Any,
+    spec: AsyncTaskSpec,
+    *,
+    continuation: bool = False,
+    task_id: str | None = None,
+    worker_hostname: str | None = None,
+    allow_direct: bool = False,
+    allow_idempotent_reclaim: bool = False,
+    exec_ctx: CeleryExecutionContext | None = None,
+) -> str | None:
+    now = timezone.now()
+    ctx = exec_ctx if exec_ctx is not None else CURRENT_CELERY_EXECUTION.get()
+    delivery_task_id, is_direct, refused = _resolve_claim_identity(
+        task_id=task_id,
+        exec_ctx=ctx,
+        allow_direct=allow_direct,
+    )
+    if refused:
+        logger.warning(
+            "Refusing claim for %s(%s): Celery delivery missing task_id",
+            task_path_for(cls, spec.task_name),
+            pk,
+        )
+        return None
+    resolved_hostname = resolve_worker_hostname(worker_hostname)
+
+    if continuation:
+        claim_token = _claim_continuation_delivery(
+            cls,
+            pk,
+            spec,
+            delivery_task_id=delivery_task_id,
+            is_direct=is_direct,
+            resolved_hostname=resolved_hostname,
+            now=now,
+        )
+    else:
+        claim_token = _claim_initial_delivery(
+            cls,
+            pk,
+            spec,
+            delivery_task_id=delivery_task_id,
+            is_direct=is_direct,
+            resolved_hostname=resolved_hostname,
+            now=now,
+        )
+
+    if (
+        claim_token is None
+        and allow_idempotent_reclaim
+        and spec.reject_on_worker_lost
+        and delivery_task_id
+    ):
+        claim_token = _try_reclaim_idempotent_redelivery(
+            cls,
+            pk,
+            spec,
+            delivery_task_id=delivery_task_id,
+            resolved_hostname=resolved_hostname,
+            exec_ctx=ctx,
+            now=now,
+        )
+    return claim_token
+
+
+def _mark_in_progress(  # noqa: PLR0913 - explicit claim identity and continuation flag
+    cls: type[models.Model],
+    pk: Any,
+    spec: AsyncTaskSpec,
+    *,
+    continuation: bool = False,
+    task_id: str | None = None,
+    worker_hostname: str | None = None,
+    allow_direct: bool = False,
+) -> bool:
+    claim_token = _claim_for_execution(
+        cls,
+        pk,
+        spec,
+        continuation=continuation,
+        task_id=task_id,
+        worker_hostname=worker_hostname,
+        allow_direct=allow_direct,
+        allow_idempotent_reclaim=False,
+    )
+    return claim_token is not None
 
 
 def _start_heartbeat_thread(
@@ -580,6 +1028,7 @@ def _start_heartbeat_thread(
     pk: Any,
     spec: AsyncTaskSpec,
     worker_hostname: str,
+    lease: ExecutionLease,
 ) -> tuple[threading.Event, threading.Thread]:
     stop_event = threading.Event()
     path = task_path_for(cls, spec.task_name)
@@ -590,7 +1039,11 @@ def _start_heartbeat_thread(
                 try:
                     updated = cls.objects.filter(
                         pk=pk,
-                        **{spec.status_field: AsyncTaskStatus.IN_PROGRESS},
+                        **{
+                            spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+                            spec.run_id_field: lease.run_id,
+                            spec.claim_token_field: lease.claim_token,
+                        },
                     ).update(
                         **{
                             spec.heartbeat_at_field: timezone.now(),
@@ -613,31 +1066,95 @@ def _start_heartbeat_thread(
     return stop_event, thread
 
 
-def _flush_progress_task(instance: models.Model, spec: AsyncTaskSpec) -> bool:
-    """Persist any pending debounced progress values to the database."""
-    state = _get_progress_state(instance, spec.task_name)
-    if not state["dirty"] or instance.pk is None:
-        return False
+def _progress_update_filters(
+    instance: models.Model,
+    spec: AsyncTaskSpec,
+    lease: ExecutionLease | None,
+) -> dict[str, Any]:
+    if lease is not None:
+        return {
+            "pk": instance.pk,
+            spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+            spec.run_id_field: lease.run_id,
+            spec.claim_token_field: lease.claim_token,
+        }
+    return {"pk": instance.pk}
 
+
+def _write_progress_to_db(  # noqa: PLR0913 - explicit progress write parameters
+    instance: models.Model,
+    spec: AsyncTaskSpec,
+    pct: int,
+    *,
+    text_to_write: str | None,
+    update_text: bool,
+    lease: ExecutionLease | None,
+) -> bool:
     now = timezone.now()
     hostname = resolve_worker_hostname()
-    pct = getattr(instance, spec.progress_pct_field)
     values: dict[str, Any] = {
-        spec.progress_pct_field: pct,
+        spec.progress_pct_field: Greatest(
+            F(spec.progress_pct_field),
+            Value(pct, output_field=models.IntegerField()),
+        ),
         spec.heartbeat_at_field: now,
         spec.worker_hostname_field: hostname,
     }
-    if state["dirty_text"]:
-        values[spec.progress_text_field] = getattr(instance, spec.progress_text_field)
+    if update_text:
+        values[spec.progress_text_field] = Case(
+            When(
+                **{f"{spec.progress_pct_field}__lte": pct},
+                then=Value(text_to_write, output_field=models.TextField()),
+            ),
+            default=F(spec.progress_text_field),
+            output_field=models.TextField(),
+        )
+    updated = (
+        type(instance)
+        .objects.filter(**_progress_update_filters(instance, spec, lease))
+        .update(**values)
+    )
+    if updated:
+        setattr(instance, spec.heartbeat_at_field, now)
+        setattr(instance, spec.worker_hostname_field, hostname)
+        return True
+    return False
 
-    type(instance).objects.filter(pk=instance.pk).update(**values)
-    setattr(instance, spec.heartbeat_at_field, now)
-    setattr(instance, spec.worker_hostname_field, hostname)
-    state["last_flush_mono"] = time.monotonic()
-    state["last_flushed_pct"] = pct
-    state["dirty"] = False
-    state["dirty_text"] = False
-    return True
+
+def _flush_progress_task(
+    instance: models.Model,
+    spec: AsyncTaskSpec,
+    *,
+    lease: ExecutionLease | None = None,
+) -> bool:
+    """Persist any pending debounced progress values to the database."""
+    state = _get_progress_state(instance, spec)
+    effective_lease = lease or _get_active_lease(instance, spec.task_name)
+    with state["lock"]:
+        if not state["dirty"] or instance.pk is None:
+            return False
+
+        pct = state["max_pct"]
+        update_text = bool(state["dirty_text"])
+        text_to_write = (
+            state["pending_text"]
+            if update_text
+            else getattr(instance, spec.progress_text_field)
+        )
+        wrote = _write_progress_to_db(
+            instance,
+            spec,
+            pct,
+            text_to_write=text_to_write,
+            update_text=update_text,
+            lease=effective_lease,
+        )
+        if wrote:
+            state["last_flush_mono"] = time.monotonic()
+            state["last_flushed_pct"] = pct
+        state["dirty"] = False
+        state["dirty_text"] = False
+        return wrote
 
 
 def _mark_failed(
@@ -645,8 +1162,10 @@ def _mark_failed(
     instance: models.Model,
     spec: AsyncTaskSpec,
     exc: Exception,
+    *,
+    lease: ExecutionLease,
 ) -> None:
-    _flush_progress_task(instance, spec)
+    _flush_progress_task(instance, spec, lease=lease)
     fail_status = getattr(instance, f"{spec.prefix}_classify_exception")(exc)
     fail_now = timezone.now()
     error_text = strip_nul(str(exc)) or type(exc).__name__
@@ -656,13 +1175,19 @@ def _mark_failed(
         spec.completed_at_field: fail_now,
         spec.error_field: error_text,
         spec.traceback_field: tb_text,
+        spec.claim_token_field: "",
     }
     updated = cls.objects.filter(
         pk=instance.pk,
-        **{spec.status_field: AsyncTaskStatus.IN_PROGRESS},
+        **{
+            spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+            spec.run_id_field: lease.run_id,
+            spec.claim_token_field: lease.claim_token,
+        },
     ).update(**fail_values)
     if updated:
         _sync_fields(instance, fail_values)
+        _clear_active_lease(instance, spec.task_name)
 
 
 def _should_retry_exception(
@@ -679,7 +1204,7 @@ def _should_retry_exception(
         return False
     if exec_ctx.retries >= spec.max_retries:
         return False
-    return not getattr(instance, f"{spec.prefix}_is_cancelled")()
+    return not _is_cancel_requested_task(instance, spec)
 
 
 def _handle_continuation_result(
@@ -687,21 +1212,56 @@ def _handle_continuation_result(
     instance: models.Model,
     spec: AsyncTaskSpec,
     continuation: AsyncTaskContinuation,
+    *,
+    lease: ExecutionLease,
 ) -> Any:
     path = task_path_for(cls, spec.task_name)
-    if getattr(instance, f"{spec.prefix}_is_cancelled")():
-        logger.info("Skipping continuation for cancelled %s(%s)", path, instance.pk)
+    if _is_cancel_requested_task(instance, spec):
+        logger.info(
+            "Skipping continuation for cancelled/superseded %s(%s)",
+            path,
+            instance.pk,
+        )
         return None
 
-    _flush_progress_task(instance, spec)
+    _flush_progress_task(instance, spec, lease=lease)
 
     if continuation.dispatch is not None:
         dispatch_fn = continuation.dispatch
+        now = timezone.now()
+        updated = cls.objects.filter(
+            pk=instance.pk,
+            **{
+                spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+                spec.run_id_field: lease.run_id,
+                spec.claim_token_field: lease.claim_token,
+            },
+        ).update(
+            **{
+                spec.claim_token_field: CLAIM_TOKEN_HANDOFF,
+                spec.heartbeat_at_field: now,
+            }
+        )
+        if not updated:
+            logger.info(
+                "Skipping custom continuation for %s(%s): run ownership lost",
+                path,
+                instance.pk,
+            )
+            return None
+        setattr(instance, spec.claim_token_field, CLAIM_TOKEN_HANDOFF)
+        setattr(instance, spec.heartbeat_at_field, now)
+        _clear_active_lease(instance, spec.task_name)
 
         def _run_custom_dispatch() -> Any:
+            execution_flag = [False]
+            flag_token = CURRENT_DISPATCH_EXECUTION_FLAG.set(execution_flag)
             try:
                 return dispatch_fn()
             except Exception as exc:
+                if execution_flag[0]:
+                    _safe_refresh_task_fields(instance, spec)
+                    raise
                 marked = _mark_dispatch_failed(
                     cls,
                     instance,
@@ -709,6 +1269,8 @@ def _handle_continuation_result(
                     instance.pk,
                     exc,
                     expected_statuses=(AsyncTaskStatus.IN_PROGRESS,),
+                    run_id=lease.run_id,
+                    expected_claim_token=CLAIM_TOKEN_HANDOFF,
                 )
                 if marked:
                     logger.exception(
@@ -717,53 +1279,76 @@ def _handle_continuation_result(
                         instance.pk,
                     )
                     return None
+                logger.warning(
+                    "Failed to dispatch custom continuation for %s(%s); "
+                    "row was already deleted, cancelled, or superseded (0 rows updated)",
+                    path,
+                    instance.pk,
+                    exc_info=True,
+                )
                 _safe_refresh_task_fields(instance, spec)
-                raise
+                return None
+            finally:
+                CURRENT_DISPATCH_EXECUTION_FLAG.reset(flag_token)
 
         transaction.on_commit(_run_custom_dispatch)
         return None
 
-    return _continue_task(
-        instance,
-        spec,
-        tuple(continuation.args),
-        dict(continuation.kwargs or {}),
-        countdown=continuation.countdown,
-        apply_options=continuation.apply_options,
-        use_on_commit=True,
-        dispatcher=continuation.dispatcher,
-    )
+    try:
+        return _continue_task(
+            instance,
+            spec,
+            tuple(continuation.args),
+            dict(continuation.kwargs or {}),
+            countdown=continuation.countdown,
+            apply_options=continuation.apply_options,
+            use_on_commit=True,
+            dispatcher=continuation.dispatcher,
+        )
+    except AsyncTaskInvalidStateError:
+        logger.info(
+            "Skipping self-continuation for %s(%s): run ownership lost",
+            path,
+            instance.pk,
+        )
+        return None
 
 
 def _finalize_completed(
     cls: type[models.Model],
     instance: models.Model,
     spec: AsyncTaskSpec,
+    *,
+    lease: ExecutionLease,
 ) -> None:
     path = task_path_for(cls, spec.task_name)
-    state = _get_progress_state(instance, spec.task_name)
+    state = _get_progress_state(instance, spec)
     complete_now = timezone.now()
-    complete_values: dict[str, Any] = {
-        spec.status_field: AsyncTaskStatus.COMPLETED,
-        spec.completed_at_field: complete_now,
-        spec.heartbeat_at_field: complete_now,
-        spec.progress_pct_field: MAX_PROGRESS_PCT,
-        spec.error_field: None,
-        spec.traceback_field: None,
-    }
-    if state["dirty_text"]:
-        complete_values[spec.progress_text_field] = getattr(
-            instance,
-            spec.progress_text_field,
-        )
-    updated = cls.objects.filter(
-        pk=instance.pk,
-        **{spec.status_field: AsyncTaskStatus.IN_PROGRESS},
-    ).update(**complete_values)
-    state["dirty"] = False
-    state["dirty_text"] = False
+    with state["lock"]:
+        complete_values: dict[str, Any] = {
+            spec.status_field: AsyncTaskStatus.COMPLETED,
+            spec.completed_at_field: complete_now,
+            spec.heartbeat_at_field: complete_now,
+            spec.progress_pct_field: MAX_PROGRESS_PCT,
+            spec.error_field: None,
+            spec.traceback_field: None,
+            spec.claim_token_field: "",
+        }
+        if state["dirty_text"]:
+            complete_values[spec.progress_text_field] = state["pending_text"]
+        updated = cls.objects.filter(
+            pk=instance.pk,
+            **{
+                spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+                spec.run_id_field: lease.run_id,
+                spec.claim_token_field: lease.claim_token,
+            },
+        ).update(**complete_values)
+        state["dirty"] = False
+        state["dirty_text"] = False
     if updated:
         _sync_fields(instance, complete_values)
+        _clear_active_lease(instance, spec.task_name)
         getattr(instance, f"{spec.prefix}_on_complete")()
     else:
         logger.info(
@@ -796,24 +1381,44 @@ def _cleanup_run_resources(
             )
 
 
-def _retry_with_celery(
+def _prepare_retry_handoff(
+    cls: type[models.Model],
     instance: models.Model,
     spec: AsyncTaskSpec,
     worker_hostname: str,
+    lease: ExecutionLease,
+) -> bool:
+    _flush_progress_task(instance, spec, lease=lease)
+    now = timezone.now()
+    updated = cls.objects.filter(
+        pk=instance.pk,
+        **{
+            spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+            spec.run_id_field: lease.run_id,
+            spec.claim_token_field: lease.claim_token,
+        },
+    ).update(
+        **{
+            spec.claim_token_field: CLAIM_TOKEN_PENDING,
+            spec.heartbeat_at_field: now,
+            spec.worker_hostname_field: worker_hostname,
+        }
+    )
+    if updated:
+        setattr(instance, spec.claim_token_field, CLAIM_TOKEN_PENDING)
+        setattr(instance, spec.heartbeat_at_field, now)
+        setattr(instance, spec.worker_hostname_field, worker_hostname)
+        _clear_active_lease(instance, spec.task_name)
+        return True
+    return False
+
+
+def _invoke_celery_retry(
+    spec: AsyncTaskSpec,
     exec_ctx: CeleryExecutionContext,
     exc: Exception,
 ) -> Any:
     assert exec_ctx.retry_fn is not None
-    _flush_progress_task(instance, spec)
-    type(instance).objects.filter(
-        pk=instance.pk,
-        **{spec.status_field: AsyncTaskStatus.IN_PROGRESS},
-    ).update(
-        **{
-            spec.heartbeat_at_field: timezone.now(),
-            spec.worker_hostname_field: worker_hostname,
-        }
-    )
     if exec_ctx.is_eager:
         return exec_ctx.retry_fn(
             exc=exc,
@@ -823,25 +1428,47 @@ def _retry_with_celery(
     raise exec_ctx.retry_fn(exc=exc, max_retries=spec.max_retries) from exc
 
 
-def _run_task(
+def _expected_lock_statuses(
+    spec: AsyncTaskSpec,
+    *,
+    is_continuation: bool,
+    delivery_task_id: str | None,
+) -> tuple[str, ...]:
+    if is_continuation:
+        return (AsyncTaskStatus.IN_PROGRESS,)
+    if spec.reject_on_worker_lost and delivery_task_id:
+        return (AsyncTaskStatus.QUEUED, AsyncTaskStatus.IN_PROGRESS)
+    return (AsyncTaskStatus.QUEUED,)
+
+
+def _run_task(  # noqa: PLR0911,PLR0913 - orchestrates full guarded run lifecycle
     cls: type[models.Model],
     pk: Any,
     spec: AsyncTaskSpec,
     args: tuple[Any, ...],
     kwargs: dict[str, Any],
+    *,
+    allow_direct: bool = False,
 ) -> Any:
     path = task_path_for(cls, spec.task_name)
     exec_ctx = CURRENT_CELERY_EXECUTION.get()
     is_continuation = bool(exec_ctx is not None and exec_ctx.continuation)
-    expected_status = (
-        AsyncTaskStatus.IN_PROGRESS if is_continuation else AsyncTaskStatus.QUEUED
+    delivery_task_id = (
+        exec_ctx.task_id if exec_ctx is not None else None
+    ) or CURRENT_CELERY_TASK_ID.get()
+    expected_statuses = _expected_lock_statuses(
+        spec,
+        is_continuation=is_continuation,
+        delivery_task_id=delivery_task_id,
     )
 
     should_proceed, lock_id = _try_enter_advisory_lock(
         cls,
         pk,
         spec,
-        expected_status=expected_status,
+        expected_statuses=expected_statuses,
+        delivery_task_id=delivery_task_id,
+        exec_ctx=exec_ctx,
     )
     if not should_proceed:
         return None
@@ -849,19 +1476,37 @@ def _run_task(
     stop_event: threading.Event | None = None
     heartbeat_thread: threading.Thread | None = None
     try:
-        if not _mark_in_progress(cls, pk, spec, continuation=is_continuation):
+        claim_token = _claim_for_execution(
+            cls,
+            pk,
+            spec,
+            continuation=is_continuation,
+            allow_direct=allow_direct,
+            allow_idempotent_reclaim=True,
+            exec_ctx=exec_ctx,
+        )
+        if not claim_token:
             logger.info(
-                "Skipping %s(%s): row is not in %s state",
+                "Skipping %s(%s): row could not be claimed for delivery",
                 path,
                 pk,
-                expected_status,
             )
             return None
 
-        instance = cls.objects.filter(pk=pk).first()
+        instance = cls.objects.filter(
+            pk=pk,
+            **{spec.claim_token_field: claim_token},
+        ).first()
         if instance is None:
-            logger.warning("Row %s(%s) disappeared immediately after claim", path, pk)
+            logger.warning("Row %s(%s) disappeared or lost claim after claim", path, pk)
             return None
+
+        lease = ExecutionLease(
+            run_id=getattr(instance, spec.run_id_field) or "",
+            claim_token=claim_token,
+            task_id=getattr(instance, spec.task_id_field),
+        )
+        _set_active_lease(instance, spec.task_name, lease)
 
         worker_hostname = (
             getattr(instance, spec.worker_hostname_field) or resolve_worker_hostname()
@@ -872,25 +1517,42 @@ def _run_task(
                 pk,
                 spec,
                 worker_hostname,
+                lease,
             )
 
+        _mark_dispatch_execution_entered()
         try:
             result = getattr(instance, f"{spec.prefix}_run_async_impl")(*args, **kwargs)
         except Exception as exc:
             if _should_retry_exception(instance, spec, exc, exec_ctx):
                 assert exec_ctx is not None
-                return _retry_with_celery(
-                    instance, spec, worker_hostname, exec_ctx, exc
-                )
-            _mark_failed(cls, instance, spec, exc)
+                if not _prepare_retry_handoff(
+                    cls,
+                    instance,
+                    spec,
+                    worker_hostname,
+                    lease,
+                ):
+                    logger.info(
+                        "Skipping retry for %s(%s): run ownership lost",
+                        path,
+                        pk,
+                    )
+                    return None
+                _cleanup_run_resources(stop_event, heartbeat_thread, lock_id, path, pk)
+                stop_event = None
+                heartbeat_thread = None
+                lock_id = None
+                return _invoke_celery_retry(spec, exec_ctx, exc)
+            _mark_failed(cls, instance, spec, exc, lease=lease)
             raise
     finally:
         _cleanup_run_resources(stop_event, heartbeat_thread, lock_id, path, pk)
 
     if isinstance(result, AsyncTaskContinuation):
-        return _handle_continuation_result(cls, instance, spec, result)
+        return _handle_continuation_result(cls, instance, spec, result, lease=lease)
 
-    _finalize_completed(cls, instance, spec)
+    _finalize_completed(cls, instance, spec, lease=lease)
     return result
 
 
@@ -921,37 +1583,51 @@ def _cancel_task(  # noqa: PLR0913 - mirrors cancel() explicit parameters
             return False
         if getattr(locked, spec.status_field) not in cancellable:
             return False
-        task_id = getattr(locked, spec.task_id_field)
+        cancelled_task_id = getattr(locked, spec.task_id_field)
         cancel_values = {
             spec.status_field: AsyncTaskStatus.CANCELLED,
             spec.completed_at_field: now,
             spec.error_field: clean_reason,
+            spec.claim_token_field: "",
         }
         updated = cls.objects.filter(
             pk=instance.pk,
             **{f"{spec.status_field}__in": cancellable},
         ).update(**cancel_values)
+        if not updated:
+            return False
 
-    if not updated:
-        return False
+        _sync_fields(instance, cancel_values)
+        _clear_active_lease(instance, spec.task_name)
 
-    _sync_fields(instance, cancel_values)
-    if task_id:
-        if revoker is not None:
-            try:
-                revoker(task_id, terminate=terminate, signal=signal)
-            except Exception:  # noqa: BLE001 - revoker errors must not roll back DB cancellation
-                logger.warning(
-                    "Custom revoker failed for task %s (DB status already CANCELLED)",
-                    task_id,
-                    exc_info=True,
-                )
-        else:
-            from django_ergo.async_tasks.tasks import revoke_celery_task
+        def _after_cancel_commit() -> None:
+            if cancelled_task_id:
+                if revoker is not None:
+                    try:
+                        revoker(
+                            cancelled_task_id,
+                            terminate=terminate,
+                            signal=signal,
+                        )
+                    except Exception:  # noqa: BLE001 - revoker errors must not abort post-commit
+                        logger.warning(
+                            "Custom revoker failed for task %s "
+                            "(DB status already CANCELLED)",
+                            cancelled_task_id,
+                            exc_info=True,
+                        )
+                else:
+                    from django_ergo.async_tasks.tasks import revoke_celery_task
 
-            revoke_celery_task(task_id, terminate=terminate, signal=signal)
+                    revoke_celery_task(
+                        cancelled_task_id,
+                        terminate=terminate,
+                        signal=signal,
+                    )
+            getattr(instance, f"{spec.prefix}_on_cancelled")(clean_reason)
 
-    getattr(instance, f"{spec.prefix}_on_cancelled")(clean_reason)
+        transaction.on_commit(_after_cancel_commit)
+
     return True
 
 
@@ -960,6 +1636,7 @@ def _reset_task(instance: models.Model, spec: AsyncTaskSpec) -> None:
     if instance.pk is not None:
         type(instance).objects.filter(pk=instance.pk).update(**values)
     _sync_fields(instance, values)
+    _clear_active_lease(instance, spec.task_name)
     _reset_progress_state(instance, spec.task_name)
 
 
@@ -974,12 +1651,8 @@ def _on_progress_task(  # noqa: PLR0913 - explicit progress debounce controls
     min_pct_delta: int | None = None,
 ) -> int:
     clamped = max(MIN_PROGRESS_PCT, min(MAX_PROGRESS_PCT, int(progress_pct)))
-    setattr(instance, spec.progress_pct_field, clamped)
-    if text is not None:
-        setattr(instance, spec.progress_text_field, strip_nul(text))
-
-    state = _get_progress_state(instance, spec.task_name)
-    now_mono = time.monotonic()
+    state = _get_progress_state(instance, spec)
+    lease = _get_active_lease(instance, spec.task_name)
     eff_interval = (
         spec.progress_min_interval_seconds
         if min_interval_seconds is None
@@ -988,41 +1661,74 @@ def _on_progress_task(  # noqa: PLR0913 - explicit progress debounce controls
     eff_delta = (
         spec.progress_min_pct_delta if min_pct_delta is None else int(min_pct_delta)
     )
-    last_mono = state["last_flush_mono"]
-    last_pct = state["last_flushed_pct"]
 
-    should_flush = (
-        force
-        or clamped >= MAX_PROGRESS_PCT
-        or last_mono is None
-        or last_pct is None
-        or abs(clamped - last_pct) >= eff_delta
-        or (now_mono - last_mono) >= eff_interval
-    )
-    if not should_flush:
-        state["dirty"] = True
-        if text is not None:
-            state["dirty_text"] = True
-        return clamped
+    with state["lock"]:
+        current_floor = max(
+            state["max_pct"],
+            int(getattr(instance, spec.progress_pct_field, MIN_PROGRESS_PCT) or 0),
+        )
+        is_regression = clamped < current_floor
+        effective_pct = max(clamped, current_floor)
+        state["max_pct"] = effective_pct
+        setattr(instance, spec.progress_pct_field, effective_pct)
 
-    now = timezone.now()
-    hostname = resolve_worker_hostname()
-    setattr(instance, spec.heartbeat_at_field, now)
-    setattr(instance, spec.worker_hostname_field, hostname)
-    update_fields = [
-        spec.progress_pct_field,
-        spec.heartbeat_at_field,
-        spec.worker_hostname_field,
-    ]
-    if text is not None or state["dirty_text"]:
-        update_fields.append(spec.progress_text_field)
-    if instance.pk is not None:
-        instance.save(update_fields=update_fields)
-    state["last_flush_mono"] = now_mono
-    state["last_flushed_pct"] = clamped
-    state["dirty"] = False
-    state["dirty_text"] = False
-    return clamped
+        clean_text: str | None = None
+        text_updated = False
+        if text is not None and not is_regression:
+            clean_text = strip_nul(text)
+            setattr(instance, spec.progress_text_field, clean_text)
+            state["pending_text"] = clean_text
+            text_updated = True
+
+        now_mono = time.monotonic()
+        last_mono = state["last_flush_mono"]
+        last_pct = state["last_flushed_pct"]
+
+        should_flush = (
+            force
+            or effective_pct >= MAX_PROGRESS_PCT
+            or last_mono is None
+            or last_pct is None
+            or abs(effective_pct - last_pct) >= eff_delta
+            or (now_mono - last_mono) >= eff_interval
+        )
+        if not should_flush:
+            state["dirty"] = True
+            if text_updated:
+                state["dirty_text"] = True
+            return effective_pct
+
+        update_text = text_updated or bool(state["dirty_text"])
+        text_to_write = (
+            clean_text
+            if text_updated
+            else (
+                state["pending_text"]
+                if state["dirty_text"]
+                else getattr(instance, spec.progress_text_field)
+            )
+        )
+        if instance.pk is not None:
+            wrote = _write_progress_to_db(
+                instance,
+                spec,
+                effective_pct,
+                text_to_write=text_to_write,
+                update_text=update_text,
+                lease=lease,
+            )
+        else:
+            now = timezone.now()
+            setattr(instance, spec.heartbeat_at_field, now)
+            setattr(instance, spec.worker_hostname_field, resolve_worker_hostname())
+            wrote = True
+
+        if wrote:
+            state["last_flush_mono"] = now_mono
+            state["last_flushed_pct"] = effective_pct
+        state["dirty"] = False
+        state["dirty_text"] = False
+        return effective_pct
 
 
 def _get_eta_remaining(instance: models.Model, spec: AsyncTaskSpec) -> float | None:
@@ -1045,17 +1751,35 @@ def _get_eta_datetime(instance: models.Model, spec: AsyncTaskSpec) -> datetime |
     return timezone.now() + timedelta(seconds=remaining)
 
 
-def _is_cancelled_task(instance: models.Model, spec: AsyncTaskSpec) -> bool:
+def _is_cancel_requested_task(instance: models.Model, spec: AsyncTaskSpec) -> bool:
+    lease = _get_active_lease(instance, spec.task_name)
     if instance.pk is None:
+        if lease is not None:
+            return True
         return getattr(instance, spec.status_field) == AsyncTaskStatus.CANCELLED
-    return (
-        type(instance)
-        .objects.filter(
-            pk=instance.pk,
-            **{spec.status_field: AsyncTaskStatus.CANCELLED},
+    if lease is not None:
+        still_owned = (
+            type(instance)
+            .objects.filter(
+                pk=instance.pk,
+                **{
+                    spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+                    spec.run_id_field: lease.run_id,
+                    spec.claim_token_field: lease.claim_token,
+                },
+            )
+            .exists()
         )
-        .exists()
+        return not still_owned
+    status = (
+        type(instance)
+        .objects.filter(pk=instance.pk)
+        .values_list(spec.status_field, flat=True)
+        .first()
     )
+    if status is None:
+        return True
+    return status == AsyncTaskStatus.CANCELLED
 
 
 def _build_mixin_fields(spec: AsyncTaskSpec) -> dict[str, Any]:
@@ -1083,6 +1807,16 @@ def _build_mixin_fields(spec: AsyncTaskSpec) -> dict[str, Any]:
         spec.traceback_field: models.TextField(null=True, blank=True),
         spec.progress_pct_field: models.IntegerField(default=MIN_PROGRESS_PCT),
         spec.progress_text_field: models.TextField(null=True, blank=True),
+        spec.run_id_field: models.CharField(
+            max_length=RUN_ID_MAX_LENGTH,
+            blank=True,
+            default="",
+        ),
+        spec.claim_token_field: models.CharField(
+            max_length=CLAIM_TOKEN_MAX_LENGTH,
+            blank=True,
+            default="",
+        ),
     }
 
 
@@ -1107,7 +1841,7 @@ def _build_control_methods(spec: AsyncTaskSpec) -> dict[str, Any]:
         )
 
     def is_cancelled(self: models.Model) -> bool:
-        return _is_cancelled_task(self, spec)
+        return _is_cancel_requested_task(self, spec)
 
     def reset(self: models.Model) -> None:
         _reset_task(self, spec)
@@ -1195,13 +1929,14 @@ def _build_lifecycle_methods(spec: AsyncTaskSpec) -> dict[str, Any]:
         )
 
     @classmethod
-    def mark_in_progress(
+    def mark_in_progress(  # noqa: PLR0913 - mirrors explicit claim keyword controls
         cls: type[models.Model],
         pk: Any,
         *,
         continuation: bool = False,
         task_id: str | None = None,
         worker_hostname: str | None = None,
+        allow_direct: bool = False,
     ) -> bool:
         return _mark_in_progress(
             cls,
@@ -1210,11 +1945,16 @@ def _build_lifecycle_methods(spec: AsyncTaskSpec) -> dict[str, Any]:
             continuation=continuation,
             task_id=task_id,
             worker_hostname=worker_hostname,
+            allow_direct=allow_direct,
         )
 
     @classmethod
     def run(cls: type[models.Model], pk: Any, *args: Any, **kwargs: Any) -> Any:
-        return _run_task(cls, pk, spec, args, kwargs)
+        return _run_task(cls, pk, spec, args, kwargs, allow_direct=False)
+
+    @classmethod
+    def run_direct(cls: type[models.Model], pk: Any, *args: Any, **kwargs: Any) -> Any:
+        return _run_task(cls, pk, spec, args, kwargs, allow_direct=True)
 
     def run_async_impl(self: models.Model, *args: Any, **kwargs: Any) -> Any:
         msg = (
@@ -1230,6 +1970,7 @@ def _build_lifecycle_methods(spec: AsyncTaskSpec) -> dict[str, Any]:
         f"{prefix}_continue": continue_task,
         f"{prefix}_mark_in_progress": mark_in_progress,
         f"{prefix}_run": run,
+        f"{prefix}_run_direct": run_direct,
         f"{prefix}_run_async_impl": run_async_impl,
         **_build_control_methods(spec),
     }
@@ -1361,7 +2102,8 @@ def _validate_mixin_options(  # noqa: PLR0913 - validates public factory options
     advisory_lock_key: str | Callable[[models.Model], str] | None,
     progress_min_interval_seconds: float,
     progress_min_pct_delta: int,
-) -> tuple[type[BaseException], ...]:
+    lease_timeout: float | timedelta,
+) -> tuple[tuple[type[BaseException], ...], float]:
     if heartbeat_interval < 0:
         msg = f"heartbeat_interval must be >= 0, got {heartbeat_interval!r}."
         raise ValueError(msg)
@@ -1377,6 +2119,14 @@ def _validate_mixin_options(  # noqa: PLR0913 - validates public factory options
     if progress_min_pct_delta < 0:
         msg = f"progress_min_pct_delta must be >= 0, got {progress_min_pct_delta!r}."
         raise ValueError(msg)
+    resolved_lease_timeout = (
+        lease_timeout.total_seconds()
+        if isinstance(lease_timeout, timedelta)
+        else float(lease_timeout)
+    )
+    if resolved_lease_timeout <= 0:
+        msg = f"lease_timeout must be > 0, got {lease_timeout!r}."
+        raise ValueError(msg)
     _validate_time_limits(soft_time_limit, time_limit)
     retry_tuple = tuple(retry_on)
     for exc_type in retry_tuple:
@@ -1387,7 +2137,7 @@ def _validate_mixin_options(  # noqa: PLR0913 - validates public factory options
         if not isinstance(advisory_lock_key, str) or not advisory_lock_key:
             msg = "advisory_lock_key must be a non-empty string, a callable, or None."
             raise ValueError(msg)
-    return retry_tuple
+    return retry_tuple, resolved_lease_timeout
 
 
 def make_async_task_mixin(  # noqa: PLR0913 - public factory exposes explicit Celery options
@@ -1405,6 +2155,7 @@ def make_async_task_mixin(  # noqa: PLR0913 - public factory exposes explicit Ce
     advisory_lock_key: str | Callable[[models.Model], str] | None = None,
     progress_min_interval_seconds: float = DEFAULT_PROGRESS_MIN_INTERVAL_SECONDS,
     progress_min_pct_delta: int = DEFAULT_PROGRESS_MIN_PCT_DELTA,
+    lease_timeout: float | timedelta = DEFAULT_LEASE_TIMEOUT_SECONDS,
 ) -> type[models.Model]:
     """Create an abstract Django model mixin tracking a Celery-backed async task.
 
@@ -1454,6 +2205,11 @@ def make_async_task_mixin(  # noqa: PLR0913 - public factory exposes explicit Ce
     progress_min_pct_delta:
         Minimum percentage-point delta to trigger an immediate ``on_progress()`` DB
         write before ``progress_min_interval_seconds`` elapses (default ``5``).
+    lease_timeout:
+        Lease expiry duration in seconds (or ``timedelta``) used to decide when an
+        ``idempotent`` (``reject_on_worker_lost=True``) redelivery may safely reclaim
+        an abandoned ``IN_PROGRESS`` run versus deferring while a live worker holds
+        the lease (default ``300.0`` seconds).
     """
     clean_name = validate_task_name(task_name)
     resolved_acks_late, resolved_reject, resolved_retries = _resolve_execution_contract(
@@ -1462,7 +2218,7 @@ def make_async_task_mixin(  # noqa: PLR0913 - public factory exposes explicit Ce
         reject_on_worker_lost=reject_on_worker_lost,
         max_retries=max_retries,
     )
-    retry_tuple = _validate_mixin_options(
+    retry_tuple, resolved_lease_timeout = _validate_mixin_options(
         heartbeat_interval=heartbeat_interval,
         max_retries=resolved_retries,
         soft_time_limit=soft_time_limit,
@@ -1471,6 +2227,7 @@ def make_async_task_mixin(  # noqa: PLR0913 - public factory exposes explicit Ce
         advisory_lock_key=advisory_lock_key,
         progress_min_interval_seconds=progress_min_interval_seconds,
         progress_min_pct_delta=progress_min_pct_delta,
+        lease_timeout=lease_timeout,
     )
 
     spec = AsyncTaskSpec(
@@ -1488,6 +2245,7 @@ def make_async_task_mixin(  # noqa: PLR0913 - public factory exposes explicit Ce
         advisory_lock_key=advisory_lock_key,
         progress_min_interval_seconds=float(progress_min_interval_seconds),
         progress_min_pct_delta=int(progress_min_pct_delta),
+        lease_timeout=resolved_lease_timeout,
     )
 
     class Meta:

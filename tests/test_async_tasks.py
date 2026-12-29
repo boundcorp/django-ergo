@@ -25,7 +25,10 @@ from django.apps import apps
 from django.apps.registry import Apps
 from django.contrib import admin
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
+from django.contrib.contenttypes.models import ContentType
 from django.contrib.messages.storage.fallback import FallbackStorage
+from django.core.exceptions import PermissionDenied
 from django.db import connection
 from django.db import connections
 from django.db import models
@@ -48,6 +51,7 @@ from django_ergo.async_tasks import AsyncTaskAlreadyRunningError
 from django_ergo.async_tasks import AsyncTaskContinuation
 from django_ergo.async_tasks import AsyncTaskError
 from django_ergo.async_tasks import AsyncTaskInvalidStateError
+from django_ergo.async_tasks import AsyncTaskLeaseActiveError
 from django_ergo.async_tasks import AsyncTaskPreset
 from django_ergo.async_tasks import AsyncTaskSpec
 from django_ergo.async_tasks import AsyncTaskStatus
@@ -583,7 +587,10 @@ def test_continuation_safe_mark_in_progress_and_multi_batch_eager(
 
     # 1. Direct _mark_in_progress(continuation=True) preserves started_at & progress_pct
     job = job_cls.objects.create(title="direct-cont")
-    job.async_work_start(dispatcher=lambda **_: None)
+    job.async_work_start(
+        apply_options={"task_id": "batch-tid-1"},
+        dispatcher=lambda **_: None,
+    )
     assert job_cls.async_work_mark_in_progress(
         job.pk,
         continuation=False,
@@ -596,6 +603,10 @@ def test_continuation_safe_mark_in_progress_and_multi_batch_eager(
     assert job.async_work_worker_hostname == "pod-alpha"
 
     job.async_work_on_progress(42, text="batch 1 complete")
+    job.async_work_continue(
+        apply_options={"task_id": "batch-tid-2"},
+        dispatcher=lambda **_: None,
+    )
     time.sleep(0.02)
     assert job_cls.async_work_mark_in_progress(
         job.pk,
@@ -1270,9 +1281,11 @@ def test_admin_mixin_queued_badge_worker_heartbeat_and_readonly(job_models):
     model_admin, request = _make_admin_and_request(job_cls)
 
     readonly = model_admin.get_async_work_readonly_fields()
-    assert len(readonly) == 10
+    assert len(readonly) == 12
     assert "async_work_worker_hostname" in readonly
     assert "async_work_heartbeat_at" in readonly
+    assert "async_work_run_id" in readonly
+    assert "async_work_claim_token" in readonly
 
     auto_readonly = model_admin.get_readonly_fields(request)
     for f in (*readonly, *model_admin.get_async_strict_readonly_fields()):
@@ -1636,6 +1649,8 @@ def test_storytime_projects_column_compatibility_zero_churn():
                 "progress_text",
                 "heartbeat_at",
                 "worker_hostname",
+                "run_id",
+                "claim_token",
             ):
                 assert f"{prefix}_{suffix}" in cols
     finally:
@@ -1676,7 +1691,7 @@ def test_deterministic_multi_mixin_migrations_no_spurious_changes():
     state_first_for_repeat = _build_state()
     state_second = _build_state()
 
-    # Verify all 20 prefixed fields exist uniquely on the model (10 per mixin)
+    # Verify all 24 prefixed fields exist uniquely on the model (12 per mixin)
     model_state = state_first.models["async_task_mig_test", "videopipeline"]
     field_names = set(model_state.fields.keys())
     for prefix in ("async_render", "async_transcribe"):
@@ -1691,6 +1706,8 @@ def test_deterministic_multi_mixin_migrations_no_spurious_changes():
             "traceback",
             "progress_pct",
             "progress_text",
+            "run_id",
+            "claim_token",
         ):
             assert f"{prefix}_{suffix}" in field_names
 
@@ -1815,3 +1832,881 @@ assert 'celery' not in sys.modules
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p1_1_stale_initial_delivery_rejected_after_cancel_reap_and_force_restart(
+    job_models,
+):
+    job_cls, events, _ = job_models
+
+    # 1. Cancel + restart: stale delivery for Run A must claim 0 rows & run 0 times
+    job_cancel = job_cls.objects.create(title="stale-after-cancel")
+    tid_a = job_cancel.async_work_start("run-a-arg", dispatcher=lambda **_: None)
+    assert job_cancel.async_work_cancel(revoker=lambda *_, **__: None) is True
+    tid_b = job_cancel.async_work_start("run-b-arg", dispatcher=lambda **_: None)
+    assert tid_a != tid_b
+
+    stale_res = run_model_async_task.apply(
+        args=["django_ergo", "asynctestjob", job_cancel.pk, "work", "run-a-arg"],
+        task_id=tid_a,
+    )
+    assert stale_res.get() is None
+    assert events["runs"] == []
+    job_cancel.refresh_from_db()
+    assert job_cancel.async_work_status == AsyncTaskStatus.QUEUED
+    assert job_cancel.async_work_task_id == tid_b
+    assert job_cls.async_work_mark_in_progress(job_cancel.pk, task_id=tid_a) is False
+
+    # Delivery matching Run B succeeds
+    live_res = run_model_async_task.apply(
+        args=["django_ergo", "asynctestjob", job_cancel.pk, "work", "run-b-arg"],
+        task_id=tid_b,
+    )
+    assert live_res.get() == "ok"
+    assert events["runs"] == [(job_cancel.pk, ("run-b-arg",), {})]
+
+    # 2. Timeout / reap + restart: stale delivery for Run A claims 0 rows
+    events["runs"].clear()
+    job_reap = job_cls.objects.create(title="stale-after-reap")
+    reap_tid_a = job_reap.async_work_start("old-arg", dispatcher=lambda **_: None)
+    job_cls.objects.filter(pk=job_reap.pk).update(
+        async_work_heartbeat_at=timezone.now() - timedelta(minutes=30)
+    )
+    assert reap_stale_tasks(
+        job_cls,
+        "work",
+        queued_stale_after=timedelta(minutes=5),
+        pks=[job_reap.pk],
+    ) == [job_reap.pk]
+    reap_tid_b = job_reap.async_work_start("new-arg", dispatcher=lambda **_: None)
+
+    assert (
+        run_model_async_task.apply(
+            args=["django_ergo", "asynctestjob", job_reap.pk, "work", "old-arg"],
+            task_id=reap_tid_a,
+        ).get()
+        is None
+    )
+    assert events["runs"] == []
+    job_reap.refresh_from_db()
+    assert job_reap.async_work_status == AsyncTaskStatus.QUEUED
+    assert job_reap.async_work_task_id == reap_tid_b
+
+    # 3. force=True restart: stale delivery for Run A claims 0 rows
+    job_force = job_cls.objects.create(title="stale-after-force")
+    force_tid_a = job_force.async_work_start("forced-old", dispatcher=lambda **_: None)
+    force_tid_b = job_force.async_work_start(
+        "forced-new",
+        force=True,
+        dispatcher=lambda **_: None,
+    )
+    assert (
+        run_model_async_task.apply(
+            args=["django_ergo", "asynctestjob", job_force.pk, "work", "forced-old"],
+            task_id=force_tid_a,
+        ).get()
+        is None
+    )
+    assert events["runs"] == []
+    job_force.refresh_from_db()
+    assert job_force.async_work_status == AsyncTaskStatus.QUEUED
+    assert job_force.async_work_task_id == force_tid_b
+
+    # 4. Explicit direct path runs cleanly without Celery delivery context
+    direct_job = job_cls.objects.create(title="explicit-direct")
+    direct_job.async_work_start("direct-arg", dispatcher=lambda **_: None)
+    assert job_cls.async_work_run_direct(direct_job.pk, "direct-arg") == "ok"
+    direct_job.refresh_from_db()
+    assert direct_job.async_work_status == AsyncTaskStatus.COMPLETED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p1_2_continuation_single_flight_concurrency_and_stale_delivery_rejection(
+    job_models,
+):
+    job_cls, events, behavior = job_models
+
+    # 1. Real concurrent duplicate delivery of same continuation task_id -> only ONE executes
+    job = job_cls.objects.create(title="cont-concurrent")
+    tid_1 = job.async_work_start(dispatcher=lambda **_: None)
+    assert job_cls.async_work_mark_in_progress(job.pk, task_id=tid_1) is True
+    job.refresh_from_db()
+    orig_started_at = job.async_work_started_at
+    job.async_work_on_progress(45, text="batch-1-done", force=True)
+
+    cont_tid_2 = job.async_work_continue(
+        "batch-2",
+        dispatcher=lambda **_: None,
+    )
+    # Concurrent second continue() from stale owner must fail without overwriting task_id
+    with pytest.raises(AsyncTaskInvalidStateError):
+        job.async_work_continue("batch-2-dup", dispatcher=lambda **_: None)
+    job.refresh_from_db()
+    assert job.async_work_task_id == cont_tid_2
+
+    # Stale retry / continuation from batch 1 arriving while batch 2 is pending is rejected
+    stale_ctx = tasks_module.CeleryExecutionContext(
+        task_id=tid_1,
+        retries=1,
+        continuation=True,
+        called_directly=False,
+    )
+    assert (
+        tasks_module._execute_model_async_task(
+            "django_ergo",
+            "asynctestjob",
+            job.pk,
+            "work",
+            "stale-batch-1",
+            execution_context=stale_ctx,
+        )
+        is None
+    )
+    assert events["runs"] == []
+
+    # 4 threads concurrently deliver the exact same continuation task_id
+    barrier = threading.Barrier(4)
+    impl_lock = threading.Lock()
+    impl_calls: list[tuple[Any, int]] = []
+
+    def _batch2_impl(instance: Any, label: str = "") -> str:
+        with impl_lock:
+            impl_calls.append(
+                (instance.async_work_started_at, instance.async_work_progress_pct)
+            )
+        time.sleep(0.05)
+        return f"ran:{label}"
+
+    behavior["on_impl"] = _batch2_impl
+
+    def _deliver_duplicate(_: int) -> Any:
+        try:
+            barrier.wait(timeout=5)
+            ctx = tasks_module.CeleryExecutionContext(
+                task_id=cont_tid_2,
+                hostname="cont-worker",
+                continuation=True,
+                has_continuation_header=True,
+                called_directly=False,
+            )
+            return tasks_module._execute_model_async_task(
+                "django_ergo",
+                "asynctestjob",
+                job.pk,
+                "work",
+                "batch-2",
+                execution_context=ctx,
+            )
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(_deliver_duplicate, range(4)))
+
+    assert outcomes.count("ran:batch-2") == 1
+    assert outcomes.count(None) == 3
+    assert impl_calls == [(orig_started_at, 45)]
+    job.refresh_from_db()
+    assert job.async_work_status == AsyncTaskStatus.COMPLETED
+    assert job.async_work_started_at == orig_started_at
+    assert events["completed"] == [job.pk]
+
+
+def _spawn_worker_thread(
+    pk: Any,
+    task_id: str,
+    hostname: str,
+    *args: Any,
+    errors: list[Exception] | None = None,
+) -> threading.Thread:
+    def _target() -> None:
+        try:
+            tasks_module._execute_model_async_task(
+                "django_ergo",
+                "asynctestjob",
+                pk,
+                "work",
+                *args,
+                execution_context=tasks_module.CeleryExecutionContext(
+                    task_id=task_id,
+                    hostname=hostname,
+                    called_directly=False,
+                ),
+            )
+        except Exception as exc:
+            if errors is not None:
+                errors.append(exc)
+            else:
+                raise
+        finally:
+            connections.close_all()
+
+    thread = threading.Thread(target=_target)
+    thread.start()
+    return thread
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p1_3_stale_worker_cannot_overwrite_newer_run_after_reap(job_models):
+    job_cls, events, behavior = job_models
+    job = job_cls.objects.create(title="fenced-reap")
+    a_entered, a_resume = threading.Event(), threading.Event()
+    b_entered, b_release = threading.Event(), threading.Event()
+    a_obs: dict[str, Any] = {}
+
+    def _impl(instance: Any, worker_tag: str = "") -> Any:
+        if worker_tag == "A":
+            instance.async_work_on_progress(10, text="A-start", force=True)
+            a_entered.set()
+            a_resume.wait(timeout=10)
+            a_obs["cancel_requested"] = instance.async_work_is_cancel_requested()
+            instance.async_work_on_progress(95, text="A-stale", force=True)
+            instance.async_work_flush_progress()
+            try:
+                instance.async_work_continue("A-cont", dispatcher=lambda **_: None)
+                a_obs["continue_succeeded"] = True
+            except AsyncTaskInvalidStateError:
+                a_obs["continue_succeeded"] = False
+            return "A-late-complete"
+        instance.async_work_on_progress(30, text="B-working", force=True)
+        b_entered.set()
+        b_release.wait(timeout=10)
+        return "B-clean-complete"
+
+    behavior["on_impl"] = _impl
+    tid_a = job.async_work_start("A", dispatcher=lambda **_: None)
+    thread_a = _spawn_worker_thread(job.pk, tid_a, "pod-worker-a", "A")
+    assert a_entered.wait(timeout=5)
+
+    job_cls.objects.filter(pk=job.pk).update(
+        async_work_heartbeat_at=timezone.now() - timedelta(minutes=20)
+    )
+    assert reap_stale_tasks(job_cls, "work", pks=[job.pk]) == [job.pk]
+
+    tid_b = job.async_work_start("B", dispatcher=lambda **_: None)
+    thread_b = _spawn_worker_thread(job.pk, tid_b, "pod-worker-b", "B")
+    assert b_entered.wait(timeout=5)
+
+    job.refresh_from_db()
+    b_snapshot = (
+        job.async_work_heartbeat_at,
+        job.async_work_run_id,
+        job.async_work_claim_token,
+    )
+
+    a_resume.set()
+    thread_a.join(timeout=5)
+    assert not thread_a.is_alive()
+    assert a_obs == {"cancel_requested": True, "continue_succeeded": False}
+    assert events["completed"] == []
+
+    job.refresh_from_db()
+    assert (
+        job.async_work_status,
+        job.async_work_task_id,
+        job.async_work_progress_pct,
+        job.async_work_progress_text,
+        job.async_work_worker_hostname,
+    ) == (AsyncTaskStatus.IN_PROGRESS, tid_b, 30, "B-working", "pod-worker-b")
+    assert (
+        job.async_work_heartbeat_at,
+        job.async_work_run_id,
+        job.async_work_claim_token,
+    ) == b_snapshot
+
+    b_release.set()
+    thread_b.join(timeout=5)
+    job.refresh_from_db()
+    assert job.async_work_status == AsyncTaskStatus.COMPLETED
+    assert events["completed"] == [job.pk]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p1_3_stale_worker_failure_cannot_overwrite_after_cancel(job_models):
+    job_cls, _, behavior = job_models
+    job2 = job_cls.objects.create(title="fenced-cancel-fail")
+    a2_entered, a2_resume = threading.Event(), threading.Event()
+    b2_entered, b2_release = threading.Event(), threading.Event()
+    a2_errors: list[Exception] = []
+
+    def _impl_fail(instance: Any, worker_tag: str = "") -> Any:
+        if worker_tag == "A-fail":
+            a2_entered.set()
+            a2_resume.wait(timeout=10)
+            msg = "A-stale-boom"
+            raise RuntimeError(msg)
+        instance.async_work_on_progress(40, text="B2-alive", force=True)
+        b2_entered.set()
+        b2_release.wait(timeout=10)
+        return "B2-ok"
+
+    behavior["on_impl"] = _impl_fail
+    tid_a2 = job2.async_work_start("A-fail", dispatcher=lambda **_: None)
+    thread_a2 = _spawn_worker_thread(
+        job2.pk,
+        tid_a2,
+        "pod-a2",
+        "A-fail",
+        errors=a2_errors,
+    )
+    assert a2_entered.wait(timeout=5)
+
+    assert job2.async_work_cancel(revoker=lambda *_, **__: None) is True
+    tid_b2 = job2.async_work_start("B2", dispatcher=lambda **_: None)
+    thread_b2 = _spawn_worker_thread(job2.pk, tid_b2, "pod-b2", "B2")
+    assert b2_entered.wait(timeout=5)
+
+    a2_resume.set()
+    thread_a2.join(timeout=5)
+    assert len(a2_errors) == 1
+
+    job2.refresh_from_db()
+    assert (
+        job2.async_work_status,
+        job2.async_work_error,
+        job2.async_work_progress_pct,
+        job2.async_work_worker_hostname,
+    ) == (AsyncTaskStatus.IN_PROGRESS, None, 40, "pod-b2")
+
+    b2_release.set()
+    thread_b2.join(timeout=5)
+    job2.refresh_from_db()
+    assert job2.async_work_status == AsyncTaskStatus.COMPLETED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p1_3_stale_worker_returning_continuation_cannot_overwrite_newer_run(
+    job_models,
+):
+    job_cls, _, behavior = job_models
+    job = job_cls.objects.create(title="fenced-cancel-cont")
+    a_entered, a_resume = threading.Event(), threading.Event()
+    b_entered, b_release = threading.Event(), threading.Event()
+    stale_cont_dispatches: list[Any] = []
+
+    def _impl_cont(instance: Any, worker_tag: str = "") -> Any:
+        if worker_tag == "A-cont":
+            a_entered.set()
+            a_resume.wait(timeout=10)
+            return AsyncTaskContinuation(
+                args=("stale-next",),
+                dispatcher=lambda **call: stale_cont_dispatches.append(call),
+            )
+        instance.async_work_on_progress(45, text="B3-alive", force=True)
+        b_entered.set()
+        b_release.wait(timeout=10)
+        return "B3-ok"
+
+    behavior["on_impl"] = _impl_cont
+    tid_a = job.async_work_start("A-cont", dispatcher=lambda **_: None)
+    thread_a = _spawn_worker_thread(job.pk, tid_a, "pod-a3", "A-cont")
+    assert a_entered.wait(timeout=5)
+
+    assert job.async_work_cancel(revoker=lambda *_, **__: None) is True
+    tid_b = job.async_work_start("B3", dispatcher=lambda **_: None)
+    thread_b = _spawn_worker_thread(job.pk, tid_b, "pod-b3", "B3")
+    assert b_entered.wait(timeout=5)
+
+    a_resume.set()
+    thread_a.join(timeout=5)
+    assert stale_cont_dispatches == []
+    job.refresh_from_db()
+    assert (
+        job.async_work_status,
+        job.async_work_task_id,
+        job.async_work_worker_hostname,
+    ) == (AsyncTaskStatus.IN_PROGRESS, tid_b, "pod-b3")
+
+    b_release.set()
+    thread_b.join(timeout=5)
+    job.refresh_from_db()
+    assert job.async_work_status == AsyncTaskStatus.COMPLETED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p1_3_stale_heartbeat_thread_exits_and_deleted_row_stops_cancel_check(
+    job_models,
+):
+    job_cls, _, _ = job_models
+    hb_job = job_cls.objects.create(title="fenced-hb")
+    hb_tid_a = hb_job.async_work_start(dispatcher=lambda **_: None)
+    assert (
+        job_cls.async_work_mark_in_progress(
+            hb_job.pk,
+            task_id=hb_tid_a,
+            worker_hostname="pod-old-hb",
+        )
+        is True
+    )
+    hb_job.refresh_from_db()
+    stale_lease = mixin_module.ExecutionLease(
+        run_id=hb_job.async_work_run_id,
+        claim_token=hb_job.async_work_claim_token,
+        task_id=hb_tid_a,
+    )
+    fast_work_spec = AsyncTaskSpec(
+        task_name="work",
+        prefix="async_work",
+        heartbeat_interval=0.02,
+    )
+    stop_ev, hb_thread = mixin_module._start_heartbeat_thread(
+        job_cls,
+        hb_job.pk,
+        fast_work_spec,
+        "pod-old-hb",
+        stale_lease,
+    )
+    try:
+        assert hb_job.async_work_cancel(revoker=lambda *_, **__: None) is True
+        hb_tid_b = hb_job.async_work_start(dispatcher=lambda **_: None)
+        assert (
+            job_cls.async_work_mark_in_progress(
+                hb_job.pk,
+                task_id=hb_tid_b,
+                worker_hostname="pod-new-hb",
+            )
+            is True
+        )
+        hb_job.refresh_from_db()
+        b_hb_ts = hb_job.async_work_heartbeat_at
+        hb_thread.join(timeout=1.0)
+        assert not hb_thread.is_alive()
+        hb_job.refresh_from_db()
+        assert hb_job.async_work_worker_hostname == "pod-new-hb"
+        assert hb_job.async_work_heartbeat_at == b_hb_ts
+    finally:
+        stop_ev.set()
+        hb_thread.join(timeout=1.0)
+
+    del_job = job_cls.objects.create(title="deleted-stop")
+    job_cls.objects.filter(pk=del_job.pk).delete()
+    assert del_job.async_work_is_cancel_requested() is True
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p1_4_admin_change_permissions_and_inherited_action_filtering(
+    job_models, celery_eager
+):
+    job_cls, _, _ = job_models
+    user_model = get_user_model()
+    ct = ContentType.objects.get_for_model(job_cls)
+    view_perm, _ = Permission.objects.get_or_create(
+        content_type=ct,
+        codename=f"view_{job_cls._meta.model_name}",
+        defaults={"name": "Can view async test job"},
+    )
+    change_perm, _ = Permission.objects.get_or_create(
+        content_type=ct,
+        codename=f"change_{job_cls._meta.model_name}",
+        defaults={"name": "Can change async test job"},
+    )
+
+    view_only_user = user_model.objects.create_user(
+        username="viewer_staff",
+        password="pw",
+        is_staff=True,
+    )
+    view_only_user.user_permissions.add(view_perm)
+
+    editor_user = user_model.objects.create_user(
+        username="editor_staff",
+        password="pw",
+        is_staff=True,
+    )
+    editor_user.user_permissions.add(view_perm, change_perm)
+
+    class PolicyBaseAdmin(admin.ModelAdmin):
+        def get_actions(
+            self, request: Any, *args: Any, **kwargs: Any
+        ) -> dict[str, Any]:
+            actions = super().get_actions(request, *args, **kwargs)
+            actions.pop("async_work_action_reset", None)
+            return actions
+
+    class PolicyJobAdmin(make_async_task_admin_mixin("work"), PolicyBaseAdmin):
+        pass
+
+    class ObjectScopedAdmin(make_async_task_admin_mixin("work"), admin.ModelAdmin):
+        def has_change_permission(self, request: Any, obj: Any = None) -> bool:
+            if not super().has_change_permission(request, obj):
+                return False
+            return not (obj is not None and obj.title == "protected")
+
+    site = admin.AdminSite()
+    policy_admin = PolicyJobAdmin(job_cls, site)
+    scoped_admin = ObjectScopedAdmin(job_cls, site)
+    rf = RequestFactory()
+
+    def _attach_messages(req: Any, user: Any) -> Any:
+        req.user = user
+        req.session = {}
+        req._messages = FallbackStorage(req)
+        return req
+
+    # 1. View-only staff user cannot see ANY of the 5 mutation actions
+    view_get = _attach_messages(rf.get("/admin/"), view_only_user)
+    view_actions = policy_admin.get_actions(view_get)
+    for action_name in (
+        "async_work_action_start",
+        "async_work_action_cancel",
+        "async_work_action_retry_failed",
+        "async_work_action_reset",
+        "async_work_action_reap",
+    ):
+        assert action_name not in view_actions
+
+    # 2. View-only staff user cannot POST any of the 5 mutation actions or call directly
+    pending = job_cls.objects.create(title="perm-pending")
+    running = job_cls.objects.create(
+        title="perm-running",
+        async_work_status=AsyncTaskStatus.IN_PROGRESS,
+        async_work_started_at=timezone.now() - timedelta(minutes=20),
+        async_work_heartbeat_at=timezone.now() - timedelta(minutes=20),
+    )
+    failed = job_cls.objects.create(
+        title="perm-failed",
+        async_work_status=AsyncTaskStatus.FAILED,
+    )
+    all_qs = job_cls.objects.filter(pk__in=[pending.pk, running.pk, failed.pk])
+    for action_name in (
+        "async_work_action_start",
+        "async_work_action_cancel",
+        "async_work_action_retry_failed",
+        "async_work_action_reset",
+        "async_work_action_reap",
+    ):
+        post_req = _attach_messages(
+            rf.post(
+                "/admin/",
+                data={
+                    "action": action_name,
+                    "index": "0",
+                    "_selected_action": [
+                        str(pending.pk),
+                        str(running.pk),
+                        str(failed.pk),
+                    ],
+                },
+            ),
+            view_only_user,
+        )
+        policy_admin.response_action(post_req, all_qs)
+        with pytest.raises(PermissionDenied):
+            getattr(policy_admin, action_name)(post_req, all_qs)
+
+    pending.refresh_from_db()
+    running.refresh_from_db()
+    failed.refresh_from_db()
+    assert pending.async_work_status == AsyncTaskStatus.PENDING
+    assert running.async_work_status == AsyncTaskStatus.IN_PROGRESS
+    assert failed.async_work_status == AsyncTaskStatus.FAILED
+
+    # 3. Editor user sees 4 actions, while inherited PolicyBaseAdmin removal of reset is respected!
+    editor_get = _attach_messages(rf.get("/admin/"), editor_user)
+    editor_actions = policy_admin.get_actions(editor_get)
+    assert "async_work_action_reset" not in editor_actions
+    for allowed_name in (
+        "async_work_action_start",
+        "async_work_action_cancel",
+        "async_work_action_retry_failed",
+        "async_work_action_reap",
+    ):
+        assert allowed_name in editor_actions
+
+    # 4. Object-level has_change_permission(request, obj) protects restricted rows
+    editable = job_cls.objects.create(title="editable")
+    protected = job_cls.objects.create(title="protected")
+    editor_post = _attach_messages(rf.post("/admin/"), editor_user)
+    scoped_admin.async_work_action_start(
+        editor_post,
+        job_cls.objects.filter(pk__in=[editable.pk, protected.pk]),
+    )
+    editable.refresh_from_db()
+    protected.refresh_from_db()
+    assert editable.async_work_status == AsyncTaskStatus.COMPLETED
+    assert protected.async_work_status == AsyncTaskStatus.PENDING
+
+
+class _DeferredRetryError(Exception):
+    pass
+
+
+def _make_idempotent_job_model(runs: list[tuple[int, int]]) -> type[models.Model]:
+    class IdempotentJob(
+        make_async_task_mixin(
+            "sync",
+            preset=AsyncTaskPreset.IDEMPOTENT,
+            lease_timeout=10.0,
+        ),
+        models.Model,
+    ):
+        title = models.CharField(max_length=64, default="idem")
+
+        class Meta:
+            app_label = "django_ergo"
+
+        def __str__(self) -> str:
+            return self.title
+
+        def async_sync_run_async_impl(self) -> str:
+            runs.append((self.pk, self.async_sync_progress_pct))
+            return "resumed-ok"
+
+    return IdempotentJob
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p2_1_idempotent_worker_loss_redelivery_defer_and_reclaim():
+    runs: list[tuple[int, int]] = []
+    idem_cls = _make_idempotent_job_model(runs)
+    _register_test_models([idem_cls])
+    try:
+        job = idem_cls.objects.create(title="worker-lost")
+        tid = job.async_sync_start(dispatcher=lambda **_: None)
+        assert (
+            idem_cls.async_sync_mark_in_progress(
+                job.pk, task_id=tid, worker_hostname="pod-dead-1"
+            )
+            is True
+        )
+        job.refresh_from_db()
+        original_claim, original_started = (
+            job.async_sync_claim_token,
+            job.async_sync_started_at,
+        )
+        job.async_sync_on_progress(55, text="checkpoint-55", force=True)
+
+        retry_calls: list[dict[str, Any]] = []
+
+        def _fake_retry(**retry_kwargs: Any) -> Exception:
+            retry_calls.append(retry_kwargs)
+            return _DeferredRetryError("deferred")
+
+        def _deliver(task_id: str, hostname: str) -> Any:
+            return tasks_module._execute_model_async_task(
+                "django_ergo",
+                "idempotentjob",
+                job.pk,
+                "sync",
+                execution_context=tasks_module.CeleryExecutionContext(
+                    task_id=task_id,
+                    hostname=hostname,
+                    retries=0,
+                    is_eager=False,
+                    called_directly=False,
+                    continuation=False,
+                    retry_fn=_fake_retry,
+                ),
+            )
+
+        # 1. Fresh lease redelivery defers via retry_fn without running or acking
+        with pytest.raises(_DeferredRetryError):
+            _deliver(tid, "pod-live-2")
+        assert runs == []
+        assert len(retry_calls) == 1
+        assert isinstance(retry_calls[0]["exc"], AsyncTaskLeaseActiveError)
+        assert retry_calls[0]["countdown"] > 0
+        job.refresh_from_db()
+        assert (job.async_sync_status, job.async_sync_claim_token) == (
+            AsyncTaskStatus.IN_PROGRESS,
+            original_claim,
+        )
+
+        # 2. Expired lease redelivery atomically reclaims with fresh owner token & resumes
+        idem_cls.objects.filter(pk=job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+        assert _deliver(tid, "pod-recovery-3") == "resumed-ok"
+        assert runs == [(job.pk, 55)]
+        job.refresh_from_db()
+        assert (
+            job.async_sync_status,
+            job.async_sync_started_at,
+            job.async_sync_worker_hostname,
+        ) == (AsyncTaskStatus.COMPLETED, original_started, "pod-recovery-3")
+
+        # 3. Stale redelivery for old task_id after restart is discarded cleanly
+        new_tid = job.async_sync_start(dispatcher=lambda **_: None)
+        assert _deliver(tid, "pod-stale-4") is None
+        assert len(runs) == 1
+
+        # 4. Concurrent expired-lease redeliveries: at most ONE reclaims and executes
+        assert idem_cls.async_sync_mark_in_progress(job.pk, task_id=new_tid) is True
+        idem_cls.objects.filter(pk=job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+        barrier = threading.Barrier(3)
+
+        def _race_reclaim(idx: int) -> str:
+            try:
+                barrier.wait(timeout=5)
+                out = _deliver(new_tid, f"pod-race-{idx}")
+                return "ran" if out == "resumed-ok" else "skipped"
+            except _DeferredRetryError:
+                return "deferred"
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            race_outcomes = list(pool.map(_race_reclaim, range(3)))
+
+        assert race_outcomes.count("ran") == 1
+        assert len(runs) == 2
+    finally:
+        _cleanup_test_models([idem_cls], [(idem_cls, "sync")])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p2_2_broker_failure_does_not_escape_on_commit_when_row_vanished_or_changed(
+    job_models, celery_eager, caplog
+):
+    job_cls, _, behavior = job_models
+
+    def _broken_broker(**_: Any) -> None:
+        msg = "broker connection lost"
+        raise ConnectionError(msg)
+
+    # 1. Row deleted before commit
+    del_job = job_cls.objects.create(title="vanish-before-commit")
+    sentinel_deleted: list[str] = []
+    with (
+        caplog.at_level(logging.WARNING, logger="django_ergo.async_tasks.mixin"),
+        transaction.atomic(),
+    ):
+        del_job.async_work_start(dispatcher=_broken_broker)
+        transaction.on_commit(lambda: sentinel_deleted.append("after-delete"))
+        del_job.delete()
+    assert sentinel_deleted == ["after-delete"]
+
+    # 2. Row task_id changed / superseded before commit
+    sup_job = job_cls.objects.create(title="superseded-before-commit")
+    sentinel_superseded: list[str] = []
+    with transaction.atomic():
+        sup_job.async_work_start(dispatcher=_broken_broker)
+        transaction.on_commit(lambda: sentinel_superseded.append("after-supersede"))
+        job_cls.objects.filter(pk=sup_job.pk).update(async_work_task_id="newer-task-id")
+    assert sentinel_superseded == ["after-supersede"]
+    sup_job.refresh_from_db()
+    assert sup_job.async_work_status == AsyncTaskStatus.QUEUED
+    assert sup_job.async_work_task_id == "newer-task-id"
+
+    # 3. Row cancelled before commit
+    can_job = job_cls.objects.create(title="cancelled-before-commit")
+    sentinel_cancelled: list[str] = []
+    with transaction.atomic():
+        can_job.async_work_start(dispatcher=_broken_broker)
+        transaction.on_commit(lambda: sentinel_cancelled.append("after-cancel"))
+        can_job.async_work_cancel(reason="user-cancel", revoker=lambda *_, **__: None)
+    assert sentinel_cancelled == ["after-cancel"]
+    can_job.refresh_from_db()
+    assert can_job.async_work_status == AsyncTaskStatus.CANCELLED
+
+    # 4. Genuine eager implementation exception STILL propagates
+    eager_fail = job_cls.objects.create(title="eager-impl-boom")
+    behavior["on_impl"] = lambda _inst: (_ for _ in ()).throw(
+        ValueError("genuine impl error")
+    )
+    with pytest.raises(ValueError, match="genuine impl error"):
+        eager_fail.async_work_start()
+    eager_fail.refresh_from_db()
+    assert eager_fail.async_work_status == AsyncTaskStatus.FAILED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p2_3_cancel_revokes_only_after_enclosing_transaction_commits(job_models):
+    job_cls, events, _ = job_models
+
+    # 1. Outer transaction rollback -> NO revoke, NO on_cancelled, DB stays QUEUED
+    job_rb = job_cls.objects.create(title="cancel-rollback")
+    tid_rb = job_rb.async_work_start(dispatcher=lambda **_: None)
+    revoked_rb: list[str] = []
+
+    def _cancel_and_rollback() -> None:
+        with transaction.atomic():
+            ok = job_rb.async_work_cancel(
+                reason="rolled-back",
+                revoker=lambda tid, **_: revoked_rb.append(tid),
+            )
+            assert ok is True
+            assert revoked_rb == []
+            assert events["cancelled"] == []
+            msg = "rollback-cancel"
+            raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="rollback-cancel"):
+        _cancel_and_rollback()
+
+    assert revoked_rb == []
+    assert events["cancelled"] == []
+    job_rb.refresh_from_db()
+    assert job_rb.async_work_status == AsyncTaskStatus.QUEUED
+    assert job_rb.async_work_task_id == tid_rb
+
+    # 2. Outer transaction commit -> NO revoke before commit, revokes exact task_id after commit
+    job_ok = job_cls.objects.create(title="cancel-commit")
+    tid_ok = job_ok.async_work_start(dispatcher=lambda **_: None)
+    revoked_ok: list[str] = []
+
+    with transaction.atomic():
+        ok = job_ok.async_work_cancel(
+            reason="committed-cancel",
+            revoker=lambda tid, **_: revoked_ok.append(tid),
+        )
+        assert ok is True
+        assert revoked_ok == []
+        assert events["cancelled"] == []
+
+    assert revoked_ok == [tid_ok]
+    assert events["cancelled"] == [(job_ok.pk, "committed-cancel")]
+    job_ok.refresh_from_db()
+    assert job_ok.async_work_status == AsyncTaskStatus.CANCELLED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_p3_1_progress_is_monotonic_within_run_and_resets_on_new_run(job_models):
+    job_cls, _, _ = job_models
+    job = job_cls.objects.create(title="monotonic-progress")
+
+    # 1. Out-of-order percentages on same instance: 80 -> 20 stays at 80
+    assert job.async_work_on_progress(80, text="at 80", force=True) == 80
+    assert job.async_work_on_progress(20, text="stale 20", force=True) == 80
+    assert job.async_work_progress_pct == 80
+    assert job.async_work_progress_text == "at 80"
+    job.refresh_from_db()
+    assert job.async_work_progress_pct == 80
+    assert job.async_work_progress_text == "at 80"
+
+    # 2. Separate instance holding older state cannot overwrite DB backwards
+    stale_instance = job_cls.objects.get(pk=job.pk)
+    stale_instance.async_work_progress_pct = 0
+    stale_instance.async_work_on_progress(25, text="stale 25", force=True)
+    job.refresh_from_db()
+    assert job.async_work_progress_pct == 80
+    assert job.async_work_progress_text == "at 80"
+
+    # 3. Concurrent progress callbacks stay monotonic and settle at the highest value
+    conc_job = job_cls.objects.create(title="monotonic-concurrent")
+    percentages = [80, 15, 60, 25, 90, 40, 10, 75]
+    barrier = threading.Barrier(len(percentages))
+
+    def _report(pct: int) -> int:
+        try:
+            barrier.wait(timeout=5)
+            return conc_job.async_work_on_progress(pct, text=f"pct-{pct}", force=True)
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=len(percentages)) as pool:
+        list(pool.map(_report, percentages))
+
+    conc_job.refresh_from_db()
+    assert conc_job.async_work_progress_pct == 90
+
+    # 4. New run resets the monotonic floor cleanly back to 0
+    conc_job.async_work_start(dispatcher=lambda **_: None)
+    assert conc_job.async_work_progress_pct == 0
+    assert conc_job.async_work_on_progress(10, text="fresh-10", force=True) == 10
+    conc_job.refresh_from_db()
+    assert conc_job.async_work_progress_pct == 10
+    assert conc_job.async_work_progress_text == "fresh-10"

@@ -9,6 +9,7 @@ from typing import Any
 
 from django.contrib import admin
 from django.contrib import messages
+from django.core.exceptions import PermissionDenied
 from django.utils import timezone
 from django.utils.html import format_html
 
@@ -156,15 +157,41 @@ def _render_heartbeat_display(obj: Any, spec: _AdminTaskSpec) -> str:
     return local_hb.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _filter_permitted_objects(
+    model_admin: Any,
+    request: HttpRequest,
+    queryset: QuerySet[Any],
+    spec: _AdminTaskSpec,
+) -> list[Any]:
+    if not model_admin.has_change_permission(request):
+        msg = f"User lacks change permission for {spec.label} task action."
+        raise PermissionDenied(msg)
+    permitted: list[Any] = []
+    denied = 0
+    for obj in queryset:
+        if model_admin.has_change_permission(request, obj):
+            permitted.append(obj)
+        else:
+            denied += 1
+    if denied:
+        model_admin.message_user(
+            request,
+            f"Skipped {denied} {spec.label} task(s) (no change permission).",
+            level=messages.WARNING,
+        )
+    return permitted
+
+
 def _run_start_action(
     model_admin: Any,
     request: HttpRequest,
     queryset: QuerySet[Any],
     spec: _AdminTaskSpec,
 ) -> None:
+    permitted = _filter_permitted_objects(model_admin, request, queryset, spec)
     started = 0
     skipped = 0
-    for obj in queryset:
+    for obj in permitted:
         try:
             getattr(obj, f"{spec.prefix}_start")()
             started += 1
@@ -190,9 +217,10 @@ def _run_cancel_action(
     queryset: QuerySet[Any],
     spec: _AdminTaskSpec,
 ) -> None:
+    permitted = _filter_permitted_objects(model_admin, request, queryset, spec)
     cancelled = 0
     skipped = 0
-    for obj in queryset:
+    for obj in permitted:
         if getattr(obj, f"{spec.prefix}_cancel")():
             cancelled += 1
         else:
@@ -217,9 +245,10 @@ def _run_retry_failed_action(
     queryset: QuerySet[Any],
     spec: _AdminTaskSpec,
 ) -> None:
+    permitted = _filter_permitted_objects(model_admin, request, queryset, spec)
     retried = 0
     skipped = 0
-    for obj in queryset:
+    for obj in permitted:
         current_status = getattr(obj, f"{spec.prefix}_status", None)
         if current_status not in _RETRYABLE_ADMIN_STATUSES:
             skipped += 1
@@ -249,15 +278,17 @@ def _run_reset_action(
     queryset: QuerySet[Any],
     spec: _AdminTaskSpec,
 ) -> None:
+    permitted = _filter_permitted_objects(model_admin, request, queryset, spec)
     count = 0
-    for obj in queryset:
+    for obj in permitted:
         getattr(obj, f"{spec.prefix}_reset")()
         count += 1
-    model_admin.message_user(
-        request,
-        f"Reset {count} {spec.label} task(s) to pending.",
-        level=messages.SUCCESS,
-    )
+    if count:
+        model_admin.message_user(
+            request,
+            f"Reset {count} {spec.label} task(s) to pending.",
+            level=messages.SUCCESS,
+        )
 
 
 def _run_reap_action(
@@ -266,7 +297,8 @@ def _run_reap_action(
     queryset: QuerySet[Any],
     spec: _AdminTaskSpec,
 ) -> None:
-    selected_pks = set(queryset.values_list("pk", flat=True))
+    permitted = _filter_permitted_objects(model_admin, request, queryset, spec)
+    selected_pks = {obj.pk for obj in permitted}
     if not selected_pks:
         return
     reaped = reap_stale_tasks(
@@ -336,7 +368,10 @@ def _build_admin_displays(spec: _AdminTaskSpec) -> dict[str, Any]:
 
 
 def _build_admin_actions(spec: _AdminTaskSpec) -> dict[str, Any]:
-    @admin.action(description=f"Start selected {spec.label} tasks")
+    @admin.action(
+        description=f"Start selected {spec.label} tasks",
+        permissions=["change"],
+    )
     def action_start(
         self: Any,
         request: HttpRequest,
@@ -344,7 +379,10 @@ def _build_admin_actions(spec: _AdminTaskSpec) -> dict[str, Any]:
     ) -> None:
         _run_start_action(self, request, queryset, spec)
 
-    @admin.action(description=f"Cancel selected {spec.label} tasks")
+    @admin.action(
+        description=f"Cancel selected {spec.label} tasks",
+        permissions=["change"],
+    )
     def action_cancel(
         self: Any,
         request: HttpRequest,
@@ -352,7 +390,10 @@ def _build_admin_actions(spec: _AdminTaskSpec) -> dict[str, Any]:
     ) -> None:
         _run_cancel_action(self, request, queryset, spec)
 
-    @admin.action(description=f"Retry failed selected {spec.label} tasks")
+    @admin.action(
+        description=f"Retry failed selected {spec.label} tasks",
+        permissions=["change"],
+    )
     def action_retry_failed(
         self: Any,
         request: HttpRequest,
@@ -360,7 +401,10 @@ def _build_admin_actions(spec: _AdminTaskSpec) -> dict[str, Any]:
     ) -> None:
         _run_retry_failed_action(self, request, queryset, spec)
 
-    @admin.action(description=f"Reset selected {spec.label} tasks")
+    @admin.action(
+        description=f"Reset selected {spec.label} tasks",
+        permissions=["change"],
+    )
     def action_reset(
         self: Any,
         request: HttpRequest,
@@ -368,7 +412,10 @@ def _build_admin_actions(spec: _AdminTaskSpec) -> dict[str, Any]:
     ) -> None:
         _run_reset_action(self, request, queryset, spec)
 
-    @admin.action(description=f"Reap stale selected {spec.label} tasks")
+    @admin.action(
+        description=f"Reap stale selected {spec.label} tasks",
+        permissions=["change"],
+    )
     def action_reap(
         self: Any,
         request: HttpRequest,
@@ -385,24 +432,26 @@ def _build_admin_actions(spec: _AdminTaskSpec) -> dict[str, Any]:
     }
 
 
-def _merge_task_actions(
+def _action_entry_name(entry: Any) -> str:
+    return entry.name if hasattr(entry, "name") else entry[1]
+
+
+def _merge_base_task_actions(
     model_admin: Any,
-    actions: dict[str, Any],
+    base_actions: list[Any],
     spec: _AdminTaskSpec,
     extra_args: tuple[Any, ...],
     extra_kwargs: dict[str, Any],
-) -> dict[str, Any]:
-    if model_admin.actions is None:
-        return actions
+) -> list[Any]:
+    existing_names = {_action_entry_name(entry) for entry in base_actions}
+    merged = list(base_actions)
     for action_name in spec.action_names:
-        if action_name not in actions:
+        if action_name not in existing_names:
             resolved = model_admin.get_action(action_name, *extra_args, **extra_kwargs)
             if resolved is not None:
-                resolved_name = (
-                    resolved.name if hasattr(resolved, "name") else resolved[1]
-                )
-                actions[resolved_name] = resolved
-    return actions
+                merged.append(resolved)
+                existing_names.add(_action_entry_name(resolved))
+    return merged
 
 
 def make_async_task_admin_mixin(
@@ -421,10 +470,12 @@ def make_async_task_admin_mixin(
     - ``async_{task_name}_worker_hostname_display``: executing worker hostname (or ``—``)
     - ``async_{task_name}_heartbeat_display``: last heartbeat timestamp (or ``—``)
     - Automatic readonly protection via ``get_readonly_fields()`` plus
-      ``get_async_{task_name}_readonly_fields()`` for all 10 task fields
+      ``get_async_{task_name}_readonly_fields()`` for all 12 task fields
     - ``get_async_{task_name}_fieldset()``: collapsible fieldset definition
-    - Safe admin actions to start, cancel, retry failed, reset, and reap stale rows
-      (automatically registered via ``get_actions`` so multiple task admin mixins compose).
+    - Safe change-permissioned admin actions to start, cancel, retry failed, reset,
+      and reap stale rows (registered via ``_get_base_actions`` so Django's
+      permission checks, inherited ``get_actions`` filtering, and multi-mixin
+      composition all work natively).
     """
     clean_name = validate_task_name(task_name)
     prefix = f"async_{clean_name}"
@@ -445,6 +496,8 @@ def make_async_task_admin_mixin(
             f"{prefix}_traceback",
             f"{prefix}_progress_pct",
             f"{prefix}_progress_text",
+            f"{prefix}_run_id",
+            f"{prefix}_claim_token",
         ),
         start_action_name=f"{prefix}_action_start",
         cancel_action_name=f"{prefix}_action_cancel",
@@ -476,14 +529,13 @@ def make_async_task_admin_mixin(
             options["classes"] = ("collapse",)
         return (title or f"{label} Async Task", options)
 
-    def get_actions(
+    def _get_base_actions(
         self: Any,
-        request: HttpRequest,
         *args: Any,
         **kwargs: Any,
-    ) -> dict[str, Any]:
-        actions = super(mixin_cls, self).get_actions(request, *args, **kwargs)  # type: ignore[misc]
-        return _merge_task_actions(self, actions, spec, args, kwargs)
+    ) -> list[Any]:
+        base_actions = super(mixin_cls, self)._get_base_actions(*args, **kwargs)  # type: ignore[misc]
+        return _merge_base_task_actions(self, base_actions, spec, args, kwargs)
 
     class_name = f"Async{_to_pascal_case(clean_name)}TaskAdminMixin"
     attrs: dict[str, Any] = {
@@ -492,7 +544,7 @@ def make_async_task_admin_mixin(
         f"get_{prefix}_readonly_fields": get_readonly_task_fields,
         f"get_{prefix}_fieldset": get_task_fieldset,
         "get_readonly_fields": get_readonly_fields,
-        "get_actions": get_actions,
+        "_get_base_actions": _get_base_actions,
         **_build_admin_displays(spec),
         **_build_admin_actions(spec),
     }

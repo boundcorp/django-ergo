@@ -59,14 +59,17 @@ def _context_from_celery_task(task_self: Any) -> CeleryExecutionContext:
     is_eager = bool(getattr(req, "is_eager", False))
     called_directly = bool(getattr(req, "called_directly", False))
     headers = getattr(req, "headers", None) or {}
-    continuation = bool(headers.get(CONTINUATION_HEADER, False)) or retries > 0
+    has_continuation_header = bool(headers.get(CONTINUATION_HEADER, False))
+    continuation = has_continuation_header or retries > 0
     retry_fn = None if called_directly else getattr(task_self, "retry", None)
     return CeleryExecutionContext(
         task_id=task_id,
         hostname=hostname,
         retries=retries,
         is_eager=is_eager,
+        called_directly=called_directly,
         continuation=continuation,
+        has_continuation_header=has_continuation_header,
         retry_fn=retry_fn,
     )
 
@@ -91,7 +94,7 @@ def _execute_model_async_task(
         )
         raise AsyncTaskError(msg)
 
-    ctx = execution_context or CeleryExecutionContext()
+    ctx = execution_context or CeleryExecutionContext(called_directly=True)
     id_token = CURRENT_CELERY_TASK_ID.set(ctx.task_id)
     ctx_token = CURRENT_CELERY_EXECUTION.set(ctx)
     try:

@@ -170,9 +170,11 @@ Default field naming is `async_<name>_*`, which matches Storytime's existing `pr
 | `async_<name>_progress_pct` | `IntegerField(default=0)` |
 | `async_<name>_progress_text` | `TextField(null=True, blank=True)` |
 
-Only two additive, backwards-compatible columns are added on adoption (nullable or empty-string default, safe for online zero-downtime `ADD COLUMN` in PostgreSQL):
+Only four additive, backwards-compatible columns are added on adoption (nullable or empty-string default, safe for online zero-downtime `ADD COLUMN` in PostgreSQL):
 - `async_<name>_heartbeat_at` (`DateTimeField(null=True, blank=True)`)
 - `async_<name>_worker_hostname` (`CharField(max_length=255, blank=True, default="")`)
+- `async_<name>_run_id` (`CharField(max_length=64, blank=True, default="")`) — unique logical run generation assigned per `start()`, preserved across continuations/retries
+- `async_<name>_claim_token` (`CharField(max_length=64, blank=True, default="")`) — atomic delivery/execution ownership token (`""` idle/queued, `"owner:<uuid>"` active worker lease, `"pending"` awaiting expected continuation/retry delivery, `"handoff"` custom continuation handoff)
 
 ---
 
@@ -195,7 +197,8 @@ Only two additive, backwards-compatible columns are added on adoption (nullable 
 
 - `AsyncTaskError`: base exception for all `django_ergo.async_tasks` errors.
 - `AlreadyRunningError` (alias of `AsyncTaskAlreadyRunningError(AsyncTaskError)`): raised by `start()` when a row is already `QUEUED` or `IN_PROGRESS` unless `force=True`.
-- `AsyncTaskInvalidStateError(AsyncTaskError)`: raised when starting an unsaved instance (`pk is None`), continuing a non-`IN_PROGRESS` row, or restarting a terminal task with `allow_restart=False` and `force=False`.
+- `AsyncTaskInvalidStateError(AsyncTaskError)`: raised when starting an unsaved instance (`pk is None`), continuing a non-`IN_PROGRESS` or non-owned row, or restarting a terminal task with `allow_restart=False` and `force=False`.
+- `AsyncTaskLeaseActiveError(AsyncTaskError)`: raised (or passed to Celery `retry(...)`) when an `idempotent` (`reject_on_worker_lost=True`) redelivery arrives while another live worker's lease is still fresh.
 
 ### `AsyncTaskContinuation`
 
@@ -231,6 +234,7 @@ make_async_task_mixin(
     advisory_lock_key: str | Callable[[models.Model], str] | None = None,
     progress_min_interval_seconds: float = 1.0,
     progress_min_pct_delta: int = 5,
+    lease_timeout: float | timedelta = 300.0,
 )
 ```
 
@@ -250,6 +254,8 @@ make_async_task_mixin(
 | `{prefix}_traceback` | `TextField(null=True, blank=True)` |
 | `{prefix}_progress_pct` | `IntegerField(default=0)` |
 | `{prefix}_progress_text` | `TextField(null=True, blank=True)` |
+| `{prefix}_run_id` | `CharField(max_length=64, blank=True, default="")` |
+| `{prefix}_claim_token` | `CharField(max_length=64, blank=True, default="")` |
 
 #### Generated Methods (`prefix = f"async_{task_name}"`)
 
@@ -257,24 +263,25 @@ make_async_task_mixin(
 - **`@classmethod {prefix}_get_spec() -> AsyncTaskSpec`**: returns the immutable `AsyncTaskSpec`.
 - **`{prefix}_start(*args, apply_options=None, force=False, use_on_commit=True, dispatcher=None, **kwargs) -> str`**:
   - Executes a single atomic CAS `UPDATE ... WHERE pk=... AND status IN (...)` -> `QUEUED` (bypassing status checks only when `force=True`).
-  - Pre-assigns a UUID `task_id` (or uses `apply_options["task_id"]`), records queue timestamp in `heartbeat_at`, clears `worker_hostname`/`error`/`traceback`/`progress`, and schedules Celery dispatch via `transaction.on_commit()` (or immediately when `use_on_commit=False`).
-  - Catches any broker/dispatch exception, logs via `logger.exception(...)`, and atomically marks the row `FAILED` if still in `PENDING`/`QUEUED`.
+  - Pre-assigns a UUID `task_id` (or uses `apply_options["task_id"]`) and fresh `run_id`, clears `claim_token`/`worker_hostname`/`error`/`traceback`/`progress`, records queue timestamp in `heartbeat_at`, and schedules Celery dispatch via `transaction.on_commit()` (or immediately when `use_on_commit=False`).
+  - Catches any broker/dispatch exception, logs via `logger.exception(...)`, and atomically marks the row `FAILED` if still in `PENDING`/`QUEUED` for that `task_id`/`run_id`. If the row was deleted, cancelled, or superseded before commit, logs cleanly and returns without aborting subsequent `on_commit` callbacks (genuine eager implementation exceptions still propagate).
 - **`{prefix}_continue(*args, countdown=None, apply_options=None, use_on_commit=True, dispatcher=None, **kwargs) -> str`**:
-  - Enqueues a continuation batch for an `IN_PROGRESS` row via `transaction.on_commit()` while preserving `IN_PROGRESS` state (and marking `FAILED` if broker dispatch fails).
-- **`@classmethod {prefix}_mark_in_progress(cls, pk, *, continuation=False, task_id=None, worker_hostname=None) -> bool`**:
-  - First claim (`continuation=False`): transitions `QUEUED -> IN_PROGRESS`, setting `started_at`, `heartbeat_at`, `worker_hostname`, and `task_id`.
-  - Continuation claim (`continuation=True`): updates `IN_PROGRESS -> IN_PROGRESS`, preserving `started_at` and `progress_pct` while refreshing `heartbeat_at`, `worker_hostname`, and `task_id`.
-- **`@classmethod {prefix}_run(cls, pk, *args, **kwargs)`**:
-  - Acquires optional PostgreSQL session advisory lock (`pg_try_advisory_lock`, released via `pg_advisory_unlock` in `finally`; safe in-process lock fallback on non-PostgreSQL backends). Skips cleanly without corrupting state if the lock is already held.
-  - Claims via `_mark_in_progress`, optionally runs a background heartbeat thread, executes `run_async_impl`, handles `retry_on`/`max_retries` (preserving `IN_PROGRESS` state across retries), handles `AsyncTaskContinuation`, or atomically finalizes `COMPLETED` / `FAILED`.
+  - Atomically fences on the active `(run_id, claim_token)` owner (or `"handoff"` state after a custom continuation), transitions `claim_token -> "pending"` with the next `task_id`, and enqueues a continuation batch via `transaction.on_commit()` while preserving `IN_PROGRESS` state, `started_at`, and `progress_pct`. Concurrent or non-owner `continue()` calls fail with `AsyncTaskInvalidStateError`.
+- **`@classmethod {prefix}_mark_in_progress(cls, pk, *, continuation=False, task_id=None, worker_hostname=None, allow_direct=False) -> bool`**:
+  - First claim (`continuation=False`): transitions `QUEUED -> IN_PROGRESS`, requiring the delivery `task_id` to match the persisted expected `task_id` and `claim_token == ""`, and minting a fresh `"owner:<uuid>"` token.
+  - Continuation claim (`continuation=True`): atomically consumes `claim_token == "pending"` for the matching `task_id` into a fresh `"owner:<uuid>"` token ONCE (guaranteeing single-flight execution across duplicate or stale continuation deliveries), preserving `started_at`, `run_id`, and `progress_pct`.
+- **`@classmethod {prefix}_run(cls, pk, *args, **kwargs)`** and **`@classmethod {prefix}_run_direct(cls, pk, *args, **kwargs)`**:
+  - `_run` requires a matching Celery delivery `task_id` for broker/eager deliveries; `_run_direct` provides an explicit path for direct invocations without a Celery delivery context.
+  - For `idempotent` (`reject_on_worker_lost=True`) worker-loss redeliveries matching the persisted `task_id` while `IN_PROGRESS`: atomically reclaims with a fresh `claim_token` if the prior lease exceeded `lease_timeout`, or defers via Celery `retry(...)` with backoff if the prior lease is still fresh (never executing concurrently or silently acknowledging).
+  - Captures immutable `(run_id, claim_token)` at claim time and fences every DB write (heartbeats, progress updates, retries, continuations, completion, and failure) so stale/reaped/cancelled workers can never overwrite a newer run or fire hooks for it.
 - **`{prefix}_run_async_impl(self, *args, **kwargs)`**: override on your concrete model.
 - **`{prefix}_cancel(self, reason="Cancelled", *, terminate=True, signal="SIGTERM", revoker=None) -> bool`**:
-  - Atomically transitions `PENDING`, `QUEUED`, or `IN_PROGRESS` rows to `CANCELLED` without clobbering terminal states.
-  - Calls `current_app.control.revoke(task_id, terminate=terminate, signal=signal)` (or custom `revoker`), swallowing broker errors so DB cancellation never rolls back.
-- **`{prefix}_is_cancel_requested(self) -> bool`** (and alias `{prefix}_is_cancelled(self) -> bool`): executes a fresh DB check (`status == CANCELLED`) for cooperative cancellation inside loops and `--pool solo` workers.
-- **`{prefix}_reset(self) -> None`**: resets all 10 fields back to initial `PENDING` state (`task_id=None`, `worker_hostname=""`, `progress_pct=0`, etc.).
+  - Atomically transitions `PENDING`, `QUEUED`, or `IN_PROGRESS` rows to `CANCELLED` (clearing `claim_token`) without clobbering terminal states.
+  - Schedules `current_app.control.revoke(task_id, terminate=terminate, signal=signal)` (or custom `revoker`) and `on_cancelled(reason)` via `transaction.on_commit(...)` so an enclosing transaction rollback never revokes an active task, while swallowing broker revoke errors inside the post-commit callback.
+- **`{prefix}_is_cancel_requested(self) -> bool`** (and alias `{prefix}_is_cancelled(self) -> bool`): executes a fresh DB check that treats explicit `CANCELLED` status, deleted rows, or loss of active `(run_id, claim_token)` ownership as a stop request for cooperative cancellation inside loops and `--pool solo` workers.
+- **`{prefix}_reset(self) -> None`**: resets all 12 fields back to initial `PENDING` state (`task_id=None`, `worker_hostname=""`, `run_id=""`, `claim_token=""`, `progress_pct=0`, etc.).
 - **`@classmethod {prefix}_recover_stale(cls, *, stale_after=timedelta(minutes=5), now=None, status=TIMED_OUT, worker_hostname=None, queued_stale_after=None, pks=None) -> list`**: convenience classmethod delegating to `recover_stale` / `reap_stale_tasks`.
-- **`{prefix}_on_progress(self, progress_pct: int, text: str | None = None, *, force: bool = False, min_interval_seconds: float | None = None, min_pct_delta: int | None = None) -> int`**: clamps percentage to `0..100` and debounces DB writes using `min_interval_seconds=1.0` or `min_pct_delta=5` (always flushing on first update, `force=True`, `100%`, and automatically flushing any pending progress on task continuation, completion, retry, or failure). Also provides `{prefix}_flush_progress() -> bool`.
+- **`{prefix}_on_progress(self, progress_pct: int, text: str | None = None, *, force: bool = False, min_interval_seconds: float | None = None, min_pct_delta: int | None = None) -> int`**: clamps percentage to `0..100`, enforces monotonic non-decreasing progress within a run via per-instance locking + DB `Greatest(...)` fenced by `(run_id, claim_token)` (resetting the floor only on a new run/reset), and debounces DB writes using `min_interval_seconds=1.0` or `min_pct_delta=5` (always flushing on first update, `force=True`, `100%`, and automatically flushing any pending progress on task continuation, completion, retry, or failure). Also provides `{prefix}_flush_progress() -> bool`.
 - **Lifecycle Hooks**: `{prefix}_on_complete()`, `{prefix}_on_cancelled(reason)`, `{prefix}_on_reaped(reason)`, `{prefix}_classify_exception(exc) -> str`.
 - **ETA Helpers**: `{prefix}_get_eta_remaining() -> float | None`, `{prefix}_get_eta_datetime() -> datetime | None`.
 
@@ -326,13 +333,13 @@ class VideoJobAdmin(
         )
 ```
 
-Each mixin subclasses `AsyncTaskAdminMixin`, automatically adds all 10 task fields to `get_readonly_fields()`, and automatically registers five safe admin actions (`start`, `cancel`, `retry_failed`, `reset`, and lease-aware `reap`) via `get_actions()`, so multiple admin mixins compose cleanly on one `ModelAdmin`.
+Each mixin subclasses `AsyncTaskAdminMixin`, automatically adds all 12 task fields to `get_readonly_fields()`, and registers five change-permissioned (`permissions=["change"]`) admin actions (`start`, `cancel`, `retry_failed`, `reset`, and lease-aware `reap`) via `_get_base_actions()`, so Django's `has_change_permission(request)` filtering, object-level `has_change_permission(request, obj)` checks, inherited `get_actions()` suppression policies, and multi-mixin composition all work natively.
 
 ---
 
 ## Deterministic Multi-Mixin Migrations
 
-`make_async_task_mixin("render")` generates an abstract `models.Model` subclass with a deterministic class name (`AsyncRenderTaskMixin`), deterministic field names (`async_render_*`), and deterministic `TextChoices` definitions. Combining multiple mixins on a single model (`make_async_task_mixin("render")` and `make_async_task_mixin("transcribe")`) produces 20 distinct columns with zero collisions and zero spurious migrations on repeat `makemigrations` runs.
+`make_async_task_mixin("render")` generates an abstract `models.Model` subclass with a deterministic class name (`AsyncRenderTaskMixin`), deterministic field names (`async_render_*`), and deterministic `TextChoices` definitions. Combining multiple mixins on a single model (`make_async_task_mixin("render")` and `make_async_task_mixin("transcribe")`) produces 24 distinct columns with zero collisions and zero spurious migrations on repeat `makemigrations` runs.
 
 ---
 
