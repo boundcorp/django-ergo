@@ -322,6 +322,7 @@ def _thread_row(session, current, signals: dict, blocked: dict) -> dict:
         },
         "summary": _clip(session.compaction, SUMMARY_CHARS) or None,
         "summary_at": _iso(session.compaction_at),
+        "tags": list(getattr(session, "tags", None) or []),
         "latest_reply": (
             {
                 "type": session.reply_type or "message",
@@ -339,8 +340,10 @@ def _thread_row(session, current, signals: dict, blocked: dict) -> dict:
     return row
 
 
-def _threads(ctx, names, *, limit, offset, **_) -> tuple[list, dict]:
-    scoped = _sessions(ctx, names)
+def _threads(ctx, names, *, limit, offset, tags=None, **_) -> tuple[list, dict]:
+    from django_ergo.bots.tags import filter_sessions
+
+    scoped = filter_sessions(_sessions(ctx, names), tags)
     qs = scoped.filter(
         ~Q(status="completed") | Q(metadata__bot_role__in=list(roles.TOP))
     )
@@ -367,9 +370,11 @@ def _threads(ctx, names, *, limit, offset, **_) -> tuple[list, dict]:
     return rows, {**meta, "offset": offset, "more": offset + len(rows) < total}
 
 
-def _resolved(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
+def _resolved(ctx, names, *, limit, cutoff, tags=None, **_) -> tuple[list, dict]:
+    from django_ergo.bots.tags import filter_sessions
+
     qs = (
-        _sessions(ctx, names)
+        filter_sessions(_sessions(ctx, names), tags)
         .filter(status="completed", updated_at__gte=cutoff)
         .exclude(metadata__bot_role__in=list(roles.TOP))
     )
@@ -380,6 +385,7 @@ def _resolved(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
         rows.append(
             {
                 **session_ref(session),
+                "tags": list(getattr(session, "tags", None) or []),
                 "resolved_at": meta.get("archived_at") or _iso(session.updated_at),
                 "resolved_by": meta.get("resolved_by"),
                 "resolved_summary": _clip(meta.get("resolved_summary"), SUMMARY_CHARS)
@@ -581,11 +587,15 @@ def portfolio_status(  # noqa: PLR0913
     offset: int = 0,
     resolved_limit: int = 0,
     sources: list[str] | None = None,
+    tags: str | list[str] | None = None,
 ) -> dict:
     """The stored snapshot (see the module docstring). ``bot`` narrows the scope,
     ``lookback_hours`` bounds resolved work, workers, files and closed PRs, and
     ``limit``/``offset`` page the active threads. A failing source is reported in
     ``errors`` and the rest still return."""
+    from django_ergo.bots.tags import parse_tag_filters
+
+    parse_tag_filters(tags)
     now = timezone.now()
     try:
         hours = max(1, min(int(lookback_hours), MAX_LOOKBACK_HOURS))
@@ -595,7 +605,11 @@ def portfolio_status(  # noqa: PLR0913
     names = [b.name for b in bots]
     wanted = [s for s in SOURCES if not sources or s in sources]
     cutoff = now - timedelta(hours=hours)
-    common = {"cutoff": cutoff, "offset": max(int(offset or 0), 0)}
+    common = {
+        "cutoff": cutoff,
+        "offset": max(int(offset or 0), 0),
+        "tags": tags,
+    }
     result: dict = {
         "snapshot": {
             "mode": "stored_snapshot",

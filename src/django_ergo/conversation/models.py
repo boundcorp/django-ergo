@@ -2,6 +2,8 @@ import uuid
 
 from django import VERSION as DJANGO_VERSION
 from django.contrib.auth import get_user_model
+from django.contrib.postgres.fields import ArrayField
+from django.contrib.postgres.indexes import GinIndex
 from django.db import models
 from django.db import router
 from django.db import transaction
@@ -122,6 +124,9 @@ class ConversationSession(TimeStampedMixin):
     )
     # When the session's owner last looked at it (replies after this are unread).
     read_at = models.DateTimeField(null=True, blank=True)
+    # Active tags ("key:value" or bare "key"), denormalized from ThreadTag.
+    # Written only by bots.tags.set_tags().
+    tags = ArrayField(models.CharField(max_length=200), default=list, blank=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -129,6 +134,7 @@ class ConversationSession(TimeStampedMixin):
             models.Index(fields=["user", "-created_at"]),
             models.Index(fields=["status"]),
             models.Index(fields=["engine_type"]),
+            GinIndex(fields=["tags"], name="session_tags_gin"),
         ]
 
     def save(self, *args, **kwargs):
@@ -165,17 +171,19 @@ class ConversationSession(TimeStampedMixin):
         )
         if not preserve:
             return super().save(*args, **kwargs)
-        title, permanent, initialized, updates = (
+        title, permanent, initialized, updates, tags = (
             self.user_title,
             self.is_permanent,
             self.permanence_initialized,
             self.reply_updates,
+            self.tags,
         )
         try:
             self.user_title = models.F("user_title")
             self.is_permanent = models.F("is_permanent")
             self.permanence_initialized = models.F("permanence_initialized")
             self.reply_updates = models.F("reply_updates")
+            self.tags = models.F("tags")
             return super().save(*args, **kwargs)
         finally:
             (
@@ -183,7 +191,8 @@ class ConversationSession(TimeStampedMixin):
                 self.is_permanent,
                 self.permanence_initialized,
                 self.reply_updates,
-            ) = (title, permanent, initialized, updates)
+                self.tags,
+            ) = (title, permanent, initialized, updates, tags)
 
     def require_closable(self):
         if self.is_permanent:
@@ -192,6 +201,53 @@ class ConversationSession(TimeStampedMixin):
 
     def __str__(self):
         return f"{self.user} - {self.engine_type} ({self.status})"
+
+
+class ThreadTagSource(models.TextChoices):
+    USER = "user", "User"
+    AGENT = "agent", "Agent"
+    DERIVED = "derived", "Derived"
+
+
+class ThreadTag(models.Model):
+    """One key-value tag on a thread, active or removed. Removed rows keep history.
+
+    ``ConversationSession.tags`` mirrors active rows for GIN-indexed filtering.
+    """
+
+    session = models.ForeignKey(
+        ConversationSession,
+        related_name="thread_tags",
+        on_delete=models.CASCADE,
+    )
+    key = models.CharField(max_length=64)
+    value = models.CharField(max_length=128, blank=True, default="")
+    source = models.CharField(
+        max_length=10,
+        choices=ThreadTagSource.choices,
+    )
+    actor = models.CharField(max_length=120, blank=True, default="")
+    reason = models.CharField(max_length=300, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    removed_at = models.DateTimeField(null=True, blank=True, default=None)
+    removed_by = models.CharField(max_length=120, blank=True, default="")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["session", "key", "value"],
+                condition=Q(removed_at__isnull=True),
+                name="unique_active_thread_tag",
+            )
+        ]
+        indexes = [
+            models.Index(fields=["key", "value"]),
+            models.Index(fields=["session", "removed_at"]),
+        ]
+
+    def __str__(self):
+        label = f"{self.key}:{self.value}" if self.value else self.key
+        return f"{label} ({self.source})"
 
 
 class SessionMessageRole(models.TextChoices):

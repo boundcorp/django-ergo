@@ -4,6 +4,7 @@ import { api } from '../api'
 import BotIcon from './BotIcon'
 import { pinIcon } from './Pins'
 import { StatusDot, ThreadGroups } from './ThreadList'
+import { TagChips } from './ThreadTags'
 import { SessionSearch } from './SessionSearch'
 import VersionFooter from './VersionFooter'
 
@@ -28,9 +29,13 @@ function SessionLink({ session, nested }: { session: Session; nested?: boolean }
         >
           <span className="truncate">{session.title}</span>
           <span className="truncate text-xs text-muted">{session.resolved_summary}</span>
+          {!!session.tags?.length && <TagChips tags={session.tags} max={2} compact />}
         </span>
       ) : (
-        <span className="truncate">{session.title}</span>
+        <span className="flex min-w-0 flex-col">
+          <span className="truncate">{session.title}</span>
+          {!!session.tags?.length && <TagChips tags={session.tags} max={2} compact />}
+        </span>
       )}
       {!!session.open_out && (
         <span className="ml-auto shrink-0 text-xs text-zinc-400" title="Waiting on other threads">

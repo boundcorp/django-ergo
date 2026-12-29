@@ -35,6 +35,7 @@ from django.contrib.auth import get_user_model
 from django_ergo.bots.definition import CONFIG_FILE
 from django_ergo.bots.providers import PROVIDERS_FILE, Providers, load_providers
 from django_ergo.bots.registry import BotRegistry, find_bot_folders
+from django_ergo.bots.tags import TagError, TagHints, merge_tag_hints, parse_tag_hints
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ class Setup:
     people: dict[str, Person] = field(default_factory=dict)
     failed: dict[str, str] = field(default_factory=dict)  # bot folder -> why it was skipped
     providers: Providers = field(default_factory=Providers)
+    tag_hints: TagHints = field(default_factory=TagHints)
 
 
 def bot_paths(value: str | None = None) -> list[Path]:
@@ -99,6 +101,7 @@ def find_setup(paths: list[Path] | None = None) -> Setup:
         if (path / HOST_CONFIG).is_file() and not (path / CONFIG_FILE).is_file():
             data = _read_yaml(path / HOST_CONFIG)
             _add_people(setup, data, path / HOST_CONFIG)
+            _add_tag_hints(setup, data.get("tags"), path / HOST_CONFIG)
             folders = []
             for listed in data.get("bots") or []:
                 folder = (path / listed).resolve()
@@ -134,11 +137,23 @@ def _add_providers(setup: Setup, paths: list[Path]) -> None:
         setup.failed[PROVIDERS_FILE] = f"{type(exc).__name__}: {exc}"[:2000]
 
 
+def _add_tag_hints(setup: Setup, raw_tags, source: Path) -> None:
+    """Optional ``tags:`` autocomplete hints in ``ergonaut.yaml``."""
+    if raw_tags is None:
+        return
+    try:
+        setup.tag_hints = merge_tag_hints(setup.tag_hints, parse_tag_hints(raw_tags))
+    except TagError as exc:
+        logger.exception("Skipping tags hints in %s", source)
+        setup.failed[f"{source}:tags"] = f"{type(exc).__name__}: {exc}"[:2000]
+
+
 def load_registry(setup: Setup | None = None) -> BotRegistry:
     setup = setup or find_setup()
     registry = BotRegistry.from_paths(setup.folders, skip_broken=True)
     registry.failed = {**setup.failed, **registry.failed}
     registry.providers = setup.providers
+    registry.tag_hints = setup.tag_hints
     telegram_ids = {str(p.telegram): p.username for p in setup.people.values() if p.telegram}
     for bot in registry:
         plugin = bot.plugin("telegram")

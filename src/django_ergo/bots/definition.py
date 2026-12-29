@@ -73,6 +73,11 @@ bot.yaml::
       include: [skillbuilder]          # skills from Ergo's library (bots.skills)
       exclude: [skillbuilder]          # leave out some of DJANGO_ERGO["DEFAULT_SKILLS"]
       defaults: true                   # false: none of the default skills
+    tags:                              # optional autocomplete hints (open by default; see docs/tags.md)
+      keys:
+        kind:
+          exclusive: true
+          values: {fix: "Bug fix", feature: "New capability"}
     tools: [tools/tandoor.py]
     tables: [tables.py]                # BotTable models (see django_ergo.bots.tables)
     toolkits: ["myapp.toolkits:make_toolkit"]   # factory(ctx) -> Toolkit
@@ -105,6 +110,9 @@ from dataclasses import field
 from pathlib import Path
 from typing import Any
 
+from django_ergo.bots.tags import TagError
+from django_ergo.bots.tags import TagHints
+from django_ergo.bots.tags import parse_tag_hints
 from django_ergo.conversation.history import Granularity
 from django_ergo.conversation.models import CompactionMode
 from django_ergo.conversation.models import normalize_compaction_mode
@@ -275,6 +283,7 @@ class BotDefinition:
     skill_includes: list[str] = field(default_factory=list)
     skill_excludes: list[str] = field(default_factory=list)
     use_default_skills: bool = True
+    tags: TagHints = field(default_factory=TagHints)
     # A delegate agent that runs whole turns (docs/agy-delegate-engine.md),
     # parsed by ``_delegate``; {} = none.
     delegate: dict = field(default_factory=dict)
@@ -385,6 +394,7 @@ class BotDefinition:
             tool_results_in_context=_optional_int(data, "tool_results_in_context"),
             tool_results_tokens=_optional_int(data, "tool_results_tokens"),
             delegate=_delegate(data),
+            tags=_tags(data.get("tags")),
             raw=data,
         )
 
@@ -485,6 +495,13 @@ def _delegate(data: dict) -> dict:
         "fallback": fallback,
         "allow_unapproved_exec": raw.get("allow_unapproved_exec") is True,
     }
+
+
+def _tags(value) -> TagHints:
+    try:
+        return parse_tag_hints(value)
+    except TagError as exc:
+        raise BotDefinitionError(str(exc)) from exc
 
 
 def _optional_int(data: dict, key: str) -> int | None:

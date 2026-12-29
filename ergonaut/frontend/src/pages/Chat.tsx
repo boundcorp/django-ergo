@@ -12,6 +12,7 @@ import type {
   RealtimeVoiceSession,
   SentCard,
   SessionDetail,
+  TagHints,
   Todo,
   Turn,
   Wake,
@@ -42,6 +43,7 @@ import { PoolPicker, PoolRefusalBanner } from '../components/Pools'
 import { PageViewer, Pins } from '../components/Pins'
 import { AttachmentView, isAudio, replySuggestions, Transcript } from '../components/Transcript'
 import { ModelLink, MobileSessionBar, SessionTitle, SuggestionChips, ThreadOptions } from '../components/ChatChrome'
+import { InlineTagEditor } from '../components/ThreadTags'
 import { TodoButton, TodoList } from '../components/TodoList'
 import { WakeNotice } from '../components/WakeNotice'
 import { isLiveRecurringWake, RecurringWakeNotice } from '../components/RecurringWakeNotice'
@@ -189,8 +191,29 @@ export function Chat({ onChange }: { onChange: () => void }) {
   const [sheetOpen, setSheetOpen] = useState(false)
   const [menuOpen, setMenuOpen] = useState(false)
   const [poolsChanged, setPoolsChanged] = useState(0)
+  const [tagHints, setTagHints] = useState<TagHints | null>(null)
   const models = useBotModels(detail?.session.bot ?? '', id, poolsChanged)
   const usage = useSessionUsage(id, detail?.messages.length)
+  const botName = detail?.session.bot ?? ''
+
+  useEffect(() => {
+    if (!botName) {
+      setTagHints(null)
+      return
+    }
+    let cancelled = false
+    api
+      .botTags(botName)
+      .then(hints => {
+        if (!cancelled) setTagHints(hints)
+      })
+      .catch(() => {
+        if (!cancelled) setTagHints(null)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [botName])
   function openOptions() {
     if (window.matchMedia('(max-width: 640px)').matches) setSheetOpen(true)
     else setMenuOpen(true)
@@ -207,6 +230,11 @@ export function Chat({ onChange }: { onChange: () => void }) {
   async function renameSession(title: string) {
     const renamed = await api.renameSession(id, title)
     setDetail(d => (d && d.session.id === id ? { ...d, session: { ...d.session, title: renamed.title } } : d))
+    onChange()
+  }
+  async function patchTags(body: { add?: string[]; remove?: string[] }) {
+    const updated = await api.patchSessionTags(id, body)
+    setDetail(d => (d && d.session.id === id ? { ...d, session: { ...d.session, tags: updated.tags } } : d))
     onChange()
   }
   const composer = useRef<HTMLTextAreaElement>(null)
@@ -951,7 +979,10 @@ export function Chat({ onChange }: { onChange: () => void }) {
               <div className="chat-title-bot truncate text-xs font-semibold uppercase tracking-wide text-muted">
                 {detail.session.bot}
               </div>
-              <SessionTitle key={id} title={detail.session.title} onSave={renameSession} />
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                <SessionTitle key={id} title={detail.session.title} onSave={renameSession} />
+                <InlineTagEditor tags={detail.session.tags ?? []} hints={tagHints} onPatch={patchTags} />
+              </div>
               <div className="mt-1 text-sm text-muted">
                 {detail.session.is_permanent && 'Permanent · '}
                 {detail.session.role || 'session'} · {(detail.message_count ?? detail.messages.length).toLocaleString()}{' '}

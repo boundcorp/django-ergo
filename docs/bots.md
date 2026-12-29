@@ -69,6 +69,11 @@ skills:
   include: [skillbuilder] # skills from Ergo's library (docs/skills.md)
   exclude: [skillbuilder] # leave out some of DJANGO_ERGO["DEFAULT_SKILLS"]
   defaults: true # false: none of the default skills
+tags: # optional autocomplete hints (open by default; see docs/tags.md)
+  keys:
+    kind:
+      exclusive: true
+      values: { fix: "Bug fix", feature: "New capability" }
 tools: [tools/tandoor.py]
 toolkits: ["myapp.toolkits:make_toolkit"] # factory(ctx) -> Toolkit or list
 plugins:
@@ -1220,6 +1225,7 @@ prompt for caching. The `orchestration` skill (loaded in main by default) has:
 | `ergo_thread_forward` | Hand the user's own message (the one this turn answers) to a chat or thread, word for word with its author, time and files, plus an optional `note`. The recipient treats it as the user speaking and answers there; nothing comes back. Refused when the turn isn't answering the user                                                                                                                                                                                             |
 | `ergo_thread_stop`    | Stop the running turn of a thread this bot started (or one of its own), or end its turn that waits for approval (declining those tool calls), and cancel what it queued there                                                                                                                                                                                                                                                                                                       |
 | `ergo_thread_resolve` | Resolve a finished thread (this one, one of this bot's, or another bot's it started), with a one-line `summary`; refused while workers run, a request is open, an approval is pending, or its last reply asks the user something. History stays readable; direct user replies or typed same-outcome followups reopen it. `ergo_thread_archive` is a deprecated alias                                                                                                                                                     |
+| `ergo_thread_tag`     | Add or remove open key-value tags (`key:value` or bare `key`) on this thread or a thread in scope, with `source="agent"` (cannot overwrite or remove `user` tags). See [Thread tags](tags.md)                                                                                                                                                                                                                                                                                                   |
 
 List entries and successful send, forward, upward-message, stop and resolve
 results include `session_id`, `title` (the bot-and-chat display label), and
