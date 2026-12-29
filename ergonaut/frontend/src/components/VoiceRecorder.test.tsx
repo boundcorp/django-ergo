@@ -14,6 +14,7 @@ let container: HTMLDivElement
 let stopped: number
 let requested: number
 let instances: FakeRecorder[]
+let speechInstances: FakeSpeechRecognition[]
 let supportedTypes: string[]
 let actualType: string | undefined
 const original = {
@@ -53,6 +54,45 @@ class FakeRecorder {
     this.ondataavailable?.({ data: new Blob(['audio'], { type: this.mimeType }) })
     this.onstop?.()
   }
+}
+
+type FakeSpeechResult = { isFinal: boolean; 0: { transcript: string } }
+class FakeSpeechRecognition {
+  continuous = false
+  interimResults = false
+  lang = ''
+  started = false
+  stopped = false
+  aborted = false
+  onresult: ((event: { results: FakeSpeechResult[] }) => void) | null = null
+  onerror: ((event: { error: string }) => void) | null = null
+  onend: (() => void) | null = null
+  constructor() {
+    speechInstances.push(this)
+  }
+  start() {
+    this.started = true
+  }
+  stop() {
+    this.stopped = true
+    this.onend?.()
+  }
+  abort() {
+    this.aborted = true
+    this.onend?.()
+  }
+  emit(results: { text: string; isFinal?: boolean }[]) {
+    this.onresult?.({
+      results: results.map(item => ({
+        isFinal: Boolean(item.isFinal),
+        0: { transcript: item.text },
+      })),
+    })
+  }
+}
+
+function installSpeechRecognition(kind: 'SpeechRecognition' | 'webkitSpeechRecognition' = 'SpeechRecognition') {
+  Object.defineProperty(win, kind, { configurable: true, value: FakeSpeechRecognition })
 }
 
 function button(label: string) {
@@ -146,14 +186,15 @@ function composerInput() {
   return input
 }
 
-function editDraft(input: HTMLTextAreaElement, value: string) {
+function editDraft(input: HTMLTextAreaElement, value: string, caret = value.length) {
   const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
   act(() => {
     setter.call(input, value)
+    input.setSelectionRange(caret, caret)
     input.dispatchEvent(new win.Event('input', { bubbles: true }))
     input.dispatchEvent(new win.Event('change', { bubbles: true }))
   })
-  input.setSelectionRange(value.length, value.length)
+  input.setSelectionRange(caret, caret)
 }
 
 async function submitForm(input: HTMLTextAreaElement) {
@@ -169,6 +210,7 @@ beforeEach(async () => {
   stopped = 0
   requested = 0
   instances = []
+  speechInstances = []
   supportedTypes = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']
   actualType = undefined
   Object.assign(globalThis, {
@@ -318,9 +360,9 @@ for (const kind of ['chat', 'new-thread'] as const) {
           await Promise.resolve()
         })
         if (action === 'stop') {
-          expect(input.value).toBe('before spoken selected after')
+          expect(input.value).toBe('before selected after spoken ')
           expect(sent).toEqual([])
-        } else expect(sent).toEqual(['before spoken selected after'])
+        } else expect(sent).toEqual(['before selected after spoken '])
       })
     }
 
@@ -752,8 +794,8 @@ describe('voice recorder', () => {
     await click('Record voice message')
     await click('Stop recording')
     expect(session).toBe('main')
-    expect(input.value).toBe('before spokenreplace after')
-    expect(win.localStorage.getItem('ergonaut.draft.new-thread.example')).toBe('before spokenreplace after')
+    expect(input.value).toBe('before spoken replace after')
+    expect(win.localStorage.getItem('ergonaut.draft.new-thread.example')).toBe('before spoken replace after')
     expect(router.state.location.pathname).toBe('/bots/example/new-thread')
   })
 
@@ -1182,6 +1224,9 @@ describe('voice recorder', () => {
       expect(requests[1].options.credentials).toBe('same-origin')
       expect((requests[1].options.headers as Record<string, string>)['X-CSRFToken']).toBe('token123')
       expect((requests[1].options.body as FormData).get('audio')).toBeTruthy()
+      expect((requests[1].options.body as FormData).has('context_scope')).toBe(false)
+      await original.transcribe('main', new Blob(['audio']), new AbortController().signal, { contextScope: 'bot_only' })
+      expect((requests[2].options.body as FormData).get('context_scope')).toBe('bot_only')
     } finally {
       globalThis.fetch = originalFetch
     }
@@ -1210,4 +1255,526 @@ describe('voice recorder', () => {
     expect(stopped).toBe(1)
     expect(container.querySelector('button')).toBeNull()
   })
+})
+
+describe('live muted-grey dictation preview', () => {
+  for (const kind of ['chat', 'new-thread'] as const) {
+    test(`${kind} streams muted-grey inline preview at cursor and Stop replaces only preview with second pass`, async () => {
+      installSpeechRecognition('webkitSpeechRecognition')
+      const pending = Promise.withResolvers<{ text: string }>()
+      api.transcribeVoice = () => pending.promise
+      const { input } = await mountConsumer(kind, 'retire  only')
+      input.setSelectionRange(7, 7)
+      await click('Record voice message')
+
+      expect(speechInstances).toHaveLength(1)
+      expect(speechInstances[0].continuous).toBe(true)
+      expect(speechInstances[0].interimResults).toBe(true)
+      expect(speechInstances[0].started).toBe(true)
+      expect(button('Stop recording').className).toContain('text-red-500')
+
+      await act(async () => {
+        speechInstances[0].emit([{ text: 'A', isFinal: false }])
+      })
+      let overlay = container.querySelector('[data-dictation-overlay="true"]')!
+      expect(overlay).toBeTruthy()
+      expect(input.className).toContain('composer-dictation-masked')
+      expect(overlay.querySelector('[data-dictation-committed="true"]')?.textContent).toBe('retire ')
+      expect(overlay.querySelector('[data-dictation-preview="true"]')?.className).toContain('text-muted')
+      expect(overlay.querySelector('[data-dictation-preview="true"]')?.textContent).toBe('A')
+      expect(overlay.querySelector('[data-dictation-suffix="true"]')?.textContent).toBe(' only')
+      // Native editing coordinates match the mirror; persisted draft stays clean.
+      expect(input.value).toBe('retire A only')
+      expect(overlay.textContent).toBe(input.value)
+      expect(win.localStorage.getItem(`ergonaut.draft.${kind === 'chat' ? 'thread' : 'new-thread.example'}`)).toBe(
+        'retire  only',
+      )
+
+      await act(async () => {
+        speechInstances[0].emit([
+          { text: 'A', isFinal: true },
+          { text: 'and B', isFinal: false },
+        ])
+      })
+      expect(overlay.querySelector('[data-dictation-preview="true"]')?.textContent).toBe('A and B')
+
+      await click('Stop recording')
+      expect(speechInstances[0].stopped).toBe(true)
+      expect(stopped).toBe(1)
+      // Grey preview stays visible while waiting for gpt-transcribe second pass.
+      expect(container.querySelector('[data-dictation-preview="true"]')?.textContent).toBe('A and B')
+
+      await act(async () => {
+        pending.resolve({ text: 'A, B' })
+        await Promise.resolve()
+      })
+      expect(input.value).toBe('retire A, B only')
+      expect(container.querySelector('[data-dictation-overlay="true"]')).toBeNull()
+      expect(input.className).not.toContain('composer-dictation-masked')
+    })
+
+    test(`${kind} Send while recording stops both, awaits second pass, replaces grey preview, and submits once`, async () => {
+      installSpeechRecognition('SpeechRecognition')
+      const pending = Promise.withResolvers<{ text: string }>()
+      api.transcribeVoice = () => pending.promise
+      const sent: string[] = []
+      api.send = async (_id, text) => {
+        sent.push(text)
+        return queuedTurn
+      }
+      const { input } = await mountConsumer(kind, 'retire A')
+      await click('Record voice message')
+      await act(async () => {
+        speechInstances[0].emit([{ text: 'and B only', isFinal: true }])
+      })
+      expect(container.querySelector('[data-dictation-preview="true"]')?.textContent).toBe(' and B only')
+
+      await act(async () => {
+        button('Send').click()
+        button('Send').click()
+        await Promise.resolve()
+      })
+      expect(speechInstances[0].stopped).toBe(true)
+      expect(stopped).toBe(1)
+      expect(sent).toEqual([])
+
+      await act(async () => {
+        pending.resolve({ text: 'and B only' })
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      expect(sent).toEqual(['retire A and B only'])
+      expect(container.querySelector('[data-dictation-overlay="true"]')).toBeNull()
+    })
+  }
+
+  test('SpeechRecognition auto-restart preserves accumulated preview while MediaRecorder stays active', async () => {
+    installSpeechRecognition('SpeechRecognition')
+    const { input } = await mountConsumer('chat', 'prefix')
+    await click('Record voice message')
+    await act(async () => {
+      speechInstances[0].emit([{ text: 'first chunk', isFinal: true }])
+      speechInstances[0].onend?.()
+    })
+    expect(speechInstances).toHaveLength(2)
+    expect(speechInstances[1].started).toBe(true)
+    expect(stopped).toBe(0)
+    await act(async () => {
+      speechInstances[1].emit([{ text: 'second chunk', isFinal: false }])
+    })
+    expect(container.querySelector('[data-dictation-preview="true"]')?.textContent).toBe(' first chunk second chunk')
+    await click('Stop recording')
+    expect(input.value).toBe('prefix spoken words')
+  })
+
+  test('SpeechRecognition constructor/start/runtime errors never break MediaRecorder capture', async () => {
+    class BrokenSpeechRecognition {
+      onresult = null
+      onerror: ((event: { error: string }) => void) | null = null
+      onend: (() => void) | null = null
+      start() {
+        throw new Error('speech service unavailable')
+      }
+      stop() {}
+    }
+    Object.defineProperty(win, 'SpeechRecognition', { configurable: true, value: BrokenSpeechRecognition })
+    const { input } = await mountConsumer('chat', 'typed ')
+    await click('Record voice message')
+    expect(stopped).toBe(0)
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    await click('Stop recording')
+    expect(input.value).toBe('typed spoken words')
+
+    // Also verify runtime onerror ('not-allowed') leaves MediaRecorder intact.
+    installSpeechRecognition('SpeechRecognition')
+    await click('Record voice message')
+    await act(async () => {
+      speechInstances[0].onerror?.({ error: 'not-allowed' })
+      speechInstances[0].onend?.()
+    })
+    expect(speechInstances).toHaveLength(1)
+    expect(stopped).toBe(1)
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+    await click('Stop recording')
+    expect(stopped).toBe(2)
+    expect(input.value).toBe('typed spoken words spoken words')
+  })
+
+  test('transcription error retains typed text and Dismiss/Cancel clears grey preview and aborts SpeechRecognition', async () => {
+    installSpeechRecognition('SpeechRecognition')
+    api.transcribeVoice = async () => {
+      throw new Error('Network error')
+    }
+    const { input } = await mountConsumer('chat', 'keep this ')
+    await click('Record voice message')
+    await act(async () => {
+      speechInstances[0].emit([{ text: 'live words', isFinal: false }])
+    })
+    await click('Stop recording')
+    expect(input.value).toBe('keep this ')
+    expect(container.textContent).toContain('Network error')
+    await click('Dismiss')
+    expect(input.value).toBe('keep this ')
+    expect(container.querySelector('[data-dictation-overlay="true"]')).toBeNull()
+
+    // Cancel while recording aborts SpeechRecognition and clears preview.
+    await click('Record voice message')
+    await act(async () => {
+      speechInstances[1].emit([{ text: 'discarded live', isFinal: false }])
+    })
+    expect(container.querySelector('[data-dictation-preview="true"]')?.textContent).toBe('discarded live')
+    await click('Cancel')
+    expect(speechInstances[1].aborted).toBe(true)
+    expect(input.value).toBe('keep this ')
+    expect(container.querySelector('[data-dictation-overlay="true"]')).toBeNull()
+  })
+
+  test('session change and unmount clean up SpeechRecognition and MediaRecorder', async () => {
+    installSpeechRecognition('SpeechRecognition')
+    await mount(undefined, 'session-a')
+    await click('Record voice message')
+    expect(speechInstances).toHaveLength(1)
+    await mount(undefined, 'session-b')
+    expect(speechInstances[0].aborted).toBe(true)
+    expect(stopped).toBe(1)
+
+    await click('Record voice message')
+    expect(speechInstances).toHaveLength(2)
+    act(() => root.unmount())
+    expect(speechInstances[1].aborted).toBe(true)
+    expect(stopped).toBe(2)
+  })
+})
+
+for (const kind of ['chat', 'new-thread'] as const) {
+  describe(`${kind} unified dictation coordinates`, () => {
+    test('finalization retains the preview anchor after the caret moves', async () => {
+      installSpeechRecognition()
+      const pending = Promise.withResolvers<{ text: string }>()
+      api.transcribeVoice = () => pending.promise
+      const { input } = await mountConsumer(kind, 'hello world')
+      input.setSelectionRange(6, 6)
+      await click('Record voice message')
+      await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+      expect(input.value).toBe('hello preview world')
+      expect(container.querySelector('[data-dictation-overlay]')?.textContent).toBe(input.value)
+      await click('Stop recording')
+      input.setSelectionRange(0, 0)
+      await act(async () => {
+        pending.resolve({ text: 'spoken' })
+        await Promise.resolve()
+      })
+      expect(input.value).toBe('hello spoken world')
+    })
+
+    for (const [next, expected] of [
+      ['Xhello preview world', 'Xhello spoken world'],
+      ['hello preview world!', 'hello spoken world!'],
+      ['hello typed world', 'hello typed spoken world'],
+      ['hello previe world', 'hello spoken world'],
+      ['hetypedrld', 'hetyped spoken rld'],
+      ['herld', 'he spoken rld'],
+    ]) {
+      test(`edits around or across preview: ${next}`, async () => {
+        installSpeechRecognition()
+        const { input } = await mountConsumer(kind, 'hello world')
+        api.transcribeVoice = async () => ({ text: 'spoken' })
+        input.setSelectionRange(6, 6)
+        await click('Record voice message')
+        await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+        editDraft(input, next)
+        expect(container.querySelector('[data-dictation-overlay]')?.textContent).toBe(input.value)
+        const saved = win.localStorage.getItem(`ergonaut.draft.${kind === 'chat' ? 'thread' : 'new-thread.example'}`)!
+        expect(saved).not.toContain('preview')
+        await click('Stop recording')
+        expect(input.value).toBe(expected)
+      })
+    }
+
+    test('preview updates preserve selections before, inside and after the span and mirror scroll', async () => {
+      installSpeechRecognition()
+      const { input } = await mountConsumer(kind, 'hello world')
+      input.setSelectionRange(6, 6)
+      await click('Record voice message')
+      await act(async () => speechInstances[0].emit([{ text: 'one' }]))
+      input.focus()
+      input.setSelectionRange(1, 3)
+      await act(async () => speechInstances[0].emit([{ text: 'longer' }]))
+      expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3])
+      input.setSelectionRange(14, 17)
+      await act(async () => speechInstances[0].emit([{ text: 'short' }]))
+      expect([input.selectionStart, input.selectionEnd]).toEqual([13, 16])
+      input.setSelectionRange(8, 8)
+      await act(async () => speechInstances[0].emit([{ text: 'expanded' }]))
+      expect(input.selectionStart).toBe(15)
+      const mirror = container.querySelector<HTMLElement>('[data-dictation-overlay]')!
+      input.scrollTop = 42
+      act(() => input.dispatchEvent(new win.Event('scroll')))
+      expect(mirror.scrollTop).toBe(42)
+      Object.defineProperty(mirror, 'scrollHeight', { configurable: true, value: 900 })
+      Object.defineProperty(mirror, 'clientHeight', { configurable: true, value: 100 })
+      Object.defineProperty(input, 'scrollHeight', { configurable: true, value: 320 })
+      await act(async () => speechInstances[0].emit([{ text: 'expanded again' }]))
+      expect(input.style.height).toBe(kind === 'chat' ? '200px' : '240px')
+      expect(mirror.scrollTop).toBe(input.scrollTop)
+      expect(mirror.textContent).toBe(input.value)
+    })
+
+    test('empty draft preview hides the native placeholder and is never persisted', async () => {
+      installSpeechRecognition()
+      const { input } = await mountConsumer(kind, '')
+      await click('Record voice message')
+      await act(async () => speechInstances[0].emit([{ text: 'spoken' }]))
+      expect(input.value).toBe('spoken')
+      expect(input.placeholder).toBe('')
+      expect(input.className).toContain('composer-dictation-masked')
+      expect(
+        win.localStorage.getItem(`ergonaut.draft.${kind === 'chat' ? 'thread' : 'new-thread.example'}`) || '',
+      ).toBe('')
+      await click('Cancel')
+      expect(input.value).toBe('')
+      expect(input.placeholder.length).toBeGreaterThan(0)
+    })
+
+    for (const suffix of ['world', ', world']) {
+      test(`preview and final separators before ${suffix}`, async () => {
+        installSpeechRecognition()
+        const { input } = await mountConsumer(kind, 'hello ' + suffix)
+        api.transcribeVoice = async () => ({ text: 'spoken' })
+        input.setSelectionRange(6, 6)
+        await click('Record voice message')
+        await act(async () => speechInstances[0].emit([{ text: 'spoken' }]))
+        const expected = suffix === 'world' ? 'hello spoken world' : 'hello spoken, world'
+        expect(input.value).toBe(expected)
+        expect(container.querySelector('[data-dictation-overlay]')?.textContent).toBe(expected)
+        await click('Stop recording')
+        expect(input.value).toBe(expected)
+      })
+    }
+  })
+}
+
+test('new-thread transcription narrows main-session context to bot-only', async () => {
+  let options: unknown
+  let sessionId = ''
+  api.transcribeVoice = async (id, _audio, _signal, value) => {
+    sessionId = id
+    options = value
+    return { text: 'spoken' }
+  }
+  await mountConsumer('new-thread', '')
+  await click('Record voice message')
+  await click('Stop recording')
+  expect(sessionId).toBe('main')
+  expect(options).toEqual({ contextScope: 'bot_only' })
+})
+
+test('dark and light masked placeholders are transparent', async () => {
+  const css = await Bun.file(new URL('../index.css', import.meta.url)).text()
+  expect(css).toMatch(
+    /\.composer-dictation-masked::placeholder,\s*\.dark \.composer-dictation-masked::placeholder\s*\{\s*color: transparent !important;\s*opacity: 0 !important;/,
+  )
+})
+
+for (const kind of ['chat', 'new-thread'] as const) {
+  for (const [draft, anchor, next, caret, expected] of [
+    ['hello world', 6, 'hello world!', 12, 'hello spoken world!'],
+    ['hello world', 6, 'Xhello world', 1, 'Xhello spoken world'],
+    ['hello world', 6, 'held', 2, 'he spoken ld'],
+    ['aaaa', 2, 'aaaaa', 1, 'aaa spoken aa'],
+    ['aaaa', 2, 'aaa', 0, 'a spoken aa'],
+  ] as const) {
+    test(`${kind} pending transcript tracks committed edit at ${caret}: ${next}`, async () => {
+      const pending = Promise.withResolvers<{ text: string }>()
+      api.transcribeVoice = () => pending.promise
+      const { input } = await mountConsumer(kind, draft)
+      input.setSelectionRange(anchor, anchor)
+      await click('Record voice message')
+      await click('Stop recording')
+      editDraft(input, next, caret)
+      input.setSelectionRange(0, 0)
+      await act(async () => {
+        pending.resolve({ text: 'spoken' })
+        await Promise.resolve()
+      })
+      expect(input.value).toBe(expected)
+    })
+  }
+}
+
+for (const kind of ['chat', 'new-thread'] as const) {
+  test(`${kind} typing at preview boundary preserves the caret when a separator appears`, async () => {
+    installSpeechRecognition()
+    const { input } = await mountConsumer(kind, '')
+    await click('Record voice message')
+    await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
+    act(() => {
+      setter.call(input, 'Xpreview')
+      input.setSelectionRange(1, 1)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(input.value).toBe('X preview')
+    expect(input.selectionStart).toBe(1)
+    expect(container.querySelector('[data-dictation-overlay]')?.textContent).toBe(input.value)
+    await click('Stop recording')
+    expect(input.value).toBe('X spoken words')
+  })
+
+  test(`${kind} interim preview updates keep caret at span.start while typing`, async () => {
+    installSpeechRecognition()
+    api.transcribeVoice = async () => ({ text: 'spoken' })
+    const { input } = await mountConsumer(kind, '')
+    await click('Record voice message')
+    await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
+    act(() => {
+      input.setSelectionRange(0, 0)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'Ppreview')
+      input.setSelectionRange(1, 1)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(input.value).toBe('P preview')
+    expect(input.selectionStart).toBe(1)
+
+    await act(async () => speechInstances[0].emit([{ text: 'preview more' }]))
+    expect(input.value).toBe('P preview more')
+    expect(input.selectionStart).toBe(1)
+
+    act(() => {
+      const pos = input.selectionStart
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, input.value.slice(0, pos) + 'refix' + input.value.slice(pos))
+      input.setSelectionRange(pos + 5, pos + 5)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(input.value).toBe('Prefix preview more')
+
+    await click('Stop recording')
+    expect(input.value).toBe('Prefix spoken')
+  })
+
+  test(`${kind} beforeinput preserves pasted characters when suffix overlaps preview`, async () => {
+    installSpeechRecognition()
+    api.transcribeVoice = async () => ({ text: 'spoken' })
+    const { input } = await mountConsumer(kind, 'hello world')
+    const draftKey = `ergonaut.draft.${kind === 'chat' ? 'thread' : 'new-thread.example'}`
+    input.setSelectionRange(6, 6)
+    await click('Record voice message')
+    await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+    expect(input.value).toBe('hello preview world')
+
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
+    act(() => {
+      input.setSelectionRange(0, 8)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'bareview world')
+      input.setSelectionRange(3, 3)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(win.localStorage.getItem(draftKey)).toBe('barworld')
+    expect(input.value).toBe('bar preview world')
+    expect(input.selectionStart).toBe(3)
+
+    await click('Stop recording')
+    expect(input.value).toBe('bar spoken world')
+  })
+
+  test(`${kind} beforeinput preserves typed prefix character when replacing preview`, async () => {
+    installSpeechRecognition()
+    api.transcribeVoice = async () => ({ text: 'spoken' })
+    const { input } = await mountConsumer(kind, 'hello world')
+    const draftKey = `ergonaut.draft.${kind === 'chat' ? 'thread' : 'new-thread.example'}`
+    input.setSelectionRange(6, 6)
+    await click('Record voice message')
+    await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+    expect(input.value).toBe('hello preview world')
+
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
+    act(() => {
+      input.setSelectionRange(6, 13)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'hello p world')
+      input.setSelectionRange(7, 7)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(win.localStorage.getItem(draftKey)).toBe('hello pworld')
+    expect(input.value).toBe('hello p preview world')
+    expect(input.selectionStart).toBe(7)
+
+    await click('Stop recording')
+    expect(input.value).toBe('hello p spoken world')
+  })
+
+  test(`${kind} rapid typing across preview has no stale requestAnimationFrame caret yank`, async () => {
+    installSpeechRecognition()
+    const { input } = await mountConsumer(kind, 'hello world')
+    input.setSelectionRange(6, 6)
+    await click('Record voice message')
+    await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
+    act(() => {
+      input.setSelectionRange(6, 13)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'hello A world')
+      input.setSelectionRange(7, 7)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(input.value).toBe('hello A preview world')
+    expect(input.selectionStart).toBe(7)
+
+    act(() => {
+      input.setSelectionRange(7, 7)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'hello AB preview world')
+      input.setSelectionRange(8, 8)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(input.selectionStart).toBe(8)
+
+    await act(async () => {
+      await new Promise<void>(resolve => win.requestAnimationFrame(() => resolve()))
+    })
+    expect(input.selectionStart).toBe(8)
+    expect(input.value).toBe('hello AB preview world')
+  })
+}
+
+test('chat recomputes textarea height when final transcript matches preview verbatim', async () => {
+  installSpeechRecognition()
+  const pending = Promise.withResolvers<{ text: string }>()
+  api.transcribeVoice = () => pending.promise
+  const { input } = await mountConsumer('chat', '')
+  Object.defineProperty(input, 'scrollHeight', {
+    configurable: true,
+    get: () => (input.value ? 120 : 24),
+  })
+
+  await click('Record voice message')
+  const multiline = 'line one\nline two\nline three'
+  await act(async () => speechInstances[0].emit([{ text: multiline }]))
+  expect(input.value).toBe(multiline)
+  expect(input.style.height).toBe('120px')
+
+  await click('Stop recording')
+  await act(async () => {
+    pending.resolve({ text: multiline })
+    await Promise.resolve()
+  })
+  expect(input.value).toBe(multiline)
+  expect(container.querySelector('[data-dictation-overlay="true"]')).toBeNull()
+  expect(input.style.height).toBe('120px')
 })

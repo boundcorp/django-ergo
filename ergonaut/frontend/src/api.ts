@@ -1115,9 +1115,15 @@ async function upload<T>(path: string, file: File): Promise<T> {
   }
   return response.json() as Promise<T>
 }
-async function transcribeVoice(id: string, audio: Blob, signal: AbortSignal): Promise<{ text: string }> {
+async function transcribeVoice(
+  id: string,
+  audio: Blob,
+  signal: AbortSignal,
+  options?: { contextScope?: 'session' | 'bot_only' },
+): Promise<{ text: string }> {
   const form = new FormData()
   form.append('audio', audio, 'recording')
+  if (options?.contextScope === 'bot_only') form.append('context_scope', 'bot_only')
   const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/voice`, {
     method: 'POST',
     credentials: 'same-origin',

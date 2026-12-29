@@ -33,6 +33,8 @@ import json
 import logging
 import mimetypes
 import os
+import re
+import unicodedata
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
@@ -106,17 +108,43 @@ class Attachment:
         )
 
 
-async def openai_transcriber(
+MAX_TRANSCRIPTION_PROMPT_CHARS = 800
+
+
+def sanitize_transcription_prompt(
+    prompt: str | None,
+    *,
+    max_chars: int = MAX_TRANSCRIPTION_PROMPT_CHARS,
+) -> str | None:
+    """Strip/collapse control characters and bound transcription prompt length."""
+    if not isinstance(prompt, str) or max_chars <= 0:
+        return None
+    cleaned = "".join(" " if unicodedata.category(ch) == "Cc" else ch for ch in prompt)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars].strip()
+    return cleaned or None
+
+
+async def openai_transcriber(  # noqa: PLR0913
     data: bytes,
     media_type: str,
     filename: str,
     *,
     model: str = "gpt-transcribe",
     request_timeout: float | None = None,
+    prompt: str | None = None,
 ) -> str:
     """Transcribe audio, returning text for attachment callers."""
     response = await openai_transcription(
-        data, media_type, filename, model=model, request_timeout=request_timeout
+        data,
+        media_type,
+        filename,
+        model=model,
+        request_timeout=request_timeout,
+        prompt=prompt,
     )
     return response.text
 
@@ -166,17 +194,18 @@ async def openai_transcription(  # noqa: PLR0913
     client_base_url = getattr(client, "base_url", None)
     assert_public_endpoint(client_base_url, what=what)
     local_endpoint = is_local_endpoint(str(client_base_url or effective_base_url))
+    clean_prompt = sanitize_transcription_prompt(prompt)
+    create_kwargs: dict = {
+        "model": model,
+        "file": (filename or "audio", data, media_type),
+        "response_format": "json",
+    }
+    if clean_prompt:
+        create_kwargs["prompt"] = clean_prompt
     call_id = await reserve_transcription(
         data_len=len(data), model=model, local_endpoint=local_endpoint
     )
     try:
-        create_kwargs: dict = {
-            "model": model,
-            "file": (filename or "audio", data, media_type),
-            "response_format": "json",
-        }
-        if prompt and prompt.strip():
-            create_kwargs["prompt"] = prompt
         response = await client.audio.transcriptions.create(**create_kwargs)
     except BaseException:
         await settle_transcription(call_id, local_endpoint=local_endpoint)

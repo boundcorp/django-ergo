@@ -14,8 +14,20 @@ from asgiref.sync import async_to_sync
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import DatabaseError, transaction
-from django_ergo.conversation.attachments import openai_transcription
-from django_ergo.conversation.models import StructuredCall, StructuredCallStatus
+from django.db.models import Prefetch
+from django_ergo.conversation import roles
+from django_ergo.conversation.attachments import (
+    MAX_TRANSCRIPTION_PROMPT_CHARS,
+    openai_transcription,
+    sanitize_transcription_prompt,
+)
+from django_ergo.conversation.models import (
+    ContentBlockType,
+    MessageBlock,
+    SessionMessage,
+    StructuredCall,
+    StructuredCallStatus,
+)
 from django_ergo.openai_credentials import voice_openai_key
 from django_ergo.protected_env import scrubbed_env
 from ninja import Router
@@ -64,6 +76,81 @@ def _authorize(request, session_id):
     if session is None:
         raise HttpError(404, "No such session")
     return session
+
+
+def build_voice_transcription_prompt(session, *, include_session_context: bool = True) -> str | None:
+    """Build a concise, sanitized chat-context prompt strictly scoped to ``session``."""
+    if session is None:
+        return None
+    header_parts: list[str] = []
+    bot_label = sanitize_transcription_prompt(getattr(session, "bot_name", "") or "", max_chars=80)
+    if bot_label:
+        header_parts.append(f"Bot: {bot_label}")
+
+    if not include_session_context:
+        return sanitize_transcription_prompt(" | ".join(header_parts))
+
+    meta = getattr(session, "metadata", None)
+    meta = meta if isinstance(meta, dict) else {}
+    user_title = getattr(session, "user_title", None)
+    meta_title = meta.get("title")
+    raw_title = (user_title if isinstance(user_title, str) else "") or (
+        meta_title if isinstance(meta_title, str) else ""
+    )
+    if not raw_title and bot_label and meta.get("bot_role") == roles.MAIN:
+        raw_title = "Main"
+    title = sanitize_transcription_prompt(raw_title, max_chars=120)
+    if title:
+        header_parts.append(f"Thread: {title}")
+
+    header = " | ".join(header_parts)
+    excerpts: list[str] = []
+    if getattr(session, "pk", None):
+        recent_rows = list(
+            SessionMessage.objects.filter(session_id=session.pk, role__in=("user", "assistant"))
+            .prefetch_related(
+                Prefetch(
+                    "content_blocks",
+                    queryset=MessageBlock.objects.filter(block_type=ContentBlockType.TEXT).order_by("sequence"),
+                    to_attr="text_blocks",
+                )
+            )
+            .order_by("-sequence")[:10]
+        )
+        for row in reversed(recent_rows):
+            raw_text = " ".join(
+                block.text for block in getattr(row, "text_blocks", ()) if isinstance(block.text, str) and block.text
+            )
+            excerpt = sanitize_transcription_prompt(raw_text, max_chars=160)
+            if not excerpt:
+                continue
+            speaker = "User" if row.role == "user" else "Assistant"
+            excerpts.append(f"{speaker}: {excerpt}")
+
+    selected: list[str] = []
+    if excerpts:
+        prefix = f"{header} | Recent: " if header else "Recent: "
+        budget = MAX_TRANSCRIPTION_PROMPT_CHARS - len(prefix)
+        if budget > 20:
+            used = 0
+            for item in reversed(excerpts):
+                cost = len(item) + (2 if selected else 0)
+                if used + cost <= budget:
+                    selected.append(item)
+                    used += cost
+                elif not selected:
+                    truncated = sanitize_transcription_prompt(item, max_chars=budget)
+                    if truncated:
+                        selected.append(truncated)
+                    break
+                else:
+                    break
+            selected.reverse()
+
+    parts = [part for part in (header, f"Recent: {'; '.join(selected)}" if selected else "") if part]
+    if not parts:
+        return None
+    return sanitize_transcription_prompt(" | ".join(parts), max_chars=MAX_TRANSCRIPTION_PROMPT_CHARS)
 
 
 def _record_transcription(user, session, model, response, duration):
@@ -410,17 +497,26 @@ def voice_transcribe(request, session_id: str):
         else:
             chunks = _chunks(data, demuxer, duration)
 
+        raw_scope = (request.POST.get("context_scope") or "session").strip().lower()
+        try:
+            prompt = build_voice_transcription_prompt(session, include_session_context=(raw_scope == "session"))
+        except Exception:  # Optional context must never prevent transcription.
+            logger.warning("Could not build voice transcription context", exc_info=True)
+            prompt = None
+
         async def transcribe():
             semaphore = asyncio.Semaphore(CHUNK_CONCURRENCY)
 
             async def one(chunk):
                 async with semaphore:
+                    kwargs = {
+                        "model": settings.VOICE_TRANSCRIPTION_MODEL,
+                        "request_timeout": settings.VOICE_TRANSCRIPTION_TIMEOUT,
+                    }
+                    if prompt:
+                        kwargs["prompt"] = prompt
                     return await asyncio.wait_for(
-                        openai_transcription(
-                            *chunk[:3],
-                            model=settings.VOICE_TRANSCRIPTION_MODEL,
-                            request_timeout=settings.VOICE_TRANSCRIPTION_TIMEOUT,
-                        ),
+                        openai_transcription(*chunk[:3], **kwargs),
                         timeout=settings.VOICE_TRANSCRIPTION_TIMEOUT,
                     )
 

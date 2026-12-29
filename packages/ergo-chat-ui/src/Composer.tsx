@@ -48,6 +48,7 @@ export function Composer({
   attachDisabled = false,
   renderPending,
   afterInput,
+  inputOverlay,
   actions,
   footer,
   buttons,
@@ -206,19 +207,31 @@ export function Composer({
             </button>
           </>
         )}
-        <textarea
-          ref={textareaRef}
-          className={cx(own('ergo-chat__input'), classNames?.input)}
-          rows={1}
-          value={text}
-          placeholder={placeholder}
-          aria-label="Message"
-          aria-describedby={error ? errorId : undefined}
-          disabled={disabled}
-          onChange={event => setText(event.target.value)}
-          onKeyDown={onKeyDown}
-          onPaste={onPaste}
-        />
+        {(() => {
+          const inputEl = (
+            <textarea
+              ref={textareaRef}
+              className={cx(own('ergo-chat__input'), classNames?.input)}
+              rows={1}
+              value={text}
+              placeholder={placeholder}
+              aria-label="Message"
+              aria-describedby={error ? errorId : undefined}
+              disabled={disabled}
+              onChange={event => setText(event.target.value)}
+              onKeyDown={onKeyDown}
+              onPaste={onPaste}
+            />
+          )
+          return inputOverlay !== undefined ? (
+            <div className={cx(own('ergo-chat__input-wrap'), classNames?.inputWrap ?? 'relative flex min-w-0 flex-1')}>
+              {inputEl}
+              {inputOverlay}
+            </div>
+          ) : (
+            inputEl
+          )
+        })()}
         {afterInput}
         {busy && onStop && (
           <button

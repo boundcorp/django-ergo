@@ -89,7 +89,7 @@ export type ChatTheme = 'light' | 'dark' | 'auto'
 
 /** Class names for the composer's elements, added to the package's own (or used alone with `unstyled`). */
 export type ComposerClassNames = Partial<
-  Record<'root' | 'row' | 'input' | 'attach' | 'send' | 'stop' | 'pending', string>
+  Record<'root' | 'row' | 'input' | 'inputWrap' | 'attach' | 'send' | 'stop' | 'pending', string>
 >
 
 /** Accessible names / tooltips (`ComposerButtons`) and visible content (`ComposerIcons`) of the composer's buttons. */
@@ -141,6 +141,8 @@ export type ComposerProps = {
   renderPending?: (attachment: Attachment, remove: () => void) => ReactNode
   /** Rendered after the textarea, before the Stop/Send buttons (a voice button). */
   afterInput?: ReactNode
+  /** Rendered inside a relative wrapper over the textarea (for live inline overlays). */
+  inputOverlay?: ReactNode
   /** Rendered between Stop and Send (e.g. "Stop & send"). */
   actions?: ReactNode
   /** Rendered under the input row inside the composer (e.g. a model link). */
