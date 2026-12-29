@@ -882,6 +882,7 @@ class ToolDef:
     repeat_safe: bool = False
     param_types: dict[str, Any] = field(default_factory=dict)
     max_output_bytes: int | None = None
+    aliases: dict[str, str] = field(default_factory=dict)
 
     def json_schema(self) -> dict[str, Any]:
         schema: dict[str, Any] = {
@@ -927,6 +928,57 @@ def _unknown_arguments(tool_def: ToolDef, arguments: dict) -> list[str]:
     return sorted(name for name in arguments if name not in accepted)
 
 
+def _values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) is not isinstance(right, bool):
+        return False
+    return left == right
+
+
+def normalize_arguments(tool_def: ToolDef, arguments: dict) -> dict:
+    """Resolve declared parameter aliases onto canonical names.
+
+    Raises ``ToolError`` when a canonical parameter and an alias (or multiple
+    aliases for the same canonical parameter) supply conflicting values.
+    """
+    if not isinstance(arguments, dict) or not tool_def.aliases:
+        return arguments
+    from django_ergo.conversation.tool_dispatch import ToolError
+
+    aliases = tool_def.aliases
+    targets = set(aliases.values())
+    grouped: dict[str, list[tuple[str, Any]]] = {}
+    passthrough: dict[str, Any] = {}
+    for key, value in arguments.items():
+        if key in aliases:
+            canon = aliases[key]
+            grouped.setdefault(canon, []).append((key, value))
+        elif key in targets:
+            grouped.setdefault(key, []).append((key, value))
+        else:
+            passthrough[key] = value
+
+    normalized = dict(passthrough)
+    for canon, entries in grouped.items():
+        first_src, first_val = entries[0]
+        for other_src, other_val in entries[1:]:
+            if not _values_equal(first_val, other_val):
+                msg = (
+                    f"conflicting values for '{canon}': received both "
+                    f"'{first_src}' and '{other_src}' with different values"
+                )
+                raise ToolError(
+                    msg,
+                    tool=tool_def.name,
+                    category="invalid_arguments",
+                    retryable=True,
+                    state_changed="no",
+                    conflicting=[first_src, other_src],
+                    canonical=canon,
+                )
+        normalized[canon] = first_val
+    return normalized
+
+
 def check_arguments(tool_def: ToolDef, arguments: dict) -> None:
     """Refuse a call that can't bind, before the function runs."""
     from django_ergo.conversation.tool_dispatch import ToolError
@@ -940,6 +992,7 @@ def check_arguments(tool_def: ToolDef, arguments: dict) -> None:
             retryable=True,
             state_changed="no",
         )
+    arguments = normalize_arguments(tool_def, arguments)
     defaulted = _defaulted_names(tool_def)
     missing = [
         name
@@ -1269,6 +1322,61 @@ def _format_tool_output(
     return serialized
 
 
+def _signature_parameter_info(
+    fn: Callable, *, takes_context: bool
+) -> tuple[set[str], bool]:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return set(), True
+    if takes_context and params:
+        params = params[1:]
+    has_var_kw = any(p.kind is p.VAR_KEYWORD for p in params)
+    sig_names = {
+        p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+    }
+    return sig_names, has_var_kw
+
+
+def _validate_aliases(
+    fn: Callable,
+    props: dict[str, Any],
+    *,
+    takes_context: bool,
+    aliases: dict[str, str] | None,
+) -> dict[str, str]:
+    if aliases is None:
+        return {}
+    if not isinstance(aliases, collections.abc.Mapping):
+        msg = "aliases must be a mapping of alias_name -> canonical_name"
+        raise ValueError(msg)  # noqa: TRY004 — decoration validation contract uses ValueError
+    schema_names = set(props.keys())
+    sig_names, has_var_kw = _signature_parameter_info(fn, takes_context=takes_context)
+    canonical_names = schema_names | sig_names
+    validated: dict[str, str] = {}
+    for alias, target in aliases.items():
+        if not isinstance(alias, str) or not alias:
+            msg = f"alias name must be a non-empty string, got {alias!r}"
+            raise ValueError(msg)
+        if not isinstance(target, str) or not target:
+            msg = f"canonical target for alias {alias!r} must be a non-empty string"
+            raise ValueError(msg)
+        if alias == target:
+            msg = f"alias {alias!r} cannot map to itself"
+            raise ValueError(msg)
+        if alias in canonical_names:
+            msg = f"alias {alias!r} collides with canonical parameter {alias!r}"
+            raise ValueError(msg)
+        if target not in schema_names or (not has_var_kw and target not in sig_names):
+            msg = (
+                f"alias {alias!r} maps to unknown canonical parameter {target!r} "
+                f"(known: {', '.join(sorted(schema_names)) or 'none'})"
+            )
+            raise ValueError(msg)
+        validated[alias] = target
+    return validated
+
+
 def build_tool_def(  # noqa: PLR0913
     fn: Callable,
     *,
@@ -1285,6 +1393,7 @@ def build_tool_def(  # noqa: PLR0913
     seed: bool = False,
     include_defaults: bool = True,
     max_output_bytes: int | None = None,
+    aliases: dict[str, str] | None = None,
     tool_cls: type[ToolDef] = ToolDef,
 ) -> ToolDef:
     """Build a ``ToolDef`` (or subclass) for ``fn`` with inferred or explicit schema."""
@@ -1298,6 +1407,9 @@ def build_tool_def(  # noqa: PLR0913
         props, req, defs, param_types = infer_parameters(
             fn, skip_first=takes_context, include_defaults=include_defaults
         )
+    validated_aliases = _validate_aliases(
+        fn, props, takes_context=takes_context, aliases=aliases
+    )
     fn_name = getattr(fn, "__name__", type(fn).__name__)
     if seed and req:
         msg = f"{fn_name}: a seeded tool can't have required parameters"
@@ -1318,6 +1430,7 @@ def build_tool_def(  # noqa: PLR0913
         seed=seed,
         param_types=param_types,
         max_output_bytes=validated_cap,
+        aliases=validated_aliases,
     )
 
 
@@ -1499,7 +1612,8 @@ class FunctionToolkit(Toolkit):
         if t is None or not t.requires_approval or t.auto_approve is None:
             return False
         try:
-            reviewed = copy.deepcopy(arguments)
+            normalized = normalize_arguments(t, arguments or {})
+            reviewed = copy.deepcopy(normalized)
             if inspect.iscoroutinefunction(t.auto_approve):
                 verdict = await t.auto_approve(
                     self.context, tool_name, reviewed, tool_id
@@ -1510,7 +1624,7 @@ class FunctionToolkit(Toolkit):
                 )
                 if inspect.isawaitable(verdict):
                     verdict = await verdict
-            if reviewed != arguments:
+            if reviewed != normalized:
                 return False
             if isinstance(verdict, AutoApproveDecision):
                 return verdict
@@ -1525,8 +1639,9 @@ class FunctionToolkit(Toolkit):
         t = self.tools[tool_name]
         if t.approval_preview is None:
             return None
+        normalized = normalize_arguments(t, arguments or {})
         args = [self.context] if t.takes_context else []
-        preview = t.approval_preview(*args, **(arguments or {}))
+        preview = t.approval_preview(*args, **normalized)
         return (
             preview
             if isinstance(preview, ApprovalPreview)
@@ -1567,8 +1682,9 @@ class FunctionToolkit(Toolkit):
             msg = f"Unknown tool: {tool_name}"
             raise ValueError(msg)
         arguments = arguments or {}
-        check_arguments(t, arguments)
-        coerced = _coerce_arguments(t, arguments)
+        normalized = normalize_arguments(t, arguments)
+        check_arguments(t, normalized)
+        coerced = _coerce_arguments(t, normalized)
         args = [self.context] if t.takes_context else []
         return t, args, coerced
 

@@ -61,8 +61,12 @@ def test_todo_tools_check_their_input_and_clear(tmp_path):
         kit.execute_tool("ergo_todo_update", {"item": 1, "status": "completed"})
     with pytest.raises(ValueError, match="status must be one of"):
         kit.execute_tool(
-            "ergo_todo_write", {"todos": [{"content": "a", "status": "done"}]}
+            "ergo_todo_write", {"todos": [{"content": "a", "status": "bogus"}]}
         )
+    done_out = kit.execute_tool(
+        "ergo_todo_write", {"todos": [{"content": "a", "status": "done"}]}
+    )
+    assert done_out == "1 of 1 done:\n1. [x] a"
     with pytest.raises(ValueError, match="needs content"):
         kit.execute_tool("ergo_todo_write", {"todos": [{"content": " "}]})
 

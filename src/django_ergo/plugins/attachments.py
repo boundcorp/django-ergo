@@ -1229,6 +1229,7 @@ class AttachmentsPlugin(BotPlugin):
                 },
             },
             required=["attachment_id"],
+            aliases={"id": "attachment_id", "prompt": "question"},
         )
         def look(  # noqa: PLR0913
             ctx: ToolContext,

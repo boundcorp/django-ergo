@@ -4718,6 +4718,7 @@ class OrcaPlugin(BotPlugin):
             },
             required=["spec", "worktree"],
             requires_approval=self.approve_changes,
+            aliases={"prompt": "spec"},
         )
         def start_worker(  # noqa: PLR0913
             ctx: ToolContext,

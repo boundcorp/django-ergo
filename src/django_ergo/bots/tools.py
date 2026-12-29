@@ -304,6 +304,7 @@ def bot_tool(  # noqa: PLR0913
     takes_context: bool = False,
     seed: bool = False,
     max_output_bytes: int | None = DEFAULT_MAX_OUTPUT_BYTES,
+    aliases: dict[str, str] | None = None,
 ):
     """Mark a function as a bot tool. Usable bare (@bot_tool) or with options.
 
@@ -323,6 +324,9 @@ def bot_tool(  # noqa: PLR0913
 
     ``max_output_bytes`` caps the UTF-8 serialized output (default 32 KB; pass
     ``None`` to opt out or a positive integer to override).
+
+    ``aliases`` maps alternative incoming parameter names to canonical
+    parameter names without adding duplicate fields to the exported JSON schema.
     """
 
     def decorate(fn: Callable) -> Callable:
@@ -341,6 +345,7 @@ def bot_tool(  # noqa: PLR0913
             seed=seed,
             include_defaults=False,
             max_output_bytes=max_output_bytes,
+            aliases=aliases,
             tool_cls=BotTool,
         )
         fn.__bot_tool__ = tool_def

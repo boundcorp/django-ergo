@@ -75,12 +75,30 @@ def normalize(items) -> list[dict]:
     return out
 
 
+def _normalize_status(raw_status: object) -> str:
+    status = str(raw_status or "pending").strip().lower().replace("-", "_")
+    if status == "done":
+        return "completed"
+    return status
+
+
 def _item(item: dict, number: int) -> dict:
-    content = " ".join(str(item.get("content") or "").split())
+    has_content = "content" in item and item["content"] is not None
+    has_text = "text" in item and item["text"] is not None
+    if has_content and has_text:
+        content_clean = " ".join(str(item["content"]).split())
+        text_clean = " ".join(str(item["text"]).split())
+        if content_clean != text_clean:
+            msg = f"Item {number}: conflicting values for 'content' and 'text'"
+            raise ValueError(msg)
+        content = content_clean
+    else:
+        raw_content = item["content"] if has_content else item.get("text")
+        content = " ".join(str(raw_content or "").split())
     if not content:
         msg = f"Item {number} needs content"
         raise ValueError(msg)
-    status = str(item.get("status") or "pending").strip().lower().replace("-", "_")
+    status = _normalize_status(item.get("status") or "pending")
     if status not in STATUSES:
         msg = f"Item {number}: status must be one of {', '.join(STATUSES)}"
         raise ValueError(msg)
@@ -157,6 +175,7 @@ def todo_toolkit(ctx: ToolContext) -> FunctionToolkit:
                 },
             }
         },
+        aliases={"items": "todos"},
     )
     def write(todos: list) -> str:
         return render(save_todos(ctx.session, todos))
@@ -170,6 +189,7 @@ def todo_toolkit(ctx: ToolContext) -> FunctionToolkit:
             "content": {"type": "string", "description": "New wording"},
         },
         required=["item"],
+        aliases={"index": "item", "text": "content"},
     )
     def update(item: int, status: str = "", content: str = "") -> str:
         items = get_todos(ctx.session)
@@ -185,7 +205,7 @@ def todo_toolkit(ctx: ToolContext) -> FunctionToolkit:
             raise ValueError(msg)
         changed = dict(items[index])
         if status:
-            changed["status"] = status
+            changed["status"] = _normalize_status(status)
         if content:
             changed["content"] = content
         items[index] = changed

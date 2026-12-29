@@ -1126,6 +1126,7 @@ class BotManagementPlugin(BotPlugin):
         @bot_tool(
             name="ergo_config_repo_edit",
             requires_approval=self.mode == "merge_main" and self.approve_publish,
+            aliases={"old_string": "old_text", "new_string": "new_text"},
         )
         def edit(
             path: str, old_text: str, new_text: str, replace_all: bool = False

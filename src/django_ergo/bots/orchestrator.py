@@ -861,6 +861,7 @@ LIFECYCLE_PARAMETERS = {
         },
     },
     required=["message"],
+    aliases={"thread_id": "thread"},
 )
 def ergo_thread_send(  # noqa: PLR0913
     ctx: ToolContext,
