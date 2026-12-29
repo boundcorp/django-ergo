@@ -1729,3 +1729,985 @@ def test_unknown_usage_success_replay_preserves_original_hold():
         "reservation",
         "unknown",
     }
+
+
+# Round-1 adversarial review regressions. All HTTP I/O uses MockTransport.
+
+
+def _review_guard(*, provider="google", current=None, identity=""):
+    from django_ergo.conversation.models import SpendEnvelope
+    from django_ergo.conversation.models import SpendGrant
+    from django_ergo.conversation.spend_guard import MeteredGuard
+    from django_ergo.conversation.spend_guard import Terms
+
+    owner = User.objects.create_user(username=f"review-{User.objects.count()}")
+    envelope = SpendEnvelope.objects.create(
+        key=f"review:{owner.pk}",
+        pool="review",
+        owner=owner,
+        grantee=owner,
+        source="config",
+    )
+    grant = SpendGrant.objects.create(
+        envelope=envelope,
+        pool="review",
+        owner=owner,
+        grantee=owner,
+        routes=[f"{provider}/{DEFAULT_DECISIONS_MODEL}"],
+        budget_usd=Decimal("40"),
+        max_output_tokens=1,
+        valid_from=timezone.now() - timedelta(days=1),
+        expires_at=timezone.now() + timedelta(days=1),
+    )
+    guard = MeteredGuard(
+        pool="review",
+        provider=provider,
+        model=DEFAULT_DECISIONS_MODEL,
+        grant_id=grant.pk,
+        user_id=owner.pk,
+        current=current or Terms.of,
+        price=exact_price("google", DEFAULT_DECISIONS_MODEL),
+        bot="review-bot",
+        transport_identity=identity,
+    )
+    return owner, grant, guard
+
+
+def _review_identity():
+    from django_ergo.conversation.transport_identity import identity
+
+    return identity(
+        "google", "api", {}, key_env="OFFLINE_REVIEW_KEY", model=DEFAULT_DECISIONS_MODEL
+    )
+
+
+def _review_family(owner, *, enabled=True, cap="1"):
+    from django_ergo.conversation import weekly_budgets as weekly
+
+    owner.is_superuser = True
+    owner.save(update_fields=["is_superuser"])
+    mapping = weekly.assert_mapping(
+        actor_id=owner.pk,
+        owner_id=owner.pk,
+        identity=_review_identity(),
+        account_label="Offline review",
+        assertion="Offline Google account",
+    )
+    weekly.set_consent(
+        actor_id=owner.pk,
+        family_id="google",
+        version=0,
+        weekly_usd=Decimal(cap),
+        enabled=enabled,
+        note="Offline review consent",
+    )
+    return mapping
+
+
+def _review_named_client():
+    client = _mock_live()
+    client.get_transport_identity = lambda **kwargs: _review_identity()
+    return client
+
+
+@pytest.mark.django_db(transaction=True)
+def test_review_google_kill_switch_blocks_unguarded_calls():
+    from django_ergo.conversation.models import ProviderToggle
+    from django_ergo.decisions import accounting
+
+    ProviderToggle.objects.create(name="google", enabled=False)
+    with pytest.raises(SpendDeniedError, match="switched off"):
+        accounting.begin(
+            _live_spec(),
+            "fp",
+            Decimal("0.01"),
+            user=None,
+            metadata={},
+            persist=True,
+            paid=True,
+        )
+    result = run_decision_call(
+        _live_spec(), "no send", client=_mock_live(lambda _: pytest.fail("dispatched"))
+    )
+    assert result.error_code == DecisionErrorCode.SPEND_DENIED
+    assert not InferenceRequest.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_review_standalone_history_does_not_poison_later_enrollment_or_guards():
+    from django_ergo.conversation import weekly_budgets as weekly
+    from django_ergo.conversation.spend_guard import Terms
+
+    client = _review_named_client()
+    first = run_decision_call(_live_spec(), "before enrollment", client=client)
+    assert first.ok and weekly.historical_problem("google") == ""
+    owner, _, guard = _review_guard(identity=_review_identity())
+    mapping = _review_family(owner)
+    # The same standalone path adopts the active family/account and week.
+    second = run_decision_call(
+        _live_spec(), "after enrollment", user=owner, client=client
+    )
+    assert second.ok
+    row = InferenceRequest.objects.get(
+        pk=DecisionCall.objects.get(pk=second.call_id).inference_request_id
+    )
+    assert row.provider_family_id == "google" and row.account_mapping_id == mapping.pk
+    assert row.budget_week == weekly.week_of()
+
+    class Authority:
+        identity = _review_identity()
+
+        def __call__(self, grant):
+            return Terms.of(grant)
+
+    guard.current = Authority()
+    guarded = run_decision_call(
+        _live_spec(spend_guard=guard), "guarded", user=owner, client=client
+    )
+    assert guarded.ok and weekly.historical_problem("google") == ""
+    consent = weekly.set_consent(
+        actor_id=owner.pk,
+        family_id="google",
+        version=1,
+        weekly_usd=Decimal("1"),
+        enabled=True,
+        note="Still safe to approve",
+    )
+    assert consent.enabled
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "reason", ["revoked", "exhausted", "history", "unmapped", "pre_enrollment_hold"]
+)
+def test_review_unguarded_calls_enforce_enrolled_family(reason):
+    owner = User.objects.create_user(username="family-owner")
+    if reason == "pre_enrollment_hold":
+        InferenceRequest.objects.create(
+            provider="google",
+            vendor="google",
+            pool="decisions:google",
+            billing_mode="api",
+            model=DEFAULT_DECISIONS_MODEL,
+            reserved_usd=Decimal("1"),
+            cost_status="unknown",
+        )
+    _review_family(
+        owner, enabled=reason != "revoked", cap="0" if reason == "exhausted" else "1"
+    )
+    if reason == "history":
+        InferenceRequest.objects.create(
+            provider="google",
+            vendor="google",
+            model="gemini-unknown",
+            billing_mode="metered",
+            pool="grant:unmapped",
+            reserved_usd=Decimal("0.1"),
+        )
+    client = _review_named_client()
+    if reason == "unmapped":
+        parts = json.loads(_review_identity())
+        parts[3] = "unmapped-account"
+        client.get_transport_identity = lambda **kwargs: json.dumps(parts)
+    result = run_decision_call(_live_spec(), reason, user=owner, client=client)
+    assert result.error_code == DecisionErrorCode.SPEND_DENIED
+    assert not CostOperation.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("stage", ["authorize", "reserve"])
+def test_review_current_authority_revocations_commit_on_refusal(stage):
+    from django_ergo.conversation.models import SpendGrant
+    from django_ergo.conversation.spend_guard import Terms
+    from django_ergo.decisions import accounting
+
+    calls = []
+
+    def current(grant):
+        calls.append(grant.pk)
+        # The authority must run in its own transaction, without a savepoint
+        # belonging to begin() that could undo the committed revocation.
+        assert len(connection.atomic_blocks) == 1
+        if len(calls) == (1 if stage == "authorize" else 2):
+            SpendGrant.objects.filter(pk=grant.pk).update(revoked_at=timezone.now())
+            return "authority revoked"
+        return Terms.of(grant)
+
+    owner, grant, guard = _review_guard(current=current)
+    with pytest.raises(Exception, match="authority revoked"):
+        accounting.begin(
+            _live_spec(spend_guard=guard),
+            "fp",
+            Decimal("0.01"),
+            user=owner,
+            metadata={},
+            persist=True,
+            paid=True,
+            guard=guard,
+        )
+    grant.refresh_from_db()
+    assert grant.revoked_at is not None
+    assert not InferenceRequest.objects.exists()
+    # Revoke a fresh grant from inside the public DecisionAssistant path too.
+    calls.clear()
+    owner, grant, guard = _review_guard(current=current)
+    runner = DecisionAssistant(
+        kind="review-revocation",
+        questions=_live_spec().questions,
+        spend_guard=guard,
+        client=_mock_live(),
+    )
+    result = runner.run("refused", user=owner)
+    assert result.error_code == DecisionErrorCode.SPEND_DENIED
+    assert "authority revoked" in result.error_message
+    grant.refresh_from_db()
+    assert grant.revoked_at is not None
+    assert not InferenceRequest.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("provider", ["google", "studio-gemini"])
+def test_review_provider_locks_always_precede_envelopes_in_each_transaction(
+    monkeypatch, provider
+):
+    from django_ergo.conversation import spend_guard
+
+    acquisitions = []
+    original = spend_guard.lock
+
+    def lock(key):
+        outer = connection.atomic_blocks[0]
+        same_tx = [old for tx, old in acquisitions if tx is outer]
+        if key.startswith("provider-weekly:"):
+            assert not any(old.startswith("envelope:") for old in same_tx), acquisitions
+            provider_keys = [
+                old for old in same_tx if old.startswith("provider-weekly:")
+            ]
+            assert not provider_keys or key >= provider_keys[-1]
+        acquisitions.append((outer, key))
+        original(key)
+
+    monkeypatch.setattr(spend_guard, "lock", lock)
+    owner, _, guard = _review_guard(provider=provider)
+    assert run_decision_call(
+        _live_spec(spend_guard=guard), "locked", user=owner, client=_mock_live()
+    ).ok
+    assert any(key == "provider-weekly:google" for _, key in acquisitions)
+    assert any(key.startswith("envelope:") for _, key in acquisitions)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("guarded", [False, True])
+def test_review_postgresql_concurrent_reservations_allow_exactly_one(guarded):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from django.db import connections
+
+    from django_ergo.conversation.spend_guard import SpendDenied
+    from django_ergo.decisions import accounting
+
+    assert connection.vendor == "postgresql"
+    owner, _, guard = _review_guard() if guarded else (None, None, None)
+    start = Barrier(2)
+
+    def reserve_one(index):
+        try:
+            start.wait(timeout=10)
+            try:
+                return accounting.begin(
+                    _live_spec(),
+                    str(index),
+                    Decimal("0.6"),
+                    user=owner,
+                    metadata={},
+                    persist=True,
+                    paid=True,
+                    guard=guard,
+                )
+            except (SpendDeniedError, SpendDenied):
+                return None
+        finally:
+            connections.close_all()
+
+    with (
+        override_settings(DJANGO_ERGO={"GEMINI_WEEKLY_BUDGET_USD": 1}),
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        results = list(pool.map(reserve_one, range(2)))
+    assert sum(result is not None for result in results) == 1
+    assert (
+        InferenceRequest.objects.count()
+        == DecisionCall.objects.count()
+        == CostOperation.objects.count()
+        == 1
+    )
+    assert InferenceRequest.objects.get().reserved_usd == Decimal("0.6")
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("stage", ["ledger", "audit"])
+@pytest.mark.parametrize("guarded", [False, True])
+def test_review_audit_failure_releases_committed_reservation_before_dispatch(
+    monkeypatch, stage, guarded
+):
+    from django_ergo.decisions import accounting
+
+    owner, _, guard = _review_guard() if guarded else (None, None, None)
+
+    def fail(*args, **kwargs):
+        message = "synthetic audit failure"
+        raise RuntimeError(message)
+
+    if stage == "ledger":
+        monkeypatch.setattr(accounting, "_ledger", fail)
+    else:
+        monkeypatch.setattr(DecisionCall.objects, "create", fail)
+    with pytest.raises(RuntimeError, match="synthetic audit"):
+        run_decision_call(
+            _live_spec(spend_guard=guard),
+            "audit failure",
+            user=owner,
+            client=_mock_live(lambda _: pytest.fail("dispatched")),
+        )
+    row = InferenceRequest.objects.get()
+    assert (
+        row.outcome == "not_sent" and row.cost_usd == 0 and row.cost_status == "priced"
+    )
+    assert not CostOperation.objects.exists() and not DecisionCall.objects.exists()
+    assert totals(InferenceRequest.objects.all()) == (Decimal(0), Decimal(0))
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("provider", ["google", "studio-gemini"])
+def test_review_guarded_attempt_preserves_user_bot_and_selector(provider):
+    owner, _, guard = _review_guard(provider=provider)
+    guard.bot = "b" * 120
+    result = run_decision_call(
+        _live_spec(spend_guard=guard), "attributed", user=owner, client=_mock_live()
+    )
+    assert result.ok
+    row = InferenceRequest.objects.get()
+    assert row.user_id == owner.pk
+    assert row.bot_name == "b" * 100
+    assert row.selector == f"{provider}/{DEFAULT_DECISIONS_MODEL}"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("wrong_user", ["other", "system"])
+def test_review_guard_cannot_charge_another_users_grant(wrong_user):
+    _, _, guard = _review_guard()
+    caller = (
+        User.objects.create_user(username="other") if wrong_user == "other" else None
+    )
+    result = run_decision_call(
+        _live_spec(spend_guard=guard),
+        "mismatch",
+        user=caller,
+        client=_mock_live(lambda _: pytest.fail("dispatched")),
+    )
+    assert result.error_code == DecisionErrorCode.SPEND_DENIED
+    assert not InferenceRequest.objects.exists() and not CostOperation.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "provider", ["openai", "anthropic", "fireworks", "unknown-alias"]
+)
+def test_review_guard_must_resolve_to_google(provider):
+    owner, _, guard = _review_guard(provider=provider)
+    result = run_decision_call(
+        _live_spec(spend_guard=guard), "wrong family", user=owner, client=_mock_live()
+    )
+    assert result.error_code == DecisionErrorCode.SPEND_DENIED
+    assert not InferenceRequest.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("field", ["cached", "long_context"])
+@pytest.mark.parametrize("source", ["guard", "authority"])
+def test_review_guard_rejects_nonexact_cached_and_long_context_prices(field, source):
+    from dataclasses import replace
+
+    from django_ergo.conversation.spend_guard import Terms
+    from django_ergo.pricing import LongContextRates
+
+    owner, _, guard = _review_guard()
+    bad = replace(
+        guard.price,
+        **{
+            field: Decimal("0.01")
+            if field == "cached"
+            else LongContextRates(100, Decimal("1"), Decimal("1"), Decimal("1"))
+        },
+    )
+    if source == "guard":
+        guard.price = bad
+    else:
+        guard.current = lambda grant: replace(
+            Terms.of(grant), prices={f"google/{DEFAULT_DECISIONS_MODEL}": bad}
+        )
+    result = run_decision_call(
+        _live_spec(spend_guard=guard), "bad tariff", user=owner, client=_mock_live()
+    )
+    assert result.error_code == DecisionErrorCode.SPEND_DENIED
+    assert not InferenceRequest.objects.exists()
+
+
+@pytest.mark.parametrize("host", ["api.fireworks\u3002ai", "api.fireworks\uff0eai"])
+def test_review_endpoint_idna_cannot_bypass_private_provider_policy(host):
+    with pytest.raises(Exception, match="private inference endpoint"):
+        validate_decisions_endpoint(
+            f"https://{host}/v1beta/decisions", allow_custom_endpoint=True
+        )
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "http://public.example/decisions",
+        "http://169.254.169.254/metadata",
+        "https://169.254.169.254/metadata",
+        "https://127.0.0.1/decisions",
+        "https://[::1]/decisions",
+        "https://10.0.0.1/decisions",
+        "https://192.168.1.1/decisions",
+        "https://172.16.0.1/decisions",
+        "https://[fe80::1]/decisions",
+        "https://224.0.0.1/decisions",
+        "https://0.0.0.0/decisions",
+        "https://240.0.0.1/decisions",
+        "https://localhost/decisions",
+        "https://sub.localhost/decisions",
+        "https://localhost./decisions",
+        "https:///decisions",
+        "https://user:pass@public.example/decisions",
+        "https://public.example/space here",
+        "https://public.example/nonbreaking\u00a0space",
+        "https://public.example/control\u0085",
+        DECISIONS_API_URL + "?",
+        DECISIONS_API_URL + "#",
+    ],
+)
+@pytest.mark.parametrize("custom", [False, True])
+def test_review_endpoint_blocks_nonpublic_cleartext_and_empty_query_fragments(
+    endpoint, custom
+):
+    with pytest.raises(ValueError, match="endpoint"):
+        validate_decisions_endpoint(endpoint, allow_custom_endpoint=custom)
+
+
+def test_review_custom_endpoint_normalizes_idna_before_dispatch():
+    assert (
+        validate_decisions_endpoint(
+            "https://public\u3002example/decisions", allow_custom_endpoint=True
+        )
+        == "https://public.example/decisions"
+    )
+    assert (
+        validate_decisions_endpoint(
+            "https://8.8.8.8/decisions", allow_custom_endpoint=True
+        )
+        == "https://8.8.8.8/decisions"
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("shape", ["feedback", "malformed_answer", "extra_key"])
+def test_review_success_http_error_payloads_redact_secrets_everywhere(shape):
+    secret = "offline-test-key"
+    payload = _wire()
+    if shape == "feedback":
+        payload.pop("answers")
+        payload["prompt_feedback"] = {
+            "block_reason": "SAFETY",
+            "block_reason_message": f"safety {secret}",
+        }
+    elif shape == "extra_key":
+        payload["answers"][secret] = {}
+    else:
+        payload["answers"]["safe"]["noul"] = secret
+    result = run_decision_call(
+        _live_spec(),
+        shape,
+        client=_mock_live(lambda _: httpx.Response(200, json=payload)),
+    )
+    assert not result.ok
+    for message in (
+        result.error_message,
+        DecisionCall.objects.get().error_message,
+        InferenceRequest.objects.get().error,
+    ):
+        assert secret not in message
+        assert "[REDACTED]" in message
+
+
+_BAD_USAGE = [
+    {"total_input_tokens": 0, "input_tokens_by_modality": {"TEXT": 5000}},
+    {"total_input_tokens": 100, "input_tokens_by_modality": {"TEXT": 5000}},
+    {"input_tokens": -50, "text_input_tokens": 5},
+    {"input_tokens": True},
+    {"input_tokens": 0},
+    {"input_tokens": "500"},
+    {"input_tokens": 5, "output_tokens": -1},
+    {"input_tokens": 5, "output_tokens": False},
+    {"input_tokens": 5, "text_input_tokens": "bad"},
+    {"input_tokens": 5, "input_tokens_by_modality": {"TEXT": True}},
+    {
+        "input_tokens": 5,
+        "input_tokens_by_modality": [{"modality": "TEXT", "tokens": -1, "count": 5}],
+    },
+    {
+        "input_tokens": 5,
+        "input_tokens_by_modality": [{"modality": "TEXT", "tokens": "5"}],
+    },
+    {"input_tokens": 5, "input_tokens_by_modality": {"TEXT": {"tokens": None}}},
+    {"input_tokens": 5, "input_tokens_by_modality": [5]},
+]
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("usage", _BAD_USAGE)
+def test_review_malformed_or_contradictory_usage_retains_full_reservation(usage):
+    from django_ergo.decisions.client import extract_usage
+
+    assert extract_usage({"usage": usage}) == (None, {}, 0)
+    result = run_decision_call(
+        _live_spec(),
+        "usage",
+        client=_mock_live(
+            lambda _: httpx.Response(200, json={**_wire(), "usage": usage})
+        ),
+    )
+    assert result.cost_usd is None and result.input_tokens is None
+    row = InferenceRequest.objects.get()
+    assert row.cost_status == DecisionCall.objects.get().cost_status == "unknown"
+    assert totals(InferenceRequest.objects.all()) == (Decimal(0), row.reserved_usd)
+    assert row.reserved_usd > 0
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(502, DecisionErrorCode.UPSTREAM_ERROR), (504, DecisionErrorCode.TIMEOUT)],
+)
+def test_review_gateway_uncertainty_hook_and_spend_record_status(status, code):
+    records = []
+    sent = []
+
+    class Hook:
+        def before_call(self, ctx):
+            return SpendCheckResult(reservation="gateway-hold")
+
+        def after_call(self, ctx, result):
+            pytest.fail("uncertain gateway response used after_call")
+
+        def on_error(self, ctx, error):
+            pytest.fail("uncertain gateway response used on_error")
+
+        def on_uncertain_error(self, ctx, error):
+            assert isinstance(error, UncertainTransportError)
+            assert ctx.reservation == "gateway-hold"
+            records.append(ctx.record)
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(status, json={"error": {"message": "uncertain gateway"}})
+
+    result = run_decision_call(
+        _live_spec(spend_hook=Hook()), "gateway", client=_mock_live(handler)
+    )
+    assert result.error_code == code and result.cost_usd is None
+    assert len(sent) == len(records) == 1
+    assert records[0].status == code.value == str(code)
+    assert InferenceRequest.objects.get().cost_status == "unknown"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("name", ["project_ref", "job_ref"])
+def test_review_null_metadata_refs_remain_empty_in_cost_ledger(name):
+    first = run_decision_call(
+        _live_spec(), "empty ref", metadata={name: None}, client=_mock_live()
+    )
+    second = run_decision_call(
+        _live_spec(), "literal ref", metadata={name: "None"}, client=_mock_live()
+    )
+    assert first.ok and second.ok
+    first_op = CostOperation.objects.get(operation_key=f"decision:{first.call_id}")
+    second_op = CostOperation.objects.get(operation_key=f"decision:{second.call_id}")
+    assert getattr(first_op, name) == ""
+    assert getattr(second_op, name) == "None"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("backend", ["dict", "django", "database"])
+@pytest.mark.parametrize("name", ["project_ref", "job_ref"])
+def test_review_replay_cache_keys_are_valid_strings_and_null_refs_do_not_collide(
+    backend, name
+):
+    import warnings
+
+    from django.core.cache import cache
+    from django.core.cache.backends.base import CacheKeyWarning
+
+    replay_cache = {} if backend == "dict" else cache if backend == "django" else None
+    if backend == "django":
+        cache.clear()
+    fake = FakeDecisionClient(answers={"safe": BinaryAnswer(0.7)})
+    runner = DecisionAssistant(
+        kind="review-cache",
+        questions=_live_spec().questions,
+        client=fake,
+        replay_cache=replay_cache,
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", CacheKeyWarning)
+        first = runner.run("identical", metadata={name: None})
+        second = runner.run("identical", metadata={name: "None"})
+        assert runner.run("identical", metadata={name: None}).replayed
+        assert runner.run("identical", metadata={name: ""}).replayed
+        assert runner.run("identical", metadata={name: "None"}).replayed
+    assert first.ok and second.ok and not first.replayed and not second.replayed
+    assert len(fake.calls) == 2
+    if backend == "dict":
+        assert len(replay_cache) == 2
+        assert all(
+            isinstance(key, str) and key.startswith("ergo:decisions:")
+            for key in replay_cache
+        )
+    if backend == "django":
+        cache.clear()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_review_database_replay_lookup_scopes_before_fetching_payloads():
+    from django.test.utils import CaptureQueriesContext
+
+    from django_ergo.decisions import accounting
+
+    owner = User.objects.create_user(username="scoped")
+    other = User.objects.create_user(username="unrelated")
+    base = {
+        "kind": "scope",
+        "model": DEFAULT_DECISIONS_MODEL,
+        "rubric_hash": "a" * 64,
+        "request_fingerprint": "b" * 64,
+        "ok": True,
+        "reserved_usd": Decimal("0.1"),
+    }
+
+    for user, project, job in [
+        (owner, "other-project", "wanted"),
+        (other, "wanted", "wanted"),
+        (owner, "wanted", "other-job"),
+    ]:
+        DecisionCall.objects.create(
+            **base,
+            user=user,
+            metadata={"project_ref": project, "job_ref": job},
+            cached_response={"large": "x" * 10000},
+        )
+    wanted = {"answers": {"safe": {"noul": 0.9}}}
+    DecisionCall.objects.create(
+        **base,
+        user=owner,
+        metadata={"project_ref": "wanted", "job_ref": "wanted"},
+        cached_response=wanted,
+    )
+    with CaptureQueriesContext(connection) as queries:
+        result = accounting.lookup(
+            DecisionSpec(kind="scope", questions=_live_spec().questions),
+            "b" * 64,
+            owner,
+            {"project_ref": "wanted", "job_ref": "wanted"},
+            True,
+        )
+    assert result == wanted and len(queries) == 1
+    sql = queries[0]["sql"]
+    selection, where = sql.split(" FROM ", 1)
+    assert "cached_response" in selection and "answers_json" not in selection
+    assert "project_ref" in where and "job_ref" in where and "user_id" in where
+    assert "LIMIT 1" in sql
+
+
+@pytest.mark.parametrize("async_mode", [False, True])
+@pytest.mark.parametrize("ranking", [False, True])
+def test_review_explicit_none_client_keeps_configured_fake(async_mode, ranking):
+    import asyncio
+
+    def handler(input_data, questions, model):
+        return {key: BinaryAnswer(0.9) for key in questions}
+
+    fake = FakeDecisionClient(handler=handler)
+    runner = DecisionAssistant(
+        kind="safe-fake", questions=_live_spec().questions, client=fake, persist=False
+    )
+    assert runner.build_spec(metadata=None).metadata == runner.spec.metadata
+    if ranking:
+        args = ([Candidate("a", "A"), Candidate("b", "B")], "Rank")
+        result = (
+            asyncio.run(runner.arank_candidates(*args, client=None))
+            if async_mode
+            else runner.rank_candidates(*args, client=None)
+        )
+    else:
+        result = (
+            asyncio.run(runner.arun("offline", client=None))
+            if async_mode
+            else runner.run("offline", client=None)
+        )
+    assert result.ok and len(fake.calls) == 1 and result.cost_usd == 0
+
+
+@pytest.mark.parametrize("method", ["choice", "score", "pairwise"])
+def test_review_ranking_defaults_preserve_valid_low_max_probability_results(method):
+    candidates = [Candidate(str(i), str(i)) for i in range(5)]
+
+    def handler(input_data, questions, model):
+        if method == "choice":
+            return {
+                "choice": ChoiceAnswer(
+                    "c4", {"c0": 0.1, "c1": 0.1, "c2": 0.15, "c3": 0.25, "c4": 0.4}
+                )
+            }
+        if method == "score":
+            return {
+                key: ScoreAnswer(
+                    float(i),
+                    {"0": 0.1, "1": 0.15, "2": 0.15, "3": 0.15, "4": 0.45},
+                    level_count=5,
+                )
+                for i, key in enumerate(questions)
+            }
+        return {key: BinaryAnswer(0.9, confidence=0.4) for key in questions}
+
+    fake = FakeDecisionClient(handler=handler)
+    result = rank_candidates(
+        candidates, "Rank", method=method, client=fake, persist=False
+    )
+    assert result.ok
+    if method == "pairwise":
+        assert all(
+            candidate.wins == 0 and candidate.ties == 4 for candidate in result.ranked
+        )
+    else:
+        assert result.ranked[0].id == "4" and result.ranked[0].score > 0
+        explicit = rank_candidates(
+            candidates,
+            "Rank",
+            method=method,
+            confidence_threshold=0.5,
+            client=fake,
+            persist=False,
+        )
+        assert all(candidate.score == 0 for candidate in explicit.ranked)
+
+
+@pytest.mark.parametrize("method", ["choice", "score", "pairwise"])
+def test_review_failed_decisions_return_no_rankings(method):
+    result = rank_candidates(
+        [Candidate("z", "Z"), Candidate("a", "A")],
+        "Rank",
+        method=method,
+        persist=False,
+        client=FakeDecisionClient(error_code=DecisionErrorCode.UPSTREAM_ERROR),
+    )
+    assert not result.ok and result.ranked == ()
+
+
+@pytest.mark.django_db
+def test_review_fractional_estimate_precision_matches_initial_migration():
+    import importlib
+
+    row = DecisionCall(
+        kind="precision",
+        rubric_hash="a" * 64,
+        model=DEFAULT_DECISIONS_MODEL,
+        estimated_cost_usd=Decimal("0.0000123"),
+    )
+    row.full_clean()
+    row.save()
+    row.refresh_from_db()
+    assert row.estimated_cost_usd == Decimal("0.0000123")
+    migration = importlib.import_module("django_ergo.migrations.0077_decisioncall")
+    field = dict(migration.Migration.operations[0].fields)["estimated_cost_usd"]
+    assert (field.max_digits, field.decimal_places) == (16, 10)
+
+
+@pytest.mark.django_db
+def test_review_admin_cost_columns_and_filters_keep_one_query_without_n_plus_one():
+    from django.contrib import admin
+    from django.test import RequestFactory
+    from django.test.utils import CaptureQueriesContext
+
+    owner = User.objects.create_superuser(
+        username="review-admin", email="offline@example.test", password="unused"
+    )
+    for i in range(4):
+        DecisionCall.objects.create(
+            kind="admin",
+            rubric_hash="a" * 64,
+            model=DEFAULT_DECISIONS_MODEL,
+            user=owner,
+            cost_usd=Decimal("0.01"),
+            reserved_usd=Decimal("0.1"),
+            cost_status="priced",
+            replayed=bool(i % 2),
+        )
+    model_admin = admin.site._registry[DecisionCall]
+    assert {"cost_status", "cost_usd", "reserved_usd", "replayed"} <= set(
+        model_admin.list_display
+    )
+    assert {"cost_status", "replayed"} <= set(model_admin.list_filter)
+    request = RequestFactory().get("/admin/django_ergo/decisioncall/")
+    request.user = owner
+    changelist = model_admin.get_changelist_instance(request)
+    queryset = changelist.get_queryset(request)
+    with CaptureQueriesContext(connection) as queries:
+        for row in queryset:
+            for name in model_admin.list_display:
+                str(getattr(row, name))
+    assert len(queries) == 1
+
+
+@pytest.mark.parametrize(
+    "uri",
+    ["https://", "gs://", "https://user:pass@host/img.png", "gs://user@bucket/img.png"],
+)
+def test_review_media_uri_requires_host_without_userinfo(uri):
+    with pytest.raises(ValueError, match="Media URI"):
+        DecisionURIInput(uri, mime_type="image/png")
+
+
+@pytest.mark.parametrize(
+    ("modality", "mime_type"),
+    [("image", "image/png"), ("audio", "audio/wav"), ("video", "video/mp4")],
+)
+def test_review_media_uri_resolution_is_only_sent_for_images(modality, mime_type):
+    block = DecisionURIInput(
+        "https://public.example/media", mime_type=mime_type, modality=modality
+    ).to_wire_blocks()[0]
+    assert ("resolution" in block) == (modality == "image")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "transport",
+        "async_transport",
+        "http_client",
+        "async_http_client",
+        "mounted_transport",
+        "public_retries",
+        "wrapped_transport",
+    ],
+)
+def test_review_caller_transports_cannot_enable_automatic_retries(source):
+    import asyncio
+
+    transport = (
+        httpx.AsyncHTTPTransport(retries=1)
+        if source in {"async_transport", "async_http_client"}
+        else httpx.HTTPTransport(retries=1)
+    )
+    if source == "http_client":
+        argument = httpx.Client(transport=transport)
+        kwargs = {source: argument}
+    elif source == "async_http_client":
+        argument = httpx.AsyncClient(transport=transport)
+        kwargs = {source: argument}
+    elif source == "mounted_transport":
+        argument = httpx.Client(mounts={"https://": transport})
+        kwargs = {"http_client": argument}
+    elif source == "public_retries":
+        argument = httpx.MockTransport(lambda _: pytest.fail("dispatched"))
+        argument.retries = 1
+        kwargs = {"transport": argument}
+    elif source == "wrapped_transport":
+        from django_ergo.decisions.client import _NonClosingTransport
+
+        argument = _NonClosingTransport(transport)
+        kwargs = {"transport": argument}
+    else:
+        argument = transport
+        kwargs = {source: argument}
+    try:
+        with pytest.raises(ValueError, match="automatic retries"):
+            GeminiDecision2Client(**kwargs)
+    finally:
+        if isinstance(argument, httpx.AsyncClient):
+            asyncio.run(argument.aclose())
+        elif isinstance(argument, httpx.Client):
+            argument.close()
+        if isinstance(transport, httpx.AsyncBaseTransport):
+            asyncio.run(transport.aclose())
+        else:
+            transport.close()
+
+
+def test_review_multichunk_failure_propagates_http_status():
+    spec = DecisionSpec(
+        kind="chunk-http",
+        questions={"a": BinaryQuestion("A"), "b": BinaryQuestion("B")},
+        max_questions_per_batch=1,
+        persist=False,
+    )
+    fake = FakeDecisionClient(error_code=DecisionErrorCode.TIMEOUT, http_status=504)
+    result = run_decision_call(spec, "chunks", client=fake)
+    assert (
+        not result.ok
+        and result.http_status == result.chunk_results[0].http_status == 504
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_review_custom_google_alias_resolves_from_captured_family():
+    from django_ergo.conversation.spend_guard import Terms
+
+    class Authority:
+        identity = _review_identity()
+
+        def __call__(self, grant):
+            return Terms.of(grant)
+
+    owner, _, guard = _review_guard(
+        provider="custom-google-alias", current=Authority(), identity=_review_identity()
+    )
+    result = run_decision_call(
+        _live_spec(spend_guard=guard),
+        "alias",
+        user=owner,
+        client=_review_named_client(),
+    )
+    assert result.ok
+    row = InferenceRequest.objects.get()
+    assert (
+        row.vendor == "google"
+        and row.selector == f"custom-google-alias/{DEFAULT_DECISIONS_MODEL}"
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_review_google_alias_cannot_use_another_captured_family():
+    from django_ergo.conversation.spend_guard import Terms
+    from django_ergo.conversation.transport_identity import identity
+
+    captured_identity = identity(
+        "claude", "api", {}, key_env="OFFLINE_CLAUDE_KEY", model=DEFAULT_DECISIONS_MODEL
+    )
+
+    class Authority:
+        identity = captured_identity
+
+        def __call__(self, grant):
+            return Terms.of(grant)
+
+    owner, _, guard = _review_guard(current=Authority())
+    result = run_decision_call(
+        _live_spec(spend_guard=guard),
+        "wrong captured family",
+        user=owner,
+        client=_mock_live(),
+    )
+    assert result.error_code == DecisionErrorCode.SPEND_DENIED
+    assert not InferenceRequest.objects.exists()

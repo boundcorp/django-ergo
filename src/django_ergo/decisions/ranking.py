@@ -116,6 +116,8 @@ def _ranking_request(candidates, rubric, method, criteria):
 
 
 def _aggregate(candidates, decision, method, threshold):  # noqa: C901, PLR0912
+    if not decision.ok:
+        return ()
     stats = [
         {"score": 0.0, "wins": 0, "ties": 0, "margin": 0.0, "confidence": []}
         for _ in candidates
@@ -209,7 +211,7 @@ async def arank_candidates(  # noqa: PLR0913
     *,
     assistant: DecisionAssistant | None = None,
     method: str = "pairwise",
-    confidence_threshold: float = 0.5,
+    confidence_threshold: float | None = None,
     criteria: Sequence[str] = ("poor", "fair", "good", "very good", "excellent"),
     **kwargs,
 ) -> RankingResult:
@@ -228,7 +230,9 @@ async def arank_candidates(  # noqa: PLR0913
     if not isinstance(rubric, str) or not rubric.strip():
         msg = "Ranking rubric must be non-empty"
         raise ValueError(msg)
-    if not is_finite_float(confidence_threshold) or not 0 <= confidence_threshold <= 1:
+    if confidence_threshold is not None and (
+        not is_finite_float(confidence_threshold) or not 0 <= confidence_threshold <= 1
+    ):
         msg = "confidence_threshold must be between 0 and 1"
         raise ValueError(msg)
     method = {
@@ -240,15 +244,18 @@ async def arank_candidates(  # noqa: PLR0913
     if method not in {"pairwise", "score", "choice"}:
         msg = "Ranking method must be pairwise, score, or choice"
         raise ValueError(msg)
+    if confidence_threshold is None:
+        confidence_threshold = 0.5 if method == "pairwise" else 0.0
     blocks, questions = _ranking_request(candidates, rubric, method, criteria)
     runner = assistant or DecisionAssistant(
         kind="candidate_ranking", questions=questions
     )
     spec = runner.build_spec(questions=questions)
+    client = kwargs.pop("client", None)
     decision = await arun_decision_call(
         spec,
         blocks,
-        client=kwargs.pop("client", runner.decision_client),
+        client=runner.decision_client if client is None else client,
         **kwargs,
     )
     return RankingResult(

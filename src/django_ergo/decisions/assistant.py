@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
 from decimal import Decimal
+from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
@@ -119,13 +121,16 @@ def _build_default_client(spec):
 
 
 def _cache_key(spec, fingerprint, user, metadata, paid):
-    return (
+    parts = (
         spec.kind,
         "live" if paid else "offline",
         str(getattr(user, "pk", "")),
-        str(metadata.get("project_ref", "")),
+        accounting.reference(metadata, "project_ref"),
+        accounting.reference(metadata, "job_ref"),
         fingerprint,
     )
+    digest = sha256(json.dumps(parts, ensure_ascii=True).encode()).hexdigest()
+    return f"ergo:decisions:{digest}"
 
 
 def _cache_get(spec, fingerprint, user, metadata, paid):
@@ -258,6 +263,9 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
             persist=spec.persist,
             paid=paid,
             guard=spec.spend_guard,
+            identity=getattr(client, "get_transport_identity", lambda **kw: "")(
+                model=spec.model
+            ),
         )
     except (SpendDeniedError, SpendDenied) as exc:
         if hook is not None:
@@ -328,7 +336,7 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
         if result.error_code in {
             DecisionErrorCode.TIMEOUT,
             DecisionErrorCode.TRANSPORT_ERROR,
-        }:
+        } or result.http_status in {502, 504}:
             error = UncertainTransportError(
                 result.error_message, provider="google", model=spec.model
             )
@@ -369,6 +377,7 @@ def _combine(spec, results):
         replayed=all(r.replayed for r in results),
         latency_ms=sum(r.latency_ms for r in results),
         chunk_results=tuple(results),
+        http_status=failed[1].http_status if failed else None,
         error_code=failed[1].error_code if failed else None,
         error_message=f"Chunk {failed[0] + 1} failed: {failed[1].error_message}"
         if failed
@@ -496,22 +505,30 @@ class DecisionAssistant:
         return self._spec.rubric_hash
 
     def build_spec(self, **overrides) -> DecisionSpec:
-        if "metadata" in overrides:
+        if overrides.get("metadata") is not None:
             overrides["metadata"] = {**self._spec.metadata, **overrides["metadata"]}
         return replace(
             self._spec, **{k: v for k, v in overrides.items() if v is not None}
         )
 
     def run(self, input_data: DecisionInput, **kwargs) -> DecisionResult:
+        client = kwargs.pop("client", None)
         return run_decision_call(
-            self._spec, input_data, client=kwargs.pop("client", self._client), **kwargs
+            self._spec,
+            input_data,
+            client=self._client if client is None else client,
+            **kwargs,
         )
 
     run_sync = run
 
     async def arun(self, input_data: DecisionInput, **kwargs) -> DecisionResult:
+        client = kwargs.pop("client", None)
         return await arun_decision_call(
-            self._spec, input_data, client=kwargs.pop("client", self._client), **kwargs
+            self._spec,
+            input_data,
+            client=self._client if client is None else client,
+            **kwargs,
         )
 
     def rank_candidates(self, candidates, rubric, **kwargs):

@@ -63,7 +63,7 @@ class Migration(migrations.Migration):
                 (
                     "estimated_cost_usd",
                     models.DecimalField(
-                        blank=True, decimal_places=6, max_digits=12, null=True
+                        blank=True, decimal_places=10, max_digits=16, null=True
                     ),
                 ),
                 ("latency_ms", models.IntegerField(default=0)),

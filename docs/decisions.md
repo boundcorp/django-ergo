@@ -77,7 +77,11 @@ settings `GOOGLE_API_KEY` are not credential fallbacks.
 The default endpoint is
 `https://generativelanguage.googleapis.com/v1beta/decisions`. Host, scheme,
 port and path are checked; redirects and environment proxy discovery are
-disabled. Custom public endpoints require `allow_custom_endpoint=True`.
+disabled. Custom public endpoints require `allow_custom_endpoint=True` and HTTPS. Hosts
+are IDNA-normalized before the private-provider policy check; localhost and
+non-public IP literals are refused. Userinfo, whitespace, query strings and
+fragments (including empty `?` or `#` suffixes) are forbidden. Custom transports
+and HTTP clients must have automatic transport retries disabled.
 Request fingerprints contain no API key or credential configuration.
 
 ## Reservation, spend hooks and ledgers

@@ -41,7 +41,7 @@ class DecisionCall(TimeStampedMixin):
     input_tokens_by_modality = models.JSONField(default=dict, blank=True)
     output_tokens = models.IntegerField(default=0)
     estimated_cost_usd = models.DecimalField(
-        max_digits=12, decimal_places=6, null=True, blank=True
+        max_digits=16, decimal_places=10, null=True, blank=True
     )
     latency_ms = models.IntegerField(default=0)
     ok = models.BooleanField(default=False, db_index=True)

@@ -1213,12 +1213,16 @@ try:
             "user",
             "input_tokens",
             "estimated_cost_usd",
+            "cost_status",
+            "cost_usd",
+            "reserved_usd",
+            "replayed",
             "latency_ms",
             "error_code",
             "http_status",
             "created_at",
         ]
-        list_filter = ["kind", "ok", "model", "error_code"]
+        list_filter = ["kind", "ok", "model", "error_code", "cost_status", "replayed"]
         search_fields = [
             "kind",
             "rubric_hash",

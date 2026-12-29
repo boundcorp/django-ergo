@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import time
+import unicodedata
 from collections.abc import Callable
 from collections.abc import Mapping
+from dataclasses import replace
 from decimal import Decimal
 from typing import Any
 from urllib.parse import quote
 from urllib.parse import urlsplit
 
 import httpx
+import idna
 from asgiref.sync import sync_to_async
 
 from django_ergo.conversation.inference_policy import assert_public_endpoint
@@ -124,42 +128,62 @@ def _validate_default_endpoint(parsed, port: int | None) -> None:
         raise ValueError(msg)
 
 
-def validate_decisions_endpoint(
+def validate_decisions_endpoint(  # noqa: C901 -- ordered fail-closed URL checks
     endpoint: str, *, allow_custom_endpoint: bool = False
 ) -> str:
     """Validate the Decisions API endpoint URL (fail closed)."""
     if not isinstance(endpoint, str) or not endpoint:
         msg = "Decisions API endpoint must be a non-empty URL string"
         raise ValueError(msg)
-    if any(ord(ch) <= _CONTROL_OR_SPACE_MAX or ord(ch) == _DEL_CHAR for ch in endpoint):
+    if any(
+        ch.isspace()
+        or ord(ch) <= _CONTROL_OR_SPACE_MAX
+        or ord(ch) == _DEL_CHAR
+        or unicodedata.category(ch).startswith("C")
+        for ch in endpoint
+    ):
         msg = "Decisions API endpoint must not contain whitespace or control characters"
         raise ValueError(msg)
 
-    parsed = urlsplit(endpoint)
-    if parsed.username is not None or parsed.password is not None:
-        msg = "Decisions API endpoint must not contain userinfo credentials"
-        raise ValueError(msg)
-    if parsed.query or parsed.fragment:
+    if "?" in endpoint or "#" in endpoint:
         msg = "Decisions API endpoint must not contain a query string or fragment"
         raise ValueError(msg)
     try:
-        port = parsed.port
-    except ValueError as exc:
-        msg = f"Decisions API endpoint has an invalid port: {exc}"
+        url = httpx.URL(endpoint)
+        host = url.host
+        if ":" not in host:
+            host = idna.encode(host, uts46=True).decode("ascii").lower()
+        url = url.copy_with(host=host)
+    except (httpx.InvalidURL, ValueError, idna.IDNAError) as exc:
+        msg = "Decisions API endpoint has an invalid host or port"
         raise ValueError(msg) from exc
-
+    if not host:
+        msg = "Decisions API endpoint must include a host"
+        raise ValueError(msg)
+    if url.userinfo or "@" in urlsplit(endpoint).netloc:
+        msg = "Decisions API endpoint must not contain userinfo credentials"
+        raise ValueError(msg)
+    if url.scheme != "https":
+        msg = "Decisions API endpoint must use HTTPS"
+        raise ValueError(msg)
+    normalized = str(url)
+    assert_public_endpoint(normalized, what="GeminiDecision2Client")
     if not allow_custom_endpoint:
-        _validate_default_endpoint(parsed, port)
+        _validate_default_endpoint(urlsplit(normalized), url.port)
         return endpoint
-
-    if parsed.scheme.lower() not in ("http", "https"):
-        msg = "Custom Decisions API endpoint must use http or https"
+    if host.rstrip(".") == "localhost" or host.rstrip(".").endswith(".localhost"):
+        msg = "Custom Decisions API endpoint must use a public host"
         raise ValueError(msg)
-    if not (parsed.hostname or "").lower():
-        msg = "Custom Decisions API endpoint must include a host"
+    try:
+        address = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        address = None
+    if address is not None and (
+        not address.is_global or address.is_multicast or address.is_reserved
+    ):
+        msg = "Custom Decisions API endpoint must use a public IP address"
         raise ValueError(msg)
-    assert_public_endpoint(endpoint, what="GeminiDecision2Client")
-    return endpoint
+    return normalized
 
 
 def resolve_decisions_api_key(
@@ -243,13 +267,62 @@ def _extract_modality_dict(raw: Any) -> dict[str, int]:
     return out
 
 
-def extract_usage(payload: Mapping[str, Any]) -> tuple[int | None, dict[str, int], int]:
+def _valid_modality_counts(raw):
+    if isinstance(raw, Mapping):
+        if any(not str(key).strip() for key in raw):
+            return False
+        values = raw.values()
+    elif isinstance(raw, list):
+        if any(
+            not isinstance(item, Mapping) or not item.get("modality") for item in raw
+        ):
+            return False
+        values = raw
+    else:
+        return False
+    for value in values:
+        if isinstance(value, Mapping):
+            counts = [
+                v
+                for k, v in value.items()
+                if k in _TOKEN_FIELD_NAMES or "token" in k.lower()
+            ]
+            if not counts or any(_non_negative_int(v) is None for v in counts):
+                return False
+        elif _non_negative_int(value) is None:
+            return False
+    return True
+
+
+def extract_usage(payload: Mapping[str, Any]) -> tuple[int | None, dict[str, int], int]:  # noqa: C901, PLR0912
     """Extract ``(input_tokens, input_tokens_by_modality, output_tokens)`` without double-counting."""
     usage = payload.get("usage")
     if not isinstance(usage, Mapping):
         usage = payload.get("usageMetadata")
     if not isinstance(usage, Mapping):
         return None, {}, 0
+
+    # Validate *all* present aliases before selecting one. A malformed primary
+    # field must never fall back to a smaller, apparently valid token count.
+    for key, value in usage.items():
+        if (
+            ("token" in key.lower() or key in _TOKEN_FIELD_NAMES)
+            and key
+            not in {
+                "input_tokens_by_modality",
+                "prompt_tokens_details",
+                "promptTokensDetails",
+            }
+            and _non_negative_int(value) is None
+        ):
+            return None, {}, 0
+    for key in (
+        "input_tokens_by_modality",
+        "prompt_tokens_details",
+        "promptTokensDetails",
+    ):
+        if key in usage and not _valid_modality_counts(usage[key]):
+            return None, {}, 0
 
     by_modality: dict[str, int] = {}
     for structured_key in (
@@ -292,6 +365,12 @@ def extract_usage(payload: Mapping[str, Any]) -> tuple[int | None, dict[str, int
         )
         or 0
     )
+    if (
+        input_tokens is None
+        or input_tokens <= 0
+        or input_tokens < sum(by_modality.values())
+    ):
+        return None, {}, 0
     return input_tokens, by_modality, output_tokens
 
 
@@ -367,7 +446,7 @@ def _classify_http_error(
         return DecisionErrorCode.AUTH_ERROR, message
     if status_code == _HTTP_TOO_MANY_REQUESTS:
         return DecisionErrorCode.RATE_LIMITED, message
-    if status_code == _HTTP_REQUEST_TIMEOUT:
+    if status_code in (_HTTP_REQUEST_TIMEOUT, 504):
         return DecisionErrorCode.TIMEOUT, message
     if _HTTP_BAD_REQUEST <= status_code < _HTTP_CLIENT_ERROR_MAX:
         if is_safety:
@@ -637,6 +716,25 @@ def _dispatch_problem() -> str:
     return ""
 
 
+def _assert_no_transport_retries(*roots):
+    pending = list(roots)
+    seen = set()
+    while pending:
+        item = pending.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        for name in ("_retries", "retries"):
+            retries = getattr(item, name, 0)
+            if isinstance(retries, int | float) and retries > 0:
+                msg = "Decisions transports must disable automatic retries"
+                raise ValueError(msg)
+        pending.extend(
+            getattr(item, name, None) for name in ("_transport", "_pool", "_inner")
+        )
+        pending.extend((getattr(item, "_mounts", None) or {}).values())
+
+
 class GeminiDecision2Client:
     """Strict, fail-closed sync + async HTTP client for Google Decisions API."""
 
@@ -655,6 +753,9 @@ class GeminiDecision2Client:
         transport: httpx.BaseTransport | None = None,
         async_transport: httpx.AsyncBaseTransport | None = None,
     ):
+        _assert_no_transport_retries(
+            transport, async_transport, http_client, async_http_client
+        )
         self.endpoint = validate_decisions_endpoint(
             endpoint, allow_custom_endpoint=allow_custom_endpoint
         )
@@ -858,13 +959,16 @@ class GeminiDecision2Client:
                 error_message="Decisions API returned invalid JSON",
                 http_status=status,
             )
-        return _parse_response_payload(
+        result = _parse_response_payload(
             payload,
             questions,
             model=model,
             rubric_hash=rubric_hash,
             latency_ms=latency_ms,
             http_status=status,
+        )
+        return replace(
+            result, error_message=redact_secret(result.error_message, secret)
         )
 
     def decide(

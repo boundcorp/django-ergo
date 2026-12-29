@@ -684,6 +684,8 @@ def reserve(  # noqa: PLR0913, PLR0912, PLR0915, C901
     output_tokens: int | None = None,
     launch: bool = False,
     price: ExactPrice | None = None,
+    provider_families: tuple[str, ...] = (),
+    reservation_check: Callable[[], dict] | None = None,
 ) -> object:
     """Reserve ``amount`` against the envelope of revision ``grant_id`` and
     record the attempt; SpendDenied (nothing recorded) when it can't. Under
@@ -691,7 +693,13 @@ def reserve(  # noqa: PLR0913, PLR0912, PLR0915, C901
     ``current`` for the authority as it is now and intersects the two
     (routes, window, budget, output ceiling, per-launch amount), checks the
     pool's and the provider's switches, and compares ``amount`` with the
-    envelope's cumulative spend and holds. Returns the row's pk."""
+    envelope's cumulative spend and holds. Returns the row's pk.
+
+    ``provider_families`` extends the provider locks in deterministic order.
+    ``reservation_check`` runs under those locks, before envelope locks, and
+    returns additional ledger attribution for a caller's shared budget checks.
+    Callers must not enclose this function in another atomic block.
+    """
     from django_ergo.conversation.models import InferenceRequest
     from django_ergo.conversation.models import SpendGrant
 
@@ -719,7 +727,9 @@ def reserve(  # noqa: PLR0913, PLR0912, PLR0915, C901
         weekly.family_of(captured_identity) if captured_identity else provider
     )
     with transaction.atomic():
-        weekly.lock_family(captured_family)
+        for family in sorted({captured_family, *provider_families}):
+            weekly.lock_family(family)
+        checked_fields = reservation_check() if reservation_check is not None else {}
         for key in locks:
             lock(key)
         grant = (
@@ -822,7 +832,7 @@ def reserve(  # noqa: PLR0913, PLR0912, PLR0915, C901
                     reserved_usd=amount,
                     cost_status="pending",
                     **fields,
-                    **weekly_fields,
+                    **{**checked_fields, **weekly_fields},
                 )
     if msg:
         raise SpendDenied(msg)

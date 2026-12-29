@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
-from enum import Enum
+from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
@@ -591,8 +591,17 @@ class DecisionURIInput:
         _validate_non_empty_utf8(self.uri, "DecisionURIInput.uri")
         from urllib.parse import urlsplit
 
-        if urlsplit(self.uri).scheme not in {"https", "gs"}:
+        parsed = urlsplit(self.uri)
+        if parsed.scheme not in {"https", "gs"}:
             msg = "Media URI must use https or gs"
+            raise ValueError(msg)
+        if (
+            not parsed.netloc
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            msg = "Media URI requires a host and must not contain userinfo credentials"
             raise ValueError(msg)
         allowed = {
             "image": VALID_IMAGE_MIME_TYPES,
@@ -614,14 +623,10 @@ class DecisionURIInput:
             raise ValueError(msg)
 
     def to_wire_blocks(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "type": self.modality,
-                "uri": self.uri,
-                "mime_type": self.mime_type,
-                "resolution": self.resolution,
-            }
-        ]
+        block = {"type": self.modality, "uri": self.uri, "mime_type": self.mime_type}
+        if self.modality == "image":
+            block["resolution"] = self.resolution
+        return [block]
 
 
 DecisionInputBlock = (
@@ -683,7 +688,7 @@ def serialize_decision_input(input_data: DecisionInput) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
-class DecisionErrorCode(str, Enum):
+class DecisionErrorCode(StrEnum):
     MISSING_CREDENTIALS = "missing_credentials"
     INVALID_INPUT = "invalid_input"
     SAFETY_BLOCKED = "safety_blocked"

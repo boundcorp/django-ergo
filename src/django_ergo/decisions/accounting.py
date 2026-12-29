@@ -34,6 +34,11 @@ def assert_dispatch_outside_atomic() -> None:
         raise SpendDeniedError(msg)
 
 
+def reference(metadata, name):
+    value = metadata.get(name)
+    return "" if value is None else str(value)
+
+
 def _ledger(reservation, spec, user, metadata, **kwargs):
     from django_ergo.costs.adapters import record_standalone_cost
 
@@ -44,54 +49,132 @@ def _ledger(reservation, spec, user, metadata, **kwargs):
         actor=user,
         owner=user,
         system=user is None,
-        project_ref=str(metadata.get("project_ref", "")),
-        job_ref=str(metadata.get("job_ref", "")),
+        project_ref=reference(metadata, "project_ref"),
+        job_ref=reference(metadata, "job_ref"),
         reserved_usd=reservation.amount,
         source="decision_call",
         **kwargs,
     )
 
 
-def _reserve_inference(spec, amount, user, guard):
+def _check_price(price):
+    if (
+        price is None
+        or price.input != Decimal("0.10")
+        or price.cached != Decimal("0.10")
+        or price.output != 0
+        or price.long_context is not None
+    ):
+        msg = "Decisions requires the exact input-only gemini-decision-2 tariff"
+        raise SpendDeniedError(msg)
+
+
+def _shared_budget_context(amount, identity):
+    """Called under the Google provider lock, before any envelope locks."""
+    from django.db.models import Sum
+
+    from django_ergo.conversation import weekly_budgets as weekly
     from django_ergo.conversation.models import InferenceRequest
-    from django_ergo.conversation.spend_guard import SpendDenied
+    from django_ergo.conversation.models import ProviderBudgetFamily
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.spend_guard import paid_dispatch_problem
+    from django_ergo.conversation.spend_guard import provider_switched_off
+    from django_ergo.settings import api_settings
+
+    if provider_switched_off("google"):
+        msg = "provider 'google' is switched off"
+        raise SpendDeniedError(msg)
+    if problem := paid_dispatch_problem():
+        raise SpendDeniedError(problem)
+    rows = InferenceRequest.objects.filter(
+        Q(provider="google") | Q(vendor="google") | Q(model__startswith="gemini")
+    )
+    context = {}
+    if ProviderBudgetFamily.objects.filter(pk="google").exists():
+        context = weekly.reservation_context(identity, amount, required=True)
+        if context["provider_family"].pk != "google":
+            msg = "Decisions requires a Google provider account"
+            raise SpendDeniedError(msg)
+        # Pre-enrollment standalone API attempts retain their original private
+        # ledger attribution, but still consume the newly enrolled family cap.
+        family = context["provider_family"]
+        consent = family.consents.order_by("-version").first()
+        exposure = InferenceRequest.objects.filter(
+            Q(provider_family=family)
+            | Q(pool="decisions:google", provider_family__isnull=True)
+        )
+        spent, held = weekly.totals(exposure, period=weekly.WEEKLY)
+        if spent + held + amount > consent.weekly_usd:
+            msg = "Provider google UTC weekly budget is used"
+            raise SpendDeniedError(msg)
+    spent, held = weekly.totals(rows, period=weekly.ROLLING_7D)
+    standalone = StructuredCall.objects.filter(
+        model_name__startswith="gemini",
+        inference_requests__isnull=True,
+        created_at__gte=weekly.rolling_7d_start(),
+    ).aggregate(total=Sum("cost_usd"))["total"] or Decimal(0)
+    cap = Decimal(str(api_settings.GEMINI_WEEKLY_BUDGET_USD))
+    if not cap.is_finite() or cap < 0 or spent + held + standalone + amount > cap:
+        msg = f"Gemini rolling 7-day ${cap} budget exceeded"
+        raise SpendDeniedError(msg)
+    return context
+
+
+def _reserve_inference(spec, amount, user, guard, identity):
+    from django_ergo.conversation import weekly_budgets as weekly
+    from django_ergo.conversation.models import InferenceRequest
     from django_ergo.conversation.spend_guard import authorize
     from django_ergo.conversation.spend_guard import reserve
 
     price = exact_price("google", spec.model)
-    if price is None or price.input != Decimal("0.10") or price.output != 0:
-        msg = "Decisions requires an exact input-only gemini-decision-2 tariff"
-        raise SpendDeniedError(msg)
+    _check_price(price)
     fields = {
         "purpose": spec.kind[:32],
-        "selector": f"google/{spec.model}",
+        "selector": f"google/{spec.model}"[:200],
         "rates": price.snapshot(),
     }
     if guard is None:
-        return InferenceRequest.objects.create(
-            provider="google",
-            vendor="google",
-            model=spec.model,
-            pool="decisions:google",
-            billing_mode="metered",
-            reserved_usd=amount,
-            user=user,
-            **fields,
-        ).pk
+        with transaction.atomic():
+            weekly.lock_family("google")
+            context = _shared_budget_context(amount, identity)
+            return InferenceRequest.objects.create(
+                provider="google",
+                vendor="google",
+                model=spec.model,
+                pool="decisions:google",
+                # This standalone API ledger has its own shared Gemini cap.
+                # Before enrollment it is excluded from ambiguous grant history.
+                billing_mode="api",
+                reserved_usd=amount,
+                user=user,
+                **fields,
+                **context,
+            ).pk
     if guard.deny_reason:
-        raise SpendDenied(guard.deny_reason)
-    if guard.model != spec.model:
-        msg = "Decisions spend guard provider/model does not match the request"
-        raise SpendDenied(msg)
+        raise SpendDeniedError(guard.deny_reason)
+    if guard.user_id is not None and (user is None or user.pk != guard.user_id):
+        msg = "Decisions spend guard belongs to another user"
+        raise SpendDeniedError(msg)
+    captured = getattr(guard.current, "identity", "") or guard.transport_identity
+    family = weekly.family_of(captured) if captured else ""
+    if (
+        guard.model != spec.model
+        or guard.provider
+        in {"openai", "anthropic", "claude", "fireworks", "fireworks_metered"}
+        or (family and family != "google")
+        or (not family and guard.provider not in {"google", "studio-gemini"})
+    ):
+        msg = "Decisions spend guard provider/model does not match the Google request"
+        raise SpendDeniedError(msg)
+    # These functions own their transactions: authority revocations must commit
+    # even when authorization/reservation subsequently refuses the dispatch.
     terms = authorize(
         grant_id=guard.grant_id, user_id=guard.user_id, current=guard.current
     )
-    price = guard.price or exact_price("google", spec.model)
+    price = guard.price or price
     if terms.prices is not None:
         price = terms.prices.get(f"{guard.provider}/{spec.model}")
-    if price is None or price.input != Decimal("0.10") or price.output != 0:
-        msg = "Decisions requires the exact input-only gemini-decision-2 tariff"
-        raise SpendDenied(msg)
+    _check_price(price)
     guard.attempts += 1
     return reserve(
         grant_id=guard.grant_id,
@@ -99,23 +182,28 @@ def _reserve_inference(spec, amount, user, guard):
         model=spec.model,
         amount=amount,
         user_id=guard.user_id,
-        fields={**fields, "attempt": guard.attempts},
+        fields={
+            **fields,
+            "rates": price.snapshot(),
+            "user_id": guard.user_id,
+            "bot_name": (guard.bot or "")[:100],
+            "selector": f"{guard.provider}/{spec.model}"[:200],
+            "attempt": guard.attempts,
+        },
         current=guard.current,
         output_tokens=0,
         price=price,
+        provider_families=("google",),
+        reservation_check=lambda: _shared_budget_context(amount, captured or identity),
     )
 
 
-def begin(spec, fingerprint, amount, *, user, metadata, persist, paid, guard=None):  # noqa: PLR0913
-    from django_ergo.conversation.models import InferenceRequest
-    from django_ergo.conversation.models import StructuredCall
-    from django_ergo.conversation.spend_guard import paid_dispatch_problem
-    from django_ergo.conversation.weekly_budgets import ROLLING_7D
-    from django_ergo.conversation.weekly_budgets import lock_family
-    from django_ergo.conversation.weekly_budgets import rolling_7d_start
-    from django_ergo.conversation.weekly_budgets import totals
+def begin(  # noqa: PLR0913
+    spec, fingerprint, amount, *, user, metadata, persist, paid, guard=None, identity=""
+):
+    from django_ergo.conversation.models import InferenceOutcome
+    from django_ergo.conversation.spend_guard import _finish
     from django_ergo.decisions.models import DecisionCall
-    from django_ergo.settings import api_settings
 
     reservation = Reservation(
         f"decision:{uuid.uuid4()}", amount if paid else Decimal(0), paid=paid
@@ -124,48 +212,35 @@ def begin(spec, fingerprint, amount, *, user, metadata, persist, paid, guard=Non
         return reservation
     if paid:
         assert_dispatch_outside_atomic()
-    with transaction.atomic():
-        if paid:
-            lock_family("google")
-            if problem := paid_dispatch_problem():
-                raise SpendDeniedError(problem)
-            rows = InferenceRequest.objects.filter(
-                Q(provider="google")
-                | Q(vendor="google")
-                | Q(model__startswith="gemini")
+        reservation.inference_id = _reserve_inference(
+            spec, amount, user, guard, identity
+        )
+    try:
+        with transaction.atomic():
+            if paid:
+                _ledger(reservation, spec, user, metadata, cost_status="pending")
+            if persist:
+                reservation.row = DecisionCall.objects.create(
+                    id=uuid.UUID(reservation.operation_key.removeprefix("decision:")),
+                    kind=spec.kind,
+                    model=spec.model,
+                    rubric_hash=spec.rubric_hash,
+                    request_fingerprint=fingerprint,
+                    user=user,
+                    metadata=metadata,
+                    reserved_usd=reservation.amount,
+                    inference_request_id=reservation.inference_id,
+                )
+    except BaseException:
+        if reservation.inference_id is not None:
+            _finish(
+                reservation.inference_id,
+                outcome=InferenceOutcome.NOT_SENT,
+                cost_usd=Decimal(0),
+                cost_status="priced",
+                error="Decisions audit creation failed before dispatch",
             )
-            spent, held = totals(rows, period=ROLLING_7D)
-            # Standalone generative assistants without an InferenceRequest also
-            # consume the shared Gemini cap; avoid counting guarded calls twice.
-            from django.db.models import Sum
-
-            standalone = StructuredCall.objects.filter(
-                model_name__startswith="gemini",
-                inference_requests__isnull=True,
-                created_at__gte=rolling_7d_start(),
-            ).aggregate(total=Sum("cost_usd"))["total"] or Decimal(0)
-            cap = Decimal(str(api_settings.GEMINI_WEEKLY_BUDGET_USD))
-            if (
-                not cap.is_finite()
-                or cap < 0
-                or spent + held + standalone + amount > cap
-            ):
-                msg = f"Gemini rolling 7-day ${cap} budget exceeded"
-                raise SpendDeniedError(msg)
-            reservation.inference_id = _reserve_inference(spec, amount, user, guard)
-            _ledger(reservation, spec, user, metadata, cost_status="pending")
-        if persist:
-            reservation.row = DecisionCall.objects.create(
-                id=uuid.UUID(reservation.operation_key.removeprefix("decision:")),
-                kind=spec.kind,
-                model=spec.model,
-                rubric_hash=spec.rubric_hash,
-                request_fingerprint=fingerprint,
-                user=user,
-                metadata=metadata,
-                reserved_usd=reservation.amount,
-                inference_request_id=reservation.inference_id,
-            )
+        raise
     return reservation
 
 
@@ -228,11 +303,19 @@ def lookup(spec, fingerprint, user, metadata, paid):
         replayed=False,
     ).exclude(cached_response={})
     rows = rows.filter(reserved_usd__gt=0) if paid else rows.filter(reserved_usd=0)
-    # Cache reads cannot expose another project's responses.
-    for row in rows:
-        if row.metadata.get("project_ref") == metadata.get("project_ref"):
-            return row.cached_response
-    return None
+    # Scope JSON references in SQL before fetching the response blob. Missing
+    # and JSON-null refs are the same empty scope; the string "None" is distinct.
+    for name in ("project_ref", "job_ref"):
+        value = metadata.get(name)
+        if value is None or value == "":
+            rows = rows.filter(
+                Q(**{f"metadata__{name}__isnull": True})
+                | Q(**{f"metadata__{name}": None})
+                | Q(**{f"metadata__{name}": ""})
+            )
+        else:
+            rows = rows.filter(**{f"metadata__{name}": value})
+    return rows.values_list("cached_response", flat=True).first()
 
 
 def persist_denial(spec, result, fingerprint, *, user, metadata):
