@@ -58,6 +58,8 @@ DEFAULTS = {
     # ambient GEMINI_API_KEY / GOOGLE_API_KEY are never consulted. "" keeps
     # the legacy behaviour (GEMINI_API_KEY, then GOOGLE_API_KEY).
     "GEMINI_API_KEY_ENV": "",
+    "DECISIONS_API_KEY": "",
+    "GEMINI_WEEKLY_BUDGET_USD": "40",
     # Host-wide Anthropic credential selector: the name of the environment
     # variable ClaudeAPIEngine reads when its config has no api_key_env. When
     # set, a missing or empty key fails closed (AuthenticationError) and

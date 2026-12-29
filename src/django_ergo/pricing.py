@@ -36,6 +36,7 @@ from decimal import Decimal
 #   https://developers.openai.com/api/docs/models/gpt-6-luna
 #   https://developers.openai.com/api/docs/models/gpt-6-sol
 DEFAULT_PRICES: dict[str, dict[str, float]] = {
+    "gemini-decision-2": {"input": 0.10, "output": 0.0},
     "claude-fable-5-1": {
         "input": 10,
         "output": 50,
@@ -352,6 +353,11 @@ EXACT_PRICES_SOURCE = (
     "(GLM 5.3 Flash 2026-10-29)"
 )
 EXACT_API_PRICES: dict[tuple[str, str], dict[str, str]] = {
+    ("google", "gemini-decision-2"): {
+        "input": "0.10",
+        "cached": "0.10",
+        "output": "0.0",
+    },
     ("fireworks", "accounts/fireworks/models/deepseek-v4p1-flash-1017"): {
         "input": "0.30",
         "cached": "0.006",

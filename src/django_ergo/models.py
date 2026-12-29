@@ -874,3 +874,4 @@ class LifecycleEvent(models.Model):
 from django_ergo.analysis.models import AnalysisDataset  # noqa: E402,F401
 from django_ergo.analysis.models import AnalysisJob  # noqa: E402,F401
 from django_ergo.analysis.models import AnalysisWorkspace  # noqa: E402,F401
+from django_ergo.decisions.models import DecisionCall  # noqa: E402,F401
