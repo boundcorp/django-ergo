@@ -22,6 +22,31 @@ automatic_request_retries: ContextVar[bool] = ContextVar(
 )
 
 
+def client_without_sdk_retries(
+    client: Any, *, transport_type: str, spend_guard: Any
+) -> Any:
+    """Return a client with SDK-level retries disabled for this HTTP attempt.
+
+    Always enforces ``max_retries=0`` under a spend guard or when outer retries
+    are disabled. Otherwise only reconfigures clients that expose a positive
+    integer ``max_retries``, including ``True`` (e.g. a pre-built SDK client with
+    default ``max_retries=2``), avoiding ``with_options`` on test mocks/fakes.
+    """
+    max_retries = getattr(client, "max_retries", 0)
+    has_sdk_retries = isinstance(max_retries, int) and max_retries > 0
+    if (
+        spend_guard is not None
+        or (not automatic_request_retries.get() and transport_type == "api")
+        or (
+            transport_type == "api"
+            and has_sdk_retries
+            and callable(getattr(client, "with_options", None))
+        )
+    ):
+        return client.with_options(max_retries=0)
+    return client
+
+
 @dataclass
 class EngineResponse:
     """Yielded from Engine.send() — wraps engine-native events."""

@@ -1,5 +1,7 @@
 import time
 
+import pytest
+
 from django_ergo.bots import routing
 from django_ergo.bots.providers import Provider
 from django_ergo.bots.providers import Providers
@@ -59,6 +61,7 @@ def test_missing_stale_and_unrelated_unchanged():
     assert "stale" in routing.gemini_weekly_block("google-ai", scoped, now)
 
 
+@pytest.mark.django_db
 def test_config_and_automatic_selection(monkeypatch):
     now = time.time()
     providers = Providers.from_dict(

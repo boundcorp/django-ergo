@@ -528,7 +528,7 @@ def test_p1_de4_defense_in_depth_tool_guards_and_context_filtering(  # noqa: PLR
         workers.worker_toolkit(bot, gabe_ctx).execute_tool("ergo_worker_list", {})
 
     class DummyTable:
-        pass
+        generic_reads = True
 
     with pytest.raises(ToolError):
         FunctionToolkit(table_tools([DummyTable]), gabe_ctx).execute_tool(

@@ -49,6 +49,7 @@ from django_ergo.conversation.models import (
 from django_ergo.protected_env import scrubbed_env
 from ninja import File, Query, Router, Schema, UploadedFile
 from ninja.errors import HttpError
+from ninja.params.models import Param
 from pydantic import field_validator
 
 from ergonaut.api.auth import user_auth
@@ -1190,6 +1191,8 @@ def list_sessions(
     tag: list[str] = Query(default=[]),  # noqa: B008
 ):
     qs = navigation_sessions(request.auth)
+    if isinstance(tag, Param):
+        tag = []
     if bot:
         qs = qs.filter(bot_name=bot)
     if status:

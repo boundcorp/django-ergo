@@ -947,6 +947,18 @@ def test_scope_blocked_is_an_explicit_dispatch_scoped_assertion(
             "sequence": 1,
         }
     ]
+    from django_ergo.plugins.orca import OrcaPlugin
+
+    msg = scoped.runner.messages[0]
+    if payload.get("dispatchId") != "dispatch-1" and status == "failed":
+        # Foreign-dispatch completion is ignored by run_messages; a failed
+        # dispatch with no report of its own settles as failed.
+        assert w.run(worker_id, scoped.bot.registry) == "failed"
+        worker = Worker.objects.get(pk=worker_id)
+        assert worker.result is None
+        assert "no report" in worker.error
+        assert OrcaPlugin._scope_blocked_report(msg, "dispatch-1", status) == {}
+        return
     assert w.run(worker_id, scoped.bot.registry) == "completed"
     result = Worker.objects.get(pk=worker_id).result
     assert result.get("disposition") == expected

@@ -7,6 +7,7 @@ import asyncio
 import json
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from asgiref.sync import async_to_sync
@@ -28,6 +29,8 @@ from django_ergo.conversation.budget import apply_budget
 from django_ergo.conversation.budget import forbid
 from django_ergo.conversation.budget import from_metadata
 from django_ergo.conversation.chat_reply import chat_reply_spec
+from django_ergo.conversation.engine import automatic_request_retries
+from django_ergo.conversation.engine import client_without_sdk_retries
 from django_ergo.conversation.engines.claude_api import ClaudeAPIEngine
 from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
 from django_ergo.conversation.models import ConversationSession
@@ -49,6 +52,29 @@ LIMITS = {
     "deadline_seconds": 30,
     "allowed_tools": ["lookup"],
 }
+
+
+@pytest.mark.parametrize(
+    ("max_retries", "should_reconfigure"),
+    [(True, True), (False, False), (0, False), (MagicMock(), False)],
+)
+def test_client_without_sdk_retries_handles_boolean_and_mock_values(
+    max_retries, should_reconfigure
+):
+    client = SimpleNamespace(max_retries=max_retries, with_options=MagicMock())
+    token = automatic_request_retries.set(True)
+    try:
+        result = client_without_sdk_retries(
+            client, transport_type="api", spend_guard=None
+        )
+    finally:
+        automatic_request_retries.reset(token)
+    if should_reconfigure:
+        client.with_options.assert_called_once_with(max_retries=0)
+        assert result is client.with_options.return_value
+    else:
+        client.with_options.assert_not_called()
+        assert result is client
 
 
 def budget(**changes) -> TurnBudget:

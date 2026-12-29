@@ -13,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-MODULE = Path(__file__).parents[1] / "src/django_ergo/plugins/agy_child_path.py"
+MODULE = Path(__file__).parents[1] / "src/django_ergo/bots/agy_child_path.py"
 helper = runpy.run_path(str(MODULE))
 
 
