@@ -157,17 +157,21 @@ class GoogleAPIEngine(OpenAIAPIEngine):
             config.get("context_window") or DEFAULT_CONTEXT_WINDOW
         )
         self.api_key = config.get("api_key") or None  # tests; normally read from env
-        self.api_key_env = str(config.get("api_key_env") or "")
+        self.api_key_env = str(config.get("api_key_env") or "").strip()
         self.base_url = str(config.get("base_url") or wire.BASE_URL).rstrip("/")
         self._base_url_configured = bool(config.get("base_url"))
         from django_ergo.conversation.transport_identity import identity
 
+        effective_env = self.api_key_env or (
+            "" if self.api_key else wire.host_gemini_key_env()
+        )
         # Captured once, here: the provider, credential source, pool account,
         # model and endpoint this engine was built for. Every attempt re-checks it.
         self._transport_identity = identity(
             "google",
             "api",
             config,
+            key_env=effective_env,
             account=config.get("_pool_account", ""),
             model=self.model,
         )
@@ -193,18 +197,25 @@ class GoogleAPIEngine(OpenAIAPIEngine):
         """Whether a Gemini key is set (GEMINI_API_KEY, else GOOGLE_API_KEY)."""
         return wire.configured(env_name)
 
+    def _effective_key_env(self) -> str:
+        """Configured credential env var (per-engine or host-wide), or ""."""
+        if self.api_key_env:
+            return self.api_key_env
+        if self.api_key:
+            return ""
+        return wire.host_gemini_key_env()
+
     def _key(self) -> str:
-        key = (
-            wire.api_key(self.api_key_env)
-            if self.api_key_env
-            else (self.api_key or wire.api_key())
-        )
+        env_name = self._effective_key_env()
+        if env_name:
+            key = wire.api_key(env_name)
+            if not key:
+                msg = f"No Gemini API key: set {env_name} in the environment"
+                raise AuthenticationError(msg, reason="MISSING_KEY")
+            return key
+        key = self.api_key or wire.api_key()
         if not key:
-            msg = (
-                f"No Gemini API key: set {self.api_key_env} in the environment"
-                if self.api_key_env
-                else "No Gemini API key: set GEMINI_API_KEY or GOOGLE_API_KEY"
-            )
+            msg = "No Gemini API key: set GEMINI_API_KEY or GOOGLE_API_KEY"
             raise AuthenticationError(msg, reason="MISSING_KEY")
         return key
 
@@ -294,10 +305,12 @@ class GoogleAPIEngine(OpenAIAPIEngine):
         endpoint = self.base_url
         if not self._base_url_configured and endpoint == wire.BASE_URL:
             endpoint = f"{endpoint}/{wire.API_VERSION}"
+        effective_env = self._effective_key_env()
         current = identity(
             "google",
             "api",
             {**self.config, "api_key_env": self.api_key_env},
+            key_env=effective_env,
             account=self.config.get("_pool_account", ""),
             model=self.model,
         )

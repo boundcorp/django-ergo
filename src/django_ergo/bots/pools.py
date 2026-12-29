@@ -705,8 +705,8 @@ def save_budget(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if type(enabled) is not bool:
         msg = "enabled must be a boolean"
         raise ValueError(msg)
-    if budget_period not in (weekly.CUMULATIVE, weekly.WEEKLY):
-        msg = "Funding period must be cumulative or iso_week_utc"
+    if budget_period not in weekly.VALID_PERIODS:
+        msg = "Funding period must be cumulative, iso_week_utc, or rolling_7d"
         raise ValueError(msg)
     if type(version) is not int:
         msg = "Funding requires the version last inspected"
@@ -753,7 +753,7 @@ def save_budget(  # noqa: C901, PLR0912, PLR0913, PLR0915
             msg = "Funding changed since you inspected it; refresh before writing"
             raise VersionConflict(msg)
 
-        if budget_period == weekly.WEEKLY:
+        if budget_period in (weekly.WEEKLY, weekly.ROLLING_7D):
             families: list[str] = []
             for identity in accounts:
                 canonical = weekly.account_identity(identity)
@@ -807,10 +807,10 @@ def save_budget(  # noqa: C901, PLR0912, PLR0913, PLR0915
                     valid_from=now,
                     accounts=accounts,
                     note=audit_note,
-                    budget_period=weekly.WEEKLY,
+                    budget_period=budget_period,
                     version=version,
                     convert_period=bool(
-                        latest is not None and latest.budget_period != weekly.WEEKLY
+                        latest is not None and latest.budget_period != budget_period
                     ),
                 )
         else:

@@ -77,10 +77,29 @@ _BUDGETS = {1: 512, 2: 1024, 3: 8192, 4: 24576, 5: 32768}
 # -- credentials ----------------------------------------------------------------
 
 
+def host_gemini_key_env() -> str:
+    """The host-wide Gemini selector (``DJANGO_ERGO['GEMINI_API_KEY_ENV']``) or ""."""
+    from django.conf import settings
+
+    if not settings.configured:
+        return ""
+    from django_ergo.settings import api_settings
+
+    return str(api_settings.GEMINI_API_KEY_ENV or "").strip()
+
+
 def api_key(env_name: str = "") -> str:
-    """The key from ``env_name`` (default: GEMINI_API_KEY, then GOOGLE_API_KEY)."""
-    for name in (env_name,) if env_name else KEY_ENVS:
-        if name and (value := os.environ.get(name, "").strip()):
+    """The key from ``env_name`` or ``DJANGO_ERGO['GEMINI_API_KEY_ENV']``.
+
+    When either selector is non-empty, ONLY that env var is read — ambient
+    ``GEMINI_API_KEY`` / ``GOOGLE_API_KEY`` are never consulted. When both
+    are empty, falls back to legacy ``GEMINI_API_KEY`` then ``GOOGLE_API_KEY``.
+    """
+    source = (env_name or "").strip() or host_gemini_key_env()
+    if source:
+        return os.environ.get(source, "").strip()
+    for name in KEY_ENVS:
+        if value := os.environ.get(name, "").strip():
             return value
     return ""
 

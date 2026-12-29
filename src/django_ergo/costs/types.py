@@ -26,6 +26,26 @@ class CostConflictError(ValueError):
     """An identity was replayed with different economic facts; nothing is changed."""
 
 
+class _SystemActor:
+    """Explicit sentinel principal for system-owned (``owner=None``) cost records.
+
+    Evaluates falsy so it can never accidentally satisfy generic ``if actor:``
+    checks intended for Django ``User`` instances; callers must explicitly match
+    ``actor is SYSTEM_ACTOR``.
+    """
+
+    is_system = True
+
+    def __repr__(self) -> str:
+        return "SYSTEM_ACTOR"
+
+    def __bool__(self) -> bool:
+        return False
+
+
+SYSTEM_ACTOR = _SystemActor()
+
+
 _CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*\Z")
 _CURRENCY = re.compile(r"[A-Z][A-Z0-9_]{1,15}\Z")
 _PROVENANCE = {

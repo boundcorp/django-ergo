@@ -52,6 +52,18 @@ DEFAULTS = {
     # key refuses and the ambient OPENAI_API_KEY is never consulted. "" keeps
     # the legacy behaviour (OPENAI_API_KEY).
     "OPENAI_API_KEY_ENV": "",
+    # Host-wide Gemini credential selector: the name of the environment
+    # variable GoogleAPIEngine reads when its config has no api_key_env. When
+    # set, a missing or empty key fails closed (AuthenticationError) and
+    # ambient GEMINI_API_KEY / GOOGLE_API_KEY are never consulted. "" keeps
+    # the legacy behaviour (GEMINI_API_KEY, then GOOGLE_API_KEY).
+    "GEMINI_API_KEY_ENV": "",
+    # Host-wide Anthropic credential selector: the name of the environment
+    # variable ClaudeAPIEngine reads when its config has no api_key_env. When
+    # set, a missing or empty key fails closed (AuthenticationError) and
+    # ambient ANTHROPIC_API_KEY is never consulted. "" keeps the legacy
+    # behaviour (ANTHROPIC_API_KEY).
+    "ANTHROPIC_API_KEY_ENV": "",
     # Images (sent with messages or returned by tools) each model call carries:
     # the latest N; older ones become a text placeholder. Images are downscaled
     # to IMAGE_MAX_SIDE pixels on the long side when Pillow is installed.

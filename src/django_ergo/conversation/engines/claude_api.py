@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -36,6 +37,38 @@ from django_ergo.conversation.telemetry import trace_engine_call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+
+
+class AuthenticationError(RuntimeError):
+    """Missing or rejected Anthropic API key (named to match SDK / structured.py)."""
+
+    def __init__(self, message: str, *, reason: str = ""):
+        super().__init__(message)
+        self.reason = reason
+
+
+def host_anthropic_key_env() -> str:
+    """The host-wide Anthropic selector (``DJANGO_ERGO['ANTHROPIC_API_KEY_ENV']``) or ""."""
+    from django.conf import settings
+
+    if not settings.configured:
+        return ""
+    from django_ergo.settings import api_settings
+
+    return str(api_settings.ANTHROPIC_API_KEY_ENV or "").strip()
+
+
+def anthropic_api_key(env_name: str = "") -> str:
+    """Read Anthropic key from ``env_name`` or ``DJANGO_ERGO['ANTHROPIC_API_KEY_ENV']``.
+
+    When either selector is non-empty, ONLY that env var is read — ambient
+    ``ANTHROPIC_API_KEY`` is never consulted. When both are empty, falls back
+    to legacy ``ANTHROPIC_API_KEY``.
+    """
+    source = (env_name or "").strip() or host_anthropic_key_env()
+    if source:
+        return os.environ.get(source, "").strip()
+    return os.environ.get("ANTHROPIC_API_KEY", "").strip()
 
 
 def attachment_block(row) -> dict:
@@ -172,21 +205,26 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
     spend_adapter = AnthropicMessagesAdapter()
 
     def __init__(self, config: dict):
+        config = dict(config or {})
+        self.config = config
         self.context_window = int(
             config.get("context_window")
             or (1_000_000 if str(config.get("model", "")).endswith("[1m]") else 200_000)
         )
         self.model = config.get("model", "claude-3-5-sonnet-20241022")
         self.api_key = config.get("api_key")
+        self.api_key_env = str(config.get("api_key_env") or "").strip()
         self.base_url = effective_anthropic_base_url(
             config.get("base_url") or config.get("api_base") or config.get("endpoint")
         )
         from django_ergo.conversation.transport_identity import identity
 
+        effective_env = self._effective_key_env()
         self._transport_identity = identity(
             "claude",
             "api",
             config,
+            key_env=effective_env,
             account=config.get("_pool_account", ""),
             model=self.model,
         )
@@ -194,13 +232,41 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
         self._client = None
         self._adapter = ClaudeToolAdapter()
 
+    @staticmethod
+    def configured(env_name: str = "") -> bool:
+        """Whether an Anthropic key is configured for the active selector."""
+        return bool(anthropic_api_key(env_name))
+
+    def _effective_key_env(self) -> str:
+        """Configured credential env var (per-engine or host-wide), or ""."""
+        if self.api_key_env:
+            return self.api_key_env
+        if self.api_key:
+            return ""
+        return host_anthropic_key_env()
+
+    def _resolve_api_key(self) -> str | None:
+        """Resolve API key with strict no-fallback isolation when a selector is set."""
+        env_name = self._effective_key_env()
+        if env_name:
+            key = os.environ.get(env_name, "").strip()
+            if not key:
+                msg = f"No Anthropic API key: set {env_name} in the environment"
+                raise AuthenticationError(msg, reason="MISSING_KEY")
+            return key
+        return self.api_key or None
+
     def _get_client(self):
         """Lazily initialize the Anthropic async client.
 
         Refuses a private inference endpoint (explicit ``base_url`` or the SDK's
-        ``ANTHROPIC_BASE_URL`` default) before the client is built.
+        ``ANTHROPIC_BASE_URL`` default) before the client is built. When an
+        ``api_key_env`` selector (config or ``DJANGO_ERGO['ANTHROPIC_API_KEY_ENV']``)
+        is active, fails closed if missing/empty and ALWAYS passes an explicit
+        ``api_key`` so the SDK can never silently read ambient ``ANTHROPIC_API_KEY``.
         """
         if self._client is None:
+            resolved_key = self._resolve_api_key()
             assert_public_endpoint(
                 effective_anthropic_base_url(self.base_url),
                 what="The Claude API engine",
@@ -208,8 +274,8 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
             import anthropic
 
             kwargs = {}
-            if self.api_key:
-                kwargs["api_key"] = self.api_key
+            if resolved_key:
+                kwargs["api_key"] = resolved_key
             if self.base_url:
                 kwargs["base_url"] = self.base_url
             self._client = anthropic.AsyncAnthropic(**kwargs)

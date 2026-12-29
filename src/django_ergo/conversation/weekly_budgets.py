@@ -26,6 +26,9 @@ from django_ergo.conversation.models import SpendControlAudit
 
 CUMULATIVE = "cumulative"
 WEEKLY = "iso_week_utc"
+ROLLING_7D = "rolling_7d"
+ROLLING_7D_WINDOW = dt.timedelta(days=7)
+VALID_PERIODS = (CUMULATIVE, WEEKLY, ROLLING_7D)
 MAX_WEEKLY_USD = Decimal("100")
 NO_EXPIRY = dt.datetime(2099, 12, 31, 23, 59, 59, tzinfo=dt.UTC)
 MAX_NOTE_LENGTH = 200
@@ -70,6 +73,14 @@ def week_of(value=None):
 def week_start(value=None):
     found = week_of(value)
     result = dt.datetime.combine(found, dt.time(), tzinfo=dt.UTC)
+    from django.conf import settings
+
+    return result if settings.USE_TZ else result.replace(tzinfo=None)
+
+
+def rolling_7d_start(value=None):
+    """Start of the sliding UTC 7-day window ``[now - 7 days, now]``."""
+    result = utc(value or timezone.now()) - ROLLING_7D_WINDOW
     from django.conf import settings
 
     return result if settings.USE_TZ else result.replace(tzinfo=None)
@@ -373,28 +384,45 @@ def set_consent(  # noqa: PLR0913 -- explicit recurring consent terms
 def totals(rows, *, period=CUMULATIVE, now=None):
     """Exact priced usage plus conservative pending/unknown exposure.
 
-    Weekly spend belongs to the attempt's original ISO week (the week it
-    started, even if it settles after Monday 00:00 UTC). Outstanding holds
-    from prior weeks carry forward, including attempts predating enrollment.
+    - ``cumulative``: all priced spend across all time.
+    - ``iso_week_utc``: priced spend belonging to the attempt's original ISO
+      week (the week it started, even if it settles after Monday 00:00 UTC).
+    - ``rolling_7d``: priced spend whose attempt started within the sliding UTC
+      window ``[now - 7 days, now]``.
+
+    In every period, unresolved/unknown earlier exposure continues to consume
+    availability (fail-closed), including attempts predating the window.
     """
+    if period not in VALID_PERIODS:
+        msg = "Funding period must be cumulative, iso_week_utc, or rolling_7d"
+        raise ValueError(msg)
     spent = held = Decimal(0)
-    start = week_start(now)
+    now_utc = utc(now or timezone.now())
+    iso_week = week_of(now_utc)
+    rolling_start = now_utc - ROLLING_7D_WINDOW
     for row in rows.exclude(outcome=InferenceOutcome.NOT_SENT):
         priced = row.cost_status == "priced" and row.cost_usd is not None
-        in_week = (row.budget_week or week_of(row.created_at)) == week_of(start)
         if priced:
-            if period == CUMULATIVE or in_week:
+            if period == CUMULATIVE:
                 spent += row.cost_usd
+            elif period == WEEKLY:
+                in_week = (row.budget_week or week_of(row.created_at)) == iso_week
+                if in_week:
+                    spent += row.cost_usd
+            elif period == ROLLING_7D:
+                created = utc(row.created_at)
+                if rolling_start <= created <= now_utc:
+                    spent += row.cost_usd
         else:
             held += row.reserved_usd or Decimal(0)
     return spent, held
 
 
 def validate_pool_period(budget_period, version, accounts):
-    if budget_period not in (CUMULATIVE, WEEKLY):
-        msg = "Funding period must be cumulative or iso_week_utc"
+    if budget_period not in VALID_PERIODS:
+        msg = "Funding period must be cumulative, iso_week_utc, or rolling_7d"
         raise ValueError(msg)
-    if budget_period != WEEKLY:
+    if budget_period == CUMULATIVE:
         return
     if type(version) is not int:
         msg = "Recurring funding requires the version last inspected"
