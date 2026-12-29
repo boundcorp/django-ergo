@@ -72,8 +72,6 @@ REALTIME_VOICE_TTS_MODEL = (
 REALTIME_VOICE_TTS_VOICE = (
     os.environ.get("REALTIME_VOICE_TTS_VOICE", "JBFqnCBsd6RMkjVDRZzb").strip() or "JBFqnCBsd6RMkjVDRZzb"
 )
-# Server-owned policy is read on each native operation so a genuine fresh quote
-# can be installed atomically without redeploying every Ergonaut role.
 RUNPOD_ACCOUNTS_FILE = os.environ.get("RUNPOD_ACCOUNTS_FILE", "")
 # Authenticated Studio-to-Ergonaut render bridge (docs/studio-render-bridge-contract.md).
 # Fail-closed by default: disabled unless explicitly enabled with digest-only verifiers,

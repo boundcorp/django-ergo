@@ -41,6 +41,7 @@ from ergonaut.realtime_voice_text import (
     record_synthesis,
     require_session,
     stt_prompt_for_session,
+    voice_authorization,
 )
 from ergonaut.realtime_voice_tts import (
     DEFAULT_ELEVENLABS_VOICE_ID,
@@ -125,17 +126,8 @@ def test_private_bot_refused_in_both_api_and_bridge_when_cloud_media_active(mode
         require_session(voice, "mode-b-claim")
 
 
-@pytest.mark.django_db(transaction=True)
-def test_private_bot_allowed_when_local_stt_and_local_tts_configured(mode_b_voice, settings, monkeypatch):
-    chat, _, _ = mode_b_voice
-    private_bot = SimpleNamespace(
-        name="personal",
-        definition=BotDefinition(name="personal", private=True),
-        private_pool=None,
-        providers=Providers(),
-    )
-    monkeypatch.setattr("ergonaut.api.bots.get_bot", lambda *_: private_bot)
-
+@pytest.fixture
+def local_tts_provider():
     class LocalTTSProvider:
         name = "local_kokoro"
         is_cloud = False
@@ -151,13 +143,104 @@ def test_private_bot_allowed_when_local_stt_and_local_tts_configured(mode_b_voic
 
     register_tts_provider(LocalTTSProvider())
     try:
-        settings.REALTIME_VOICE_TTS_PROVIDER = "local_kokoro"
-        settings.DJANGO_ERGO = {**settings.DJANGO_ERGO, "VOICE_TRANSCRIPTION_BASE_URL": "http://127.0.0.1:8080/v1"}
-        assert availability(chat, chat.user)["enabled"] is True
+        yield "local_kokoro"
     finally:
         from ergonaut.realtime_voice_tts import _PROVIDERS
 
         _PROVIDERS.pop("local_kokoro", None)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_private_bot_allowed_when_local_stt_and_local_tts_configured(
+    mode_b_voice, settings, monkeypatch, local_tts_provider
+):
+    import httpx
+    import openai
+    from django_ergo.conversation.attachments import openai_transcription
+
+    chat, _, _ = mode_b_voice
+    private_bot = SimpleNamespace(
+        name="personal",
+        definition=BotDefinition(name="personal", private=True),
+        private_pool=None,
+        providers=Providers(),
+    )
+    monkeypatch.setattr("ergonaut.api.bots.get_bot", lambda *_: private_bot)
+
+    settings.REALTIME_VOICE_TTS_PROVIDER = local_tts_provider
+    settings.VOICE_TRANSCRIPTION_MODEL = "whisper-large-v3"
+    settings.DJANGO_ERGO = {**settings.DJANGO_ERGO, "VOICE_TRANSCRIPTION_BASE_URL": "http://whisper.local:8080/v1"}
+    grant = voice_authorization(chat, chat.user)
+    assert grant["stt_model"] == "whisper-large-v3"
+    assert grant["tts_provider"] == local_tts_provider
+    assert availability(chat, chat.user)["enabled"] is True
+
+    seen = []
+    real_async_openai = openai.AsyncOpenAI
+    monkeypatch.setattr(
+        openai,
+        "AsyncOpenAI",
+        lambda **kw: real_async_openai(
+            **kw,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: seen.append(str(req.url)) or httpx.Response(200, json={"text": "local whisper"})
+                )
+            ),
+        ),
+    )
+    resp = async_to_sync(openai_transcription)(b"RIFF", "audio/wav", "a.wav", model="whisper-large-v3")
+    assert resp.text == "local whisper"
+    assert seen == ["http://whisper.local:8080/v1/audio/transcriptions"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_private_bot_stt_tts_privacy_boundaries_and_fireworks_guard(
+    mode_b_voice, settings, monkeypatch, local_tts_provider
+):
+    chat, _, _ = mode_b_voice
+    private_bot = SimpleNamespace(
+        name="personal",
+        definition=BotDefinition(name="personal", private=True),
+        private_pool=None,
+        providers=Providers(),
+    )
+    monkeypatch.setattr("ergonaut.api.bots.get_bot", lambda *_: private_bot)
+
+    # VOICE_TRANSCRIPTION_PROVIDER="local" without a local base URL still targets api.openai.com -> refused.
+    settings.VOICE_TRANSCRIPTION_PROVIDER = "local"
+    settings.REALTIME_VOICE_TTS_PROVIDER = local_tts_provider
+    settings.DJANGO_ERGO = {**settings.DJANGO_ERGO, "VOICE_TRANSCRIPTION_BASE_URL": ""}
+    with pytest.raises(ValueError, match=PRIVATE_BOT_REFUSAL):
+        voice_authorization(chat, chat.user)
+
+    # Local STT + cloud TTS -> refused.
+    settings.VOICE_TRANSCRIPTION_PROVIDER = "openai"
+    settings.REALTIME_VOICE_TTS_PROVIDER = "elevenlabs"
+    settings.DJANGO_ERGO = {**settings.DJANGO_ERGO, "VOICE_TRANSCRIPTION_BASE_URL": "http://whisper.local:8080/v1"}
+    with pytest.raises(ValueError, match=PRIVATE_BOT_REFUSAL):
+        voice_authorization(chat, chat.user)
+
+    # Cloud STT + local TTS -> refused.
+    settings.REALTIME_VOICE_TTS_PROVIDER = local_tts_provider
+    settings.DJANGO_ERGO = {**settings.DJANGO_ERGO, "VOICE_TRANSCRIPTION_BASE_URL": ""}
+    with pytest.raises(ValueError, match=PRIVATE_BOT_REFUSAL):
+        voice_authorization(chat, chat.user)
+
+    # Fireworks private inference endpoint is still refused on non-private bots too.
+    public_bot = SimpleNamespace(
+        name="kitchen",
+        definition=BotDefinition(name="kitchen", private=False),
+        private_pool=None,
+        providers=Providers(),
+    )
+    monkeypatch.setattr("ergonaut.api.bots.get_bot", lambda *_: public_bot)
+    settings.DJANGO_ERGO = {
+        **settings.DJANGO_ERGO,
+        "VOICE_TRANSCRIPTION_BASE_URL": "https://api.fireworks.ai/inference/v1",
+    }
+    with pytest.raises(ValueError, match="Realtime voice STT cannot use a private inference endpoint."):
+        voice_authorization(chat, chat.user)
 
 
 @pytest.mark.django_db(transaction=True)

@@ -45,9 +45,6 @@ def _is_local_url(url: str) -> bool:
 
 
 def stt_is_cloud() -> bool:
-    provider = (getattr(settings, "VOICE_TRANSCRIPTION_PROVIDER", "openai") or "openai").strip().lower()
-    if provider != "openai":
-        return "local" not in provider
     custom_base_url = str(getattr(settings, "DJANGO_ERGO", {}).get("VOICE_TRANSCRIPTION_BASE_URL") or "").strip()
     url = custom_base_url or effective_openai_base_url()
     return not _is_local_url(url)
@@ -108,9 +105,12 @@ def voice_authorization(chat, user) -> dict:
     if is_private_bot(bot, chat) and (stt_is_cloud() or tts_provider.is_cloud):
         raise ValueError(PRIVATE_BOT_REFUSAL)
 
-    stt_model = getattr(settings, "VOICE_TRANSCRIPTION_MODEL", "gpt-transcribe")
-    if stt_model not in TRANSCRIPTION_PRICES:
-        raise ValueError("Select a supported and priced transcription model before enabling realtime voice.")
+    stt_model = str(getattr(settings, "VOICE_TRANSCRIPTION_MODEL", "gpt-transcribe") or "").strip()
+    if stt_is_cloud():
+        if stt_model not in TRANSCRIPTION_PRICES:
+            raise ValueError("Select a supported and priced transcription model before enabling realtime voice.")
+    elif not stt_model:
+        raise ValueError("Configure a non-empty transcription model before enabling realtime voice.")
     custom_base_url = str(getattr(settings, "DJANGO_ERGO", {}).get("VOICE_TRANSCRIPTION_BASE_URL") or "").strip()
     if not custom_base_url:
         try:

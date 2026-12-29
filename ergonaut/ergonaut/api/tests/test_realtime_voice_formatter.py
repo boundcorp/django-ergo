@@ -1,6 +1,12 @@
 """Unit tests for the Mode B speech-friendly readback formatter."""
 
-from ergonaut.realtime_voice_formatter import CODE_BLOCK_PLURAL, CODE_BLOCK_SINGULAR, TRUNCATION_CUE, format_for_speech
+from ergonaut.realtime_voice_formatter import (
+    CODE_BLOCK_PLURAL,
+    CODE_BLOCK_SINGULAR,
+    TRUNCATION_CUE,
+    _replace_code_fences,
+    format_for_speech,
+)
 
 
 def test_empty_and_whitespace_replies():
@@ -45,6 +51,44 @@ def test_replaces_single_and_multiple_fenced_code_blocks():
 
     unclosed = "Started:\n```python\nx = 42"
     assert format_for_speech(unclosed) == f"Started: {CODE_BLOCK_SINGULAR}"
+
+
+def test_replaces_indented_and_nested_fenced_code_blocks_preserving_trailing_prose():
+    indented_python = "  ```python\n  print('secret')\n  ```\nDone."
+    spoken = format_for_speech(indented_python)
+    assert spoken == f"{CODE_BLOCK_SINGULAR} Done."
+    assert "secret" not in spoken
+
+    in_list = "- Check this:\n  ```bash\n  echo hidden\n  ```\n  Then verify.\n2. Next step:\n   ```json\n   {}\n   ```\n   Finished."
+    spoken_list = format_for_speech(in_list)
+    assert "hidden" not in spoken_list
+    assert "{}" not in spoken_list
+    assert CODE_BLOCK_PLURAL in spoken_list
+    assert "Check this:" in spoken_list
+    assert "Then verify." in spoken_list
+    assert "Next step:" in spoken_list
+    assert "Finished." in spoken_list
+
+    replaced, count = _replace_code_fences(in_list)
+    assert count == 2
+    assert "echo hidden" not in replaced
+    assert "{}" not in replaced
+    assert "Then verify." in replaced
+    assert "Finished." in replaced
+
+    four_backtick = "Example:\n````markdown\n```python\nprint('inner')\n```\n````\nAll clear."
+    spoken_four = format_for_speech(four_backtick)
+    assert spoken_four == f"Example: {CODE_BLOCK_SINGULAR} All clear."
+    assert "inner" not in spoken_four
+
+    indented_tilde = "Notes:\n\t~~~yaml\n\tkey: value\n\t~~~\t\nApplied."
+    spoken_tilde = format_for_speech(indented_tilde)
+    assert spoken_tilde == f"Notes: {CODE_BLOCK_SINGULAR} Applied."
+    assert "key: value" not in spoken_tilde
+
+    # Inline triple backticks on one line (backtick in info string) must not swallow prose.
+    inline_triple = "Run ```echo ok``` and continue."
+    assert format_for_speech(inline_triple) == "Run echo ok and continue."
 
 
 def test_replaces_urls_uuids_and_commit_shas_without_mangling_ordinary_words():

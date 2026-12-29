@@ -14,7 +14,8 @@ TRUNCATION_CUE = "The full details are in the chat."
 CODE_BLOCK_SINGULAR = "I shared a code block in the chat."
 CODE_BLOCK_PLURAL = "I shared code blocks in the chat."
 
-_FENCE_RE = re.compile(r"(```|~~~)[^\n]*\n[\s\S]*?(?:\n\1[ \t]*(?=\n|$)|$)")
+_CODE_BLOCK_PLACEHOLDER = "\x00CODEBLOCK\x00"
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
 _IMAGE_RE = re.compile(r"!\[([^\]]*)\]\([^)\n]+\)")
 _LINK_RE = re.compile(r"\[([^\]]+)\]\([^)\n]+\)")
 _URL_RE = re.compile(r"https?://[^\s<>()\[\]]+")
@@ -148,20 +149,51 @@ def _truncate_for_speech(text: str, max_chars: int) -> str:
     return f"{window} {TRUNCATION_CUE}"
 
 
+def _is_closing_fence(line: str, fence_char: str, open_len: int) -> bool:
+    stripped = line.lstrip(" \t").rstrip(" \t")
+    return len(stripped) >= open_len and stripped == fence_char * len(stripped)
+
+
+def _replace_code_fences(text: str) -> tuple[str, int]:
+    """Replace fenced code blocks using linear-time CommonMark-style fence matching."""
+    out: list[str] = []
+    code_blocks = 0
+    fence_char: str | None = None
+    open_len = 0
+
+    for line in text.replace("\r\n", "\n").splitlines():
+        if fence_char is None:
+            match = _FENCE_OPEN_RE.match(line)
+            if match:
+                fence = match.group(1)
+                info = match.group(2)
+                char = fence[0]
+                # CommonMark: backtick fence info strings cannot contain backticks.
+                if char != "`" or "`" not in info:
+                    fence_char = char
+                    open_len = len(fence)
+                    continue
+            out.append(line)
+        elif _is_closing_fence(line, fence_char, open_len):
+            out.append(_CODE_BLOCK_PLACEHOLDER)
+            code_blocks += 1
+            fence_char = None
+            open_len = 0
+
+    if fence_char is not None:
+        out.append(_CODE_BLOCK_PLACEHOLDER)
+        code_blocks += 1
+
+    return "\n".join(out), code_blocks
+
+
 def format_for_speech(text: str, *, max_chars: int = DEFAULT_MAX_SPOKEN_CHARS) -> str:
     """Convert rich markdown/code/URL/ID replies into concise spoken text."""
     if not isinstance(text, str) or not text.strip():
         return ""
 
-    code_blocks = 0
-    placeholder = "\x00CODEBLOCK\x00"
-
-    def _replace_fence(_match: re.Match[str]) -> str:
-        nonlocal code_blocks
-        code_blocks += 1
-        return f"\n{placeholder}\n"
-
-    cleaned = _FENCE_RE.sub(_replace_fence, text.replace("\r\n", "\n"))
+    placeholder = _CODE_BLOCK_PLACEHOLDER
+    cleaned, code_blocks = _replace_code_fences(text)
     cleaned = _replace_tables(cleaned)
 
     lines: list[str] = []
