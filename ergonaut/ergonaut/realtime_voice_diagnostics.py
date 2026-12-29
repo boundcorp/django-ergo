@@ -14,7 +14,6 @@ logger = logging.getLogger(__name__)
 
 # Unknown provider/SDK values are deliberately not retained, even if short.
 REASONS = {
-    "provider_closed": {"close_requested", "expired", "content", "remote_hangup", "connection_lost"},
     "agent_session_closed": {"error", "job_shutdown", "participant_disconnected", "user_initiated", "task_completed"},
     "bridge_exit": {
         "owner_disconnected",
@@ -50,11 +49,6 @@ RTC_REASONS = (
 for _boundary in ("owner_disconnected", "room_disconnected", "browser_disconnected"):
     REASONS[_boundary] = set(RTC_REASONS)
 SOURCES = {
-    "provider_started": "provider",
-    "provider_closed": "provider",
-    "provider_close_sent": "application",
-    "provider_wire_closed": "transport",
-    "provider_error": "sdk",
     "agent_session_closed": "sdk",
     "owner_disconnected": "room",
     "room_disconnected": "room",

@@ -953,21 +953,27 @@ async def check_unguarded_dispatch():
 
 
 async def check_transcription_dispatch(
-    *, data_len: int, model: str = "gpt-transcribe"
+    *,
+    data_len: int,
+    model: str = "gpt-transcribe",
+    local_endpoint: bool = False,
 ) -> Decimal:
     """Bounded guard for audio transcription calls.
 
     Honors global paid-dispatch pause (``paid_dispatch_problem(legacy=False)``)
     without failing once metered pools are activated, and enforces payload size,
     per-request worst-case cost, and optional daily transcription budget caps.
+    Local endpoints incur zero spend so they bypass paid-dispatch and spend caps
+    while still enforcing non-spend payload limits.
     """
     from django_ergo.settings import api_settings
 
-    problem = await sync_to_async(paid_dispatch_problem, thread_sensitive=True)(
-        legacy=False
-    )
-    if problem:
-        raise SpendDenied(problem)
+    if not local_endpoint:
+        problem = await sync_to_async(paid_dispatch_problem, thread_sensitive=True)(
+            legacy=False
+        )
+        if problem:
+            raise SpendDenied(problem)
     if data_len <= 0:
         msg = "Audio transcription payload is empty; refusing to send"
         raise SpendDenied(msg)
@@ -978,6 +984,8 @@ async def check_transcription_dispatch(
             f"({int(max_bytes)} bytes); refusing to send"
         )
         raise SpendDenied(msg)
+    if local_endpoint:
+        return Decimal(0)
     estimated_cost = transcription_cost_upper_bound(data_len, model=model)
     max_cost = api_settings.VOICE_TRANSCRIPTION_MAX_COST_USD
     if max_cost is not None:
@@ -1003,7 +1011,9 @@ async def check_transcription_dispatch(
     return estimated_cost
 
 
-async def reserve_transcription(*, data_len: int, model: str):
+async def reserve_transcription(
+    *, data_len: int, model: str, local_endpoint: bool = False
+):
     """Reserve estimated daily spend while serializing all transcription sends."""
     from decimal import ROUND_CEILING
 
@@ -1014,11 +1024,22 @@ async def reserve_transcription(*, data_len: int, model: str):
     from django_ergo.conversation.models import StructuredCallStatus
     from django_ergo.settings import api_settings
 
-    estimated = await check_transcription_dispatch(data_len=data_len, model=model)
+    estimated = await check_transcription_dispatch(
+        data_len=data_len, model=model, local_endpoint=local_endpoint
+    )
     estimated = estimated.quantize(Decimal("0.00000001"), rounding=ROUND_CEILING)
 
     def reserve():
         with transaction.atomic():
+            if local_endpoint:
+                return StructuredCall.objects.create(
+                    kind="voice_transcription",
+                    status=StructuredCallStatus.IN_PROGRESS,
+                    engine_type="openai",
+                    model_name=model,
+                    cost_usd=Decimal(0),
+                    metadata={"transcription": {"local": True, "cost_source": "local"}},
+                ).pk
             PaidDispatchState.objects.get_or_create(pk=1)
             PaidDispatchState.objects.select_for_update().get(pk=1)
             problem = paid_dispatch_problem(legacy=False)
@@ -1042,71 +1063,86 @@ async def reserve_transcription(*, data_len: int, model: str):
     return await sync_to_async(reserve, thread_sensitive=True)()
 
 
-async def settle_transcription(call_id, response=None):
-    """Settle a reservation using provider duration when available."""
+def _valid_positive_seconds(seconds) -> float | None:
     import math
 
-    from django_ergo.conversation.models import StructuredCall
+    if (
+        isinstance(seconds, int | float)
+        and not isinstance(seconds, bool)
+        and math.isfinite(seconds)
+        and seconds > 0
+    ):
+        return seconds
+    return None
+
+
+def _apply_transcription_settlement(call, response, *, is_local: bool) -> None:
     from django_ergo.conversation.models import StructuredCallStatus
+
+    if response is None:
+        call.status = StructuredCallStatus.FAILED
+        call.cost_usd = Decimal(0)
+        return
+
+    call.status = StructuredCallStatus.COMPLETED
+    usage = getattr(response, "usage", None)
+    seconds = _valid_positive_seconds(getattr(usage, "seconds", None))
+    details = getattr(usage, "input_token_details", None)
+    audio = getattr(details, "audio_tokens", None)
+    text = getattr(details, "text_tokens", None)
+    inputs = getattr(usage, "input_tokens", None)
+    output = getattr(usage, "output_tokens", None)
+    if text is None and all(
+        isinstance(n, int) and not isinstance(n, bool) for n in (inputs, audio)
+    ):
+        text = inputs - audio
+    valid_tokens = (
+        all(
+            isinstance(n, int) and not isinstance(n, bool) and n >= 0
+            for n in (inputs, output, audio, text)
+        )
+        and audio + text == inputs
+    )
+    if is_local:
+        call.cost_usd = Decimal(0)
+        tx_meta: dict = {"local": True, "cost_source": "local"}
+        if seconds is not None:
+            tx_meta["seconds"] = seconds
+        call.metadata = {**(call.metadata or {}), "transcription": tx_meta}
+    elif call.model_name == "gpt-4o-mini-transcribe" and valid_tokens:
+        call.cost_usd = (
+            audio * Decimal("3") + text * Decimal("1.25") + output * Decimal("5")
+        ) / Decimal(1_000_000)
+        call.metadata = {
+            "transcription": {
+                "cost_source": "tokens",
+                "audio_tokens": audio,
+                "text_tokens": text,
+            }
+        }
+    elif seconds is not None:
+        rate = TRANSCRIPTION_MINUTE_PRICES.get(call.model_name)
+        if rate is not None:
+            call.cost_usd = Decimal(str(seconds)) * rate / Decimal(60)
+            call.metadata = {
+                "transcription": {"cost_source": "duration", "seconds": seconds}
+            }
+    for token_field in ("input_tokens", "output_tokens"):
+        value = getattr(usage, token_field, None)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            setattr(call, token_field, value)
+
+
+async def settle_transcription(call_id, response=None, *, local_endpoint: bool = False):
+    """Settle a reservation using provider duration when available."""
+    from django_ergo.conversation.models import StructuredCall
 
     def settle():
         call = StructuredCall.objects.get(pk=call_id)
-        if response is None:
-            call.status = StructuredCallStatus.FAILED
-            call.cost_usd = Decimal(0)
-        else:
-            call.status = StructuredCallStatus.COMPLETED
-            usage = getattr(response, "usage", None)
-            seconds = getattr(usage, "seconds", None)
-            details = getattr(usage, "input_token_details", None)
-            audio = getattr(details, "audio_tokens", None)
-            text = getattr(details, "text_tokens", None)
-            inputs = getattr(usage, "input_tokens", None)
-            output = getattr(usage, "output_tokens", None)
-            if text is None and all(
-                isinstance(n, int) and not isinstance(n, bool) for n in (inputs, audio)
-            ):
-                text = inputs - audio
-            valid_tokens = (
-                all(
-                    isinstance(n, int) and not isinstance(n, bool) and n >= 0
-                    for n in (inputs, output, audio, text)
-                )
-                and audio + text == inputs
-            )
-            if call.model_name == "gpt-4o-mini-transcribe" and valid_tokens:
-                call.cost_usd = (
-                    audio * Decimal("3")
-                    + text * Decimal("1.25")
-                    + output * Decimal("5")
-                ) / Decimal(1_000_000)
-                call.metadata = {
-                    "transcription": {
-                        "cost_source": "tokens",
-                        "audio_tokens": audio,
-                        "text_tokens": text,
-                    }
-                }
-            elif (
-                isinstance(seconds, int | float)
-                and not isinstance(seconds, bool)
-                and math.isfinite(seconds)
-                and seconds > 0
-            ):
-                rate = TRANSCRIPTION_MINUTE_PRICES.get(call.model_name)
-                if rate is not None:
-                    call.cost_usd = Decimal(str(seconds)) * rate / Decimal(60)
-                    call.metadata = {
-                        "transcription": {"cost_source": "duration", "seconds": seconds}
-                    }
-            for field in ("input_tokens", "output_tokens"):
-                value = getattr(usage, field, None)
-                if (
-                    isinstance(value, int)
-                    and not isinstance(value, bool)
-                    and value >= 0
-                ):
-                    setattr(call, field, value)
+        is_local = local_endpoint or bool(
+            ((call.metadata or {}).get("transcription") or {}).get("local")
+        )
+        _apply_transcription_settlement(call, response, is_local=is_local)
         call.save()
 
     await sync_to_async(settle, thread_sensitive=True)()

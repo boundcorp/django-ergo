@@ -88,27 +88,39 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install audio tools for voice bridge and probe tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Install isolated native voice runtime
         run: |
           python -m pip install --upgrade pip uv
+          grep -vE '^(openai|redis|pillow)==' requirements.freeze.txt > /tmp/voice-base.txt
           uv venv -p 3.12 .voice-venv
-          uv pip install --python .voice-venv/bin/python -e "..[legacy,bots,images,observability,telegram]" -e .
-          uv pip install --python .voice-venv/bin/python -r realtime-voice-requirements.txt
-      - name: Exercise native parser and durable normal-thread admission offline
+          uv pip install --python .voice-venv/bin/python --no-cache-dir \
+            -r /tmp/voice-base.txt -r realtime-voice-requirements.txt
+          uv pip install --python .voice-venv/bin/python --no-deps -e .. -e .
+      - name: Verify voice bridge startup imports under project settings
+        run: >-
+          DATABASE_URL=postgres://build@localhost/build
+          DJANGO_SETTINGS_MODULE=ergonaut.settings.project
+          .voice-venv/bin/python -c "import django; django.setup(); import ergonaut.realtime_voice_bridge"
+      - name: Exercise Mode B voice bridge and normal-thread admission offline
         run: >-
           env -u DATABASE_URL -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u TEST_OPENAI
           .voice-venv/bin/python -m pytest -c pyproject.toml -q
           ergonaut/api/tests/test_realtime_voice.py
           ergonaut/api/tests/test_realtime_voice_bridge.py
           ergonaut/api/tests/test_realtime_voice_diagnostics.py
-          ergonaut/api/tests/test_realtime_voice_budget.py
-          ergonaut/api/tests/test_realtime_voice_interpreter.py
-          ergonaut/api/tests/test_realtime_voice_native_lifecycle.py
           ergonaut/api/tests/test_realtime_voice_execution.py
           ergonaut/api/tests/test_realtime_voice_outbox.py
           ergonaut/api/tests/test_realtime_voice_broker.py
           ergonaut/api/tests/test_realtime_voice_text.py
-          ../artifacts/voice-interpreter-20261114/test_native_timing.py
+          ergonaut/api/tests/test_realtime_voice_formatter.py
+          ergonaut/api/tests/test_voice.py
+          ergonaut/api/tests/test_voice_costs.py
+          ergonaut/api/tests/test_voice_ffprobe.py
+          ergonaut/api/tests/test_voice_rate_limit.py
+          ergonaut/api/tests/test_voice_credentials.py
+          ergonaut/apps/bots/tests/test_voice_audit.py
 
 
   # The web app: type check and every *.test.ts(x) under src (bun runs the

@@ -1,4 +1,3 @@
-import json
 import os
 import sys
 import tempfile
@@ -63,29 +62,16 @@ REALTIME_VOICE_AGENT_NAME = os.environ.get("REALTIME_VOICE_AGENT_NAME", "ergo-vo
 LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
 LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "")
 LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "")
-# A voice delegation runs only under this hard per-request budget, enforced by the turn runner
-# (django_ergo.conversation.budget). None turns background delegation off. Keys: max_turns,
-# max_input_tokens, max_output_tokens, deadline_seconds, allowed_tools (read-only tool names),
-# model (the engine must be on exactly this one), start_within_seconds. Not an environment
-# switch: set it in a settings module reviewed together with its priced cost (docs/realtime-voice.md).
-REALTIME_VOICE_DELEGATION_BUDGET = None
-# Default-off scoped JSON policies keyed by exact launch-chat UUID, reviewed in GitOps.
-# Each requires owner username, bot, normal_task_costs_approved=True and a reviewed
-# approval_reference. Both web and bridge must carry the same policy; see realtime-voice.md.
-# This authorizes normal task costs, NOT a wider GPT-Live budget or tool approvals.
-REALTIME_VOICE_THREAD_EXECUTION_AUTHORIZATIONS = json.loads(
-    os.environ.get("REALTIME_VOICE_THREAD_EXECUTION_AUTHORIZATIONS", "{}")
+# Mode B TTS provider configuration (defaults to ElevenLabs Flash v2.5 using ELEVENLABS_API_KEY).
+REALTIME_VOICE_TTS_PROVIDER = (
+    os.environ.get("REALTIME_VOICE_TTS_PROVIDER", "elevenlabs").strip().lower() or "elevenlabs"
 )
-# Alternate STT -> normal text assistant -> TTS is separately authorized, never
-# enabled by native interpreter consent. No implicit TTS model/voice or new key.
-REALTIME_VOICE_TEXT_AGENT_ENABLED = env_variable_truthy("REALTIME_VOICE_TEXT_AGENT_ENABLED")
-REALTIME_VOICE_TEXT_AGENT_TTS_MODEL = os.environ.get("REALTIME_VOICE_TEXT_AGENT_TTS_MODEL", "")
-REALTIME_VOICE_TEXT_AGENT_TTS_VOICE = os.environ.get("REALTIME_VOICE_TEXT_AGENT_TTS_VOICE", "")
-REALTIME_VOICE_TEXT_AGENT_MEDIA_AUTHORIZATIONS = json.loads(
-    os.environ.get("REALTIME_VOICE_TEXT_AGENT_MEDIA_AUTHORIZATIONS", "{}")
+REALTIME_VOICE_TTS_MODEL = (
+    os.environ.get("REALTIME_VOICE_TTS_MODEL", "eleven_flash_v2_5").strip() or "eleven_flash_v2_5"
 )
-# Server-owned policy is read on each native operation so a genuine fresh quote
-# can be installed atomically without redeploying every Ergonaut role.
+REALTIME_VOICE_TTS_VOICE = (
+    os.environ.get("REALTIME_VOICE_TTS_VOICE", "JBFqnCBsd6RMkjVDRZzb").strip() or "JBFqnCBsd6RMkjVDRZzb"
+)
 RUNPOD_ACCOUNTS_FILE = os.environ.get("RUNPOD_ACCOUNTS_FILE", "")
 # Authenticated Studio-to-Ergonaut render bridge (docs/studio-render-bridge-contract.md).
 # Fail-closed by default: disabled unless explicitly enabled with digest-only verifiers,
@@ -113,8 +99,6 @@ STORYTIME_RENDER_BRIDGE_POLICY_FILE = os.environ.get("STORYTIME_RENDER_BRIDGE_PO
 STORYTIME_RENDER_BRIDGE_POLICY_JSON = os.environ.get("STORYTIME_RENDER_BRIDGE_POLICY_JSON", "").strip()
 # Strictly off in production; only tests may enable the segregated synthetic fixture adapter.
 STORYTIME_RENDER_BRIDGE_ALLOW_FIXTURE_ADAPTER = False
-# Extra silence after Silero's own end-of-speech threshold, before background dispatch.
-REALTIME_VOICE_PAUSE_GRACE_SECONDS = 2.0
 ROOT_URLCONF = "ergonaut.settings.urls"
 
 
