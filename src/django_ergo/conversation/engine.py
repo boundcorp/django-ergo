@@ -64,6 +64,7 @@ class Completion:
     cache_creation_input_tokens: int = 0
     cache_read_input_tokens: int = 0
     reasoning_tokens: int = 0  # included in output_tokens
+    receipt: str | dict[str, Any] | None = None
 
 
 def session_system_prompt(session) -> str:
@@ -82,6 +83,7 @@ class Engine(ABC):
     context_window: int = 200_000
     tool_results_tokens: int | None = None
     last_request_info: dict | None = None
+    last_response_receipt: str | dict[str, Any] | None = None
     # Extra text for the current turn (e.g. a ContextBuilder's output).
     # Sent with every model call while set, never stored.
     ephemeral_context: str = ""

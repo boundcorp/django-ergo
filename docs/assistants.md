@@ -40,36 +40,83 @@ class ReleasePlanner(Assistant):
     toolkits = [FunctionToolkit([release_notes])]
 
 
-# Synchronous (Django views, Celery tasks, management commands)
-result = ReleasePlanner().run("Plan v2.4 rollout", user=user)
+# Synchronous (safe in WSGI, Celery workers, AND inside running ASGI event loops)
+result = ReleasePlanner().run_sync("Plan v2.4 rollout", user=user)
+result = ReleasePlanner().run("Plan v2.4 rollout", user=user)  # delegates to run_sync()
 
 # Asynchronous (ASGI views, async pipelines)
 result = await ReleasePlanner().arun("Plan v2.4 rollout", user=user)
 
 # Follow-up revision
+revised = ReleasePlanner().revise_sync(result.call, "Drop the canary step")
 revised = ReleasePlanner().revise(result.call, "Drop the canary step")
 revised = await ReleasePlanner().arevise(result.call, "Drop the canary step")
 ```
 
 Key guarantees:
 
-- **Running-loop guard**: calling sync `.run()` or `.revise()` from inside an
-  active `asyncio` event loop fails fast with a `RuntimeError` pointing to
-  `.arun()` / `.arevise()`.
+- **WSGI, Celery, and ASGI-safe `run_sync()` / `revise_sync()`**: calling
+  `.run_sync()` / `.run()` or `.revise_sync()` / `.revise()` works in
+  synchronous WSGI views, Celery workers, AND inside an already-running
+  `asyncio` event loop (such as ASGI). When a loop is already running on the
+  current thread, the coroutine executes in a dedicated worker thread that
+  propagates `contextvars.Context` (so `zero_cash_mode` and similar ContextVars
+  carry through) and closes Django DB connections before exiting.
 - **Model & tier resolution**: accepts `model` (`"google/gemini-2.5-flash"`,
   `"claude/claude-sonnet-5-5"`, `"openai/gpt-6-luna"`, or bare model names),
   `tier` (`small`, `medium`, `large`, `xlarge`, plus aliases `low`/`high` and
   `auto/<tier>`, overridable via `DJANGO_ERGO["ASSISTANT_TIER_MODELS"]`), or an
   explicit `engine_spec` / `engine`.
-- **Scoped `max_tokens`**: when `max_tokens` is configured, `_scoped_max_tokens`
-  in `structured.py` applies it for the call duration and restores the caller's
-  `engine.max_tokens` afterward—even when an explicit `Engine` instance is
-  passed.
+- **Scoped `max_tokens` and `thinking_level` / `thinking_budget`**: when
+  configured on the `Assistant` or per call, `_scoped_max_tokens` and
+  `_scoped_thinking` apply them for the call duration and restore caller-supplied
+  `Engine` attributes afterward. Explicit `thinking_budget=0` is preserved via
+  `is not None` checks (never truthiness) to disable thinking (`thinkingBudget: 0`
+  on Gemini 2.5 Flash / Flash-Lite, `thinking={"type": "disabled"}` on Claude).
+  Negative integers and booleans are rejected.
+- **Dynamic per-call `response_model` override**: pass `response_model=OtherModel`
+  to `build_spec()`, `arun()`, `run()`, `run_sync()`, `arevise()`, `revise()`,
+  or `revise_sync()` to override the output schema for a single call without
+  mutating `self.output`. Conflicting `response_model` + `output_parser` raises
+  `ValueError`.
 - **Bounded `max_validation_retries`**: caps Pydantic / `output_parser` retry
   attempts in `0..MAX_VALIDATION_RETRIES` (default `2` on `Assistant`; `None`
-  on legacy `StructuredCallSpec` to preserve existing behavior).
+  on legacy `StructuredCallSpec` to preserve existing behavior), feeding
+  `ValidationError` details back to the model while retaining token counts from
+  every failed attempt.
 
-### Pluggable `SpendHook`
+### Native Multimodal Input (`MediaPart`)
+
+Pass raw bytes or URIs with explicit MIME types via `MediaPart` (exported from
+`django_ergo.assistants` and `django_ergo.conversation.structured`) using either
+`media=[...]` or a list-of-parts `message`:
+
+```python
+from django_ergo.assistants import Assistant, MediaPart
+
+result = await Assistant(kind="reviewer", output=Review).arun(
+    "Compare the cover image and PDF draft.",
+    media=[
+        MediaPart(data=png_bytes, mime_type="image/png"),
+        MediaPart(uri="gs://my-bucket/draft.pdf", mime_type="application/pdf"),
+    ],
+)
+
+# List-of-parts message is also supported:
+result = await Assistant(kind="reviewer", output=Review).arun(
+    ["Inspect this page:", MediaPart.from_uri("https://example.com/p1.png", "image/png")]
+)
+```
+
+- Validates non-empty `mime_type` and mutually exclusive `data` (`bytes`) vs
+  `uri` (`str`).
+- **Gemini (`google_wire` / `GoogleAPIEngine`)**: bytes map to `inlineData`;
+  URIs map natively to `fileData: {"mimeType": ..., "fileUri": ...}` (never
+  degraded to `[image: ...]` text).
+- **Claude (`ClaudeAPIEngine`)**: maps natively to `image` / `document` blocks
+  with `base64` or `url` sources.
+
+### Pluggable `SpendHook`, `UncertainTransportError` & Per-Attempt Telemetry
 
 Attach a sync or async `SpendHook` to gate calls before any network I/O and
 reconcile usage afterward:
@@ -79,9 +126,26 @@ reconcile usage afterward:
   `SpendDeniedError`. A denied call records a `StructuredCall` with
   `status="failed"` and `error_category="spend"` without invoking the engine.
 - `after_call(context: SpendContext, result)` receives `context.record` (a
-  typed `SpendRecord` snapshot with tokens, status, model, and `cost_usd`).
-- `on_error(context: SpendContext, error)` runs if the call raises unexpectedly
-  so reservations can be released or marked unknown.
+  typed `SpendRecord` snapshot with aggregate tokens covering all attempts
+  including schema-repair retries, status, model, `cost_usd`, and `attempts`)
+  and `context.attempts` (matching `result.attempts`).
+- `on_uncertain_error(context: SpendContext, error)` (optional) runs when
+  `UncertainTransportError` occurs (such as a post-dispatch read timeout,
+  connection drop, or engine raising `UncertainTransportError`). These failures
+  enforce **zero automatic retries** (neither transport nor schema-repair retry)
+  so providers are never double-billed; if the hook does not define
+  `on_uncertain_error`, dispatch falls back to `on_error(context, error)`.
+- `on_error(context: SpendContext, error)` runs on ordinary unexpected errors.
+
+Each LLM call attempt is captured as an `AttemptTelemetry` record (exported from
+`django_ergo.assistants` and `django_ergo.conversation.structured`) on
+`StructuredCallResult.attempts`, `SpendRecord.attempts`, and
+`SpendContext.attempts` with `attempt_number`, `kind` (`"initial"`,
+`"transport_retry"`, or `"schema_repair"`), `provider`, `model`, `receipt`,
+`input_tokens`, `output_tokens`, `cached_tokens`, `thinking_tokens`,
+`succeeded`, `error_type`, and `status_code`. Transient 429/503 retries are
+recorded distinctly as `"transport_retry"`, while Pydantic/parser correction
+turns are recorded as `"schema_repair"`.
 
 ---
 

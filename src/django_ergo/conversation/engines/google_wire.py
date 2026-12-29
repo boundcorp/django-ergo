@@ -232,7 +232,16 @@ def _data_url(url: str) -> tuple[str, str] | None:
     return head or "application/octet-stream", data
 
 
-def _content_parts(content) -> list[dict]:  # noqa: C901
+def _media_block_part(block: dict) -> dict | None:
+    mime_type = str(block.get("mime_type") or "").strip()
+    if block.get("data"):
+        return {"inlineData": {"mimeType": mime_type, "data": block["data"]}}
+    if block.get("uri"):
+        return {"fileData": {"mimeType": mime_type, "fileUri": block["uri"]}}
+    return None
+
+
+def _content_parts(content) -> list[dict]:  # noqa: C901, PLR0912
     if content is None or content == "":
         return []
     if isinstance(content, str):
@@ -243,6 +252,13 @@ def _content_parts(content) -> list[dict]:  # noqa: C901
         if kind == "text":
             if block.get("text"):
                 parts.append({"text": block["text"]})
+        elif kind == "media_part":
+            if media_part := _media_block_part(block):
+                parts.append(media_part)
+        elif isinstance(block, dict) and "fileData" in block:
+            parts.append({"fileData": dict(block["fileData"])})
+        elif isinstance(block, dict) and "inlineData" in block:
+            parts.append({"inlineData": dict(block["inlineData"])})
         elif kind == "image_url":
             url = (block.get("image_url") or {}).get("url", "")
             if inline := _data_url(url):
@@ -387,6 +403,44 @@ def _budget_range(model: str) -> tuple[int, int, bool]:
     return 0, 24576, True
 
 
+def _resolve_gemini_level(
+    name: str, *, level: str | None, rank: int | None
+) -> str | None:
+    allowed = _allowed_levels(name)
+    wanted: str | None = None
+    if level is not None:
+        normalized_level = str(level).strip().lower()
+        if normalized_level in _LEVEL_NAMES:
+            wanted = normalized_level
+        elif normalized_level in _EFFORTS:
+            level_rank = _EFFORTS[normalized_level]
+            wanted = _LEVEL_NAMES[min(max(level_rank - 1, 0), len(_LEVEL_NAMES) - 1)]
+    elif rank is not None:
+        wanted = _LEVEL_NAMES[min(max(rank - 1, 0), len(_LEVEL_NAMES) - 1)]
+    if not wanted:
+        return None
+    order = _LEVEL_NAMES
+    return min(allowed, key=lambda a: abs(order.index(a) - order.index(wanted)))
+
+
+def _resolve_gemini_budget(
+    name: str, *, budget: int | None, rank: int | None
+) -> int | None:
+    low, high, can_disable = _budget_range(name)
+    wanted_budget = budget
+    if wanted_budget is None and rank is not None:
+        wanted_budget = 0 if rank == 0 else _BUDGETS[rank]
+    if wanted_budget is None:
+        return None
+    if wanted_budget == -1:
+        return -1
+    if wanted_budget == 0 and can_disable:
+        return 0
+    if wanted_budget == 0 and not can_disable:
+        wanted_budget = low
+    return min(max(wanted_budget, low), high)
+
+
 def thinking_config(
     model: str,
     effort: str | None = None,
@@ -407,29 +461,13 @@ def thinking_config(
     config: dict = {}
     rank = _EFFORTS.get(str(effort or "").lower())
     if name.startswith(("gemini-3", "gemini-4")):
-        allowed = _allowed_levels(name)
-        wanted = level or (
-            None
-            if rank is None
-            else _LEVEL_NAMES[min(max(rank - 1, 0), len(_LEVEL_NAMES) - 1)]
-        )
-        if wanted:
-            order = _LEVEL_NAMES
-            config["thinkingLevel"] = min(
-                allowed, key=lambda a: abs(order.index(a) - order.index(wanted))
-            )
+        resolved = _resolve_gemini_level(name, level=level, rank=rank)
+        if resolved is not None:
+            config["thinkingLevel"] = resolved
     elif name.startswith("gemini-2.5"):
-        low, high, can_disable = _budget_range(name)
-        wanted_budget = budget
-        if wanted_budget is None and rank is not None:
-            wanted_budget = 0 if rank == 0 else _BUDGETS[rank]
-        if wanted_budget is not None:
-            if wanted_budget != -1:
-                if wanted_budget == 0 and not can_disable:
-                    wanted_budget = low
-                config["thinkingBudget"] = min(max(wanted_budget, low), high)
-            else:
-                config["thinkingBudget"] = -1
+        resolved_budget = _resolve_gemini_budget(name, budget=budget, rank=rank)
+        if resolved_budget is not None:
+            config["thinkingBudget"] = resolved_budget
     else:
         return None
     if include_thoughts:
@@ -449,6 +487,8 @@ def build_request(  # noqa: PLR0913
     temperature: float | None = None,
     effort: str | None = None,
     thinking: dict | None = None,
+    thinking_level: str | None = None,
+    thinking_budget: int | None = None,
     response_schema: dict | None = None,
     force_tool: str | None = None,
     system: str = "",
@@ -464,7 +504,13 @@ def build_request(  # noqa: PLR0913
         generation["maxOutputTokens"] = int(max_tokens)
     if temperature is not None:
         generation["temperature"] = temperature
-    thinking = thinking if thinking is not None else thinking_config(model, effort)
+    thinking = (
+        thinking
+        if thinking is not None
+        else thinking_config(
+            model, effort, level=thinking_level, budget=thinking_budget
+        )
+    )
     if thinking:
         generation["thinkingConfig"] = thinking
     if response_schema is not None:
@@ -496,6 +542,7 @@ class Reply:
     refusal_category: str = ""
     usage: dict = field(default_factory=dict)
     model_version: str = ""
+    response_id: str = ""
 
 
 def usage_parts(metadata: dict | None) -> dict:
@@ -550,6 +597,7 @@ def parse_response(data: dict) -> Reply:  # noqa: C901
     reply = Reply(
         usage=usage_parts(data.get("usageMetadata")),
         model_version=str(data.get("modelVersion") or ""),
+        response_id=str(data.get("responseId") or ""),
     )
     candidates = data.get("candidates") or []
     block = (data.get("promptFeedback") or {}).get("blockReason")
@@ -613,7 +661,7 @@ def merge_stream(chunks: list[dict]) -> dict:  # noqa: C901
     merged: dict = {}
     parts: list[dict] = []
     for chunk in chunks:
-        for key in ("usageMetadata", "modelVersion", "promptFeedback"):
+        for key in ("usageMetadata", "modelVersion", "promptFeedback", "responseId"):
             if key in chunk:
                 merged[key] = chunk[key]
         for candidate in chunk.get("candidates") or []:

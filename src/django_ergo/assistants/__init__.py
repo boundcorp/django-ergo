@@ -15,6 +15,10 @@ from django_ergo.assistants.spend import SpendHook
 from django_ergo.assistants.spend import SpendRecord
 from django_ergo.conversation.spend_guard import is_zero_cash_mode
 from django_ergo.conversation.spend_guard import zero_cash_mode
+from django_ergo.conversation.structured_types import AttemptKind
+from django_ergo.conversation.structured_types import AttemptTelemetry
+from django_ergo.conversation.structured_types import MediaPart
+from django_ergo.conversation.structured_types import UncertainTransportError
 from django_ergo.conversation.toolkit import FunctionToolkit
 from django_ergo.conversation.toolkit import ToolDef
 from django_ergo.conversation.toolkit import tool
@@ -24,7 +28,10 @@ __all__ = [
     "DEFAULT_TIER_MODELS",
     "MAX_VALIDATION_RETRIES",
     "Assistant",
+    "AttemptKind",
+    "AttemptTelemetry",
     "FunctionToolkit",
+    "MediaPart",
     "SpendCheckResult",
     "SpendContext",
     "SpendDeniedError",
@@ -32,6 +39,7 @@ __all__ = [
     "SpendRecord",
     "StructuredAssistant",
     "ToolDef",
+    "UncertainTransportError",
     "is_zero_cash_mode",
     "resolve_engine_spec",
     "tool",

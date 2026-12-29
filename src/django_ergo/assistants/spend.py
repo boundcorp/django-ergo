@@ -22,6 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
     from decimal import Decimal
 
+    from django_ergo.conversation.structured_types import AttemptTelemetry
+
 
 class SpendDeniedError(RuntimeError):
     """Raised by ``SpendHook.before_call`` to refuse a call before network I/O."""
@@ -71,11 +73,13 @@ class SpendRecord:
     cost_usd: Decimal | None = None
     call_id: str = ""
     reservation: Any = None
+    attempts: tuple[AttemptTelemetry, ...] = ()
     metadata: Mapping[str, Any] = field(default_factory=lambda: MappingProxyType({}))
 
     @classmethod
     def from_structured_result(cls, context: SpendContext, result: Any) -> SpendRecord:
         call = getattr(result, "call", None)
+        attempts = tuple(getattr(result, "attempts", ()) or context.attempts or ())
         return cls(
             kind=context.kind,
             surface=context.surface,
@@ -94,13 +98,14 @@ class SpendRecord:
             cost_usd=getattr(call, "cost_usd", None),
             call_id=str(getattr(call, "pk", "") or ""),
             reservation=context.reservation,
+            attempts=attempts,
             metadata=MappingProxyType(dict(context.metadata)),
         )
 
 
 @dataclass
 class SpendContext:
-    """Context passed through ``before_call`` -> ``after_call`` / ``on_error``."""
+    """Context passed through ``before_call`` -> ``after_call`` / ``on_error`` / ``on_uncertain_error``."""
 
     kind: str
     surface: str
@@ -111,6 +116,7 @@ class SpendContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     reservation: Any = None
     record: SpendRecord | None = None
+    attempts: tuple[AttemptTelemetry, ...] = ()
 
 
 def apply_before_call_result(context: SpendContext, outcome: Any) -> None:
@@ -154,6 +160,29 @@ class SpendHook(Protocol):
     def on_error(self, context: SpendContext, error: BaseException) -> Any:
         """Release or reconcile a reservation if the call raises unexpectedly."""
         ...
+
+    def on_uncertain_error(self, context: SpendContext, error: BaseException) -> Any:
+        """Optional: handle ``UncertainTransportError`` where provider execution/billing
+        is uncertain. If not implemented on a hook, falls back to ``on_error``."""
+        return self.on_error(context, error)
+
+
+def invoke_sync_uncertain_error_hook(
+    hook: Any, context: SpendContext, error: BaseException
+) -> Any:
+    """Invoke ``on_uncertain_error`` if defined on ``hook``, else fall back to ``on_error``."""
+    if getattr(hook, "on_uncertain_error", None) is not None:
+        return invoke_sync_hook(hook, "on_uncertain_error", context, error)
+    return invoke_sync_hook(hook, "on_error", context, error)
+
+
+async def invoke_async_uncertain_error_hook(
+    hook: Any, context: SpendContext, error: BaseException
+) -> Any:
+    """Invoke ``on_uncertain_error`` (sync or async) if defined on ``hook``, else ``on_error``."""
+    if getattr(hook, "on_uncertain_error", None) is not None:
+        return await invoke_async_hook(hook, "on_uncertain_error", context, error)
+    return await invoke_async_hook(hook, "on_error", context, error)
 
 
 def invoke_sync_hook(hook: Any, method_name: str, *args: Any) -> Any:

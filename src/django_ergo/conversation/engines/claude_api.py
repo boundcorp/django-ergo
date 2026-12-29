@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import os
 from typing import TYPE_CHECKING
 from typing import Any
@@ -37,6 +38,18 @@ from django_ergo.conversation.telemetry import trace_engine_call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from collections.abc import Sequence
+
+    from django_ergo.conversation.structured_types import MediaPart
+
+_CLAUDE_THINKING_LEVEL_BUDGETS = {
+    "minimal": 1024,
+    "low": 2048,
+    "medium": 8192,
+    "high": 16384,
+    "xhigh": 32768,
+    "max": 32768,
+}
 
 
 class AuthenticationError(RuntimeError):
@@ -229,8 +242,35 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
             model=self.model,
         )
         self.max_tokens = config.get("max_tokens", 32000)
+        self.thinking_level = config.get("thinking_level")
+        self.thinking_budget = config.get("thinking_budget")
         self._client = None
         self._adapter = ClaudeToolAdapter()
+
+    def _thinking_param(self) -> dict[str, Any] | None:
+        """Build Anthropic's ``thinking`` parameter when explicitly configured."""
+        budget = (
+            self.thinking_budget
+            if self.thinking_budget is not None
+            else self.config.get("thinking_budget")
+        )
+        level = (
+            self.thinking_level
+            if self.thinking_level is not None
+            else self.config.get("thinking_level")
+        )
+        if budget is not None:
+            if budget == 0:
+                return {"type": "disabled"}
+            return {"type": "enabled", "budget_tokens": int(budget)}
+        if level is not None:
+            normalized = str(level).strip().lower()
+            if normalized in {"none", "off", "disabled"}:
+                return {"type": "disabled"}
+            mapped = _CLAUDE_THINKING_LEVEL_BUDGETS.get(normalized)
+            if mapped is not None:
+                return {"type": "enabled", "budget_tokens": mapped}
+        return None
 
     @staticmethod
     def configured(env_name: str = "") -> bool:
@@ -426,8 +466,12 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
                 kwargs["system"] = system
             if tools:
                 kwargs["tools"] = tools
+            thinking = self._thinking_param()
+            if thinking is not None:
+                kwargs["thinking"] = thinking
 
             response = await self._create_message(**kwargs)
+            self.last_response_receipt = getattr(response, "id", None) or None
 
             record_usage(
                 span,
@@ -514,7 +558,12 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
                 kwargs["system"] = system
             if tools:
                 kwargs["tools"] = tools
+            thinking = self._thinking_param()
+            if thinking is not None:
+                kwargs["thinking"] = thinking
             response = await self._create_message(**kwargs)
+            receipt = getattr(response, "id", None) or None
+            self.last_response_receipt = receipt
             usage = response.usage
             record_usage(
                 span,
@@ -565,11 +614,31 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
             ),
             cache_read_input_tokens=getattr(usage, "cache_read_input_tokens", None)
             or 0,
+            receipt=receipt,
         )
 
-    def user_message(self, text: str, attachments: list | None = None) -> dict:
+    def user_message(
+        self,
+        text: str,
+        attachments: list | None = None,
+        *,
+        media: Sequence[MediaPart] | None = None,
+    ) -> dict:
         blocks = [attachment_block(a) for a in attachments or []]
-        return {"role": "user", "content": [*blocks, {"type": "text", "text": text}]}
+        for part in media or []:
+            block_type = "image" if part.mime_type.startswith("image/") else "document"
+            if part.data is not None:
+                source = {
+                    "type": "base64",
+                    "media_type": part.mime_type,
+                    "data": base64.b64encode(part.data).decode("ascii"),
+                }
+            else:
+                source = {"type": "url", "url": part.uri}
+            blocks.append({"type": block_type, "source": source})
+        if text or not blocks:
+            blocks.append({"type": "text", "text": text})
+        return {"role": "user", "content": blocks}
 
     def assistant_text_message(self, text: str) -> dict:
         return {"role": "assistant", "content": [{"type": "text", "text": text}]}
@@ -634,6 +703,9 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
             sys_prompt = system or (workflow.instructions if workflow else None)
             if sys_prompt:
                 kwargs["system"] = sys_prompt
+            thinking = self._thinking_param()
+            if thinking is not None:
+                kwargs["thinking"] = thinking
 
             if response_model is not None:
                 schema = response_model.model_json_schema()

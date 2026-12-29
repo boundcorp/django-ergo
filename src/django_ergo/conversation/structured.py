@@ -120,6 +120,14 @@ from django_ergo.conversation.runner import PendingApproval
 from django_ergo.conversation.runtime import EngineSpec
 from django_ergo.conversation.runtime import build_engine
 from django_ergo.conversation.runtime import get_default_engine_spec
+from django_ergo.conversation.structured_types import AttemptKind
+from django_ergo.conversation.structured_types import AttemptTelemetry
+from django_ergo.conversation.structured_types import MediaPart
+from django_ergo.conversation.structured_types import UncertainTransportError
+from django_ergo.conversation.structured_types import extract_status_code
+from django_ergo.conversation.structured_types import is_uncertain_transport_error
+from django_ergo.conversation.structured_types import validate_thinking_budget
+from django_ergo.conversation.structured_types import validate_thinking_level
 from django_ergo.conversation.tool_dispatch import collect_toolkit_schemas
 from django_ergo.conversation.tool_dispatch import current_tool_use_id
 from django_ergo.conversation.tool_dispatch import dispatch_tool
@@ -142,6 +150,7 @@ from django_ergo.signals import structured_call_started
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Sequence
 
     from django_ergo.conversation.adapters import ToolAdapter
     from django_ergo.conversation.attachments import Attachment
@@ -166,7 +175,6 @@ _TRANSIENT_ERRORS = {
     "InternalServerError",
     "OverloadedError",
     "ConnectError",
-    "ReadTimeout",
 }
 _ERROR_CATEGORIES = {
     "AuthenticationError": "auth",
@@ -175,7 +183,8 @@ _ERROR_CATEGORIES = {
     "APITimeoutError": "network",
     "RateLimitError": "network",
     "ConnectError": "network",
-    "ReadTimeout": "network",
+    "ReadTimeout": "uncertain_transport",
+    "UncertainTransportError": "uncertain_transport",
     "BadRequestError": "model",
     "InternalServerError": "model",
     "OverloadedError": "model",
@@ -264,9 +273,15 @@ class StructuredCallSpec:
     # turn ends with a reply instead of TURN_LIMITED.
     wrap_up: bool = False
     max_tokens: int | None = None
+    # Optional explicit thinking configuration (0 is valid for thinking_budget).
+    thinking_level: str | None = None
+    thinking_budget: int | None = None
     # Optional cap on output validation retries (0..MAX_VALIDATION_RETRIES).
     # None preserves legacy behavior (bounded only by max_turns).
     max_validation_retries: int | None = None
+    # When True, retry non-exhausted 429 RateLimitError responses as transport retries.
+    # Defaults to False on legacy StructuredCallSpec so multi-model routing fails over fast.
+    retry_rate_limits: bool = False
     output_tool_name: str = DEFAULT_OUTPUT_TOOL
     # Turns a plain-text answer into the output tool's arguments. With it, a
     # response that ends in text instead of the output tool is taken as the
@@ -300,6 +315,10 @@ class StructuredCallSpec:
                     f"{MAX_VALIDATION_RETRIES}"
                 )
                 raise StructuredCallError(msg)
+        if self.thinking_budget is not None:
+            self.thinking_budget = validate_thinking_budget(self.thinking_budget)
+        if self.thinking_level is not None:
+            self.thinking_level = validate_thinking_level(self.thinking_level)
 
     def parse_text(self, text: str) -> Any:
         parser = self.output_parser or json.loads
@@ -343,6 +362,7 @@ class StructuredCallResult:
     call: StructuredCall
     parsed: Any = None
     approvals: list[PendingApproval] = field(default_factory=list)
+    attempts: tuple[AttemptTelemetry, ...] = ()
 
     @property
     def session(self) -> ConversationSession | None:
@@ -484,6 +504,8 @@ def _policy_refusal(exc: BaseException | None) -> bool:
 def _error_category(exc: BaseException) -> str:
     if _policy_refusal(exc):
         return "policy"
+    if is_uncertain_transport_error(exc):
+        return "uncertain_transport"
     for cls in type(exc).__mro__:
         if cls.__name__ in _ERROR_CATEGORIES:
             return _ERROR_CATEGORIES[cls.__name__]
@@ -491,9 +513,20 @@ def _error_category(exc: BaseException) -> str:
 
 
 def _is_transient(exc: BaseException) -> bool:
-    if _policy_refusal(exc):
+    if _policy_refusal(exc) or is_uncertain_transport_error(exc):
         return False
     return any(cls.__name__ in _TRANSIENT_ERRORS for cls in type(exc).__mro__)
+
+
+def _is_retryable_rate_limit(exc: BaseException) -> bool:
+    """True for transient 429 rate limits (never daily/billing quota exhaustion)."""
+    if _policy_refusal(exc) or is_uncertain_transport_error(exc):
+        return False
+    if getattr(exc, "exhausted", False):
+        return False
+    if any(cls.__name__ == "RateLimitError" for cls in type(exc).__mro__):
+        return True
+    return extract_status_code(exc) == 429  # noqa: PLR2004
 
 
 async def _record_tools(call: StructuredCall, spec: StructuredCallSpec) -> None:
@@ -538,20 +571,35 @@ async def _run_pre_seeds(pre_seeds: list[PreSeedCall]) -> list[SeededToolCall]:
     return calls
 
 
-async def _with_retry(make_call):
+async def _with_retry(
+    make_call,
+    *,
+    initial_kind: AttemptKind = "initial",
+    retry_rate_limits: bool = False,
+    on_attempt: Callable[..., None] | None = None,
+):
     """Await ``make_call()``, retrying transient failures.
 
     Neither transcript writes anything until the call succeeds, so a retry
-    never duplicates history.
+    never duplicates history. ``UncertainTransportError`` (and uncertain
+    post-dispatch transport errors) NEVER retry.
     """
-    if not automatic_request_retries.get():
-        return await make_call()
     attempt = 0
     while True:
+        kind: AttemptKind = initial_kind if attempt == 0 else "transport_retry"
         try:
-            return await make_call()
-        except Exception as e:
-            if not _is_transient(e) or attempt >= len(RETRY_DELAYS):
+            result = await make_call()
+        except BaseException as e:
+            if on_attempt is not None:
+                on_attempt(kind=kind, succeeded=False, err=e)
+            if is_uncertain_transport_error(e) or not isinstance(e, Exception):
+                raise
+            if not automatic_request_retries.get():
+                raise
+            retryable = _is_transient(e) or (
+                retry_rate_limits and _is_retryable_rate_limit(e)
+            )
+            if not retryable or attempt >= len(RETRY_DELAYS):
                 raise
             delay = RETRY_DELAYS[attempt]
             attempt += 1
@@ -562,6 +610,57 @@ async def _with_retry(make_call):
                 e,
             )
             await asyncio.sleep(delay)
+        else:
+            if on_attempt is not None:
+                on_attempt(kind=kind, succeeded=True, err=None)
+            return result
+
+
+def _normalize_message_and_media(
+    message: str | Sequence[str | MediaPart],
+    media: Sequence[MediaPart] | None = None,
+) -> tuple[str, list[MediaPart]]:
+    """Normalize ``message`` (str or sequence of str/MediaPart) plus explicit ``media``."""
+    extracted_media: list[MediaPart] = []
+    if isinstance(message, str):
+        text = message
+    elif isinstance(message, bytes | bytearray):
+        msg = "message must be a str or sequence of str/MediaPart, not bytes"
+        raise TypeError(msg)
+    else:
+        text_parts: list[str] = []
+        for item in message:
+            if isinstance(item, str):
+                text_parts.append(item)
+            elif isinstance(item, MediaPart):
+                extracted_media.append(item)
+            else:
+                msg = (
+                    "sequence message items must be str or MediaPart, "
+                    f"got {type(item).__name__}"
+                )
+                raise TypeError(msg)
+        text = "\n".join(part for part in text_parts if part)
+    for part in media or ():
+        if not isinstance(part, MediaPart):
+            msg = f"media items must be MediaPart, got {type(part).__name__}"
+            raise TypeError(msg)
+        extracted_media.append(part)
+    return text, extracted_media
+
+
+def _media_to_attachments(media: Sequence[MediaPart]) -> list[Attachment]:
+    from django_ergo.conversation.attachments import Attachment
+
+    return [
+        Attachment(
+            media_type=part.mime_type,
+            data=part.data,
+            url=part.uri or "",
+            filename=part.filename,
+        )
+        for part in media
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -576,11 +675,17 @@ class _MemoryTranscript:
         self.engine = engine
         self.call = call
         self.messages = list(history)
+        self.last_attempt_usage: dict[str, Any] | None = None
 
     async def append_user(
-        self, text: str, attachments=None, *, system=False, author=None
+        self, text: str, attachments=None, *, system=False, author=None, media=None
     ) -> None:
-        self.messages.append(self.engine.user_message(text, attachments))
+        if media:
+            self.messages.append(
+                self.engine.user_message(text, attachments, media=media)
+            )
+        else:
+            self.messages.append(self.engine.user_message(text, attachments))
 
     async def append_tool_exchange(self, calls: list[SeededToolCall]) -> None:
         self.messages.extend(self.engine.tool_exchange_messages(calls))
@@ -600,6 +705,7 @@ class _MemoryTranscript:
         )
 
     async def respond(self, tool_schemas, note: str = "") -> list[EngineResponse]:
+        self.last_attempt_usage = None
         system = "\n\n".join(p for p in (self.call.system_prompt, note) if p)
         # Older large tool results become stubs and image references become
         # image parts (only the latest few of each); self.messages keeps all.
@@ -622,6 +728,25 @@ class _MemoryTranscript:
         call.cache_read_input_tokens += completion.cache_read_input_tokens
         call.reasoning_tokens += completion.reasoning_tokens
         call.model_name = completion.model or call.model_name
+        receipt = (
+            completion.receipt
+            if completion.receipt is not None
+            else getattr(self.engine, "last_response_receipt", None)
+        )
+        self.last_attempt_usage = {
+            "provider": getattr(self.engine, "engine_type", "") or "",
+            "model": (
+                completion.model
+                or getattr(self.engine, "model", "")
+                or call.model_name
+                or ""
+            ),
+            "receipt": receipt,
+            "input_tokens": int(completion.input_tokens or 0),
+            "output_tokens": int(completion.output_tokens or 0),
+            "cached_tokens": int(completion.cache_read_input_tokens or 0),
+            "thinking_tokens": int(completion.reasoning_tokens or 0),
+        }
         add_request_cost(call, call.model_name, completion)
         await _save_usage(call)
         return completion.events
@@ -640,12 +765,13 @@ class _SessionTranscript:
         self.call = call
         self.session = call.session
         self.extra_system, self.sections = extra_system
+        self.last_attempt_usage: dict[str, Any] | None = None
 
     def _rows(self):
         return self.session.messages
 
     async def append_user(
-        self, text: str, attachments=None, *, system=False, author=None
+        self, text: str, attachments=None, *, system=False, author=None, media=None
     ) -> None:
         # Ergo's own nudges are stored as authored by Ergo, not the chat's user.
         identity = (
@@ -653,19 +779,27 @@ class _SessionTranscript:
             if system or author
             else {}
         )
+        merged_attachments = list(attachments or [])
+        if media:
+            merged_attachments.extend(_media_to_attachments(media))
         await self.engine.append_user_message(
-            self.session, text, attachments, **identity
+            self.session, text, merged_attachments or None, **identity
         )
 
-    async def append_initial_user(self, text: str, attachments=None) -> None:
+    async def append_initial_user(
+        self, text: str, attachments=None, media=None
+    ) -> None:
         metadata = self.call.metadata or {}
         identity = {
             key: metadata[f"message_{key}"]
             for key in ("author", "provenance")
             if f"message_{key}" in metadata
         }
+        merged_attachments = list(attachments or [])
+        if media:
+            merged_attachments.extend(_media_to_attachments(media))
         await self.engine.append_user_message(
-            self.session, text, attachments, **identity
+            self.session, text, merged_attachments or None, **identity
         )
 
     async def append_tool_exchange(self, calls: list[SeededToolCall]) -> None:
@@ -683,11 +817,13 @@ class _SessionTranscript:
 
     async def respond(self, tool_schemas, note: str = "") -> list[EngineResponse]:
         # The spec's instructions (and any note) apply to this turn only.
+        self.last_attempt_usage = None
         self.engine.ephemeral_context = "\n\n".join(
             p for p in (self.extra_system, note) if p
         )
         self.engine.context_sections = self.sections
         self.engine.last_request_info = None
+        self.engine.last_response_receipt = None
         before = await anext_sequence(self.session)
         try:
             return [
@@ -711,6 +847,11 @@ class _SessionTranscript:
     async def _add_usage(self, since: int) -> None:
         call = self.call
         context = (call.metadata or {}).get("context")
+        req_input = 0
+        req_output = 0
+        req_cached = 0
+        req_thinking = 0
+        req_model = ""
         async for row in self._rows().filter(sequence__gte=since, role="assistant"):
             if context is not None:
                 # The turn total adds up every request; the context panel
@@ -727,18 +868,36 @@ class _SessionTranscript:
                 context["largest_request_tokens"] = max(
                     context.get("largest_request_tokens", 0), prompt
                 )
-            call.input_tokens += row.input_tokens or 0
-            call.output_tokens += row.output_tokens or 0
-            call.cache_creation_input_tokens += (
-                getattr(row, "cache_creation_input_tokens", None) or 0
-            )
-            call.cache_read_input_tokens += (
-                getattr(row, "cache_read_input_tokens", None) or 0
-            )
-            call.reasoning_tokens += getattr(row, "reasoning_tokens", None) or 0
+            row_in = row.input_tokens or 0
+            row_out = row.output_tokens or 0
+            row_cache_write = getattr(row, "cache_creation_input_tokens", None) or 0
+            row_cache_read = getattr(row, "cache_read_input_tokens", None) or 0
+            row_reasoning = getattr(row, "reasoning_tokens", None) or 0
+            call.input_tokens += row_in
+            call.output_tokens += row_out
+            call.cache_creation_input_tokens += row_cache_write
+            call.cache_read_input_tokens += row_cache_read
+            call.reasoning_tokens += row_reasoning
+            req_input += row_in
+            req_output += row_out
+            req_cached += row_cache_read
+            req_thinking += row_reasoning
             if row.model_name:
                 call.model_name = row.model_name
+                req_model = row.model_name
             add_request_cost(call, row.model_name or call.model_name, row)
+        self.last_attempt_usage = {
+            "provider": getattr(self.engine, "engine_type", "") or "",
+            "model": req_model
+            or getattr(self.engine, "model", "")
+            or call.model_name
+            or "",
+            "receipt": getattr(self.engine, "last_response_receipt", None),
+            "input_tokens": req_input,
+            "output_tokens": req_output,
+            "cached_tokens": req_cached,
+            "thinking_tokens": req_thinking,
+        }
         await _save_usage(call)
 
 
@@ -772,12 +931,15 @@ def _storable(messages: list[dict]) -> list[dict]:
     return stored
 
 
-def _strip_bytes(block: dict) -> dict:
+def _strip_bytes(block: dict) -> dict:  # noqa: PLR0911
     kind = block.get("type")
     if is_ref(block):
         return storable_ref(block)
     if isinstance(block.get("content"), list):  # a tool_result's text and images
         return {**block, "content": [_strip_bytes(b) for b in block["content"]]}
+    if kind == "media_part" and block.get("data"):
+        mime = block.get("mime_type") or "application/octet-stream"
+        return {"type": "text", "text": f"[media attachment ({mime}), not stored]"}
     if kind in {"image", "document"} and block.get("source", {}).get("type") == (
         "base64"
     ):
@@ -869,6 +1031,40 @@ class _Run:
     control: TurnControl | None = None
     meter: BudgetMeter | None = field(init=False, default=None)
     review_signal: TurnSignal | None = field(init=False, default=None)
+    attempts: list[AttemptTelemetry] = field(init=False, default_factory=list)
+
+    def record_attempt(
+        self,
+        *,
+        kind: AttemptKind,
+        succeeded: bool,
+        error: BaseException | None = None,
+        usage: dict[str, Any] | None = None,
+    ) -> AttemptTelemetry:
+        info = usage or {}
+        entry = AttemptTelemetry(
+            attempt_number=len(self.attempts) + 1,
+            kind=kind,
+            provider=str(
+                info.get("provider") or getattr(self.engine, "engine_type", "") or ""
+            ),
+            model=str(
+                info.get("model")
+                or getattr(self.engine, "model", "")
+                or self.call.model_name
+                or ""
+            ),
+            receipt=info.get("receipt"),
+            input_tokens=int(info.get("input_tokens") or 0),
+            output_tokens=int(info.get("output_tokens") or 0),
+            cached_tokens=int(info.get("cached_tokens") or 0),
+            thinking_tokens=int(info.get("thinking_tokens") or 0),
+            succeeded=succeeded,
+            error_type="" if error is None else type(error).__name__,
+            status_code=extract_status_code(error),
+        )
+        self.attempts.append(entry)
+        return entry
 
     def __post_init__(self):
         spec = self.spec
@@ -1178,9 +1374,43 @@ def _scoped_max_tokens(engine: Engine, max_tokens: int | None):
         engine.max_tokens = previous
 
 
+@contextlib.contextmanager
+def _scoped_thinking(
+    engine: Engine,
+    thinking_level: str | None,
+    thinking_budget: int | None,
+):
+    """Temporarily apply spec thinking settings to a caller-supplied engine and restore them.
+
+    Uses explicit ``is not None`` checks so ``thinking_budget=0`` is preserved.
+    """
+    has_level = thinking_level is not None and hasattr(engine, "thinking_level")
+    has_budget = thinking_budget is not None and hasattr(engine, "thinking_budget")
+    if not has_level and not has_budget:
+        yield
+        return
+    prev_level = engine.thinking_level if has_level else None
+    prev_budget = engine.thinking_budget if has_budget else None
+    if has_level:
+        engine.thinking_level = thinking_level
+    if has_budget:
+        engine.thinking_budget = thinking_budget
+    try:
+        yield
+    finally:
+        if has_level:
+            engine.thinking_level = prev_level
+        if has_budget:
+            engine.thinking_budget = prev_budget
+
+
 async def _loop(run: _Run) -> StructuredCallResult:
     """Run the call to its end; a crash marks it FAILED instead of leaving it in progress."""
-    with _observed(run.call), _scoped_max_tokens(run.engine, run.spec.max_tokens):
+    with (
+        _observed(run.call),
+        _scoped_max_tokens(run.engine, run.spec.max_tokens),
+        _scoped_thinking(run.engine, run.spec.thinking_level, run.spec.thinking_budget),
+    ):
         return await _loop_inner(run)
 
 
@@ -1217,6 +1447,7 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
     approvals: list[PendingApproval] = []
     finished = False
     text_validation_failures = 0
+    next_attempt_kind: AttemptKind = "initial"
     while call.turns_used < max_turns:
         if await run.steer():
             _stop(call)
@@ -1227,6 +1458,8 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
             finished = True
             break
         call.turns_used += 1
+        turn_kind: AttemptKind = next_attempt_kind
+        next_attempt_kind = "initial"
         schemas, note = run.tool_schemas, ""
         if spec.wrap_up and run.submit is not None and call.turns_used == max_turns:
             schemas = collect_toolkit_schemas([run.submit], run.adapter) or None
@@ -1244,18 +1477,74 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
             }
         try:
             if meter is None:
+
+                def _record_retry_attempt(
+                    *,
+                    kind: AttemptKind,
+                    succeeded: bool,
+                    err: BaseException | None,
+                ) -> None:
+                    run.record_attempt(
+                        kind=kind,
+                        succeeded=succeeded,
+                        error=err,
+                        usage=getattr(transcript, "last_attempt_usage", None)
+                        if succeeded
+                        else None,
+                    )
+
                 events = await _with_retry(
-                    lambda schemas=schemas, note=note: transcript.respond(schemas, note)
+                    lambda schemas=schemas, note=note: transcript.respond(
+                        schemas, note
+                    ),
+                    initial_kind=turn_kind,
+                    retry_rate_limits=spec.retry_rate_limits,
+                    on_attempt=_record_retry_attempt,
                 )
             else:  # no retry: a retried request is a second, unbudgeted request
-                events = await meter.respond(
-                    transcript, run.engine, call, schemas, note
-                )
+                try:
+                    events = await meter.respond(
+                        transcript, run.engine, call, schemas, note
+                    )
+                except BaseException as meter_exc:
+                    if not isinstance(meter_exc, BudgetExceeded):
+                        run.record_attempt(
+                            kind=turn_kind, succeeded=False, error=meter_exc
+                        )
+                    raise
+                else:
+                    run.record_attempt(
+                        kind=turn_kind,
+                        succeeded=True,
+                        usage=getattr(transcript, "last_attempt_usage", None),
+                    )
         except BudgetExceeded as e:
             _budget_stop(call, meter, e)
             finished = True
             break
-        except Exception as e:  # noqa: BLE001 — recorded on the row
+        except Exception as e:
+            if is_uncertain_transport_error(e):
+                if isinstance(e, UncertainTransportError):
+                    uncertain = e
+                    uncertain.attempts = tuple(run.attempts)
+                else:
+                    uncertain = UncertainTransportError(
+                        f"API call failed with uncertain transport outcome: {e}",
+                        provider=str(getattr(run.engine, "engine_type", "") or ""),
+                        model=str(
+                            getattr(run.engine, "model", "") or call.model_name or ""
+                        ),
+                        status_code=extract_status_code(e),
+                        cause=e,
+                        attempts=tuple(run.attempts),
+                    )
+                _fail(call, f"API call failed: {uncertain}", "uncertain_transport")
+                await transcript.finish()
+                call.error = call.error[:MAX_ERROR_CHARS]
+                await call.asave()
+                if uncertain is e:
+                    raise
+                raise uncertain from e
             _fail(call, f"API call failed: {e}", _error_category(e))
             finished = True
             break
@@ -1302,6 +1591,9 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
             finished = True
             break
         if tool_events:
+            prev_validation_failures = (
+                run.submit.validation_failures if run.submit is not None else 0
+            )
             results = []
             interrupted = False
             for index, event in enumerate(tool_events):
@@ -1426,6 +1718,11 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
                 )
                 finished = True
                 break
+            if (
+                run.submit is not None
+                and run.submit.validation_failures > prev_validation_failures
+            ):
+                next_attempt_kind = "schema_repair"
             continue
 
         if stop in _MAX_TOKENS_STOPS:
@@ -1459,6 +1756,7 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
             await transcript.append_user(
                 _submit_nudge(spec.output_tool_name, events), system=True
             )
+            next_attempt_kind = "schema_repair"
             continue
 
         text = "".join(e.text for e in events if e.event_type == "text" and e.text)
@@ -1485,6 +1783,7 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
                 "Please correct your output and try again.",
                 system=True,
             )
+            next_attempt_kind = "schema_repair"
             continue
         call.response = parsed
         call.status = StructuredCallStatus.COMPLETED
@@ -1508,7 +1807,12 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
         await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
             call, approvals, "blocker_created"
         )
-    return StructuredCallResult(call=call, parsed=parsed, approvals=approvals)
+    return StructuredCallResult(
+        call=call,
+        parsed=parsed,
+        approvals=approvals,
+        attempts=tuple(run.attempts),
+    )
 
 
 async def _accept(run: _Run) -> BaseModel:
@@ -1552,6 +1856,10 @@ def _engine(spec: StructuredCallSpec, engine_spec: EngineSpec | None) -> Engine:
     config = dict(base.config)
     if spec.max_tokens is not None:
         config["max_tokens"] = spec.max_tokens
+    if spec.thinking_level is not None:
+        config["thinking_level"] = spec.thinking_level
+    if spec.thinking_budget is not None:
+        config["thinking_budget"] = spec.thinking_budget
     return build_engine(EngineSpec(base.engine_type, base.transport_type, config))
 
 
@@ -1564,6 +1872,10 @@ async def _session_engine(
         engine = await SessionManager().get_engine(session)
         if spec.max_tokens is not None:
             engine.max_tokens = spec.max_tokens
+        if spec.thinking_level is not None and hasattr(engine, "thinking_level"):
+            engine.thinking_level = spec.thinking_level
+        if spec.thinking_budget is not None and hasattr(engine, "thinking_budget"):
+            engine.thinking_budget = spec.thinking_budget
     # Any engine can take a session's next turn (messages are engine-neutral);
     # note the one this turn runs on.
     engine_type = getattr(engine, "engine_type", "") or session.engine_type
@@ -1624,7 +1936,7 @@ def _should_skip_delegated_compaction(
 @budgeted
 async def run_structured_call(  # noqa: PLR0913
     spec: StructuredCallSpec,
-    message: str,
+    message: str | Sequence[str | MediaPart],
     *,
     user=None,
     session: ConversationSession | None = None,
@@ -1633,6 +1945,7 @@ async def run_structured_call(  # noqa: PLR0913
     workflow=None,
     metadata: dict | None = None,
     attachments: list[Attachment] | None = None,
+    media: Sequence[MediaPart] | None = None,
     parent: StructuredCall | None = None,
     context_builder: ContextBuilder | None = None,
     allow_approvals: bool = False,
@@ -1651,6 +1964,7 @@ async def run_structured_call(  # noqa: PLR0913
     (see ``conversation.budget``): no compaction, retries or approvals, only its
     allowed tools, and each limit ends the call as ``failed`` (category ``budget``).
     """
+    message_text, normalized_media = _normalize_message_and_media(message, media)
     pre_seeds = await sync_to_async(spec.all_pre_seeds, thread_sensitive=True)()
     if session is not None:
         active = await _session_engine(spec, session, engine)
@@ -1685,7 +1999,7 @@ async def run_structured_call(  # noqa: PLR0913
             user_id=session.user_id,
             session=session,
             parent=parent,
-            request=message,
+            request=message_text,
             engine_type=session.engine_type,
             first_sequence=None if delegated else await anext_sequence(session),
             metadata=metadata,
@@ -1705,7 +2019,7 @@ async def run_structured_call(  # noqa: PLR0913
             kind=spec.kind,
             user=user,
             parent=parent,
-            request=message,
+            request=message_text,
             engine_type=getattr(active, "engine_type", ""),
             system_prompt=spec.system_prompt,
             metadata=metadata or {},
@@ -1726,8 +2040,9 @@ async def run_structured_call(  # noqa: PLR0913
             session=session,
             call=call,
             transcript=transcript,
-            message=message,
+            message=message_text,
             attachments=attachments,
+            media=normalized_media,
             seed=seed,
             pre_seeds=pre_seeds,
         )
@@ -1747,6 +2062,7 @@ async def _seed_initial_call(  # noqa: PLR0913
     transcript,
     message: str,
     attachments: list[Attachment] | None,
+    media: list[MediaPart] | None = None,
     seed: bool,
     pre_seeds: list,
 ) -> None:
@@ -1765,13 +2081,13 @@ async def _seed_initial_call(  # noqa: PLR0913
                 call.metadata = {**(call.metadata or {}), "seeded": True}
                 update_fields.append("metadata")
             await call.asave(update_fields=update_fields)
-        await transcript.append_initial_user(message, attachments)
+        await transcript.append_initial_user(message, attachments, media=media)
         if (call.metadata or {}).get("thread_message"):
             await sync_to_async(_lifecycle_thread_turn, thread_sensitive=True)(
                 call, "started"
             )
     else:
-        await transcript.append_user(message, attachments)
+        await transcript.append_user(message, attachments, media=media)
     if seed and pre_seeds:
         await transcript.append_tool_exchange(await _run_pre_seeds(pre_seeds))
 
@@ -2803,12 +3119,13 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
 async def revise_structured_call(  # noqa: PLR0913
     spec: StructuredCallSpec,
     call: StructuredCall,
-    message: str,
+    message: str | Sequence[str | MediaPart],
     *,
     engine: Engine | None = None,
     engine_spec: EngineSpec | None = None,
     workflow=None,
     attachments: list[Attachment] | None = None,
+    media: Sequence[MediaPart] | None = None,
 ) -> StructuredCallResult:
     """Correct a call with a follow-up message ("make the title shorter").
 
@@ -2825,6 +3142,7 @@ async def revise_structured_call(  # noqa: PLR0913
             engine=engine,
             parent=call,
             attachments=attachments,
+            media=media,
         )
     active = engine or _engine(spec, engine_spec)
     if call.engine_type and call.engine_type != getattr(active, "engine_type", ""):
@@ -2841,6 +3159,7 @@ async def revise_structured_call(  # noqa: PLR0913
         engine=active,
         workflow=workflow,
         attachments=attachments,
+        media=media,
         parent=call,
     )
 

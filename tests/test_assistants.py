@@ -216,22 +216,28 @@ def test_assistant_sync_run_revise_and_max_tokens_propagation_on_explicit_engine
 
 
 @pytest.mark.django_db(transaction=True)
-async def test_assistant_arun_arevise_and_running_loop_guard():
+async def test_assistant_arun_arevise_and_running_loop_sync_safety():
     engine = _fake_engine(
+        _claude_tool("submit_output", {"title": "Sync In Loop", "steps": ["Zero"]}),
         _claude_tool("submit_output", {"title": "Async Plan", "steps": ["One"]}),
+        _claude_tool("submit_output", {"title": "Sync Revise", "steps": ["One-B"]}),
         _claude_tool("submit_output", {"title": "Async Plan 2", "steps": ["Two"]}),
     )
     assistant = Assistant(kind="async_planner", output=Plan)
 
-    with pytest.raises(RuntimeError, match=r"await assistant\.arun"):
-        assistant.run("Should fail inside loop", engine=engine)
+    # Sync .run() / .run_sync() safely bridge when called inside a running loop.
+    sync_in_loop = assistant.run("Works inside running loop", engine=engine)
+    assert sync_in_loop.ok is True
+    assert sync_in_loop.parsed == Plan(title="Sync In Loop", steps=["Zero"])
 
     result = await assistant.arun("Plan async", engine=engine)
     assert result.ok is True
     assert result.parsed == Plan(title="Async Plan", steps=["One"])
 
-    with pytest.raises(RuntimeError, match=r"await assistant\.arevise"):
-        assistant.revise(result.call, "Should fail inside loop", engine=engine)
+    # Sync .revise() / .revise_sync() also bridge cleanly inside a running loop.
+    sync_revised = assistant.revise(result.call, "Revise in loop", engine=engine)
+    assert sync_revised.ok is True
+    assert sync_revised.parsed == Plan(title="Sync Revise", steps=["One-B"])
 
     revised = await assistant.arevise(result.call, "Update step", engine=engine)
     assert revised.ok is True

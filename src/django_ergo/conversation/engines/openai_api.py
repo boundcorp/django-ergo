@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import TYPE_CHECKING
 from typing import Any
@@ -39,6 +40,9 @@ from django_ergo.openai_options import chat_options
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from collections.abc import Sequence
+
+    from django_ergo.conversation.structured_types import MediaPart
 
 
 def _count(value) -> int:
@@ -480,6 +484,7 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
                 kwargs["tool_choice"] = "auto"
 
             response = await self._create_completion(kwargs)
+            self.last_response_receipt = getattr(response, "id", None) or None
             choice = response.choices[0]
             msg = choice.message
 
@@ -548,6 +553,8 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
                 kwargs["tools"] = tools
                 kwargs["tool_choice"] = "auto"
             response = await self._create_completion(kwargs)
+            receipt = getattr(response, "id", None) or None
+            self.last_response_receipt = receipt
             usage = response.usage
             record_usage(
                 span,
@@ -580,22 +587,53 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
             message=message,
             events=events,
             model=self.model,
+            receipt=receipt,
             **{k: v or 0 for k, v in usage_parts(usage).items()},
         )
 
-    def user_message(self, text: str, attachments: list | None = None) -> dict:
-        if not attachments:
+    def user_message(
+        self,
+        text: str,
+        attachments: list | None = None,
+        *,
+        media: Sequence[MediaPart] | None = None,
+    ) -> dict:
+        if not attachments and not media:
             return {"role": "user", "content": text}
-        return {
-            "role": "user",
-            "content": [
-                *([{"type": "text", "text": text}] if text else []),
-                *(
-                    attachment_part(a, audio_input=self.audio_input)
-                    for a in attachments
-                ),
-            ],
-        }
+        content: list[dict] = []
+        if text:
+            content.append({"type": "text", "text": text})
+        content.extend(
+            attachment_part(attachment, audio_input=self.audio_input)
+            for attachment in attachments or []
+        )
+        for part in media or []:
+            if part.mime_type.startswith("image/"):
+                if part.data is not None:
+                    b64 = base64.b64encode(part.data).decode("ascii")
+                    url = f"data:{part.mime_type};base64,{b64}"
+                else:
+                    url = part.uri or ""
+                content.append({"type": "image_url", "image_url": {"url": url}})
+            elif part.data is not None:
+                b64 = base64.b64encode(part.data).decode("ascii")
+                content.append(
+                    {
+                        "type": "file",
+                        "file": {
+                            "filename": part.filename or "document",
+                            "file_data": f"data:{part.mime_type};base64,{b64}",
+                        },
+                    }
+                )
+            elif part.uri is not None:
+                content.append(
+                    {
+                        "type": "text",
+                        "text": f"[Document ({part.mime_type}): {part.uri}]",
+                    }
+                )
+        return {"role": "user", "content": content}
 
     def tool_exchange_messages(self, calls: list[SeededToolCall]) -> list[dict]:
         import json
@@ -675,6 +713,7 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
             kwargs.update(self._options(tools="tools" in kwargs))
 
             response = await self._create_completion(kwargs)
+            self.last_response_receipt = getattr(response, "id", None) or None
             choice = response.choices[0]
             msg = choice.message
 
