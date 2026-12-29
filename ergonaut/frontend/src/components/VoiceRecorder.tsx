@@ -466,6 +466,46 @@ export function useComposerVoice({
   const model = displayModel(current)
   const previousModel = useRef(model)
   const editSelection = useRef<[number, number] | null>(null)
+  const preInput = useRef<{ value: string; start: number; end: number } | null>(null)
+  const attachedInput = useRef<{
+    el: HTMLTextAreaElement
+    onBeforeInput: () => void
+    onBlur: () => void
+  } | null>(null)
+  useLayoutEffect(() => {
+    const target = composer.current
+    if (attachedInput.current && attachedInput.current.el !== target) {
+      attachedInput.current.el.removeEventListener('beforeinput', attachedInput.current.onBeforeInput)
+      attachedInput.current.el.removeEventListener('blur', attachedInput.current.onBlur)
+      attachedInput.current = null
+      preInput.current = null
+    }
+    if (target && !attachedInput.current) {
+      const onBeforeInput = () => {
+        preInput.current = {
+          value: target.value,
+          start: target.selectionStart,
+          end: target.selectionEnd,
+        }
+      }
+      const onBlur = () => {
+        preInput.current = null
+      }
+      target.addEventListener('beforeinput', onBeforeInput)
+      target.addEventListener('blur', onBlur)
+      attachedInput.current = { el: target, onBeforeInput, onBlur }
+    }
+  })
+  useLayoutEffect(() => {
+    return () => {
+      if (attachedInput.current) {
+        attachedInput.current.el.removeEventListener('beforeinput', attachedInput.current.onBeforeInput)
+        attachedInput.current.el.removeEventListener('blur', attachedInput.current.onBlur)
+        attachedInput.current = null
+      }
+      preInput.current = null
+    }
+  }, [])
   // Read the old DOM selection before React replaces its controlled value.
   const el = composer.current
   const selection = el && document.activeElement === el ? [el.selectionStart, el.selectionEnd] : null
@@ -483,7 +523,7 @@ export function useComposerVoice({
     const oldEnd = previous.span?.end ?? oldStart
     const newEnd = model.span?.end ?? model.before.length
     const shift = (position: number) => {
-      if (position < oldStart) return position
+      if (position <= oldStart) return position
       if (position <= oldEnd) return newEnd
       return position + model.previewSpan.length - previous.previewSpan.length
     }
@@ -496,8 +536,23 @@ export function useComposerVoice({
     updateText(current, next)
   }
   function onComposerChange(nextDisplay: string) {
+    const pre = preInput.current
+    preInput.current = null
     const previous = displayModel(current)
-    const { start, end, inserted } = composerEdit(previous.displayText, nextDisplay, composer.current?.selectionStart)
+    const suffixLength = pre ? previous.displayText.length - pre.end : 0
+    const { start, end, inserted } =
+      pre &&
+      pre.value === previous.displayText &&
+      pre.start <= pre.end &&
+      nextDisplay.length >= pre.start + suffixLength &&
+      nextDisplay.startsWith(previous.displayText.slice(0, pre.start)) &&
+      nextDisplay.endsWith(previous.displayText.slice(pre.end))
+        ? {
+            start: pre.start,
+            end: pre.end,
+            inserted: nextDisplay.slice(pre.start, nextDisplay.length - suffixLength),
+          }
+        : composerEdit(previous.displayText, nextDisplay, composer.current?.selectionStart)
     const span = previous.span
     let next: string
     if (!span) {
@@ -517,10 +572,6 @@ export function useComposerVoice({
       const before = previous.before.slice(0, Math.min(start, span.start)) + inserted
       next = before + previous.after.slice(Math.max(0, end - span.end))
       current.anchor = before.length
-      if (inserted)
-        requestAnimationFrame(() => {
-          composer.current?.setSelectionRange(before.length, before.length)
-        })
     }
     current.anchor = Math.max(0, Math.min(current.anchor, next.length))
     const input = composer.current

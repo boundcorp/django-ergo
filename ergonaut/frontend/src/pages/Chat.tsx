@@ -451,6 +451,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
       delete document.documentElement.dataset.chatScrolled
     }
   }, [])
+  const dictationPreviewActive = dictation.preview.trim().length > 0
   useLayoutEffect(() => {
     const el = composer.current
     if (!el) return
@@ -458,7 +459,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
     el.style.height = 'auto'
     const needed = el.scrollHeight
     el.style.height = `${Math.min(needed, max)}px`
-  }, [displayText, detail])
+  }, [displayText, detail, dictationPreviewActive])
 
   // ?pin=<url>&name=<name> (from the sidebar) opens that pin. Declared after the effect above,
   // which resets the viewer when the chat changes, so it runs second.

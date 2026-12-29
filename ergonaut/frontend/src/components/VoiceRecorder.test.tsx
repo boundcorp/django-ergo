@@ -1622,4 +1622,159 @@ for (const kind of ['chat', 'new-thread'] as const) {
     await click('Stop recording')
     expect(input.value).toBe('X spoken words')
   })
+
+  test(`${kind} interim preview updates keep caret at span.start while typing`, async () => {
+    installSpeechRecognition()
+    api.transcribeVoice = async () => ({ text: 'spoken' })
+    const { input } = await mountConsumer(kind, '')
+    await click('Record voice message')
+    await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
+    act(() => {
+      input.setSelectionRange(0, 0)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'Ppreview')
+      input.setSelectionRange(1, 1)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(input.value).toBe('P preview')
+    expect(input.selectionStart).toBe(1)
+
+    await act(async () => speechInstances[0].emit([{ text: 'preview more' }]))
+    expect(input.value).toBe('P preview more')
+    expect(input.selectionStart).toBe(1)
+
+    act(() => {
+      const pos = input.selectionStart
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, input.value.slice(0, pos) + 'refix' + input.value.slice(pos))
+      input.setSelectionRange(pos + 5, pos + 5)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(input.value).toBe('Prefix preview more')
+
+    await click('Stop recording')
+    expect(input.value).toBe('Prefix spoken')
+  })
+
+  test(`${kind} beforeinput preserves pasted characters when suffix overlaps preview`, async () => {
+    installSpeechRecognition()
+    api.transcribeVoice = async () => ({ text: 'spoken' })
+    const { input } = await mountConsumer(kind, 'hello world')
+    const draftKey = `ergonaut.draft.${kind === 'chat' ? 'thread' : 'new-thread.example'}`
+    input.setSelectionRange(6, 6)
+    await click('Record voice message')
+    await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+    expect(input.value).toBe('hello preview world')
+
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
+    act(() => {
+      input.setSelectionRange(0, 8)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'bareview world')
+      input.setSelectionRange(3, 3)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(win.localStorage.getItem(draftKey)).toBe('barworld')
+    expect(input.value).toBe('bar preview world')
+    expect(input.selectionStart).toBe(3)
+
+    await click('Stop recording')
+    expect(input.value).toBe('bar spoken world')
+  })
+
+  test(`${kind} beforeinput preserves typed prefix character when replacing preview`, async () => {
+    installSpeechRecognition()
+    api.transcribeVoice = async () => ({ text: 'spoken' })
+    const { input } = await mountConsumer(kind, 'hello world')
+    const draftKey = `ergonaut.draft.${kind === 'chat' ? 'thread' : 'new-thread.example'}`
+    input.setSelectionRange(6, 6)
+    await click('Record voice message')
+    await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+    expect(input.value).toBe('hello preview world')
+
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
+    act(() => {
+      input.setSelectionRange(6, 13)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'hello p world')
+      input.setSelectionRange(7, 7)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(win.localStorage.getItem(draftKey)).toBe('hello pworld')
+    expect(input.value).toBe('hello p preview world')
+    expect(input.selectionStart).toBe(7)
+
+    await click('Stop recording')
+    expect(input.value).toBe('hello p spoken world')
+  })
+
+  test(`${kind} rapid typing across preview has no stale requestAnimationFrame caret yank`, async () => {
+    installSpeechRecognition()
+    const { input } = await mountConsumer(kind, 'hello world')
+    input.setSelectionRange(6, 6)
+    await click('Record voice message')
+    await act(async () => speechInstances[0].emit([{ text: 'preview' }]))
+    input.focus()
+    const setter = Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, 'value')!.set!
+    act(() => {
+      input.setSelectionRange(6, 13)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'hello A world')
+      input.setSelectionRange(7, 7)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(input.value).toBe('hello A preview world')
+    expect(input.selectionStart).toBe(7)
+
+    act(() => {
+      input.setSelectionRange(7, 7)
+      input.dispatchEvent(new win.Event('beforeinput', { bubbles: true }))
+      setter.call(input, 'hello AB preview world')
+      input.setSelectionRange(8, 8)
+      input.dispatchEvent(new win.Event('input', { bubbles: true }))
+      input.dispatchEvent(new win.Event('change', { bubbles: true }))
+    })
+    expect(input.selectionStart).toBe(8)
+
+    await act(async () => {
+      await new Promise<void>(resolve => win.requestAnimationFrame(() => resolve()))
+    })
+    expect(input.selectionStart).toBe(8)
+    expect(input.value).toBe('hello AB preview world')
+  })
 }
+
+test('chat recomputes textarea height when final transcript matches preview verbatim', async () => {
+  installSpeechRecognition()
+  const pending = Promise.withResolvers<{ text: string }>()
+  api.transcribeVoice = () => pending.promise
+  const { input } = await mountConsumer('chat', '')
+  Object.defineProperty(input, 'scrollHeight', {
+    configurable: true,
+    get: () => (input.value ? 120 : 24),
+  })
+
+  await click('Record voice message')
+  const multiline = 'line one\nline two\nline three'
+  await act(async () => speechInstances[0].emit([{ text: multiline }]))
+  expect(input.value).toBe(multiline)
+  expect(input.style.height).toBe('120px')
+
+  await click('Stop recording')
+  await act(async () => {
+    pending.resolve({ text: multiline })
+    await Promise.resolve()
+  })
+  expect(input.value).toBe(multiline)
+  expect(container.querySelector('[data-dictation-overlay="true"]')).toBeNull()
+  expect(input.style.height).toBe('120px')
+})
