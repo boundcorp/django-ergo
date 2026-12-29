@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 from django_ergo.conversation.adapters import OpenAIToolAdapter
+from django_ergo.conversation.attachments import OPENAI_AUDIO_FORMATS
 from django_ergo.conversation.attachments import attachments_by_sequence
 from django_ergo.conversation.attachments import openai_part
 from django_ergo.conversation.budget import enforce_request_limits
@@ -154,13 +155,14 @@ def attachment_part(row, *, audio_input: bool = False) -> dict:
     return openai_part(row, audio_input=audio_input)
 
 
-def openai_message_dicts(
+def openai_message_dicts(  # noqa: PLR0913
     msg,
     attachments=(),
     *,
     audio_input: bool = False,
     timezone=None,
     signatures: bool = False,
+    attachment_renderer=None,
 ) -> list:
     """Render a SessionMessage row (plus its attachments) as OpenAI message dicts.
 
@@ -224,9 +226,12 @@ def openai_message_dicts(
         )
         content = text
         if attachments:
+            render = attachment_renderer or (
+                lambda row: attachment_part(row, audio_input=audio_input)
+            )
             content = [
                 *([{"type": "text", "text": text}] if text else []),
-                *(attachment_part(row, audio_input=audio_input) for row in attachments),
+                *(render(row) for row in attachments),
             ]
         out.append({"role": "user", "content": content})
     return out
@@ -339,7 +344,7 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
                 effective_openai_base_url(self.base_url),
                 what="The OpenAI API engine",
             )
-            kwargs = {}
+            kwargs: dict[str, Any] = {"max_retries": 0}
             if self.api_key:
                 kwargs["api_key"] = self.api_key
             if self.base_url:
@@ -397,6 +402,13 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
         ):
             # Under a spend guard one call is one HTTP attempt: a retry is a
             # new guarded call with its own reservation.
+            client = client.with_options(max_retries=0)
+        elif getattr(self, "transport_type", "api") == "api" and callable(
+            getattr(client, "with_options", None)
+        ):
+            # Disable hidden SDK retries on every API attempt so uncertain
+            # post-dispatch transport failures (e.g. ReadTimeout) are never
+            # silently resent; safe retries happen in the outer runner loop.
             client = client.with_options(max_retries=0)
         return await client.chat.completions.create(**kwargs)
 
@@ -591,6 +603,57 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
             **{k: v or 0 for k, v in usage_parts(usage).items()},
         )
 
+    def _media_part(self, part: MediaPart) -> dict | None:
+        mime = part.mime_type.lower()
+        if mime.startswith("image/"):
+            if part.data is not None:
+                b64 = base64.b64encode(part.data).decode("ascii")
+                url = f"data:{part.mime_type};base64,{b64}"
+            else:
+                url = part.uri or ""
+            return {"type": "image_url", "image_url": {"url": url}}
+        if mime.startswith("audio/"):
+            if not self.audio_input:
+                msg = (
+                    "OpenAIAPIEngine requires audio_input=True to send audio "
+                    f"MediaPart ({part.mime_type})"
+                )
+                raise ValueError(msg)
+            if part.data is None:
+                msg = (
+                    "OpenAIAPIEngine requires raw bytes (not a URI) for audio "
+                    f"MediaPart ({part.mime_type})"
+                )
+                raise ValueError(msg)
+            audio_format = OPENAI_AUDIO_FORMATS.get(mime)
+            if not audio_format:
+                supported = ", ".join(sorted(OPENAI_AUDIO_FORMATS))
+                msg = (
+                    f"Unsupported OpenAI audio MIME type {part.mime_type!r} "
+                    f"(supported: {supported})"
+                )
+                raise ValueError(msg)
+            b64 = base64.b64encode(part.data).decode("ascii")
+            return {
+                "type": "input_audio",
+                "input_audio": {"data": b64, "format": audio_format},
+            }
+        if part.data is not None:
+            b64 = base64.b64encode(part.data).decode("ascii")
+            return {
+                "type": "file",
+                "file": {
+                    "filename": part.filename or "document",
+                    "file_data": f"data:{part.mime_type};base64,{b64}",
+                },
+            }
+        if part.uri is not None:
+            return {
+                "type": "text",
+                "text": f"[Document ({part.mime_type}): {part.uri}]",
+            }
+        return None
+
     def user_message(
         self,
         text: str,
@@ -608,31 +671,9 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
             for attachment in attachments or []
         )
         for part in media or []:
-            if part.mime_type.startswith("image/"):
-                if part.data is not None:
-                    b64 = base64.b64encode(part.data).decode("ascii")
-                    url = f"data:{part.mime_type};base64,{b64}"
-                else:
-                    url = part.uri or ""
-                content.append({"type": "image_url", "image_url": {"url": url}})
-            elif part.data is not None:
-                b64 = base64.b64encode(part.data).decode("ascii")
-                content.append(
-                    {
-                        "type": "file",
-                        "file": {
-                            "filename": part.filename or "document",
-                            "file_data": f"data:{part.mime_type};base64,{b64}",
-                        },
-                    }
-                )
-            elif part.uri is not None:
-                content.append(
-                    {
-                        "type": "text",
-                        "text": f"[Document ({part.mime_type}): {part.uri}]",
-                    }
-                )
+            encoded = self._media_part(part)
+            if encoded is not None:
+                content.append(encoded)
         return {"role": "user", "content": content}
 
     def tool_exchange_messages(self, calls: list[SeededToolCall]) -> list[dict]:

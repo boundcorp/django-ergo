@@ -1160,3 +1160,659 @@ async def test_thinking_budget_zero_and_thinking_level_plumb_to_google_and_claud
     c2 = await c_assistant.arun("Unset", engine=c_engine)
     assert c2.ok is True
     assert "thinking" not in c_engine._client.calls[2]
+
+
+# ---------------------------------------------------------------------------
+# Adversarial Review Regression Fixes (P1 + 4 P2s)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_claude_real_sdk_read_timeout_zero_hidden_retries(monkeypatch):
+    """P1: Anthropic SDK default max_retries=2 MUST NOT silently resend ReadTimeout."""
+    import anthropic
+    import httpx2
+
+    monkeypatch.setattr(structured, "RETRY_DELAYS", (0, 0, 0))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-anthropic-key")
+
+    # Newly created SDK clients must default to max_retries=0.
+    fresh_engine = ClaudeAPIEngine({"model": "claude-sonnet-5-5", "max_tokens": 256})
+    assert fresh_engine._get_client().max_retries == 0
+
+    # Even if a real SDK client was constructed with default max_retries=2,
+    # ClaudeAPIEngine._send_message must disable SDK retries per HTTP attempt.
+    requests_seen: list[httpx2.Request] = []
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        requests_seen.append(request)
+        if len(requests_seen) == 1:
+            msg = "simulated mid-response read timeout"
+            raise httpx2.ReadTimeout(msg, request=request)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "msg_should_never_happen",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_never",
+                        "name": "submit_output",
+                        "input": {"title": "Duplicate", "steps": ["Bad"]},
+                    }
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+
+    sdk_client = anthropic.AsyncAnthropic(
+        api_key="test-anthropic-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)),
+    )
+    assert sdk_client.max_retries > 0
+
+    engine = ClaudeAPIEngine({"model": "claude-sonnet-5-5", "max_tokens": 256})
+    engine._client = sdk_client
+
+    hook_events: list[tuple] = []
+
+    class Hook:
+        def before_call(self, ctx: SpendContext):
+            hook_events.append(("before", ctx.kind))
+            return "res_claude_timeout"
+
+        def after_call(self, ctx: SpendContext, result):
+            pytest.fail("after_call must not run on ReadTimeout")
+
+        def on_error(self, ctx: SpendContext, error: BaseException):
+            pytest.fail("on_uncertain_error must be invoked instead of on_error")
+
+        async def on_uncertain_error(self, ctx: SpendContext, error: BaseException):
+            hook_events.append(
+                (
+                    "on_uncertain_error",
+                    type(error).__name__,
+                    ctx.reservation,
+                    len(ctx.attempts),
+                    ctx.attempts[0].succeeded,
+                )
+            )
+
+    assistant = Assistant(kind="claude_sdk_timeout", output=Plan, spend_hook=Hook())
+
+    with pytest.raises(UncertainTransportError) as exc_info:
+        await assistant.arun("Trigger Claude timeout", engine=engine)
+
+    assert len(requests_seen) == 1
+    assert len(exc_info.value.attempts) == 1
+    assert exc_info.value.attempts[0].kind == "initial"
+    assert exc_info.value.attempts[0].succeeded is False
+    assert hook_events == [
+        ("before", "claude_sdk_timeout"),
+        (
+            "on_uncertain_error",
+            "UncertainTransportError",
+            "res_claude_timeout",
+            1,
+            False,
+        ),
+    ]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_openai_real_sdk_read_timeout_zero_hidden_retries(monkeypatch):
+    """P1: OpenAI SDK default max_retries=2 MUST NOT silently resend ReadTimeout."""
+    import openai
+
+    from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
+
+    monkeypatch.setattr(structured, "RETRY_DELAYS", (0, 0, 0))
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+
+    fresh_engine = OpenAIAPIEngine({"model": "gpt-4o", "max_tokens": 256})
+    assert fresh_engine._get_client().max_retries == 0
+
+    requests_seen: list[httpx.Request] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(request)
+        if len(requests_seen) == 1:
+            msg = "simulated mid-response read timeout"
+            raise httpx.ReadTimeout(msg, request=request)
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl_should_never_happen",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_never",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_output",
+                                        "arguments": json.dumps(
+                                            {"title": "Duplicate", "steps": ["Bad"]}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                },
+            },
+        )
+
+    sdk_client = openai.AsyncOpenAI(
+        api_key="test-openai-key",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    assert sdk_client.max_retries > 0
+
+    engine = OpenAIAPIEngine({"model": "gpt-4o", "max_tokens": 256})
+    engine._client = sdk_client
+
+    hook_events: list[tuple] = []
+
+    class Hook:
+        def before_call(self, ctx: SpendContext):
+            hook_events.append(("before", ctx.kind))
+            return "res_openai_timeout"
+
+        def after_call(self, ctx: SpendContext, result):
+            pytest.fail("after_call must not run on ReadTimeout")
+
+        def on_error(self, ctx: SpendContext, error: BaseException):
+            pytest.fail("on_uncertain_error must be invoked instead of on_error")
+
+        async def on_uncertain_error(self, ctx: SpendContext, error: BaseException):
+            hook_events.append(
+                (
+                    "on_uncertain_error",
+                    type(error).__name__,
+                    ctx.reservation,
+                    len(ctx.attempts),
+                    ctx.attempts[0].succeeded,
+                )
+            )
+
+    assistant = Assistant(kind="openai_sdk_timeout", output=Plan, spend_hook=Hook())
+
+    with pytest.raises(UncertainTransportError) as exc_info:
+        await assistant.arun("Trigger OpenAI timeout", engine=engine)
+
+    assert len(requests_seen) == 1
+    assert len(exc_info.value.attempts) == 1
+    assert exc_info.value.attempts[0].kind == "initial"
+    assert exc_info.value.attempts[0].succeeded is False
+    assert hook_events == [
+        ("before", "openai_sdk_timeout"),
+        (
+            "on_uncertain_error",
+            "UncertainTransportError",
+            "res_openai_timeout",
+            1,
+            False,
+        ),
+    ]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_outer_runner_preserves_safe_retries_for_real_sdks(monkeypatch):
+    """P1: With SDK max_retries=0, safe 429/503 responses still retry in the outer loop."""
+    import anthropic
+    import httpx2
+    import openai
+
+    from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
+
+    monkeypatch.setattr(structured, "RETRY_DELAYS", (0, 0, 0))
+
+    # OpenAI: 429 -> 503 -> 200 OK
+    oai_reqs: list[httpx.Request] = []
+
+    async def oai_handler(request: httpx.Request) -> httpx.Response:
+        oai_reqs.append(request)
+        if len(oai_reqs) == 1:
+            return httpx.Response(
+                429, json={"error": {"message": "rate limited", "type": "rate_limit"}}
+            )
+        if len(oai_reqs) == 2:
+            return httpx.Response(
+                503, json={"error": {"message": "overloaded", "type": "server_error"}}
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl_ok",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "call_ok",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "submit_output",
+                                        "arguments": json.dumps(
+                                            {"title": "Recovered", "steps": ["Go"]}
+                                        ),
+                                    },
+                                }
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 6,
+                    "total_tokens": 18,
+                },
+            },
+        )
+
+    oai_engine = OpenAIAPIEngine({"model": "gpt-4o", "max_tokens": 256})
+    oai_engine._client = openai.AsyncOpenAI(
+        api_key="test-openai-key",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(oai_handler)),
+    )
+    oai_res = await Assistant(kind="oai_safe_retry", output=Plan).arun(
+        "Retry safely", engine=oai_engine
+    )
+    assert oai_res.ok is True
+    assert oai_res.parsed == Plan(title="Recovered", steps=["Go"])
+    assert len(oai_reqs) == 3
+    assert [(a.kind, a.succeeded, a.status_code) for a in oai_res.attempts] == [
+        ("initial", False, 429),
+        ("transport_retry", False, 503),
+        ("transport_retry", True, None),
+    ]
+
+    # Claude: 503 -> 200 OK
+    ant_reqs: list[httpx2.Request] = []
+
+    async def ant_handler(request: httpx2.Request) -> httpx2.Response:
+        ant_reqs.append(request)
+        if len(ant_reqs) == 1:
+            return httpx2.Response(
+                503,
+                json={
+                    "type": "error",
+                    "error": {"type": "api_error", "message": "service unavailable"},
+                },
+            )
+        return httpx2.Response(
+            200,
+            json={
+                "id": "msg_ok",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-5-5",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_ok",
+                        "name": "submit_output",
+                        "input": {"title": "Claude OK", "steps": ["Done"]},
+                    }
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 10, "output_tokens": 5},
+            },
+        )
+
+    ant_engine = ClaudeAPIEngine({"model": "claude-sonnet-5-5", "max_tokens": 256})
+    ant_engine._client = anthropic.AsyncAnthropic(
+        api_key="test-anthropic-key",
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(ant_handler)),
+    )
+    ant_res = await Assistant(kind="claude_safe_retry", output=Plan).arun(
+        "Retry safely", engine=ant_engine
+    )
+    assert ant_res.ok is True
+    assert ant_res.parsed == Plan(title="Claude OK", steps=["Done"])
+    assert len(ant_reqs) == 2
+    assert [(a.kind, a.succeeded, a.status_code) for a in ant_res.attempts] == [
+        ("initial", False, 503),
+        ("transport_retry", True, None),
+    ]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_text_output_validation_respects_max_validation_retries():
+    """P2: text_output validation failure must stop at max_validation_retries."""
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    def _claude_text(text: str):
+        return SimpleNamespace(
+            id="msg_txt",
+            content=[SimpleNamespace(type="text", text=text)],
+            stop_reason="end_turn",
+            usage=_claude_usage(),
+        )
+
+    # max_validation_retries=0 with max_turns=4 must stop after exactly 1 request.
+    engine0 = _fake_claude(
+        _claude_text("invalid mapped payload 1"),
+        _claude_text("invalid mapped payload 2"),
+        _claude_text("invalid mapped payload 3"),
+        _claude_text("invalid mapped payload 4"),
+    )
+    assistant0 = Assistant(
+        kind="text_out_cap_zero",
+        output=Plan,
+        text_output=lambda _text: {"title": 123},  # missing required 'steps'
+        max_validation_retries=0,
+        max_turns=4,
+    )
+    res0 = await assistant0.arun("Produce a plan", engine=engine0)
+    assert res0.ok is False
+    assert res0.call.status == StructuredCallStatus.FAILED
+    assert res0.call.error_category == "validation"
+    assert len(engine0._client.calls) == 1
+    assert len(res0.attempts) == 1
+
+    # max_validation_retries=1 gives structured validation feedback and stops after 2 requests.
+    engine1 = _fake_claude(
+        _claude_text("bad 1"),
+        _claude_text("bad 2"),
+        _claude_text("bad 3"),
+    )
+    assistant1 = Assistant(
+        kind="text_out_cap_one",
+        output=Plan,
+        text_output=lambda _text: {},
+        max_validation_retries=1,
+        max_turns=4,
+    )
+    res1 = await assistant1.arun("Produce a plan", engine=engine1)
+    assert res1.ok is False
+    assert res1.call.status == StructuredCallStatus.FAILED
+    assert res1.call.error_category == "validation"
+    assert len(engine1._client.calls) == 2
+    nudge_text = json.dumps(engine1._client.calls[1]["messages"][-1])
+    assert "Output failed validation" in nudge_text
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_session_calls_respect_per_call_model_override_on_run_and_revise(
+    mock_google, monkeypatch
+):
+    """P2: Session calls must honor per-call model overrides on initial and revision calls."""
+    from django_ergo.conversation.manager import SessionManager
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import EngineType
+    from django_ergo.conversation.models import SessionStatus
+    from django_ergo.conversation.models import TransportType
+
+    user = await User.objects.acreate_user(username="sess-override-u", password="pw")
+    session = await ConversationSession.objects.acreate(
+        user=user,
+        engine_type=EngineType.CLAUDE,
+        transport_type=TransportType.API,
+        status=SessionStatus.ACTIVE,
+        metadata={"model": "claude-sonnet-5-5"},
+    )
+
+    default_claude = _fake_claude(
+        _claude_tool("submit_output", {"title": "Default Run", "steps": ["Claude 1"]}),
+        _claude_tool(
+            "submit_output", {"title": "Default Revise", "steps": ["Claude 2"]}
+        ),
+    )
+
+    async def fake_get_engine(self, sess):
+        return default_claude
+
+    monkeypatch.setattr(SessionManager, "get_engine", fake_get_engine)
+
+    rec = mock_google(
+        _google_candidate(
+            [
+                {
+                    "functionCall": {
+                        "name": "submit_output",
+                        "args": {"title": "Override Run", "steps": ["Flash"]},
+                    }
+                }
+            ]
+        ),
+        _google_candidate(
+            [
+                {
+                    "functionCall": {
+                        "name": "submit_output",
+                        "args": {"title": "Override Revise", "steps": ["Pro"]},
+                    }
+                }
+            ]
+        ),
+    )
+
+    assistant = Assistant(kind="session_model_override", output=Plan)
+
+    # 1. Omitting model preserves the session's default engine (initial + revise).
+    default_first = await assistant.arun("Default turn", session=session)
+    assert default_first.ok is True
+    assert default_first.parsed == Plan(title="Default Run", steps=["Claude 1"])
+    assert len(default_claude._client.calls) == 1
+    assert len(rec.requests) == 0
+
+    default_rev = await assistant.arevise(default_first.call, "Default revision")
+    assert default_rev.ok is True
+    assert default_rev.parsed == Plan(title="Default Revise", steps=["Claude 2"])
+    assert len(default_claude._client.calls) == 2
+    assert len(rec.requests) == 0
+
+    # 2. Per-call model override on initial arun constructs & invokes GoogleAPIEngine.
+    override_first = await assistant.arun(
+        "Override turn", session=session, model="google/gemini-2.5-flash"
+    )
+    assert override_first.ok is True
+    assert override_first.parsed == Plan(title="Override Run", steps=["Flash"])
+    assert len(rec.requests) == 1
+    assert "/models/gemini-2.5-flash:generateContent" in str(rec.requests[0].url)
+    assert len(default_claude._client.calls) == 2
+
+    # 3. Per-call model override on revise_sync constructs & invokes the requested model.
+    override_rev = assistant.revise_sync(
+        override_first.call, "Override revision", model="google/gemini-2.5-pro"
+    )
+    assert override_rev.ok is True
+    assert override_rev.parsed == Plan(title="Override Revise", steps=["Pro"])
+    assert len(rec.requests) == 2
+    assert "/models/gemini-2.5-pro:generateContent" in str(rec.requests[1].url)
+    assert len(default_claude._client.calls) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_session_media_parts_preserve_native_google_file_and_inline_data(
+    mock_google,
+):
+    """P2: Session turns preserve video URI, audio, and PDF natively for Gemini."""
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import EngineType
+    from django_ergo.conversation.models import SessionStatus
+    from django_ergo.conversation.models import TransportType
+
+    user = await User.objects.acreate_user(username="sess-media-u", password="pw")
+    session = await ConversationSession.objects.acreate(
+        user=user,
+        engine_type=EngineType.GOOGLE,
+        transport_type=TransportType.API,
+        status=SessionStatus.ACTIVE,
+        metadata={"model": "gemini-2.5-flash"},
+    )
+
+    video_uri = "gs://synthetic-bucket/clip.mp4"
+    pdf_uri = "gs://synthetic-bucket/manuscript.pdf"
+    wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt "
+    pdf_bytes = b"%PDF-1.7\nsynthetic"
+
+    rec = mock_google(
+        _google_candidate(
+            [
+                {
+                    "functionCall": {
+                        "name": "submit_output",
+                        "args": {"title": "Turn 1", "steps": ["Analyzed media"]},
+                    }
+                }
+            ]
+        ),
+        _google_candidate(
+            [
+                {
+                    "functionCall": {
+                        "name": "submit_output",
+                        "args": {"title": "Turn 2", "steps": ["Still saw media"]},
+                    }
+                }
+            ]
+        ),
+    )
+
+    engine = GoogleAPIEngine({"model": "gemini-2.5-flash", "max_tokens": 512})
+    assistant = Assistant(kind="session_google_media", output=Plan)
+
+    first = await assistant.arun(
+        "Inspect all session media",
+        session=session,
+        engine=engine,
+        media=[
+            MediaPart.from_uri(video_uri, "video/mp4"),
+            MediaPart.from_bytes(wav_bytes, "audio/wav", filename="clip.wav"),
+            MediaPart.from_bytes(pdf_bytes, "application/pdf", filename="doc.pdf"),
+            MediaPart.from_uri(pdf_uri, "application/pdf"),
+        ],
+    )
+    assert first.ok is True
+
+    parts = rec.bodies[0]["contents"][0]["parts"]
+    assert {"fileData": {"mimeType": "video/mp4", "fileUri": video_uri}} in parts
+    assert {
+        "inlineData": {
+            "mimeType": "audio/wav",
+            "data": base64.b64encode(wav_bytes).decode("ascii"),
+        }
+    } in parts
+    assert {
+        "inlineData": {
+            "mimeType": "application/pdf",
+            "data": base64.b64encode(pdf_bytes).decode("ascii"),
+        }
+    } in parts
+    assert {"fileData": {"mimeType": "application/pdf", "fileUri": pdf_uri}} in parts
+    wire_json = json.dumps(parts)
+    assert "Document attachment" not in wire_json
+    assert "Audio attachment" not in wire_json
+
+    # Follow-up revision in the same session still reconstructs native media parts.
+    second = await assistant.arevise(first.call, "Double check the clip", engine=engine)
+    assert second.ok is True
+    replayed_parts = rec.bodies[1]["contents"][0]["parts"]
+    assert {
+        "fileData": {"mimeType": "video/mp4", "fileUri": video_uri}
+    } in replayed_parts
+    assert {
+        "inlineData": {
+            "mimeType": "audio/wav",
+            "data": base64.b64encode(wav_bytes).decode("ascii"),
+        }
+    } in replayed_parts
+
+
+def test_openai_audio_media_part_uses_input_audio_and_rejects_unsupported():
+    """P2: OpenAI audio MediaPart encodes as input_audio and rejects unsupported combos."""
+    from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
+
+    wav_bytes = b"RIFF\x24\x00\x00\x00WAVEfmt "
+    mp3_bytes = b"ID3synthetic-mp3"
+    pdf_bytes = b"%PDF-1.7"
+
+    audio_engine = OpenAIAPIEngine(
+        {"model": "gpt-4o-audio-preview", "audio_input": True}
+    )
+    msg = audio_engine.user_message(
+        "Transcribe this",
+        media=[
+            MediaPart.from_bytes(wav_bytes, "audio/wav", filename="clip.wav"),
+            MediaPart.from_bytes(mp3_bytes, "audio/mpeg", filename="clip.mp3"),
+            MediaPart.from_bytes(pdf_bytes, "application/pdf", filename="notes.pdf"),
+        ],
+    )
+    assert msg == {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "Transcribe this"},
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": base64.b64encode(wav_bytes).decode("ascii"),
+                    "format": "wav",
+                },
+            },
+            {
+                "type": "input_audio",
+                "input_audio": {
+                    "data": base64.b64encode(mp3_bytes).decode("ascii"),
+                    "format": "mp3",
+                },
+            },
+            {
+                "type": "file",
+                "file": {
+                    "filename": "notes.pdf",
+                    "file_data": (
+                        "data:application/pdf;base64,"
+                        f"{base64.b64encode(pdf_bytes).decode('ascii')}"
+                    ),
+                },
+            },
+        ],
+    }
+
+    # Capability disabled (audio_input=False) must fail explicitly.
+    default_engine = OpenAIAPIEngine({"model": "gpt-4o"})
+    with pytest.raises(ValueError, match="audio_input=True"):
+        default_engine.user_message(
+            "Listen", media=[MediaPart.from_bytes(wav_bytes, "audio/wav")]
+        )
+
+    # URI-backed audio must fail explicitly (input_audio requires bytes).
+    with pytest.raises(ValueError, match="raw bytes"):
+        audio_engine.user_message(
+            "Listen",
+            media=[MediaPart.from_uri("https://example.com/clip.wav", "audio/wav")],
+        )
+
+    # Unsupported audio MIME must fail explicitly rather than becoming a file block.
+    with pytest.raises(ValueError, match="Unsupported OpenAI audio MIME type"):
+        audio_engine.user_message(
+            "Listen",
+            media=[MediaPart.from_bytes(b"OggSsynthetic", "audio/ogg")],
+        )

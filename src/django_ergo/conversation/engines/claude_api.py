@@ -313,7 +313,7 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
             )
             import anthropic
 
-            kwargs = {}
+            kwargs: dict[str, Any] = {"max_retries": 0}
             if resolved_key:
                 kwargs["api_key"] = resolved_key
             if self.base_url:
@@ -370,6 +370,13 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
         ):
             # Under a spend guard one call is one HTTP attempt: a retry is a
             # new guarded call with its own reservation.
+            client = client.with_options(max_retries=0)
+        elif self.transport_type == "api" and callable(
+            getattr(client, "with_options", None)
+        ):
+            # Disable hidden SDK retries on every API attempt so uncertain
+            # post-dispatch transport failures (e.g. ReadTimeout) are never
+            # silently resent; safe retries happen in the outer runner loop.
             client = client.with_options(max_retries=0)
         return await client.messages.create(**kwargs)
 

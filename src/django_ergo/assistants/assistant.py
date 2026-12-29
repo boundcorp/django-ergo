@@ -594,6 +594,43 @@ class Assistant:
             budget=self.budget if budget is None else budget,
         )
 
+    def _resolve_call_engine(
+        self,
+        spec: StructuredCallSpec,
+        *,
+        engine: Engine | None,
+        engine_spec: EngineSpec | None,
+        model: str | None,
+        tier: str | None,
+    ) -> tuple[Engine | None, EngineSpec | None]:
+        has_spec_override = (
+            model is not None or tier is not None or engine_spec is not None
+        )
+        effective_engine = (
+            engine
+            if engine is not None
+            else (None if has_spec_override else self.engine)
+        )
+        if effective_engine is not None:
+            return effective_engine, None
+        effective_spec = resolve_engine_spec(
+            model=self.model if model is None else model,
+            tier=self.tier if (tier is None and model is None) else tier,
+            engine_spec=(
+                engine_spec
+                if engine_spec is not None
+                else (
+                    None
+                    if (model is not None or tier is not None)
+                    else self.engine_spec
+                )
+            ),
+            max_tokens=spec.max_tokens,
+            thinking_level=spec.thinking_level,
+            thinking_budget=spec.thinking_budget,
+        )
+        return None, effective_spec
+
     async def arun(  # noqa: PLR0913
         self,
         message: str | Sequence[str | MediaPart],
@@ -638,18 +675,12 @@ class Assistant:
             max_validation_retries=max_validation_retries,
             budget=budget,
         )
-        effective_engine = self.engine if engine is None else engine
-        effective_engine_spec = (
-            None
-            if effective_engine is not None
-            else resolve_engine_spec(
-                model=self.model if model is None else model,
-                tier=self.tier if tier is None else tier,
-                engine_spec=(self.engine_spec if engine_spec is None else engine_spec),
-                max_tokens=spec.max_tokens,
-                thinking_level=spec.thinking_level,
-                thinking_budget=spec.thinking_budget,
-            )
+        effective_engine, effective_engine_spec = self._resolve_call_engine(
+            spec,
+            engine=engine,
+            engine_spec=engine_spec,
+            model=model,
+            tier=tier,
         )
         merged_metadata = {**dict(self.metadata), **dict(metadata or {})}
         effective_hook = self.spend_hook if spend_hook is None else spend_hook
@@ -763,18 +794,12 @@ class Assistant:
             thinking_budget=thinking_budget,
             max_validation_retries=max_validation_retries,
         )
-        effective_engine = self.engine if engine is None else engine
-        effective_engine_spec = (
-            None
-            if effective_engine is not None
-            else resolve_engine_spec(
-                model=self.model if model is None else model,
-                tier=self.tier if tier is None else tier,
-                engine_spec=(self.engine_spec if engine_spec is None else engine_spec),
-                max_tokens=spec.max_tokens,
-                thinking_level=spec.thinking_level,
-                thinking_budget=spec.thinking_budget,
-            )
+        effective_engine, effective_engine_spec = self._resolve_call_engine(
+            spec,
+            engine=engine,
+            engine_spec=engine_spec,
+            model=model,
+            tier=tier,
         )
         effective_hook = self.spend_hook if spend_hook is None else spend_hook
         model_hint = _model_label(

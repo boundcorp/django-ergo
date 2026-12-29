@@ -36,6 +36,9 @@ from urllib.parse import quote
 
 import httpx
 
+from django_ergo.conversation.attachments import _has_bytes
+from django_ergo.conversation.attachments import _read_b64
+from django_ergo.conversation.attachments import attachments_by_sequence
 from django_ergo.conversation.budget import enforce_request_limits
 from django_ergo.conversation.budget import with_deadline
 from django_ergo.conversation.engine import Completion
@@ -48,8 +51,11 @@ from django_ergo.conversation.engines.google_errors import GoogleAPIError
 from django_ergo.conversation.engines.google_spend import PART_KEYS
 from django_ergo.conversation.engines.google_spend import GoogleAdapter
 from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
+from django_ergo.conversation.engines.openai_api import attachment_part
+from django_ergo.conversation.engines.openai_api import openai_message_dicts
 from django_ergo.conversation.inference_policy import assert_public_endpoint
 from django_ergo.conversation.messages import add_message
+from django_ergo.conversation.messages import model_rows
 from django_ergo.conversation.messages import tool_use_block
 from django_ergo.conversation.telemetry import record_usage
 from django_ergo.conversation.telemetry import trace_engine_call
@@ -392,6 +398,48 @@ class GoogleAPIEngine(OpenAIAPIEngine):
         return wire.merge_stream(chunks)
 
     # -- session turns ------------------------------------------------------------
+
+    def _session_attachment_part(self, row) -> dict:
+        meta = getattr(row, "metadata", None)
+        media_meta = meta.get("media_part") if isinstance(meta, dict) else None
+        if isinstance(media_meta, dict):
+            mime_type = str(
+                media_meta.get("mime_type") or getattr(row, "media_type", "") or ""
+            ).strip()
+            if _has_bytes(row):
+                return {
+                    "type": "media_part",
+                    "mime_type": mime_type,
+                    "data": _read_b64(row),
+                }
+            uri = str(media_meta.get("uri") or getattr(row, "url", "") or "").strip()
+            if uri:
+                return {
+                    "type": "media_part",
+                    "mime_type": mime_type,
+                    "uri": uri,
+                }
+        return attachment_part(row, audio_input=self.audio_input)
+
+    def history_rows(self, session, after_sequence: int | None = None) -> list:
+        """Return [(SessionMessage, message dict), ...] in sequence order,
+        reconstructing native Gemini ``media_part`` blocks for session MediaParts."""
+        rows = session.messages.prefetch_related("content_blocks")
+        if after_sequence is not None:
+            rows = rows.filter(sequence__gt=after_sequence)
+        attachments = attachments_by_sequence(session)
+        return [
+            (msg, message)
+            for msg in model_rows(rows)
+            for message in openai_message_dicts(
+                msg,
+                attachments.get(msg.sequence, ()),
+                audio_input=self.audio_input,
+                timezone=self.message_timezone,
+                signatures=getattr(self, "replay_signatures", False),
+                attachment_renderer=self._session_attachment_part,
+            )
+        ]
 
     async def _call(
         self, session, additional_tools: list[dict] | None = None

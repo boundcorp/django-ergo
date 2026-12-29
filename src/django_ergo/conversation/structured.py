@@ -658,6 +658,13 @@ def _media_to_attachments(media: Sequence[MediaPart]) -> list[Attachment]:
             data=part.data,
             url=part.uri or "",
             filename=part.filename,
+            metadata={
+                "media_part": {
+                    "mime_type": part.mime_type,
+                    **({"uri": part.uri} if part.uri is not None else {}),
+                    **({"filename": part.filename} if part.filename else {}),
+                }
+            },
         )
         for part in media
     ]
@@ -1747,15 +1754,32 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
             finished = True
             break
 
-        if run.submit is not None and await _take_text_answer(run, events):
-            parsed = await _accept(run)
-            finished = True
-            break
-
         if run.submit is not None:
-            await transcript.append_user(
-                _submit_nudge(spec.output_tool_name, events), system=True
-            )
+            accepted, text_validation_error = await _take_text_answer(run, events)
+            if accepted:
+                parsed = await _accept(run)
+                finished = True
+                break
+            if (
+                text_validation_error is not None
+                and spec.max_validation_retries is not None
+                and run.submit.validation_failures > spec.max_validation_retries
+            ):
+                _fail(
+                    call,
+                    (
+                        f"Output failed validation {run.submit.validation_failures} "
+                        f"time(s) (limit: {spec.max_validation_retries} retries): "
+                        f"{text_validation_error}"
+                    ),
+                    "validation",
+                )
+                finished = True
+                break
+            nudge = _submit_nudge(spec.output_tool_name, events)
+            if text_validation_error is not None:
+                nudge = f"{nudge}\n\n{text_validation_error}"
+            await transcript.append_user(nudge, system=True)
             next_attempt_kind = "schema_repair"
             continue
 
@@ -1828,27 +1852,33 @@ async def _accept(run: _Run) -> BaseModel:
     return parsed
 
 
-async def _take_text_answer(run: _Run, events) -> bool:
+async def _take_text_answer(run: _Run, events) -> tuple[bool, str | None]:
     """Take a plain-text answer as the output tool's call, if the spec allows it.
 
     Models sometimes answer in plain text even when every turn in their
     history ends with the output tool. Nudging them costs a second model call
     for the same answer; storing the text as the tool call keeps the history
     showing only answers given through the tool.
+
+    Returns ``(accepted, validation_error)``.
     """
     spec = run.spec
     text = "".join(e.text for e in events if e.event_type == "text" and e.text)
     if spec.text_output is None or not text.strip():
-        return False
-    arguments = spec.text_output(text.strip())
+        return False, None
+    try:
+        arguments = spec.text_output(text.strip())
+    except ValueError as exc:
+        run.submit.validation_failures += 1
+        return False, str(exc)
     try:
         run.submit.execute_tool(spec.output_tool_name, arguments)
-    except ValueError:
-        return False
+    except ValueError as exc:
+        return False, str(exc)
     call_id = f"ergo_text_{uuid.uuid4().hex[:16]}"
     await run.transcript.answer_as_tool_call(call_id, spec.output_tool_name, arguments)
     run.call.metadata = {**(run.call.metadata or {}), "text_answer": True}
-    return True
+    return True, None
 
 
 def _engine(spec: StructuredCallSpec, engine_spec: EngineSpec | None) -> Engine:
@@ -1864,9 +1894,14 @@ def _engine(spec: StructuredCallSpec, engine_spec: EngineSpec | None) -> Engine:
 
 
 async def _session_engine(
-    spec: StructuredCallSpec, session: ConversationSession, engine: Engine | None
+    spec: StructuredCallSpec,
+    session: ConversationSession,
+    engine: Engine | None,
+    engine_spec: EngineSpec | None = None,
 ) -> Engine:
-    if engine is None:
+    if engine is None and engine_spec is not None:
+        engine = _engine(spec, engine_spec)
+    elif engine is None:
         from django_ergo.conversation.manager import SessionManager
 
         engine = await SessionManager().get_engine(session)
@@ -1967,7 +2002,7 @@ async def run_structured_call(  # noqa: PLR0913
     message_text, normalized_media = _normalize_message_and_media(message, media)
     pre_seeds = await sync_to_async(spec.all_pre_seeds, thread_sensitive=True)()
     if session is not None:
-        active = await _session_engine(spec, session, engine)
+        active = await _session_engine(spec, session, engine, engine_spec)
         # A summary is a model request outside the budget. Delegated turns
         # launch a fresh headless subprocess each turn and still need rolling
         # compaction (via a non-delegated ancillary engine), except when the
@@ -2798,7 +2833,7 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if call.session_id is not None:
         session = await ConversationSession.objects.aget(pk=call.session_id)
         call.session = session
-        active = await _session_engine(spec, session, engine)
+        active = await _session_engine(spec, session, engine, engine_spec)
         transcript = _SessionTranscript(
             active, call, await _extra_system(spec, context_builder)
         )
@@ -3140,6 +3175,7 @@ async def revise_structured_call(  # noqa: PLR0913
             message,
             session=session,
             engine=engine,
+            engine_spec=engine_spec,
             parent=call,
             attachments=attachments,
             media=media,
