@@ -31,6 +31,7 @@ second phase (see docs/bots.md, "Private inference").
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import time
 import weakref
@@ -274,9 +275,29 @@ def check_grant(grant, *, model_id: str) -> PrivateGrant:
 # -- endpoints ----------------------------------------------------------------
 
 
+_LOCAL_HOST_SUFFIXES = (".local", ".internal", ".svc", ".svc.cluster.local")
+
+
 def is_private_host(host: str | None) -> bool:
     host = (host or "").strip().lower().rstrip(".")
     return any(host == d or host.endswith(f".{d}") for d in PRIVATE_DOMAINS)
+
+
+def is_local_endpoint(url: str | None) -> bool:
+    """Return True when ``url`` targets localhost, loopback, private IP, or local DNS."""
+    host = url_host(url).strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in ("localhost", "127.0.0.1", "::1") or any(
+        host.endswith(suffix) for suffix in _LOCAL_HOST_SUFFIXES
+    ):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        return False
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_private or ip.is_loopback
 
 
 def url_host(url) -> str:

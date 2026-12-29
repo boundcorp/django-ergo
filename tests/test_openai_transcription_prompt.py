@@ -1,3 +1,5 @@
+"""Unit tests for optional prompt= sanitization and forwarding on openai_transcription."""
+
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from unittest.mock import MagicMock
@@ -31,6 +33,7 @@ def _mock_transcription_client():
         ("   \t\n\r  ", None),
         ("\x00\x07\x1f\x7f", None),
         ("Bot:\tdevbox\nThread:\x00Fix\x1f bug\r\n", "Bot: devbox Thread: Fix bug"),
+        ("Bot: kitchen\nThread: Dinner plan", "Bot: kitchen Thread: Dinner plan"),
     ],
 )
 def test_sanitize_transcription_prompt(raw, expected):
@@ -45,18 +48,35 @@ def test_sanitize_transcription_prompt_bounds_length():
 
 
 @pytest.mark.django_db(transaction=True)
-async def test_openai_transcription_omits_prompt_when_empty_or_none(monkeypatch):
+@pytest.mark.parametrize(
+    ("prompt", "expected_prompt"),
+    [
+        (None, None),
+        ("", None),
+        ("   \n\t\x00  ", None),
+        ("Bot: kitchen\nThread: Dinner plan", "Bot: kitchen Thread: Dinner plan"),
+    ],
+)
+async def test_openai_transcription_forwards_only_nonempty_sanitized_prompt(
+    monkeypatch, prompt, expected_prompt
+):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    for raw_prompt in (None, "", "   \n\t\x00  "):
-        client = _mock_transcription_client()
-        with patch.object(openai, "AsyncOpenAI", return_value=client):
-            await openai_transcription(b"RIFF", "audio/wav", "a.wav", prompt=raw_prompt)
-        client.audio.transcriptions.create.assert_awaited_once_with(
+    client = _mock_transcription_client()
+    with patch.object(openai, "AsyncOpenAI", return_value=client):
+        resp = await openai_transcription(
+            b"RIFF",
+            "audio/wav",
+            "a.wav",
             model="gpt-transcribe",
-            file=("a.wav", b"RIFF", "audio/wav"),
-            response_format="json",
+            prompt=prompt,
         )
+    assert resp.text == "hello"
+    kwargs = client.audio.transcriptions.create.await_args.kwargs
+    if expected_prompt is None:
+        assert "prompt" not in kwargs
+    else:
+        assert kwargs["prompt"] == expected_prompt
 
 
 @pytest.mark.django_db(transaction=True)

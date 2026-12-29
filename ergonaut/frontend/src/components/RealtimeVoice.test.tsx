@@ -241,11 +241,12 @@ test('restricted page is honest and cannot start a microphone', async () => {
   expect(container.textContent).toContain('unavailable or restricted')
 })
 
-test('text assistant mode is selectable but cannot start without separate media consent', async () => {
+test('mode selector is retired and unavailable threads show reason with disabled Start call', async () => {
   api.realtimeVoiceSessions = async () => []
   api.realtimeVoiceConfig = async () => ({
     enabled: true,
-    text_agent: { enabled: false, reason: 'Separate STT + TTS spending consent is required.' },
+    available: false,
+    reason: 'Voice requires local/private STT and TTS for private bots.',
   })
   let starts = 0
   api.startRealtimeVoice = async () => {
@@ -253,45 +254,32 @@ test('text assistant mode is selectable but cannot start without separate media 
     return session
   }
   await mountVoice()
-  const selector = container.querySelector<HTMLSelectElement>('select[aria-label="Voice mode"]')!
-  expect(selector.value).toBe('native')
-  await act(async () => {
-    selector.value = 'text_agent'
-    selector.dispatchEvent(new window.Event('change', { bubbles: true }))
-  })
+  expect(container.querySelector('select[aria-label="Voice mode"]')).toBeNull()
+  expect(container.textContent).not.toContain('Native live voice')
   expect(button('Start call').disabled).toBe(true)
-  expect(container.textContent).toContain('Separate STT + TTS spending consent')
+  expect(container.textContent).toContain('Voice requires local/private STT and TTS for private bots.')
   expect(starts).toBe(0)
-  await act(async () => {
-    selector.value = 'native'
-    selector.dispatchEvent(new window.Event('change', { bubbles: true }))
-  })
-  expect(button('Start call').disabled).toBe(false)
 })
 
-test('selected text mode is fixed for the created call with no native fallback', async () => {
+test('starting a call uses Mode B without a mode selector', async () => {
   api.realtimeVoiceSessions = async () => []
   api.realtimeVoiceConfig = async () => ({
     enabled: true,
-    text_agent: { enabled: true, reason: 'Separately approved media configuration.' },
+    available: true,
+    reason: 'Uses normal originating-thread execution, action approvals, and speech I/O.',
   })
-  const modes: unknown[] = []
-  api.startRealtimeVoice = async (_, mode) => {
-    modes.push(mode)
-    return { ...session, mode: 'text_agent' }
+  const calls: string[] = []
+  api.startRealtimeVoice = async chatId => {
+    calls.push(chatId)
+    return { ...session, mode: 'mode_b' }
   }
   await mountVoice()
-  await act(async () => {
-    const selector = container.querySelector<HTMLSelectElement>('select[aria-label="Voice mode"]')!
-    selector.value = 'text_agent'
-    selector.dispatchEvent(new window.Event('change', { bubbles: true }))
-  })
+  expect(container.querySelector('select[aria-label="Voice mode"]')).toBeNull()
   await act(async () => {
     button('Start call').click()
   })
-  expect(modes).toEqual(['text_agent'])
-  expect(container.querySelector('select[aria-label="Voice mode"]')).toBeNull()
-  expect(container.textContent).toContain('Text assistant + speech')
+  expect(calls).toEqual(['chat-1'])
+  expect(container.textContent).toContain('transcription → this thread')
 })
 
 test('unsupported delegation reasons and closing-boundary warnings are visible without opening details', async () => {

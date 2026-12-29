@@ -1,4 +1,4 @@
-"""Default-off normal-thread bridge: real tools/queue/approvals, scripted provider only."""
+"""Mode B execution invariants: owner-scoping, privacy boundary, approvals, causality, no retries."""
 
 # ruff: noqa: F811 -- imported pytest fixtures are intentional.
 
@@ -8,27 +8,44 @@ from types import SimpleNamespace
 import pytest
 from asgiref.sync import async_to_sync
 from django_ergo.bots import messaging, orchestrator, webhooks
+from django_ergo.bots.definition import BotDefinition
+from django_ergo.bots.providers import Providers
+from django_ergo.conversation.inference_policy import PrivatePool
 from django_ergo.conversation.messages import add_message
 from django_ergo.conversation.models import ConversationSession, ThreadMessage
 
 from ergonaut.api import realtime_voice
-from ergonaut.api.tests.test_realtime_voice_budget import (  # noqa: F401
-    bot_folder,
-    cook,
-    held_messages,
-    use_bots,
-)
 from ergonaut.apps.bots.models import RealtimeVoiceSession
 from ergonaut.apps.bots.tests.fakes import say, tool_call
+from ergonaut.apps.bots.tests.test_api import bot_folder, cook, use_bots  # noqa: F401
+from ergonaut.realtime_voice_execution import is_private_bot
 from ergonaut.realtime_voice_outbox import claim_announcement, thread_update_event
+from ergonaut.realtime_voice_text import PRIVATE_BOT_REFUSAL, begin_utterance, finish_utterance, voice_authorization
 
 
 @pytest.fixture
-def normal_voice(cook, bot_folder, use_bots, settings, monkeypatch):  # noqa: F811
+def held_messages(settings):
+    """Hold queued thread messages so tests control delivery explicitly."""
+    held = []
+    settings.DJANGO_ERGO = {**settings.DJANGO_ERGO, "THREAD_MESSAGE_RUNNER": held.append}
+    return held
+
+
+@pytest.fixture
+def normal_voice(cook, bot_folder, use_bots, held_messages, settings, monkeypatch):  # noqa: F811
     config = bot_folder / "bot.yaml"
     config.write_text(config.read_text().replace("orchestration: false", "orchestration: true"))
     use_bots(say("Not called during authorization."))
+    monkeypatch.setenv("OPENAI_API_KEY", "offline-never-contact-provider")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "offline-never-contact-elevenlabs")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    settings.REALTIME_VOICE_ENABLED = True
     settings.REALTIME_VOICE_USERS = {cook.get_username()}
+    settings.VOICE_TRANSCRIPTION_MODEL = "gpt-transcribe"
+    settings.REALTIME_VOICE_TTS_PROVIDER = "elevenlabs"
+    settings.REALTIME_VOICE_TTS_MODEL = "eleven_flash_v2_5"
+    settings.REALTIME_VOICE_TTS_VOICE = "JBFqnCBsd6RMkjVDRZzb"
+
     chat = ConversationSession.objects.create(
         user=cook,
         bot_name="kitchen",
@@ -46,27 +63,10 @@ def normal_voice(cook, bot_folder, use_bots, settings, monkeypatch):  # noqa: F8
         },
     )
     async_to_sync(add_message)(chat, "user", [{"block_type": "text", "text": "Current task code is cobalt-spoon."}])
-    settings.REALTIME_VOICE_THREAD_EXECUTION_AUTHORIZATIONS = {
-        str(chat.pk): {
-            "owner": cook.get_username(),
-            "bot": "kitchen",
-            "normal_task_costs_approved": True,
-            "approval_reference": "disposable-offline-policy-only",
-        }
-    }
     result = realtime_voice.create_session(SimpleNamespace(auth=cook), realtime_voice.CreateIn(chat_id=str(chat.pk)))
     voice = RealtimeVoiceSession.objects.get(pk=result["id"])
-    # No API-only limits capability: do not substitute a real CLI/provider for the scripted transport.
-    from django_ergo.bots.runtime import Bot
-
-    original = Bot.make_engine
-
-    def unsupported_limits(bot, *args, **kwargs):
-        engine = original(bot, *args, **kwargs)
-        engine.supports_request_limits = False
-        return engine
-
-    monkeypatch.setattr(Bot, "make_engine", unsupported_limits)
+    assert realtime_voice.claim_bridge(voice.pk, "mode-b-claim")
+    voice.refresh_from_db()
     return chat, target, voice
 
 
@@ -77,6 +77,22 @@ def deliver(message):
 
 def post(client, url, data):
     return client.post(url, json.dumps(data), content_type="application/json")
+
+
+def submit(voice, identity, text, claim="mode-b-claim"):
+    begin_utterance(voice.pk, claim, identity)
+    return finish_utterance(voice.pk, claim, identity, text)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_owner_can_start_voice_in_any_own_chat_or_thread_without_uuid_allowlist(normal_voice):
+    chat, target, _ = normal_voice
+    # No per-UUID JSON allowlist exists; both main chat and child thread work for owner.
+    created_thread = realtime_voice.create_session(
+        SimpleNamespace(auth=chat.user), realtime_voice.CreateIn(chat_id=str(target.pk))
+    )
+    assert created_thread["chat_id"] == str(target.pk)
+    assert created_thread["mode"] == "mode_b"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -100,40 +116,34 @@ def test_normal_tools_dispatch_once_while_voice_continues_and_results_restore(
         tool_call("ergo_thread_list", {}),
         tool_call("ergo_thread_send", {"thread": str(private.pk), "message": "Must be refused."}),
         write,
-        write,  # repeated provider invocation, not a second authorized external write
+        write,
         conflict,
         tool_call("ergo_worker_list", {"active_only": True}),
         say("Submitted to the existing thread; awaiting its result."),
         say("The disposable worker completed cobalt-spoon."),
         say("The existing thread returned its result."),
     )
-    briefing = realtime_voice.startup_briefing(voice)
-    assert briefing["execution_mode"] == "normal_thread" and briefing["delegation_available"]
-    root = realtime_voice.delegate(voice.pk, "voice-request", "Ask the existing thread for its task code.")
-    resumed = realtime_voice.startup_briefing(RealtimeVoiceSession.objects.get(pk=voice.pk))
-    assert resumed["execution_mode"] == "normal_thread" and not resumed["delegation_available"]
+    root = submit(voice, "voice-request", "Ask the existing thread for its task code.")
     assert root.recipient_session_id == chat.pk and root.sender_session_id is None
     assert root.metadata["message_author"]["ref"] == str(chat.user_id)
     assert "turn_budget" not in root.metadata
     assert root.metadata["tool_execution_policy"] == "at_most_once"
+    assert root.metadata["model_retry_policy"] == "never"
     deliver(root)
     assert root.status == "answered"
-    assert (
-        realtime_voice.delegate(voice.pk, "voice-request", "Ask the existing thread for its task code.").pk == root.pk
-    )
+    assert submit(voice, "voice-request", "Ask the existing thread for its task code.").pk == root.pk
     child = ThreadMessage.objects.get(sender_session=chat, recipient_session=target)
     assert not ThreadMessage.objects.filter(recipient_session=private).exists()
-    assert child.metadata["voice_event_id"] == "voice-request"
+    assert child.metadata["voice_event_id"] == root.metadata["voice_event_id"]
     assert child.metadata["parent_thread_message"] == str(root.pk)
     assert "already used with different arguments" in str(scripted.calls)
     assert "cobalt-spoon" in str(scripted.calls[0])
     assert "PRIVATE-OTHER-OWNER" not in str(scripted.calls)
     assert all(options["max_retries"] == 0 for options in scripted.options)
-    # A real finalized conversational turn can be persisted while durable task work stays queued.
-    realtime_voice.record_event(voice.pk, "still-talking", "user", "Keep talking while that task runs.")
+
     pending = realtime_voice.bridge_state(voice.pk, include_briefing=False)
     assert pending["status"] == "active" and pending["thread_updates"][0]["status"] == "queued"
-    assert child.pk == ThreadMessage.objects.get(sender_session=chat, recipient_session=target).pk
+
     # End voice is not task cancellation. The normal child turn and normal reply still execute.
     realtime_voice.end_voice_session(voice.pk)
     deliver(child)
@@ -146,11 +156,9 @@ def test_normal_tools_dispatch_once_while_voice_continues_and_results_restore(
     assert completed["status"] == "answered" and "cobalt-spoon" in completed["result"]
     observed = realtime_voice.session_out(voice)
     assert any("cobalt-spoon" in event["text"] and event["kind"] == "result" for event in observed["events"])
-    assert len(scripted.calls) == 9  # polling/reconnect did not invoke a model or redispatch a write
+    assert len(scripted.calls) == 9
     receipt = thread_update_event(voice.pk, completed)
     assert claim_announcement(receipt) and not claim_announcement(thread_update_event(voice.pk, completed))
-    with pytest.raises(ValueError, match="one background request"):
-        realtime_voice.delegate(voice.pk, "second-request", "Another task")
 
 
 @pytest.mark.django_db(transaction=True)
@@ -163,11 +171,10 @@ def test_real_thread_send_preserves_normal_owner_approval_and_uncertain_write_cl
     decision,  # noqa: F811
 ):
     chat, target, voice = normal_voice
-    # Apply the normal toolkit's approval policy to the real registered orchestration handler.
     monkeypatch.setattr(orchestrator.ergo_thread_send.__bot_tool__, "requires_approval", True)
     write = tool_call("ergo_thread_send", {"thread": str(target.pk), "message": "Owner-approved disposable action."})
     use_bots(write, say("The normal approval decision was applied."))
-    root = realtime_voice.delegate(voice.pk, "approval-request", "Send the disposable task after normal approval.")
+    root = submit(voice, "approval-request", "Send the disposable task after normal approval.")
     deliver(root)
     assert root.status == "waiting" and not ThreadMessage.objects.filter(sender_session=chat).exists()
     waiting = realtime_voice.bridge_state(voice.pk, include_briefing=False)["delegations"][0]
@@ -182,10 +189,7 @@ def test_real_thread_send_preserves_normal_owner_approval_and_uncertain_write_cl
 
         signature = hashlib.sha256(
             json.dumps(
-                [
-                    "ergo_thread_send",
-                    write.content[0].input,
-                ],
+                ["ergo_thread_send", write.content[0].input],
                 sort_keys=True,
                 ensure_ascii=False,
             ).encode()
@@ -201,24 +205,7 @@ def test_real_thread_send_preserves_normal_owner_approval_and_uncertain_write_cl
     )
     assert post(client, endpoint, {"approve": True, "approval_ids": ids}).status_code == 409
     voice.refresh_from_db()
-    assert voice.status == "active"  # neither approval nor its result ends the conversation
-
-
-@pytest.mark.django_db(transaction=True)
-def test_exact_thread_grant_is_default_off_revocable_and_not_inherited(normal_voice, settings):
-    chat, _, voice = normal_voice
-    settings.REALTIME_VOICE_THREAD_EXECUTION_AUTHORIZATIONS = {}
-    with pytest.raises(ValueError, match="revoked"):
-        realtime_voice.delegate(voice.pk, "not-authorized", "Do not run.")
-    assert not voice.delegations.exists()
-    # Copying saved conversational state cannot mint a grant under a disabled policy.
-    chat.metadata = {
-        **chat.metadata,
-        "voice_state": {"normal_thread_authorization": voice.state["normal_thread_authorization"]},
-    }
-    chat.save(update_fields=["metadata"])
-    new = realtime_voice.create_session(SimpleNamespace(auth=chat.user), realtime_voice.CreateIn(chat_id=str(chat.pk)))
-    assert "normal_thread_authorization" not in new["state"]
+    assert voice.status == "active"
 
 
 @pytest.mark.django_db(transaction=True)
@@ -237,117 +224,76 @@ def test_normal_task_transient_failure_is_not_retried_or_reported_answered(norma
         raise APIConnectionError("Disposable transport failure")
 
     client.create = unavailable
-    root = realtime_voice.delegate(voice.pk, "no-retry", "Run the disposable task.")
+    root = submit(voice, "no-retry", "Run the disposable task.")
     deliver(root)
     assert len(attempts) == 1
     assert root.status == "failed" and not root.reply_text
     assert not ThreadMessage.objects.filter(recipient_session=target).exists()
     task = realtime_voice.bridge_state(voice.pk, include_briefing=False)["delegations"][0]
     assert thread_update_event(voice.pk, task).text == "The background request failed."
-    assert automatic_request_retries.get() is True  # the next unrelated turn keeps its existing policy
+    assert automatic_request_retries.get() is True
 
 
 @pytest.mark.django_db(transaction=True)
-def test_concurrent_normal_delegation_claims_one_durable_request(normal_voice):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Barrier
-
-    from django.db import close_old_connections
-
-    chat, _, voice = normal_voice
-    barrier = Barrier(2)
-
-    def submit(_):
-        close_old_connections()
-        try:
-            barrier.wait(timeout=5)
-            return realtime_voice.delegate(voice.pk, "same-provider-id", "One disposable task.").pk
-        finally:
-            close_old_connections()
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        first, second = pool.map(submit, range(2))
-    assert first == second
-    assert ThreadMessage.objects.filter(recipient_session=chat).count() == 1
-    assert voice.delegations.get().message_id == first
-
-
-@pytest.mark.django_db(transaction=True)
-def test_authorized_normal_request_can_start_after_ninety_seconds_but_not_after_end(normal_voice):
-    from datetime import timedelta
-    from unittest.mock import patch
-
-    from django.utils import timezone
-
-    _, _, voice = normal_voice
-    start = timezone.now()
-    with patch.object(timezone, "now", return_value=start) as clock:
-        assert realtime_voice.claim_bridge(voice.pk, "healthy")
-        clock.return_value = start + timedelta(seconds=91)
-        assert realtime_voice.renew_bridge_lease(voice.pk, "healthy")
-        message = realtime_voice.delegate(voice.pk, "long-call-request", "Keep the original task approval.")
-        assert message.recipient_session_id == voice.chat_id
-        realtime_voice.end_voice_session(voice.pk)
-        with pytest.raises(ValueError):
-            realtime_voice.delegate(voice.pk, "after-end", "Do not run.")
-    assert voice.delegations.count() == 1
-
-
-@pytest.mark.django_db(transaction=True)
-def test_startup_has_bounded_exact_thread_work_and_current_call_observations(normal_voice):
-    from django_ergo.conversation.models import Worker
-
-    chat, target, voice = normal_voice
-    Worker.objects.create(
-        session=chat,
-        bot_name=chat.bot_name,
-        title="Current cobalt-spoon release",
-        function="offline:worker",
-        status="running",
-        progress="Reviewing synthetic result",
+def test_private_bot_detection_covers_private_flag_pool_and_model(cook):
+    pool = PrivatePool(
+        name="personal",
+        provider="fireworks",
+        enabled=True,
+        allowed_bots=frozenset({"personal"}),
+        models={"flash": "accounts/fireworks/models/deepseek-v4p1-flash-1017"},
+        default="flash",
     )
-    Worker.objects.create(
-        session=target,
-        bot_name=target.bot_name,
-        title="UNRELATED PRIVATE WORK",
-        function="offline:worker",
-        status="running",
+    providers = Providers(private_pools={"personal": pool})
+
+    private_flag_bot = SimpleNamespace(
+        name="secret",
+        definition=BotDefinition(name="secret", private=True),
+        private_pool=None,
+        providers=Providers(),
     )
-    realtime_voice.record_event(
-        voice.pk,
-        "bridge-input:transcribed:offline",
-        "bridge_input",
-        "Nonempty input transcription observed from the voice provider.",
+    assert is_private_bot(private_flag_bot)
+
+    pool_bot = SimpleNamespace(
+        name="personal",
+        definition=BotDefinition(name="personal", engine_config={"model": "personal/flash"}),
+        private_pool=pool,
+        providers=providers,
     )
-    before = chat.messages.count()
-    snapshot = realtime_voice.startup_briefing(voice)
-    assert "Current cobalt-spoon release" in snapshot["context"]
-    assert "Reviewing synthetic result" in snapshot["context"]
-    assert "UNRELATED PRIVATE WORK" not in snapshot["context"]
-    assert snapshot["observation"]["current_session"]["input_transcribed"] is True
-    assert snapshot["observation"]["current_session"]["physical_hearing"] == "unknown"
-    assert snapshot["observation"]["observed_at"]
-    assert chat.messages.count() == before
+    assert is_private_bot(pool_bot)
+
+    model_only_bot = SimpleNamespace(
+        name="other",
+        definition=BotDefinition(name="other", engine_config={"model": "personal"}),
+        private_pool=None,
+        providers=providers,
+    )
+    assert is_private_bot(model_only_bot)
+
+    public_bot = SimpleNamespace(
+        name="kitchen",
+        definition=BotDefinition(name="kitchen", engine_type="claude"),
+        private_pool=None,
+        providers=Providers(),
+    )
+    chat = ConversationSession.objects.create(user=cook, bot_name="kitchen", model="personal/flash")
+    assert not is_private_bot(public_bot)
+    assert is_private_bot(public_bot, chat)
 
 
 @pytest.mark.django_db(transaction=True)
-@pytest.mark.parametrize(
-    "policy_change",
-    [
-        {"max_requests": 3, "followup_costs_approved": True, "followup_approval_reference": "old-bounded"},
-        {"unlimited_intentional_requests": True},
-        {"unlimited_intentional_requests": True, "followup_costs_approved": True},
-        {
-            "unlimited_intentional_requests": "true",
-            "followup_costs_approved": True,
-            "followup_approval_reference": "new",
-        },
-    ],
-)
-def test_old_or_incomplete_cost_policy_cannot_silently_mint_uncapped_grant(normal_voice, settings, policy_change):
-    from ergonaut.realtime_voice_execution import initial_state
-
-    chat, _, _ = normal_voice
-    settings.REALTIME_VOICE_THREAD_EXECUTION_AUTHORIZATIONS[str(chat.pk)].update(policy_change)
-    with pytest.raises(ValueError):
-        initial_state(chat, chat.user)
+def test_private_bot_refusal_triggers_without_cloud_keys(cook, settings, monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    settings.REALTIME_VOICE_ENABLED = True
+    settings.REALTIME_VOICE_USERS = {cook.get_username()}
+    chat = ConversationSession.objects.create(user=cook, bot_name="personal")
+    bot = SimpleNamespace(
+        name="personal",
+        definition=BotDefinition(name="personal", private=True),
+        private_pool=None,
+        providers=Providers(),
+    )
+    monkeypatch.setattr("ergonaut.api.bots.get_bot", lambda *_: bot)
+    with pytest.raises(ValueError, match=PRIVATE_BOT_REFUSAL):
+        voice_authorization(chat, cook)

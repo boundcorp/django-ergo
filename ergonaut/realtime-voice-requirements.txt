@@ -1,6 +1,7 @@
 # Install only in a separate bridge environment; OpenAI SDK 3 conflicts with Ergo's <3 extra.
 livekit-agents==1.8.11
-livekit-plugins-openai==1.8.11
+livekit-plugins-elevenlabs==1.8.11
 livekit-plugins-silero==1.8.11
+httpx==0.29.0
 redis==8.1.0
 openai==3.49.0

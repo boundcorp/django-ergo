@@ -49,6 +49,7 @@ from django_ergo.conversation.epub import is_epub
 from django_ergo.conversation.epub import read_epub_from_file
 from django_ergo.conversation.inference_policy import assert_public_endpoint
 from django_ergo.conversation.inference_policy import effective_openai_base_url
+from django_ergo.conversation.inference_policy import is_local_endpoint
 from django_ergo.conversation.text_window import split_lines
 from django_ergo.settings import api_settings
 
@@ -164,16 +165,16 @@ async def openai_transcription(  # noqa: PLR0913
     from django_ergo.conversation.spend_guard import reserve_transcription
     from django_ergo.conversation.spend_guard import settle_transcription
 
-    await check_transcription_dispatch(data_len=len(data), model=model)
     what = "The audio transcriber"
     custom_base_url = str(
         getattr(api_settings, "VOICE_TRANSCRIPTION_BASE_URL", "") or ""
     ).strip()
-    if custom_base_url:
-        assert_public_endpoint(custom_base_url, what=what)
-    else:
-        # AsyncOpenAI() falls back to OPENAI_BASE_URL: refuse a private endpoint.
-        assert_public_endpoint(effective_openai_base_url(), what=what)
+    effective_base_url = custom_base_url or effective_openai_base_url()
+    assert_public_endpoint(effective_base_url, what=what)
+    local_endpoint = is_local_endpoint(effective_base_url)
+    await check_transcription_dispatch(
+        data_len=len(data), model=model, local_endpoint=local_endpoint
+    )
     options: dict = (
         {"timeout": request_timeout, "max_retries": 0}
         if request_timeout is not None
@@ -190,7 +191,9 @@ async def openai_transcription(  # noqa: PLR0913
     else:
         api_key = voice_openai_key()
     client = openai.AsyncOpenAI(api_key=api_key, **options)
-    assert_public_endpoint(getattr(client, "base_url", None), what=what)
+    client_base_url = getattr(client, "base_url", None)
+    assert_public_endpoint(client_base_url, what=what)
+    local_endpoint = is_local_endpoint(str(client_base_url or effective_base_url))
     clean_prompt = sanitize_transcription_prompt(prompt)
     create_kwargs: dict = {
         "model": model,
@@ -199,14 +202,17 @@ async def openai_transcription(  # noqa: PLR0913
     }
     if clean_prompt:
         create_kwargs["prompt"] = clean_prompt
-    call_id = await reserve_transcription(data_len=len(data), model=model)
+    call_id = await reserve_transcription(
+        data_len=len(data), model=model, local_endpoint=local_endpoint
+    )
     try:
         response = await client.audio.transcriptions.create(**create_kwargs)
     except BaseException:
-        await settle_transcription(call_id)
+        await settle_transcription(call_id, local_endpoint=local_endpoint)
         raise
-    await settle_transcription(call_id, response)
+    await settle_transcription(call_id, response, local_endpoint=local_endpoint)
     object.__setattr__(response, "_ergo_transcription_call_id", call_id)
+    object.__setattr__(response, "_ergo_transcription_local", local_endpoint)
     return response
 
 

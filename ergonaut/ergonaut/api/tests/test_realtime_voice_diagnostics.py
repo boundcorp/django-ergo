@@ -16,37 +16,37 @@ from ergonaut.realtime_voice_diagnostics import record_lifecycle
 pytestmark = pytest.mark.django_db
 
 
-def test_old_claim_cannot_append_and_teardown_does_not_replace_first_provider_close(voice_setup):
+def test_old_claim_cannot_append_and_teardown_does_not_replace_first_close(voice_setup):
     _, client, chat = voice_setup
     voice, url = create(client, chat)
     vid = voice["id"]
     assert realtime_voice.claim_bridge(vid, "current")
-    assert record_lifecycle(vid, "stale", "provider_closed", reason="expired") is None
-    first = record_lifecycle(vid, "current", "provider_closed", reason="expired")
+    assert record_lifecycle(vid, "stale", "agent_session_closed", reason="error") is None
+    first = record_lifecycle(vid, "current", "agent_session_closed", reason="error")
     post(client, url + "/end", {})
-    replay = record_lifecycle(vid, "current", "provider_closed", reason="close_requested", teardown=True)
+    replay = record_lifecycle(vid, "current", "agent_session_closed", reason="job_shutdown", teardown=True)
     assert replay.pk == first.pk
-    assert json.loads(replay.text)["reason"] == "expired"
+    assert json.loads(replay.text)["reason"] == "error"
     assert json.loads(replay.text)["teardown"] is False
-    record_lifecycle(vid, "current", "provider_close_sent", teardown=True)
+    record_lifecycle(vid, "current", "bridge_exit", reason="session_ended", teardown=True)
     session = RealtimeVoiceSession.objects.get(pk=vid)
     assert session.status == "ended"
     assert {json.loads(e.text)["boundary"] for e in session.events.filter(kind="lifecycle")} == {
-        "provider_closed",
-        "provider_close_sent",
+        "agent_session_closed",
+        "bridge_exit",
         "session_ended",
     }
     assert not chat.messages.exists()
 
 
-def test_unrecognized_provider_payload_is_never_retained(voice_setup):
+def test_unrecognized_payload_is_never_retained(voice_setup):
     _, client, chat = voice_setup
     voice, _ = create(client, chat)
     assert realtime_voice.claim_bridge(voice["id"], "claim")
     event = record_lifecycle(
         voice["id"],
         "claim",
-        "provider_closed",
+        "agent_session_closed",
         reason="private transcript or credential",
         error_type="private exception message",
         code=999999,
@@ -70,7 +70,7 @@ def test_owner_disconnect_report_survives_end_race_but_never_reopens_voice(voice
     events = session.events.filter(event_id="lifecycle:browser:late-close")
     assert events.count() == 1
     data = json.loads(events.get().text)
-    assert data["reason"] == "CLIENT_INITIATED"  # SDK enum, NOT a claim of a user click.
+    assert data["reason"] == "CLIENT_INITIATED"
     assert data["visibility"] == "hidden"
     assert data["source"] == "browser"
     assert session.status == "ended"

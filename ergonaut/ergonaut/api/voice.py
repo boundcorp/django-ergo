@@ -155,7 +155,17 @@ def build_voice_transcription_prompt(session, *, include_session_context: bool =
 
 def _record_transcription(user, session, model, response, duration):
     """Record usage only: never persist audio, transcript, or provider errors."""
-    price = TRANSCRIPTION_PRICES.get(model)
+    from django_ergo.conversation.inference_policy import effective_openai_base_url, is_local_endpoint
+    from django_ergo.settings import api_settings
+
+    response_local = getattr(response, "_ergo_transcription_local", None)
+    if response_local is not None:
+        is_local = bool(response_local)
+    else:
+        custom_base_url = str(getattr(api_settings, "VOICE_TRANSCRIPTION_BASE_URL", "") or "").strip()
+        is_local = is_local_endpoint(custom_base_url or effective_openai_base_url())
+
+    price = None if is_local else TRANSCRIPTION_PRICES.get(model)
     usage = getattr(response, "usage", None)
     input_tokens = getattr(usage, "input_tokens", None)
     output_tokens = getattr(usage, "output_tokens", None)
@@ -180,7 +190,26 @@ def _record_transcription(user, session, model, response, duration):
     parts = None
     estimated = False
     source = "unknown"
-    if price and valid_tokens and "audio_input" in price:
+    seconds = None
+    if is_local:
+        parts = {"input": 0.0, "cache_write": 0.0, "cache_read": 0.0, "output": 0.0}
+        source = "local"
+        raw_seconds = getattr(usage, "seconds", None)
+        if (
+            isinstance(raw_seconds, int | float)
+            and not isinstance(raw_seconds, bool)
+            and math.isfinite(raw_seconds)
+            and raw_seconds > 0
+        ):
+            seconds = raw_seconds
+        elif (
+            isinstance(duration, int | float)
+            and not isinstance(duration, bool)
+            and math.isfinite(duration)
+            and duration > 0
+        ):
+            seconds = duration
+    elif price and valid_tokens and "audio_input" in price:
         input_cost = (audio_tokens * price["audio_input"] + text_tokens * price["text_input"]) / Decimal(1000000)
         output_cost = output_tokens * price["text_output"] / Decimal(1000000)
         parts = {"input": float(input_cost), "cache_write": 0.0, "cache_read": 0.0, "output": float(output_cost)}
@@ -201,9 +230,11 @@ def _record_transcription(user, session, model, response, duration):
     else:
         logger.warning("No transcription price configured for model %s", model)
     metadata = {"transcription": {"cost_source": source, "estimated": estimated, "unpriced": parts is None}}
+    if is_local:
+        metadata["transcription"]["local"] = True
     if valid_tokens:
         metadata["transcription"].update(audio_tokens=audio_tokens, text_tokens=text_tokens)
-    if source == "duration":
+    if seconds is not None and source in ("duration", "local"):
         metadata["transcription"]["seconds"] = seconds
     if parts is not None:
         metadata["cost_parts"] = parts
@@ -217,7 +248,7 @@ def _record_transcription(user, session, model, response, duration):
         model_name=model,
         input_tokens=input_tokens if valid_tokens else 0,
         output_tokens=output_tokens if valid_tokens else 0,
-        cost_usd=Decimal(str(sum(parts.values()))) if parts is not None else None,
+        cost_usd=Decimal(0) if is_local else (Decimal(str(sum(parts.values()))) if parts is not None else None),
         metadata=metadata,
     )
     if call_id:

@@ -326,7 +326,7 @@ def test_transcription_custom_base_url_works_and_refuses_private_host(monkeypatc
                 "VOICE_TRANSCRIPTION_BASE_URL": "https://api.fireworks.ai/inference/v1"
             }
         ),
-        pytest.raises(PolicyError, match="fireworks.ai"),
+        pytest.raises(PolicyError, match=r"fireworks\.ai"),
     ):
         async_to_sync(openai_transcription)(b"RIFF", "audio/wav", "a.wav")
 
@@ -407,3 +407,118 @@ def test_transcription_reservation_settles_and_releases_budget():
             async_to_sync(spend_guard.reserve_transcription)(
                 data_len=1, model="gpt-transcribe"
             )
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        (None, False),
+        ("", False),
+        ("https://api.openai.com/v1", False),
+        ("https://api.fireworks.ai/inference/v1", False),
+        ("http://[::ffff:8.8.8.8]:8000/v1", False),
+        ("http://localhost:8000/v1", True),
+        ("http://127.0.0.1:8080/v1", True),
+        ("http://[::1]:8080/v1", True),
+        ("http://whisper.local:8080/v1", True),
+        ("http://whisper.internal:8000/v1", True),
+        ("http://stt.voice.svc:8000/v1", True),
+        ("http://stt.voice.svc.cluster.local:8000/v1", True),
+        ("http://10.0.0.12:8000/v1", True),
+        ("http://192.168.1.50:8000/v1", True),
+        ("http://[::ffff:127.0.0.1]:8000/v1", True),
+        ("http://[::ffff:10.0.0.5]:8000/v1", True),
+    ],
+)
+def test_is_local_endpoint_matrix(url, expected):
+    from django_ergo.conversation.inference_policy import is_local_endpoint
+
+    assert is_local_endpoint(url) is expected
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("model", ["whisper-large-v3", "whisper-1", "gpt-transcribe"])
+def test_local_transcription_bypasses_spend_caps_but_keeps_byte_limits(
+    monkeypatch, model
+):
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    import httpx
+    import openai
+    from django.test import override_settings
+
+    from django_ergo.conversation.attachments import openai_transcription
+    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    admin = User.objects.create(username="pause-admin", is_superuser=True)
+    pools.set_paid_pause(by_id=admin.pk, paused=True, version="")
+
+    real = openai.AsyncOpenAI
+    monkeypatch.setattr(
+        openai,
+        "AsyncOpenAI",
+        lambda **kw: real(
+            **kw,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: httpx.Response(
+                        200,
+                        json={"text": "local ok", "usage": {"seconds": 120.0}},
+                    )
+                )
+            ),
+        ),
+    )
+
+    # >500 KB payload exceeds VOICE_TRANSCRIPTION_MAX_COST_USD="0.01" under cloud rates
+    # (~$0.10 for whisper-1 / ~$0.17 for unpriced) yet succeeds on a local endpoint.
+    large_local_audio = b"R" * 600_000
+    with override_settings(
+        DJANGO_ERGO={
+            "VOICE_TRANSCRIPTION_BASE_URL": "http://whisper.internal:8000/v1",
+            "VOICE_TRANSCRIPTION_MAX_BYTES": 1_000_000,
+            "VOICE_TRANSCRIPTION_MAX_COST_USD": "0.01",
+            "VOICE_TRANSCRIPTION_DAILY_USD": "0.01",
+        }
+    ):
+        with pytest.raises(spend_guard.SpendDenied, match="empty"):
+            async_to_sync(openai_transcription)(
+                b"", "audio/wav", "empty.wav", model=model
+            )
+        with pytest.raises(
+            spend_guard.SpendDenied, match="exceeds transcription limit"
+        ):
+            async_to_sync(openai_transcription)(
+                b"x" * 1_000_001, "audio/wav", "too-big.wav", model=model
+            )
+
+        resp = async_to_sync(openai_transcription)(
+            large_local_audio, "audio/wav", "long.wav", model=model
+        )
+        assert resp.text == "local ok"
+        assert getattr(resp, "_ergo_transcription_local", None) is True
+        row = StructuredCall.objects.get(pk=resp._ergo_transcription_call_id)
+        assert row.status == StructuredCallStatus.COMPLETED
+        assert row.cost_usd == Decimal(0)
+        assert row.metadata["transcription"]["local"] is True
+        assert row.metadata["transcription"]["cost_source"] == "local"
+        assert row.metadata["transcription"]["seconds"] == 120.0
+        assert spend_guard._daily_transcription_spent_usd() == Decimal(0)
+
+    # Also verify direct settle_transcription with local_endpoint=False preserves local flag.
+    call_id = async_to_sync(spend_guard.reserve_transcription)(
+        data_len=5000, model=model, local_endpoint=True
+    )
+    async_to_sync(spend_guard.settle_transcription)(
+        call_id, SimpleNamespace(usage=SimpleNamespace(seconds=45.0))
+    )
+    direct = StructuredCall.objects.get(pk=call_id)
+    assert direct.status == StructuredCallStatus.COMPLETED
+    assert direct.cost_usd == Decimal(0)
+    assert direct.metadata["transcription"] == {
+        "local": True,
+        "cost_source": "local",
+        "seconds": 45.0,
+    }
