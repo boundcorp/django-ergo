@@ -21,6 +21,7 @@ from unittest.mock import patch
 import psycopg
 import pytest
 from celery import current_app
+from celery.exceptions import Retry as CeleryRetry
 from django.apps import apps
 from django.apps.registry import Apps
 from django.contrib import admin
@@ -2710,3 +2711,578 @@ def test_p3_1_progress_is_monotonic_within_run_and_resets_on_new_run(job_models)
     conc_job.refresh_from_db()
     assert conc_job.async_work_progress_pct == 10
     assert conc_job.async_work_progress_text == "fresh-10"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round2_p1_self_cancel_preserves_immutable_execution_fence(job_models):
+    job_cls, events, behavior = job_models
+    job = job_cls.objects.create(title="fence-after-self-cancel")
+    a_cancelled, a_resume = threading.Event(), threading.Event()
+    b_started, b_release = threading.Event(), threading.Event()
+    a_obs: dict[str, Any] = {}
+
+    def _impl(instance: Any, worker_tag: str = "") -> str:
+        if worker_tag == "A":
+            instance.async_work_on_progress(15, text="A-initial", force=True)
+            assert (
+                instance.async_work_cancel(
+                    reason="self-cancel",
+                    terminate=False,
+                    revoker=lambda *_, **__: None,
+                )
+                is True
+            )
+            a_cancelled.set()
+            a_resume.wait(timeout=10)
+            a_obs["cancel_requested"] = instance.async_work_is_cancel_requested()
+            instance.async_work_on_progress(95, text="old worker", force=True)
+            instance.async_work_on_progress(97, text="old worker debounced")
+            a_obs["flush_wrote"] = instance.async_work_flush_progress()
+            return "A-retired"
+        instance.async_work_on_progress(35, text="run B active", force=True)
+        b_started.set()
+        b_release.wait(timeout=10)
+        return "B-done"
+
+    behavior["on_impl"] = _impl
+    tid_a = job.async_work_start("A", dispatcher=lambda **_: None)
+    thread_a = _spawn_worker_thread(job.pk, tid_a, "pod-old-a", "A")
+    assert a_cancelled.wait(timeout=5)
+
+    # Start run B via a separate instance after worker A self-cancelled
+    other_instance = job_cls.objects.get(pk=job.pk)
+    assert other_instance.async_work_status == AsyncTaskStatus.CANCELLED
+    tid_b = other_instance.async_work_start("B", dispatcher=lambda **_: None)
+    thread_b = _spawn_worker_thread(job.pk, tid_b, "pod-new-b", "B")
+    assert b_started.wait(timeout=5)
+
+    other_instance.refresh_from_db()
+    b_snapshot = (
+        other_instance.async_work_status,
+        other_instance.async_work_task_id,
+        other_instance.async_work_run_id,
+        other_instance.async_work_claim_token,
+        other_instance.async_work_progress_pct,
+        other_instance.async_work_progress_text,
+        other_instance.async_work_heartbeat_at,
+        other_instance.async_work_worker_hostname,
+    )
+
+    a_resume.set()
+    thread_a.join(timeout=5)
+    assert not thread_a.is_alive()
+    assert a_obs == {"cancel_requested": True, "flush_wrote": False}
+    assert events["completed"] == []
+
+    other_instance.refresh_from_db()
+    assert (
+        other_instance.async_work_status,
+        other_instance.async_work_task_id,
+        other_instance.async_work_run_id,
+        other_instance.async_work_claim_token,
+        other_instance.async_work_progress_pct,
+        other_instance.async_work_progress_text,
+        other_instance.async_work_heartbeat_at,
+        other_instance.async_work_worker_hostname,
+    ) == b_snapshot
+
+    b_release.set()
+    thread_b.join(timeout=5)
+    other_instance.refresh_from_db()
+    assert other_instance.async_work_status == AsyncTaskStatus.COMPLETED
+    assert events["completed"] == [job.pk]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round2_p1_continuation_preserves_immutable_execution_fence(job_models):
+    job_cls, _, behavior = job_models
+
+    job = job_cls.objects.create(title="fence-after-continue")
+    a_continued, a_resume = threading.Event(), threading.Event()
+    b_started, b_release = threading.Event(), threading.Event()
+    cont_tid_holder: list[str] = []
+    a_obs: dict[str, Any] = {}
+
+    def _impl_cont(instance: Any, worker_tag: str = "") -> str:
+        if worker_tag == "A":
+            instance.async_work_on_progress(20, text="A-batch-1", force=True)
+            next_tid = instance.async_work_continue("B", dispatcher=lambda **_: None)
+            cont_tid_holder.append(next_tid)
+            a_continued.set()
+            a_resume.wait(timeout=10)
+            a_obs["cancel_requested"] = instance.async_work_is_cancel_requested()
+            instance.async_work_on_progress(95, text="old worker cont", force=True)
+            a_obs["flush_wrote"] = instance.async_work_flush_progress()
+            return "A-retired"
+        instance.async_work_on_progress(40, text="B-batch-2", force=True)
+        b_started.set()
+        b_release.wait(timeout=10)
+        return "B-batch-2-done"
+
+    behavior["on_impl"] = _impl_cont
+    tid_a = job.async_work_start("A", dispatcher=lambda **_: None)
+    thread_a = _spawn_worker_thread(job.pk, tid_a, "pod-cont-a", "A")
+    assert a_continued.wait(timeout=5)
+    cont_tid = cont_tid_holder[0]
+
+    def _run_successor() -> None:
+        try:
+            tasks_module._execute_model_async_task(
+                "django_ergo",
+                "asynctestjob",
+                job.pk,
+                "work",
+                "B",
+                execution_context=tasks_module.CeleryExecutionContext(
+                    task_id=cont_tid,
+                    hostname="pod-cont-b",
+                    continuation=True,
+                    has_continuation_header=True,
+                    called_directly=False,
+                ),
+            )
+        finally:
+            connections.close_all()
+
+    thread_b = threading.Thread(target=_run_successor)
+    thread_b.start()
+    assert b_started.wait(timeout=5)
+
+    job.refresh_from_db()
+    b_snapshot = (
+        job.async_work_progress_pct,
+        job.async_work_progress_text,
+        job.async_work_heartbeat_at,
+        job.async_work_worker_hostname,
+        job.async_work_claim_token,
+    )
+
+    a_resume.set()
+    thread_a.join(timeout=5)
+    assert a_obs == {"cancel_requested": True, "flush_wrote": False}
+
+    job.refresh_from_db()
+    assert (
+        job.async_work_progress_pct,
+        job.async_work_progress_text,
+        job.async_work_heartbeat_at,
+        job.async_work_worker_hostname,
+        job.async_work_claim_token,
+    ) == b_snapshot
+
+    b_release.set()
+    thread_b.join(timeout=5)
+    job.refresh_from_db()
+    assert job.async_work_status == AsyncTaskStatus.COMPLETED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round2_p1_custom_handoff_preserves_fence_while_authorizing_dispatch(
+    job_models,
+):
+    job_cls, _, behavior = job_models
+    job2 = job_cls.objects.create(title="fence-after-custom-handoff")
+    captured_worker_a: list[Any] = []
+    handoff_next_tids: list[str] = []
+
+    def _impl_handoff(instance: Any, worker_tag: str = "") -> Any:
+        if worker_tag == "A":
+            captured_worker_a.append(instance)
+            instance.async_work_on_progress(25, text="A-handoff", force=True)
+            return AsyncTaskContinuation(
+                dispatch=lambda: handoff_next_tids.append(
+                    instance.async_work_continue("B", dispatcher=lambda **_: None)
+                )
+            )
+        instance.async_work_on_progress(50, text="B-from-handoff", force=True)
+        return "B-handoff-ok"
+
+    behavior["on_impl"] = _impl_handoff
+    tid_h1 = job2.async_work_start("A", dispatcher=lambda **_: None)
+    tasks_module._execute_model_async_task(
+        "django_ergo",
+        "asynctestjob",
+        job2.pk,
+        "work",
+        "A",
+        execution_context=tasks_module.CeleryExecutionContext(
+            task_id=tid_h1,
+            hostname="pod-handoff-a",
+            called_directly=False,
+        ),
+    )
+    assert len(handoff_next_tids) == 1
+    assert len(captured_worker_a) == 1
+    old_worker_a = captured_worker_a[0]
+
+    assert (
+        job_cls.async_work_mark_in_progress(
+            job2.pk,
+            continuation=True,
+            task_id=handoff_next_tids[0],
+            worker_hostname="pod-handoff-b",
+        )
+        is True
+    )
+    job2.refresh_from_db()
+    job2.async_work_on_progress(50, text="B-from-handoff", force=True)
+    job2.refresh_from_db()
+    b2_snapshot = (
+        job2.async_work_progress_pct,
+        job2.async_work_progress_text,
+        job2.async_work_heartbeat_at,
+        job2.async_work_worker_hostname,
+    )
+
+    assert old_worker_a.async_work_is_cancel_requested() is True
+    old_worker_a.async_work_on_progress(95, text="old handoff worker", force=True)
+    job2.refresh_from_db()
+    assert (
+        job2.async_work_progress_pct,
+        job2.async_work_progress_text,
+        job2.async_work_heartbeat_at,
+        job2.async_work_worker_hostname,
+    ) == b2_snapshot
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round2_p2_pending_retry_handoff_recovers_after_worker_loss():
+    runs: list[tuple[int, int]] = []
+    idem_cls = _make_idempotent_job_model(runs)
+    _register_test_models([idem_cls])
+    try:
+        spec = idem_cls.async_sync_get_spec()
+        job = idem_cls.objects.create(title="retry-handoff-loss")
+        tid = job.async_sync_start(dispatcher=lambda **_: None)
+        assert (
+            idem_cls.async_sync_mark_in_progress(
+                job.pk,
+                task_id=tid,
+                worker_hostname="pod-retry-dead",
+            )
+            is True
+        )
+        job.refresh_from_db()
+        job.async_sync_on_progress(40, text="before-retry", force=True)
+        job.refresh_from_db()
+        lease = mixin_module.ExecutionLease(
+            run_id=job.async_sync_run_id,
+            claim_token=job.async_sync_claim_token,
+            task_id=tid,
+        )
+        assert (
+            mixin_module._prepare_retry_handoff(
+                idem_cls,
+                job,
+                spec,
+                "pod-retry-dead",
+                lease,
+            )
+            is True
+        )
+        job.refresh_from_db()
+        assert job.async_sync_claim_token == "retry_pending:1"
+
+        retry_calls: list[dict[str, Any]] = []
+
+        def _fake_retry(**retry_kwargs: Any) -> Exception:
+            retry_calls.append(retry_kwargs)
+            return _DeferredRetryError("deferred")
+
+        def _deliver(
+            *,
+            retries: int = 0,
+            lease_deferrals: int = 0,
+            hostname: str = "pod-redeliver",
+        ) -> Any:
+            return tasks_module._execute_model_async_task(
+                "django_ergo",
+                "idempotentjob",
+                job.pk,
+                "sync",
+                execution_context=tasks_module.CeleryExecutionContext(
+                    task_id=tid,
+                    hostname=hostname,
+                    retries=retries,
+                    lease_deferrals=lease_deferrals,
+                    app_retries=0,
+                    is_eager=False,
+                    called_directly=False,
+                    continuation=False,
+                    retry_fn=_fake_retry,
+                ),
+            )
+
+        # 1. Active-lease redelivery of original task_id (retries=0) defers instead of dropping
+        with pytest.raises(_DeferredRetryError):
+            _deliver(retries=0, lease_deferrals=0, hostname="pod-redeliver-1")
+        assert runs == []
+        assert len(retry_calls) == 1
+        assert isinstance(retry_calls[0]["exc"], AsyncTaskLeaseActiveError)
+        assert retry_calls[0]["headers"]["django_ergo_lease_deferrals"] == 1
+        assert retry_calls[0]["headers"]["django_ergo_app_retries"] == 0
+
+        # Subsequent deferred delivery still defers while lease remains active
+        with pytest.raises(_DeferredRetryError):
+            _deliver(retries=1, lease_deferrals=1, hostname="pod-redeliver-2")
+        assert runs == []
+        assert len(retry_calls) == 2
+
+        # 2. Once heartbeat ages past lease_timeout, redelivery (retries=0) reclaims via CAS & runs
+        idem_cls.objects.filter(pk=job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+        assert (
+            _deliver(retries=0, lease_deferrals=0, hostname="pod-reclaim")
+            == "resumed-ok"
+        )
+        assert runs == [(job.pk, 40)]
+        job.refresh_from_db()
+        assert job.async_sync_status == AsyncTaskStatus.COMPLETED
+        assert job.async_sync_worker_hostname == "pod-reclaim"
+
+        # 3. Distinctness check: fresh continuation batch (CLAIM_TOKEN_PENDING) is NOT reclaimed
+        cont_job = idem_cls.objects.create(title="fresh-continuation-distinct")
+        tid_c1 = cont_job.async_sync_start(dispatcher=lambda **_: None)
+        assert idem_cls.async_sync_mark_in_progress(cont_job.pk, task_id=tid_c1) is True
+        cont_job.refresh_from_db()
+        tid_c2 = cont_job.async_sync_continue(dispatcher=lambda **_: None)
+        idem_cls.objects.filter(pk=cont_job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+        assert (
+            tasks_module._execute_model_async_task(
+                "django_ergo",
+                "idempotentjob",
+                cont_job.pk,
+                "sync",
+                execution_context=tasks_module.CeleryExecutionContext(
+                    task_id=tid_c2,
+                    hostname="pod-wrong-mode",
+                    retries=0,
+                    is_eager=False,
+                    called_directly=False,
+                    continuation=False,
+                    retry_fn=_fake_retry,
+                ),
+            )
+            is None
+        )
+        cont_job.refresh_from_db()
+        assert cont_job.async_sync_claim_token == "pending"
+    finally:
+        _cleanup_test_models([idem_cls], [(idem_cls, "sync")])
+
+
+def _invoke_bound_idempotent_delivery(  # noqa: PLR0913 - explicit Celery delivery harness
+    model_name: str,
+    pk: Any,
+    task_id: str,
+    *,
+    retries: int,
+    headers: dict[str, Any],
+    scheduled_calls: list[dict[str, Any]],
+    hostname: str = "pod-redelivery",
+) -> Any:
+    run_model_async_task_idempotent.push_request(
+        id=task_id,
+        hostname=hostname,
+        retries=retries,
+        is_eager=False,
+        called_directly=False,
+        headers=headers,
+        args=("django_ergo", model_name, pk, "sync"),
+        kwargs={},
+    )
+    try:
+        with patch.object(
+            run_model_async_task_idempotent,
+            "apply_async",
+            side_effect=lambda *a, **kw: scheduled_calls.append(kw),
+        ):
+            return run_model_async_task_idempotent.run(
+                "django_ergo",
+                model_name,
+                pk,
+                "sync",
+            )
+    finally:
+        run_model_async_task_idempotent.pop_request()
+
+
+def _make_retryable_idempotent_job_model(
+    attempt_events: list[int],
+    fail_before_success: dict[str, int],
+) -> type[models.Model]:
+    class RetryableIdempotentJob(
+        make_async_task_mixin(
+            "sync",
+            preset=AsyncTaskPreset.IDEMPOTENT,
+            max_retries=2,
+            retry_on=(ConnectionError,),
+            lease_timeout=10.0,
+        ),
+        models.Model,
+    ):
+        title = models.CharField(max_length=64, default="idem-retry")
+
+        class Meta:
+            app_label = "django_ergo"
+
+        def __str__(self) -> str:
+            return self.title
+
+        def async_sync_run_async_impl(self) -> str:
+            attempt_events.append(len(attempt_events) + 1)
+            if fail_before_success["remaining"] > 0:
+                fail_before_success["remaining"] -= 1
+                msg = "transient upstream error"
+                raise ConnectionError(msg)
+            return "recovered-after-deferrals"
+
+    return RetryableIdempotentJob
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round2_p2_real_celery_bound_task_deferrals_exceed_default_max_retries():
+    assert run_model_async_task_idempotent.max_retries is None
+
+    attempt_events: list[int] = []
+    fail_before_success = {"remaining": 2}
+    model_cls = _make_retryable_idempotent_job_model(
+        attempt_events,
+        fail_before_success,
+    )
+    _register_test_models([model_cls])
+    try:
+        job = model_cls.objects.create(title="real-bound-deferrals")
+        tid = job.async_sync_start(dispatcher=lambda **_: None)
+        assert (
+            model_cls.async_sync_mark_in_progress(
+                job.pk,
+                task_id=tid,
+                worker_hostname="pod-live-owner",
+            )
+            is True
+        )
+
+        current_retries = 0
+        current_headers: dict[str, Any] = {}
+        scheduled_calls: list[dict[str, Any]] = []
+
+        # 5 actual bound-task deferrals (retries=0..4, crossing Celery's default 3)
+        for expected_deferral in range(1, 6):
+            with pytest.raises(CeleryRetry):
+                _invoke_bound_idempotent_delivery(
+                    "retryableidempotentjob",
+                    job.pk,
+                    tid,
+                    retries=current_retries,
+                    headers=current_headers,
+                    scheduled_calls=scheduled_calls,
+                )
+            assert len(scheduled_calls) == expected_deferral
+            last_call = scheduled_calls[-1]
+            assert last_call["retries"] == expected_deferral
+            assert (
+                last_call["headers"]["django_ergo_lease_deferrals"] == expected_deferral
+            )
+            assert last_call["headers"]["django_ergo_app_retries"] == 0
+            current_retries = last_call["retries"]
+            current_headers = dict(last_call["headers"])
+
+        assert attempt_events == []
+
+        # After lease expiry, full spec.max_retries=2 application retries still succeed
+        model_cls.objects.filter(pk=job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+        for expected_app_retry in (1, 2):
+            with pytest.raises(CeleryRetry):
+                _invoke_bound_idempotent_delivery(
+                    "retryableidempotentjob",
+                    job.pk,
+                    tid,
+                    retries=current_retries,
+                    headers=current_headers,
+                    scheduled_calls=scheduled_calls,
+                )
+            last_call = scheduled_calls[-1]
+            assert last_call["retries"] == 5 + expected_app_retry
+            assert last_call["headers"]["django_ergo_lease_deferrals"] == 5
+            assert last_call["headers"]["django_ergo_app_retries"] == expected_app_retry
+            current_retries = last_call["retries"]
+            current_headers = dict(last_call["headers"])
+
+        result = _invoke_bound_idempotent_delivery(
+            "retryableidempotentjob",
+            job.pk,
+            tid,
+            retries=current_retries,
+            headers=current_headers,
+            scheduled_calls=scheduled_calls,
+        )
+        assert result == "recovered-after-deferrals"
+        assert attempt_events == [1, 2, 3]
+        job.refresh_from_db()
+        assert job.async_sync_status == AsyncTaskStatus.COMPLETED
+    finally:
+        _cleanup_test_models([model_cls], [(model_cls, "sync")])
+
+
+@pytest.mark.django_db(transaction=True)
+def test_round2_p2_app_retry_exhaustion_after_prior_lease_deferrals():
+    attempt_events: list[int] = []
+    fail_before_success = {"remaining": 10}
+    model_cls = _make_retryable_idempotent_job_model(
+        attempt_events,
+        fail_before_success,
+    )
+    _register_test_models([model_cls])
+    try:
+        job = model_cls.objects.create(title="exhaust-after-defer")
+        tid = job.async_sync_start(dispatcher=lambda **_: None)
+        assert model_cls.async_sync_mark_in_progress(job.pk, task_id=tid) is True
+        model_cls.objects.filter(pk=job.pk).update(
+            async_sync_heartbeat_at=timezone.now() - timedelta(seconds=30),
+        )
+
+        scheduled_calls: list[dict[str, Any]] = []
+        current_retries = 4
+        current_headers: dict[str, Any] = {
+            "django_ergo_lease_deferrals": 4,
+            "django_ergo_app_retries": 0,
+        }
+        for expected_app_retry in (1, 2):
+            with pytest.raises(CeleryRetry):
+                _invoke_bound_idempotent_delivery(
+                    "retryableidempotentjob",
+                    job.pk,
+                    tid,
+                    retries=current_retries,
+                    headers=current_headers,
+                    scheduled_calls=scheduled_calls,
+                    hostname="pod-ex",
+                )
+            last_call = scheduled_calls[-1]
+            assert last_call["headers"]["django_ergo_app_retries"] == expected_app_retry
+            current_retries = last_call["retries"]
+            current_headers = dict(last_call["headers"])
+
+        with pytest.raises(ConnectionError, match="transient upstream error"):
+            _invoke_bound_idempotent_delivery(
+                "retryableidempotentjob",
+                job.pk,
+                tid,
+                retries=current_retries,
+                headers=current_headers,
+                scheduled_calls=scheduled_calls,
+                hostname="pod-ex",
+            )
+
+        assert attempt_events == [1, 2, 3]
+        job.refresh_from_db()
+        assert job.async_sync_status == AsyncTaskStatus.FAILED
+        assert job.async_sync_error == "transient upstream error"
+    finally:
+        _cleanup_test_models([model_cls], [(model_cls, "sync")])

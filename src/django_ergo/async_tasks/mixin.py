@@ -29,10 +29,12 @@ from django.utils import timezone
 from django_ergo.async_tasks.reaper import reap_stale_tasks
 from django_ergo.async_tasks.registry import TASK_NAME_ATTR
 from django_ergo.async_tasks.types import ACTIVE_STATUSES
+from django_ergo.async_tasks.types import APP_RETRIES_HEADER
 from django_ergo.async_tasks.types import CLAIM_TOKEN_HANDOFF
 from django_ergo.async_tasks.types import CLAIM_TOKEN_MAX_LENGTH
 from django_ergo.async_tasks.types import CLAIM_TOKEN_OWNER_PREFIX
 from django_ergo.async_tasks.types import CLAIM_TOKEN_PENDING
+from django_ergo.async_tasks.types import CLAIM_TOKEN_RETRY_PENDING_PREFIX
 from django_ergo.async_tasks.types import CURRENT_CELERY_EXECUTION
 from django_ergo.async_tasks.types import CURRENT_CELERY_TASK_ID
 from django_ergo.async_tasks.types import CURRENT_DISPATCH_EXECUTION_FLAG
@@ -40,6 +42,7 @@ from django_ergo.async_tasks.types import DEFAULT_LEASE_TIMEOUT_SECONDS
 from django_ergo.async_tasks.types import DEFAULT_PROGRESS_MIN_INTERVAL_SECONDS
 from django_ergo.async_tasks.types import DEFAULT_PROGRESS_MIN_PCT_DELTA
 from django_ergo.async_tasks.types import EXECUTION_PRESETS
+from django_ergo.async_tasks.types import LEASE_DEFERRALS_HEADER
 from django_ergo.async_tasks.types import MAX_PROGRESS_PCT
 from django_ergo.async_tasks.types import MIN_PROGRESS_PCT
 from django_ergo.async_tasks.types import RUN_ID_MAX_LENGTH
@@ -75,6 +78,7 @@ _IN_PROCESS_LOCKS: set[int] = set()
 _PROGRESS_STORE_LOCK = threading.Lock()
 _PROGRESS_STATE_ATTR = "_django_ergo_progress_state"
 _ACTIVE_LEASE_ATTR = "_django_ergo_active_leases"
+_HANDOFF_AUTH_ATTR = "_django_ergo_handoff_auth"
 _MIN_RECLAIM_BACKOFF_SECONDS = 0.5
 
 
@@ -116,8 +120,32 @@ def _set_active_lease(
     store[task_name] = lease
 
 
-def _clear_active_lease(instance: models.Model, task_name: str) -> None:
-    store = getattr(instance, _ACTIVE_LEASE_ATTR, None)
+def _get_handoff_auth(
+    instance: models.Model,
+    task_name: str,
+) -> str | None:
+    store = getattr(instance, _HANDOFF_AUTH_ATTR, None)
+    if isinstance(store, dict):
+        run_id = store.get(task_name)
+        if isinstance(run_id, str) and run_id:
+            return run_id
+    return None
+
+
+def _set_handoff_auth(
+    instance: models.Model,
+    task_name: str,
+    run_id: str,
+) -> None:
+    store = getattr(instance, _HANDOFF_AUTH_ATTR, None)
+    if not isinstance(store, dict):
+        store = {}
+        setattr(instance, _HANDOFF_AUTH_ATTR, store)
+    store[task_name] = run_id
+
+
+def _clear_handoff_auth(instance: models.Model, task_name: str) -> None:
+    store = getattr(instance, _HANDOFF_AUTH_ATTR, None)
     if isinstance(store, dict):
         store.pop(task_name, None)
 
@@ -482,7 +510,7 @@ def _start_task(  # noqa: PLR0913 - public start() exposes explicit options clea
         if not updated:
             _raise_start_rejected(cls, pk, spec)
         _sync_fields(instance, queued_values)
-        _clear_active_lease(instance, spec.task_name)
+        _clear_handoff_auth(instance, spec.task_name)
         _reset_progress_state(instance, spec.task_name)
         if use_on_commit:
             transaction.on_commit(_enqueue)
@@ -497,6 +525,18 @@ def _continuation_owner_filters(
     instance: models.Model,
     spec: AsyncTaskSpec,
 ) -> tuple[dict[str, Any], str]:
+    handoff_run_id = _get_handoff_auth(instance, spec.task_name)
+    if handoff_run_id is not None:
+        return (
+            {
+                "pk": instance.pk,
+                spec.status_field: AsyncTaskStatus.IN_PROGRESS,
+                spec.run_id_field: handoff_run_id,
+                spec.claim_token_field: CLAIM_TOKEN_HANDOFF,
+            },
+            handoff_run_id,
+        )
+
     lease = _get_active_lease(instance, spec.task_name)
     if lease is not None:
         return (
@@ -569,7 +609,7 @@ def _continue_task(  # noqa: PLR0913 - mirrors continue() explicit options
     setattr(instance, spec.task_id_field, task_id)
     setattr(instance, spec.claim_token_field, CLAIM_TOKEN_PENDING)
     setattr(instance, spec.heartbeat_at_field, now)
-    _clear_active_lease(instance, spec.task_name)
+    _clear_handoff_auth(instance, spec.task_name)
 
     def _enqueue_next() -> Any:
         return _dispatch_with_failure_guard(
@@ -646,10 +686,14 @@ def _defer_active_lease(  # noqa: PLR0913 - explicit lease deferral context
     lease_exc = AsyncTaskLeaseActiveError(msg)
     _mark_dispatch_execution_entered()
     if exec_ctx is not None and exec_ctx.retry_fn is not None and not exec_ctx.is_eager:
+        next_headers = dict(exec_ctx.headers)
+        next_headers[LEASE_DEFERRALS_HEADER] = exec_ctx.lease_deferrals + 1
+        next_headers[APP_RETRIES_HEADER] = exec_ctx.effective_app_retries
         raise exec_ctx.retry_fn(
             exc=lease_exc,
             countdown=countdown,
             max_retries=None,
+            headers=next_headers,
         ) from lease_exc
     raise lease_exc
 
@@ -782,13 +826,14 @@ def _claim_continuation_delivery(  # noqa: PLR0913 - explicit claim CAS argument
     is_direct: bool,
     resolved_hostname: str,
     now: datetime,
+    expected_claim_token: str = CLAIM_TOKEN_PENDING,
 ) -> str | None:
     new_claim_token = _make_owner_token()
     fallback_run_id = uuid.uuid4().hex
     filters: dict[str, Any] = {
         "pk": pk,
         spec.status_field: AsyncTaskStatus.IN_PROGRESS,
-        spec.claim_token_field: CLAIM_TOKEN_PENDING,
+        spec.claim_token_field: expected_claim_token,
     }
     if not is_direct:
         filters[spec.task_id_field] = delivery_task_id
@@ -961,7 +1006,13 @@ def _claim_for_execution(  # noqa: PLR0913 - explicit claim identity and mode
         return None
     resolved_hostname = resolve_worker_hostname(worker_hostname)
 
+    app_retries = ctx.effective_app_retries if ctx is not None else 0
     if continuation:
+        expected_claim_token = (
+            f"{CLAIM_TOKEN_RETRY_PENDING_PREFIX}{app_retries}"
+            if app_retries > 0
+            else CLAIM_TOKEN_PENDING
+        )
         claim_token = _claim_continuation_delivery(
             cls,
             pk,
@@ -970,6 +1021,7 @@ def _claim_for_execution(  # noqa: PLR0913 - explicit claim identity and mode
             is_direct=is_direct,
             resolved_hostname=resolved_hostname,
             now=now,
+            expected_claim_token=expected_claim_token,
         )
     else:
         claim_token = _claim_initial_delivery(
@@ -1187,7 +1239,7 @@ def _mark_failed(
     ).update(**fail_values)
     if updated:
         _sync_fields(instance, fail_values)
-        _clear_active_lease(instance, spec.task_name)
+        _clear_handoff_auth(instance, spec.task_name)
 
 
 def _should_retry_exception(
@@ -1202,7 +1254,7 @@ def _should_retry_exception(
         return False
     if exec_ctx is None or exec_ctx.retry_fn is None:
         return False
-    if exec_ctx.retries >= spec.max_retries:
+    if exec_ctx.effective_app_retries >= spec.max_retries:
         return False
     return not _is_cancel_requested_task(instance, spec)
 
@@ -1251,11 +1303,11 @@ def _handle_continuation_result(
             return None
         setattr(instance, spec.claim_token_field, CLAIM_TOKEN_HANDOFF)
         setattr(instance, spec.heartbeat_at_field, now)
-        _clear_active_lease(instance, spec.task_name)
 
         def _run_custom_dispatch() -> Any:
             execution_flag = [False]
             flag_token = CURRENT_DISPATCH_EXECUTION_FLAG.set(execution_flag)
+            _set_handoff_auth(instance, spec.task_name, lease.run_id)
             try:
                 return dispatch_fn()
             except Exception as exc:
@@ -1289,6 +1341,7 @@ def _handle_continuation_result(
                 _safe_refresh_task_fields(instance, spec)
                 return None
             finally:
+                _clear_handoff_auth(instance, spec.task_name)
                 CURRENT_DISPATCH_EXECUTION_FLAG.reset(flag_token)
 
         transaction.on_commit(_run_custom_dispatch)
@@ -1348,7 +1401,7 @@ def _finalize_completed(
         state["dirty_text"] = False
     if updated:
         _sync_fields(instance, complete_values)
-        _clear_active_lease(instance, spec.task_name)
+        _clear_handoff_auth(instance, spec.task_name)
         getattr(instance, f"{spec.prefix}_on_complete")()
     else:
         logger.info(
@@ -1381,15 +1434,20 @@ def _cleanup_run_resources(
             )
 
 
-def _prepare_retry_handoff(
+def _prepare_retry_handoff(  # noqa: PLR0913 - explicit retry handoff CAS inputs
     cls: type[models.Model],
     instance: models.Model,
     spec: AsyncTaskSpec,
     worker_hostname: str,
     lease: ExecutionLease,
+    *,
+    next_app_retry: int = 1,
 ) -> bool:
     _flush_progress_task(instance, spec, lease=lease)
     now = timezone.now()
+    retry_claim_token = (
+        f"{CLAIM_TOKEN_RETRY_PENDING_PREFIX}{max(1, int(next_app_retry))}"
+    )
     updated = cls.objects.filter(
         pk=instance.pk,
         **{
@@ -1399,16 +1457,16 @@ def _prepare_retry_handoff(
         },
     ).update(
         **{
-            spec.claim_token_field: CLAIM_TOKEN_PENDING,
+            spec.claim_token_field: retry_claim_token,
             spec.heartbeat_at_field: now,
             spec.worker_hostname_field: worker_hostname,
         }
     )
     if updated:
-        setattr(instance, spec.claim_token_field, CLAIM_TOKEN_PENDING)
+        setattr(instance, spec.claim_token_field, retry_claim_token)
         setattr(instance, spec.heartbeat_at_field, now)
         setattr(instance, spec.worker_hostname_field, worker_hostname)
-        _clear_active_lease(instance, spec.task_name)
+        _clear_handoff_auth(instance, spec.task_name)
         return True
     return False
 
@@ -1419,13 +1477,25 @@ def _invoke_celery_retry(
     exc: Exception,
 ) -> Any:
     assert exec_ctx.retry_fn is not None
+    next_app_retries = exec_ctx.effective_app_retries + 1
+    next_headers = dict(exec_ctx.headers)
+    next_headers[APP_RETRIES_HEADER] = next_app_retries
+    if exec_ctx.lease_deferrals > 0:
+        next_headers[LEASE_DEFERRALS_HEADER] = exec_ctx.lease_deferrals
+    remaining_app_retries = max(1, spec.max_retries - exec_ctx.effective_app_retries)
+    celery_max_retries = exec_ctx.retries + remaining_app_retries
     if exec_ctx.is_eager:
         return exec_ctx.retry_fn(
             exc=exc,
-            max_retries=spec.max_retries,
+            max_retries=celery_max_retries,
+            headers=next_headers,
             throw=False,
         )
-    raise exec_ctx.retry_fn(exc=exc, max_retries=spec.max_retries) from exc
+    raise exec_ctx.retry_fn(
+        exc=exc,
+        max_retries=celery_max_retries,
+        headers=next_headers,
+    ) from exc
 
 
 def _expected_lock_statuses(
@@ -1532,6 +1602,7 @@ def _run_task(  # noqa: PLR0911,PLR0913 - orchestrates full guarded run lifecycl
                     spec,
                     worker_hostname,
                     lease,
+                    next_app_retry=exec_ctx.effective_app_retries + 1,
                 ):
                     logger.info(
                         "Skipping retry for %s(%s): run ownership lost",
@@ -1598,7 +1669,7 @@ def _cancel_task(  # noqa: PLR0913 - mirrors cancel() explicit parameters
             return False
 
         _sync_fields(instance, cancel_values)
-        _clear_active_lease(instance, spec.task_name)
+        _clear_handoff_auth(instance, spec.task_name)
 
         def _after_cancel_commit() -> None:
             if cancelled_task_id:
@@ -1636,7 +1707,7 @@ def _reset_task(instance: models.Model, spec: AsyncTaskSpec) -> None:
     if instance.pk is not None:
         type(instance).objects.filter(pk=instance.pk).update(**values)
     _sync_fields(instance, values)
-    _clear_active_lease(instance, spec.task_name)
+    _clear_handoff_auth(instance, spec.task_name)
     _reset_progress_state(instance, spec.task_name)
 
 

@@ -3,28 +3,26 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from types import MethodType
-from typing import TYPE_CHECKING
 from typing import Any
 
 from django.apps import apps
 
 from django_ergo.async_tasks.reaper import reap_all_stale_tasks
+from django_ergo.async_tasks.types import APP_RETRIES_HEADER
+from django_ergo.async_tasks.types import CONTINUATION_HEADER
 from django_ergo.async_tasks.types import CURRENT_CELERY_EXECUTION
 from django_ergo.async_tasks.types import CURRENT_CELERY_TASK_ID
+from django_ergo.async_tasks.types import LEASE_DEFERRALS_HEADER
 from django_ergo.async_tasks.types import AsyncTaskError
 from django_ergo.async_tasks.types import AsyncTaskStatus
 from django_ergo.async_tasks.types import CeleryExecutionContext
 from django_ergo.async_tasks.types import validate_task_name
 
-if TYPE_CHECKING:
-    from collections.abc import Mapping
-
 logger = logging.getLogger(__name__)
-
-CONTINUATION_HEADER = "django_ergo_continuation"
 
 try:
     from celery import current_app
@@ -51,25 +49,48 @@ class DispatchRequest:
     continuation: bool = False
 
 
+def _parse_non_negative_int(value: Any, default: int = 0) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0, parsed)
+
+
 def _context_from_celery_task(task_self: Any) -> CeleryExecutionContext:
     req = getattr(task_self, "request", None)
     task_id = getattr(req, "id", None)
     hostname = getattr(req, "hostname", None)
-    retries = int(getattr(req, "retries", 0) or 0)
+    retries = _parse_non_negative_int(getattr(req, "retries", 0), default=0)
     is_eager = bool(getattr(req, "is_eager", False))
     called_directly = bool(getattr(req, "called_directly", False))
-    headers = getattr(req, "headers", None) or {}
+    raw_headers = getattr(req, "headers", None)
+    headers = dict(raw_headers) if isinstance(raw_headers, Mapping) else {}
     has_continuation_header = bool(headers.get(CONTINUATION_HEADER, False))
-    continuation = has_continuation_header or retries > 0
+    lease_deferrals = _parse_non_negative_int(
+        headers.get(LEASE_DEFERRALS_HEADER, 0),
+        default=0,
+    )
+    if APP_RETRIES_HEADER in headers:
+        app_retries = _parse_non_negative_int(
+            headers.get(APP_RETRIES_HEADER, 0),
+            default=0,
+        )
+    else:
+        app_retries = max(0, retries - lease_deferrals)
+    continuation = has_continuation_header or app_retries > 0
     retry_fn = None if called_directly else getattr(task_self, "retry", None)
     return CeleryExecutionContext(
         task_id=task_id,
         hostname=hostname,
         retries=retries,
+        lease_deferrals=lease_deferrals,
+        app_retries=app_retries,
         is_eager=is_eager,
         called_directly=called_directly,
         continuation=continuation,
         has_continuation_header=has_continuation_header,
+        headers=headers,
         retry_fn=retry_fn,
     )
 
@@ -162,6 +183,7 @@ if shared_task is not None:
         bind=True,
         acks_late=True,
         reject_on_worker_lost=True,
+        max_retries=None,
         name="django_ergo.async_tasks.run_model_async_task_idempotent",
     )
     def run_model_async_task_idempotent(

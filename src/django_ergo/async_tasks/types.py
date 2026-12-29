@@ -7,6 +7,7 @@ import re
 import socket
 from contextvars import ContextVar
 from dataclasses import dataclass
+from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -25,7 +26,11 @@ RUN_ID_MAX_LENGTH = 64
 CLAIM_TOKEN_MAX_LENGTH = 64
 CLAIM_TOKEN_OWNER_PREFIX = "owner:"  # noqa: S105 - DB lease state marker, not a credential
 CLAIM_TOKEN_PENDING = "pending"  # noqa: S105 - DB lease state marker, not a credential
+CLAIM_TOKEN_RETRY_PENDING_PREFIX = "retry_pending:"  # noqa: S105 - DB lease state marker, not a credential
 CLAIM_TOKEN_HANDOFF = "handoff"  # noqa: S105 - DB lease state marker, not a credential
+CONTINUATION_HEADER = "django_ergo_continuation"
+LEASE_DEFERRALS_HEADER = "django_ergo_lease_deferrals"
+APP_RETRIES_HEADER = "django_ergo_app_retries"
 DEFAULT_PROGRESS_MIN_INTERVAL_SECONDS = 1.0
 DEFAULT_PROGRESS_MIN_PCT_DELTA = 5
 DEFAULT_LEASE_TIMEOUT_SECONDS = 300.0
@@ -58,11 +63,21 @@ class CeleryExecutionContext:
     task_id: str | None = None
     hostname: str | None = None
     retries: int = 0
+    lease_deferrals: int = 0
+    app_retries: int | None = None
     is_eager: bool = False
     called_directly: bool = False
     continuation: bool = False
     has_continuation_header: bool = False
+    headers: Mapping[str, Any] = field(default_factory=dict)
     retry_fn: Callable[..., Any] | None = None
+
+    @property
+    def effective_app_retries(self) -> int:
+        """Return application retry count excluding lease-active deferrals."""
+        if self.app_retries is not None:
+            return max(0, self.app_retries)
+        return max(0, self.retries - max(0, self.lease_deferrals))
 
 
 @dataclass(frozen=True)
