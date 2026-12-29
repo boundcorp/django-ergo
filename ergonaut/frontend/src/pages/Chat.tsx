@@ -1,3 +1,4 @@
+import { TurnStepper } from '../components/TurnStepper'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 import type {
@@ -1086,96 +1087,99 @@ export function Chat({ onChange }: { onChange: () => void }) {
           refreshKey={detail.messages.length}
           onClose={() => setOpenPin(null)}
         />
-        <div
-          ref={transcript}
-          onScroll={onTranscriptScroll}
-          className={`chat-transcript relative min-h-24 flex-1 overflow-y-auto px-4 py-5 sm:px-6 ${openPin ? 'hidden' : ''}`}
-        >
-          {detail.has_more && (
-            <div className="mb-4 flex justify-center">
-              <button
-                ref={seeMore}
-                type="button"
-                data-see-more
-                disabled={loadingOlder}
-                aria-busy={loadingOlder}
-                title={olderError ? 'Could not load older messages. Press to try again.' : 'Load older messages'}
-                className="rounded-full border border-stroke px-3 py-1 text-xs text-muted hover:bg-raised disabled:opacity-50"
-                onClick={() => void loadOlder('manual')}
-              >
-                {loadingOlder ? 'Loading…' : 'See more'}
-              </button>
-              <span className="sr-only" aria-live="polite">
-                {loadingOlder
-                  ? 'Loading older messages'
-                  : olderError
-                    ? 'Could not load older messages. Press See more to try again.'
-                    : ''}
-              </span>
-            </div>
-          )}
-          <Transcript
-            messages={detail.messages}
-            calls={detail.calls}
-            compactions={detail.compactions}
-            sessionId={detail.session.id}
-            files={files}
-            complete={!detail.has_more}
-            sent={detail.sent}
-            workers={detail.workers}
-            highlight={target}
-            voiceSessions={voiceSessions}
-          />
-          {(detail.inbox ?? []).map(item => (
-            <div key={item.id} className="mt-3 flex flex-col items-end">
-              <div className="max-w-[80%] rounded-card border border-accent bg-indigo-tint px-4 py-3 text-ink">
-                <Markdown text={item.text} />
-                {item.files > 0 && <span className="text-xs opacity-80">📎 {item.files}</span>}
+        <div className={`relative flex min-h-24 flex-1 flex-col ${openPin ? 'hidden' : ''}`}>
+          <div
+            ref={transcript}
+            onScroll={onTranscriptScroll}
+            className={`chat-transcript relative min-h-24 flex-1 overflow-y-auto px-4 py-5 sm:px-6 md:pr-12 ${openPin ? 'hidden' : ''}`}
+          >
+            {detail.has_more && (
+              <div className="mb-4 flex justify-center">
+                <button
+                  ref={seeMore}
+                  type="button"
+                  data-see-more
+                  disabled={loadingOlder}
+                  aria-busy={loadingOlder}
+                  title={olderError ? 'Could not load older messages. Press to try again.' : 'Load older messages'}
+                  className="rounded-full border border-stroke px-3 py-1 text-xs text-muted hover:bg-raised disabled:opacity-50"
+                  onClick={() => void loadOlder('manual')}
+                >
+                  {loadingOlder ? 'Loading…' : 'See more'}
+                </button>
+                <span className="sr-only" aria-live="polite">
+                  {loadingOlder
+                    ? 'Loading older messages'
+                    : olderError
+                      ? 'Could not load older messages. Press See more to try again.'
+                      : ''}
+                </span>
               </div>
-              <div className="mt-1 flex items-center gap-2 text-xs text-zinc-500">
-                <span>Waiting for the model's next step</span>
-                {item.id && (
-                  <button
-                    className="rounded border border-zinc-300 px-1.5 hover:border-red-400 hover:text-red-600 dark:border-zinc-700"
-                    title="Take this message back before the model sees it; its text goes back to the message box"
-                    onClick={() => unsendMessage(item.id)}
-                  >
-                    Unsend
-                  </button>
+            )}
+            <Transcript
+              messages={detail.messages}
+              calls={detail.calls}
+              compactions={detail.compactions}
+              sessionId={detail.session.id}
+              files={files}
+              complete={!detail.has_more}
+              sent={detail.sent}
+              workers={detail.workers}
+              highlight={target}
+              voiceSessions={voiceSessions}
+            />
+            {(detail.inbox ?? []).map(item => (
+              <div key={item.id} className="mt-3 flex flex-col items-end">
+                <div className="max-w-[80%] rounded-card border border-accent bg-indigo-tint px-4 py-3 text-ink">
+                  <Markdown text={item.text} />
+                  {item.files > 0 && <span className="text-xs opacity-80">📎 {item.files}</span>}
+                </div>
+                <div className="mt-1 flex items-center gap-2 text-xs text-zinc-500">
+                  <span>Waiting for the model's next step</span>
+                  {item.id && (
+                    <button
+                      className="rounded border border-zinc-300 px-1.5 hover:border-red-400 hover:text-red-600 dark:border-zinc-700"
+                      title="Take this message back before the model sees it; its text goes back to the message box"
+                      onClick={() => unsendMessage(item.id)}
+                    >
+                      Unsend
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+            {echo && !(detail.inbox ?? []).some(item => item.text === echo) && (
+              <div className="mt-3 flex flex-col items-end gap-1">
+                {sentFiles.map(file => (
+                  <div key={file.id} className="max-w-[80%]">
+                    <AttachmentView id={file.id} label={file.filename} image={file.image} audio={file.audio} />
+                  </div>
+                ))}
+                {(!sentFiles.length || echo !== sentFiles.map(f => f.filename).join(', ')) && (
+                  <div className="max-w-[80%] rounded-card bg-indigo-tint px-4 py-3 text-ink">
+                    <Markdown text={echo} />
+                  </div>
                 )}
               </div>
-            </div>
-          ))}
-          {echo && !(detail.inbox ?? []).some(item => item.text === echo) && (
-            <div className="mt-3 flex flex-col items-end gap-1">
-              {sentFiles.map(file => (
-                <div key={file.id} className="max-w-[80%]">
-                  <AttachmentView id={file.id} label={file.filename} image={file.image} audio={file.audio} />
-                </div>
-              ))}
-              {(!sentFiles.length || echo !== sentFiles.map(f => f.filename).join(', ')) && (
-                <div className="max-w-[80%] rounded-card bg-indigo-tint px-4 py-3 text-ink">
-                  <Markdown text={echo} />
-                </div>
-              )}
-            </div>
-          )}
-          {thinking && (
-            <div className="mt-3 text-sm text-zinc-500">
-              {stopping ? 'Stopping…' : pending && !lastCall?.status?.startsWith('in_') ? 'Queued…' : 'Thinking…'}
-            </div>
-          )}
-          {scrolledUp && (
-            <div className="pointer-events-none sticky bottom-2 flex h-0 justify-center">
-              <button
-                className="pointer-events-auto -translate-y-full rounded-full border border-stroke bg-surface px-3 py-1 text-xs text-ink shadow-md hover:bg-raised"
-                title="Jump to the latest message"
-                onClick={() => toBottom('smooth')}
-              >
-                ↓ {unseen ? 'New messages' : 'Jump to bottom'}
-              </button>
-            </div>
-          )}
+            )}
+            {thinking && (
+              <div className="mt-3 text-sm text-zinc-500">
+                {stopping ? 'Stopping…' : pending && !lastCall?.status?.startsWith('in_') ? 'Queued…' : 'Thinking…'}
+              </div>
+            )}
+            {scrolledUp && (
+              <div className="pointer-events-none sticky bottom-2 flex h-0 justify-center">
+                <button
+                  className="pointer-events-auto -translate-y-full rounded-full border border-stroke bg-surface px-3 py-1 text-xs text-ink shadow-md hover:bg-raised"
+                  title="Jump to the latest message"
+                  onClick={() => toBottom('smooth')}
+                >
+                  ↓ {unseen ? 'New messages' : 'Jump to bottom'}
+                </button>
+              </div>
+            )}
+          </div>
+          <TurnStepper messages={detail.messages} transcriptRef={transcript} />
         </div>
         <ApprovalPanel
           waiting={waiting}
