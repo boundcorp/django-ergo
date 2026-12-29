@@ -289,7 +289,7 @@ While active, `paid_dispatch_problem()`, `check_unguarded_dispatch()`,
 
 ## 5. Cost Ledger Extensions (`django_ergo.costs`)
 
-- **Nullable `CostOperation.owner` (migration `0075_costoperation_nullable_owner`)**:
+- **Nullable `CostOperation.owner` (migration `0076_costoperation_nullable_owner`)**:
   allows background/system operations without a Django `User` while retaining
   `on_delete=models.PROTECT`.
 - **Strict authorization preserved**:

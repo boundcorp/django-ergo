@@ -8,7 +8,7 @@ from django.db import models
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("django_ergo", "0074_fireworks_metered_engine_type"),
+        ("django_ergo", "0075_thread_tags"),
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 
