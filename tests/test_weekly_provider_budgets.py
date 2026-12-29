@@ -737,5 +737,6 @@ def test_convert_period_between_weekly_and_cumulative_is_explicit_both_ways(cloc
 
 def test_only_weekly_and_cumulative_periods_exist():
     assert weekly.WEEKLY == "iso_week_utc"
-    with pytest.raises(ValueError, match="cumulative or iso_week_utc"):
+    assert weekly.ROLLING_7D == "rolling_7d"
+    with pytest.raises(ValueError, match="cumulative, iso_week_utc, or rolling_7d"):
         weekly.validate_pool_period("calendar_month_utc", 0, [])

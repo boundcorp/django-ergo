@@ -43,57 +43,45 @@ PolicyError: they belong to private inference, not tools.
 from __future__ import annotations
 
 import copy
-import difflib
 import hashlib
 import importlib.util
 import inspect
-import json
 import logging
 import os
 import re
 import sys
-import types
 from dataclasses import dataclass
 from dataclasses import field
 from typing import TYPE_CHECKING
 from typing import Any
-from typing import Union
-from typing import get_args
-from typing import get_origin
-from typing import get_type_hints
 
-from asgiref.sync import sync_to_async
-
-from django_ergo.conversation.adapters import OpenAIToolAdapter
-from django_ergo.conversation.images import ToolResult
-from django_ergo.conversation.images import as_tool_result
+from django_ergo.conversation.images import ToolResult  # noqa: F401
+from django_ergo.conversation.images import as_tool_result  # noqa: F401
 from django_ergo.conversation.inference_policy import PolicyError
-from django_ergo.conversation.tool_dispatch import ToolError
-from django_ergo.conversation.toolkit import ApprovalPreview
-from django_ergo.conversation.toolkit import AutoApproveDecision
-from django_ergo.conversation.toolkit import Toolkit
+from django_ergo.conversation.tool_dispatch import ToolError  # noqa: F401
+from django_ergo.conversation.toolkit import _JSON_TYPES  # noqa: F401
+from django_ergo.conversation.toolkit import ApprovalPreview  # noqa: F401
+from django_ergo.conversation.toolkit import AutoApproveDecision  # noqa: F401
+from django_ergo.conversation.toolkit import FunctionToolkit as BaseFunctionToolkit
+from django_ergo.conversation.toolkit import ToolDef
+from django_ergo.conversation.toolkit import Toolkit  # noqa: F401
 from django_ergo.conversation.toolkit import approval_decision
 from django_ergo.conversation.toolkit import auto_approved
+from django_ergo.conversation.toolkit import build_tool_def
+from django_ergo.conversation.toolkit import check_arguments  # noqa: F401
+from django_ergo.conversation.toolkit import infer_parameters
+from django_ergo.conversation.toolkit import parameter_schema
 from django_ergo.protected_env import is_protected_env
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Iterable
     from pathlib import Path
 
     from django_ergo.bots.runtime import Bot
-    from django_ergo.conversation.adapters import ToolAdapter
     from django_ergo.conversation.models import ConversationSession
 
 logger = logging.getLogger(__name__)
-
-_JSON_TYPES = {
-    str: "string",
-    int: "integer",
-    float: "number",
-    bool: "boolean",
-    list: "array",
-    dict: "object",
-}
 
 
 @dataclass
@@ -264,114 +252,8 @@ class ToolContext:
 
 
 @dataclass
-class BotTool:
-    name: str
-    description: str
-    function: Callable
-    parameters: dict
-    required: list[str]
-    requires_approval: bool = False
-    approval_preview: Callable | None = None
-    takes_context: bool = False
-    seed: bool = False  # run before the chat's first model call (see FunctionToolkit)
-    auto_approve: Callable | None = None
-    revalidate_pending: bool = False
-    repeat_safe: bool = False
-
-    def json_schema(self) -> dict:
-        return {
-            "type": "object",
-            "properties": self.parameters,
-            "required": self.required,
-        }
-
-
-def check_arguments(tool: BotTool, arguments: dict) -> None:
-    """Refuse a call that can't bind, before the function runs.
-
-    Missing required arguments always fail. Unknown names fail only when the
-    function takes no ``**kwargs`` and the name isn't declared either, so a
-    tool that accepts extras keeps working. Types are not checked.
-    """
-    if not isinstance(arguments, dict):
-        msg = "arguments must be an object"
-        raise ToolError(
-            msg,
-            tool=tool.name,
-            category="invalid_arguments",
-            retryable=True,
-            state_changed="no",
-        )
-    defaulted = _defaulted_names(tool)
-    missing = [
-        name
-        for name in tool.required
-        if name not in arguments and name not in defaulted
-    ]
-    problems = []
-    fields: dict[str, Any] = {}
-    if missing:
-        problems.append(f"missing required argument(s): {', '.join(missing)}")
-        fields["missing"] = missing
-    unknown = _unknown_arguments(tool, arguments)
-    if unknown:
-        known = _accepted_names(tool)
-        notes = []
-        for name in unknown:
-            close = difflib.get_close_matches(name, known, n=1)
-            notes.append(f"{name} (did you mean {close[0]}?)" if close else name)
-        problems.append(f"unknown argument(s): {', '.join(notes)}")
-        fields["unknown"] = unknown
-    if problems:
-        if known_names := sorted(tool.parameters):
-            problems.append(f"{tool.name} takes: {', '.join(known_names)}")
-        raise ToolError(
-            "; ".join(problems),
-            tool=tool.name,
-            category="invalid_arguments",
-            retryable=True,
-            state_changed="no",
-            **fields,
-        )
-
-
-def _defaulted_names(tool: BotTool) -> set[str]:
-    """Parameters the function fills in itself, even if the schema lists them.
-
-    A schema's ``required`` can be wider than the signature (an explicit
-    ``parameters=`` with no ``required=`` lists every parameter), and calls
-    that omit those have always worked, so they stay valid.
-    """
-    try:
-        params = inspect.signature(tool.function).parameters.values()
-    except (TypeError, ValueError):
-        return set()
-    return {p.name for p in params if p.default is not p.empty}
-
-
-def _accepted_names(tool: BotTool) -> list[str]:
-    names = set(tool.parameters)
-    try:
-        params = list(inspect.signature(tool.function).parameters.values())
-    except (TypeError, ValueError):
-        return sorted(names)
-    if tool.takes_context and params:
-        params = params[1:]
-    names.update(
-        p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
-    )
-    return sorted(names)
-
-
-def _unknown_arguments(tool: BotTool, arguments: dict) -> list[str]:
-    try:
-        params = inspect.signature(tool.function).parameters.values()
-    except (TypeError, ValueError):
-        return []  # can't inspect it: leave it to the function
-    if any(p.kind is p.VAR_KEYWORD for p in params):
-        return []
-    accepted = set(_accepted_names(tool))
-    return sorted(name for name in arguments if name not in accepted)
+class BotTool(ToolDef):
+    """Bot-scoped tool definition (thin subclass of ``conversation.toolkit.ToolDef``)."""
 
 
 @dataclass
@@ -395,38 +277,15 @@ class PageAction:
 
 
 def _parameter_schema(hint) -> dict:
-    """Infer the supported JSON shape, including optional typed lists."""
-    origin = get_origin(hint)
-    if origin in (Union, types.UnionType):
-        choices = [item for item in get_args(hint) if item is not type(None)]
-        if len(choices) == 1:
-            return _parameter_schema(choices[0])
-    schema = {"type": _JSON_TYPES.get(origin or hint, "string")}
-    if schema["type"] == "array":
-        args = get_args(hint)
-        schema["items"] = _parameter_schema(args[0]) if args else {}
-    return schema
+    """Infer the supported JSON shape, delegating to ``conversation.toolkit``."""
+    return parameter_schema(hint)
 
 
 def _infer_parameters(func: Callable, skip_first: bool) -> tuple[dict, list[str]]:
-    signature = inspect.signature(func)
-    try:
-        hints = get_type_hints(func)
-    except Exception:  # noqa: BLE001 — unresolvable annotations: fall back to strings
-        hints = {}
-    properties: dict[str, dict] = {}
-    required: list[str] = []
-    params = list(signature.parameters.values())
-    if skip_first and params:
-        params = params[1:]
-    for param in params:
-        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
-            continue
-        hint = hints.get(param.name, str)
-        properties[param.name] = _parameter_schema(hint)
-        if param.default is inspect.Parameter.empty:
-            required.append(param.name)
-    return properties, required
+    props, req, _defs, _types = infer_parameters(
+        func, skip_first=skip_first, include_defaults=False
+    )
+    return props, req
 
 
 def bot_tool(  # noqa: PLR0913
@@ -446,6 +305,8 @@ def bot_tool(  # noqa: PLR0913
 ):
     """Mark a function as a bot tool. Usable bare (@bot_tool) or with options.
 
+    Thin wrapper over ``django_ergo.conversation.toolkit.build_tool_def``.
+
     ``seed=True`` (for a tool without required parameters) runs it before the
     chat's first model call while its skill is loaded, and writes the result
     into the history as if the model had called it (every turn in window
@@ -460,21 +321,12 @@ def bot_tool(  # noqa: PLR0913
     """
 
     def decorate(fn: Callable) -> Callable:
-        if parameters is not None:
-            props = parameters
-            req = list(parameters.keys()) if required is None else list(required)
-        else:
-            props, req = _infer_parameters(fn, skip_first=takes_context)
-        fn_name = getattr(fn, "__name__", type(fn).__name__)
-        if seed and req:
-            msg = f"{fn_name}: a seeded tool can't have required parameters"
-            raise ValueError(msg)
-        fn.__bot_tool__ = BotTool(
-            name=name or fn_name,
-            description=description or (inspect.getdoc(fn) or fn_name),
-            function=fn,
-            parameters=props,
-            required=req,
+        tool_def = build_tool_def(
+            fn,
+            name=name,
+            description=description,
+            parameters=parameters,
+            required=required,
             requires_approval=requires_approval,
             auto_approve=auto_approve,
             revalidate_pending=revalidate_pending,
@@ -482,7 +334,11 @@ def bot_tool(  # noqa: PLR0913
             approval_preview=approval_preview,
             takes_context=takes_context,
             seed=seed,
+            include_defaults=False,
+            tool_cls=BotTool,
         )
+        fn.__bot_tool__ = tool_def
+        fn.__ergo_tool__ = tool_def
         return fn
 
     return decorate(func) if func is not None else decorate
@@ -580,201 +436,32 @@ def bot_context(
     return decorate(func) if func is not None else decorate
 
 
-class FunctionToolkit(Toolkit):
+class FunctionToolkit(BaseFunctionToolkit):
     """A Toolkit made of @bot_tool functions, bound to a ToolContext."""
 
     def __init__(
         self,
-        tools: list[BotTool],
+        tools: Iterable[ToolDef | Callable],
         context: ToolContext | None = None,
         *,
         seed: list[str] | None = None,
     ):
-        self.tools = {tool.name: tool for tool in tools}
-        if len(self.tools) != len(tools):
-            msg = "Duplicate bot tool names"
-            raise ValueError(msg)
-        self.context = context or ToolContext()
-        # Tools (taking no arguments) whose results start every session.
-        if seed is None:
-            seed = [tool.name for tool in tools if tool.seed]
-        self.seed = [name for name in seed if name in self.tools]
-
-    def pre_seeds(self):
-        from django_ergo.conversation.structured import PreSeedCall
-
-        return [
-            PreSeedCall(
-                name,
-                {},
-                lambda arguments, name=name: self.execute_tool(name, arguments),
-            )
-            for name in self.seed
-        ]
+        super().__init__(tools, context=context or ToolContext(), seed=seed)
 
     @classmethod
     def from_functions(
-        cls, functions: list[Callable], context: ToolContext | None = None
+        cls, functions: Iterable[Callable], context: ToolContext | None = None
     ) -> FunctionToolkit:
         tools = []
         for fn in functions:
-            tool = getattr(fn, "__bot_tool__", None)
+            tool = getattr(fn, "__bot_tool__", None) or getattr(
+                fn, "__ergo_tool__", None
+            )
             if tool is None:
                 bot_tool(fn)
                 tool = fn.__bot_tool__
             tools.append(tool)
         return cls(tools, context)
-
-    def has_tool(self, tool_name: str) -> bool:
-        return tool_name in self.tools
-
-    def requires_approval(self, tool_name: str) -> bool:
-        return self.tools[tool_name].requires_approval
-
-    def repeat_safe(self, tool_name: str) -> bool:
-        tool = self.tools.get(tool_name)
-        return bool(tool and tool.repeat_safe is True and not tool.requires_approval)
-
-    def supports_pending_revalidation(self, tool_name: str) -> bool:
-        tool = self.tools.get(tool_name)
-        return bool(
-            tool
-            and tool.requires_approval
-            and tool.auto_approve
-            and tool.revalidate_pending
-        )
-
-    def tool_revision(self, tool_name: str) -> str:
-        from django_ergo.conversation.toolkit import _module_source_sha256
-        from django_ergo.conversation.toolkit import callable_fingerprint
-
-        tool = self.tools.get(tool_name)
-        if tool is None:
-            return ""
-        plugin = getattr(self, "plugin", None)
-        plugin_payload = None
-        if plugin is not None:
-            plugin_cls = type(plugin)
-            plugin_methods = {}
-            plugin_sources = []
-            for cls in plugin_cls.__mro__:
-                if cls is object:
-                    continue
-                if src := _module_source_sha256(cls.__module__, cls):
-                    plugin_sources.append([f"{cls.__module__}.{cls.__qualname__}", src])
-                if cls.__module__ == "django_ergo.bots.plugins":
-                    continue
-                for attr_name, attr_val in sorted(vars(cls).items()):
-                    if attr_name.startswith("__"):
-                        continue
-                    if callable(attr_val) and attr_name not in plugin_methods:
-                        plugin_methods[attr_name] = callable_fingerprint(attr_val)
-            plugin_payload = {
-                "name": getattr(plugin, "name", ""),
-                "type": f"{plugin_cls.__module__}.{plugin_cls.__qualname__}",
-                "config": getattr(plugin, "config", None),
-                "sources": plugin_sources,
-                "methods": plugin_methods,
-            }
-        payload = {
-            "toolkit": f"{type(self).__module__}.{type(self).__qualname__}",
-            "tool_name": tool.name,
-            "description": tool.description,
-            "schema": tool.json_schema(),
-            "requires_approval": bool(tool.requires_approval),
-            "repeat_safe": bool(tool.repeat_safe),
-            "revalidate_pending": bool(tool.revalidate_pending),
-            "takes_context": bool(tool.takes_context),
-            "fn": callable_fingerprint(tool.function),
-            "auto_approve": callable_fingerprint(tool.auto_approve),
-            "approval_preview": callable_fingerprint(tool.approval_preview),
-            "plugin": plugin_payload,
-        }
-        encoded = json.dumps(
-            payload, sort_keys=True, separators=(",", ":"), default=str
-        )
-        return hashlib.sha256(encoded.encode()).hexdigest()
-
-    async def auto_approve(
-        self, tool_name: str, arguments: dict, tool_id: str
-    ) -> bool | AutoApproveDecision:
-        tool = self.tools.get(tool_name)
-        if tool is None or not tool.requires_approval or tool.auto_approve is None:
-            return False
-        try:
-            reviewed = copy.deepcopy(arguments)
-            if inspect.iscoroutinefunction(tool.auto_approve):
-                verdict = await tool.auto_approve(
-                    self.context, tool_name, reviewed, tool_id
-                )
-            else:
-                verdict = await sync_to_async(tool.auto_approve, thread_sensitive=True)(
-                    self.context, tool_name, reviewed, tool_id
-                )
-                if inspect.isawaitable(verdict):
-                    verdict = await verdict
-            if reviewed != arguments:
-                return False
-            if isinstance(verdict, AutoApproveDecision):
-                return verdict
-            return verdict is True
-        except Exception:  # noqa: BLE001 — review failures require human approval
-            logger.warning("Automatic bot tool review failed")
-            return False
-
-    def approval_preview(
-        self, tool_name: str, arguments: dict
-    ) -> ApprovalPreview | None:
-        tool = self.tools[tool_name]
-        if tool.approval_preview is None:
-            return None
-        args = [self.context] if tool.takes_context else []
-        preview = tool.approval_preview(*args, **(arguments or {}))
-        return (
-            preview
-            if isinstance(preview, ApprovalPreview)
-            else ApprovalPreview(str(preview))
-        )
-
-    def get_tools_schema(self, adapter: ToolAdapter) -> list[dict]:
-        schemas = []
-        for tool in self.tools.values():
-            if isinstance(adapter, OpenAIToolAdapter):
-                schemas.append(
-                    {
-                        "type": "function",
-                        "function": {
-                            "name": tool.name,
-                            "description": tool.description,
-                            "parameters": tool.json_schema(),
-                        },
-                    }
-                )
-            else:
-                schemas.append(
-                    {
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.json_schema(),
-                    }
-                )
-        return schemas
-
-    def execute_tool(self, tool_name: str, arguments: dict) -> str | ToolResult:
-        tool = self.tools.get(tool_name)
-        if tool is None:
-            msg = f"Unknown tool: {tool_name}"
-            raise ValueError(msg)
-        arguments = arguments or {}
-        check_arguments(tool, arguments)
-        args = [self.context] if tool.takes_context else []
-        result = as_tool_result(tool.function(*args, **arguments))
-        if isinstance(result, str | ToolResult):
-            return result
-        return json.dumps(result, default=str)
-
-    def render_overview(self) -> str:
-        return ""
 
 
 @dataclass

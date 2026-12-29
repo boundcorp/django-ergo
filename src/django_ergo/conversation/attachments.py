@@ -57,13 +57,14 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 # input_audio accepts these formats.
-_OPENAI_AUDIO_FORMATS = {
+OPENAI_AUDIO_FORMATS = {
     "audio/wav": "wav",
     "audio/x-wav": "wav",
     "audio/wave": "wav",
     "audio/mpeg": "mp3",
     "audio/mp3": "mp3",
 }
+_OPENAI_AUDIO_FORMATS = OPENAI_AUDIO_FORMATS
 
 
 def kind_for_media_type(media_type: str) -> str:

@@ -29,12 +29,16 @@ Config (``providers.yaml`` ``config:`` or a model's ``config:``)::
 
 from __future__ import annotations
 
+import base64
 import json
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
 import httpx
 
+from django_ergo.conversation.attachments import _has_bytes
+from django_ergo.conversation.attachments import _read_b64
+from django_ergo.conversation.attachments import attachments_by_sequence
 from django_ergo.conversation.budget import enforce_request_limits
 from django_ergo.conversation.budget import with_deadline
 from django_ergo.conversation.engine import Completion
@@ -47,14 +51,20 @@ from django_ergo.conversation.engines.google_errors import GoogleAPIError
 from django_ergo.conversation.engines.google_spend import PART_KEYS
 from django_ergo.conversation.engines.google_spend import GoogleAdapter
 from django_ergo.conversation.engines.openai_api import OpenAIAPIEngine
+from django_ergo.conversation.engines.openai_api import attachment_part
+from django_ergo.conversation.engines.openai_api import openai_message_dicts
 from django_ergo.conversation.inference_policy import assert_public_endpoint
 from django_ergo.conversation.messages import add_message
+from django_ergo.conversation.messages import model_rows
 from django_ergo.conversation.messages import tool_use_block
 from django_ergo.conversation.telemetry import record_usage
 from django_ergo.conversation.telemetry import trace_engine_call
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from collections.abc import Sequence
+
+    from django_ergo.conversation.structured_types import MediaPart
 
 DEFAULT_MODEL = "gemini-2.5-flash"
 DEFAULT_CONTEXT_WINDOW = 1_000_000
@@ -82,11 +92,11 @@ def _tool_call(call: dict) -> dict:
 
 
 def _omitted_google_part(part: dict) -> dict:
-    if "inlineData" in part:
-        inline = part.get("inlineData") or {}
+    if "inlineData" in part or "fileData" in part:
+        payload = part.get("inlineData") or part.get("fileData") or {}
         mime = (
-            str(inline.get("mimeType") or "").strip()
-            if isinstance(inline, dict)
+            str(payload.get("mimeType") or "").strip()
+            if isinstance(payload, dict)
             else ""
         )
         if mime.startswith("audio/"):
@@ -157,27 +167,34 @@ class GoogleAPIEngine(OpenAIAPIEngine):
             config.get("context_window") or DEFAULT_CONTEXT_WINDOW
         )
         self.api_key = config.get("api_key") or None  # tests; normally read from env
-        self.api_key_env = str(config.get("api_key_env") or "")
+        self.api_key_env = str(config.get("api_key_env") or "").strip()
         self.base_url = str(config.get("base_url") or wire.BASE_URL).rstrip("/")
         self._base_url_configured = bool(config.get("base_url"))
         from django_ergo.conversation.transport_identity import identity
 
+        effective_env = self.api_key_env or (
+            "" if self.api_key else wire.host_gemini_key_env()
+        )
         # Captured once, here: the provider, credential source, pool account,
         # model and endpoint this engine was built for. Every attempt re-checks it.
         self._transport_identity = identity(
             "google",
             "api",
             config,
+            key_env=effective_env,
             account=config.get("_pool_account", ""),
             model=self.model,
         )
         self.temperature = config.get("temperature", 0.7)
         self.max_tokens = config.get("max_tokens", 32000)
         self.reasoning_effort = config.get("reasoning_effort")
+        self.thinking_level = config.get("thinking_level")
+        self.thinking_budget = config.get("thinking_budget")
         self.audio_input = config.get("audio_input", False)
         self.timeout = float(config.get("timeout") or DEFAULT_TIMEOUT)
         self.stream = bool(config.get("stream", False))
         self.include_thoughts = bool(config.get("include_thoughts", False))
+        self._last_http_request_id = ""
         self._client = None
         from django_ergo.conversation.adapters import OpenAIToolAdapter
 
@@ -193,29 +210,46 @@ class GoogleAPIEngine(OpenAIAPIEngine):
         """Whether a Gemini key is set (GEMINI_API_KEY, else GOOGLE_API_KEY)."""
         return wire.configured(env_name)
 
+    def _effective_key_env(self) -> str:
+        """Configured credential env var (per-engine or host-wide), or ""."""
+        if self.api_key_env:
+            return self.api_key_env
+        if self.api_key:
+            return ""
+        return wire.host_gemini_key_env()
+
     def _key(self) -> str:
-        key = (
-            wire.api_key(self.api_key_env)
-            if self.api_key_env
-            else (self.api_key or wire.api_key())
-        )
+        env_name = self._effective_key_env()
+        if env_name:
+            key = wire.api_key(env_name)
+            if not key:
+                msg = f"No Gemini API key: set {env_name} in the environment"
+                raise AuthenticationError(msg, reason="MISSING_KEY")
+            return key
+        key = self.api_key or wire.api_key()
         if not key:
-            msg = (
-                f"No Gemini API key: set {self.api_key_env} in the environment"
-                if self.api_key_env
-                else "No Gemini API key: set GEMINI_API_KEY or GOOGLE_API_KEY"
-            )
+            msg = "No Gemini API key: set GEMINI_API_KEY or GOOGLE_API_KEY"
             raise AuthenticationError(msg, reason="MISSING_KEY")
         return key
 
     # -- wire -------------------------------------------------------------------
 
     def _request(self, messages: list[dict], **extra) -> dict:
+        level = (
+            self.thinking_level
+            if self.thinking_level is not None
+            else self.config.get("thinking_level")
+        )
+        budget = (
+            self.thinking_budget
+            if self.thinking_budget is not None
+            else self.config.get("thinking_budget")
+        )
         thinking = wire.thinking_config(
             self.model,
             self.reasoning_effort,
-            level=self.config.get("thinking_level"),
-            budget=self.config.get("thinking_budget"),
+            level=level,
+            budget=budget,
             include_thoughts=self.include_thoughts,
         )
         return wire.build_request(
@@ -223,7 +257,7 @@ class GoogleAPIEngine(OpenAIAPIEngine):
             model=self.model,
             max_tokens=self.max_tokens,
             temperature=self.temperature,
-            thinking=thinking or None,
+            thinking=thinking if thinking is not None else None,
             **extra,
         )
 
@@ -294,10 +328,12 @@ class GoogleAPIEngine(OpenAIAPIEngine):
         endpoint = self.base_url
         if not self._base_url_configured and endpoint == wire.BASE_URL:
             endpoint = f"{endpoint}/{wire.API_VERSION}"
+        effective_env = self._effective_key_env()
         current = identity(
             "google",
             "api",
             {**self.config, "api_key_env": self.api_key_env},
+            key_env=effective_env,
             account=self.config.get("_pool_account", ""),
             model=self.model,
         )
@@ -327,6 +363,11 @@ class GoogleAPIEngine(OpenAIAPIEngine):
                             key=key,
                             retry_header=response.headers.get("retry-after", ""),
                         )
+                    self._last_http_request_id = (
+                        response.headers.get("x-request-id")
+                        or response.headers.get("x-goog-request-id")
+                        or ""
+                    )
                     if self.stream:
                         return await self._read_stream(response, key)
                     return json.loads((await response.aread()) or b"{}")
@@ -358,6 +399,48 @@ class GoogleAPIEngine(OpenAIAPIEngine):
 
     # -- session turns ------------------------------------------------------------
 
+    def _session_attachment_part(self, row) -> dict:
+        meta = getattr(row, "metadata", None)
+        media_meta = meta.get("media_part") if isinstance(meta, dict) else None
+        if isinstance(media_meta, dict):
+            mime_type = str(
+                media_meta.get("mime_type") or getattr(row, "media_type", "") or ""
+            ).strip()
+            if _has_bytes(row):
+                return {
+                    "type": "media_part",
+                    "mime_type": mime_type,
+                    "data": _read_b64(row),
+                }
+            uri = str(media_meta.get("uri") or getattr(row, "url", "") or "").strip()
+            if uri:
+                return {
+                    "type": "media_part",
+                    "mime_type": mime_type,
+                    "uri": uri,
+                }
+        return attachment_part(row, audio_input=self.audio_input)
+
+    def history_rows(self, session, after_sequence: int | None = None) -> list:
+        """Return [(SessionMessage, message dict), ...] in sequence order,
+        reconstructing native Gemini ``media_part`` blocks for session MediaParts."""
+        rows = session.messages.prefetch_related("content_blocks")
+        if after_sequence is not None:
+            rows = rows.filter(sequence__gt=after_sequence)
+        attachments = attachments_by_sequence(session)
+        return [
+            (msg, message)
+            for msg in model_rows(rows)
+            for message in openai_message_dicts(
+                msg,
+                attachments.get(msg.sequence, ()),
+                audio_input=self.audio_input,
+                timezone=self.message_timezone,
+                signatures=getattr(self, "replay_signatures", False),
+                attachment_renderer=self._session_attachment_part,
+            )
+        ]
+
     async def _call(
         self, session, additional_tools: list[dict] | None = None
     ) -> AsyncIterator[EngineResponse]:
@@ -376,7 +459,11 @@ class GoogleAPIEngine(OpenAIAPIEngine):
                 self.reconstruct_messages, thread_sensitive=True
             )(session)
             body = self._request(messages, tools=additional_tools or None)
+            self._last_http_request_id = ""
             reply = await self._create_completion(body)
+            self.last_response_receipt = (
+                reply.response_id or self._last_http_request_id or None
+            )
             record_usage(
                 span,
                 input_tokens=reply.usage["input_tokens"],
@@ -445,7 +532,10 @@ class GoogleAPIEngine(OpenAIAPIEngine):
             max_tokens=self.max_tokens,
         ) as span:
             body = self._request(messages, tools=tools or None, system=system)
+            self._last_http_request_id = ""
             reply = await self._create_completion(body)
+            receipt = reply.response_id or self._last_http_request_id or None
+            self.last_response_receipt = receipt
             record_usage(
                 span,
                 input_tokens=reply.usage["input_tokens"],
@@ -471,8 +561,46 @@ class GoogleAPIEngine(OpenAIAPIEngine):
             message=message,
             events=events,
             model=self.model,
+            receipt=receipt,
             **{k: v or 0 for k, v in reply.usage.items()},
         )
+
+    def user_message(
+        self,
+        text: str,
+        attachments: list | None = None,
+        *,
+        media: Sequence[MediaPart] | None = None,
+    ) -> dict:
+        if not media:
+            return super().user_message(text, attachments)
+        from django_ergo.conversation.engines.openai_api import attachment_part
+
+        content: list[dict] = []
+        if text:
+            content.append({"type": "text", "text": text})
+        content.extend(
+            attachment_part(attachment, audio_input=self.audio_input)
+            for attachment in attachments or []
+        )
+        for part in media:
+            if part.data is not None:
+                content.append(
+                    {
+                        "type": "media_part",
+                        "mime_type": part.mime_type,
+                        "data": base64.b64encode(part.data).decode("ascii"),
+                    }
+                )
+            elif part.uri is not None:
+                content.append(
+                    {
+                        "type": "media_part",
+                        "mime_type": part.mime_type,
+                        "uri": part.uri,
+                    }
+                )
+        return {"role": "user", "content": content}
 
     async def generate(
         self,

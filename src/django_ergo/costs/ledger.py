@@ -22,6 +22,7 @@ from django.utils import timezone
 
 from .models import CostObservation
 from .models import CostOperation
+from .types import SYSTEM_ACTOR
 from .types import CostConflictError
 from .types import CostKind
 from .types import ObservationSpec
@@ -64,7 +65,26 @@ def _canonical(value):
     raise TypeError(msg)
 
 
-def _authorize(actor, owner):
+def _authorize(actor, owner, *, system: bool = False):
+    if system or actor is SYSTEM_ACTOR:
+        if owner is not None:
+            msg = "System cost recording cannot attribute user-owned records"
+            raise PermissionDenied(msg)
+        if actor is SYSTEM_ACTOR:
+            return
+        if system and actor is None:
+            return
+        if (
+            system
+            and actor
+            and getattr(actor, "is_authenticated", False)
+            and getattr(actor, "is_active", False)
+            and getattr(actor, "pk", None)
+            and getattr(actor, "is_superuser", False)
+        ):
+            return
+        msg = "System cost recording requires SYSTEM_ACTOR, system=True, or an active superuser"
+        raise PermissionDenied(msg)
     if (
         not actor
         or not actor.is_authenticated
@@ -100,16 +120,29 @@ def _resource_identity(economic, data):
 
 
 def record_observation(
-    *, actor, operation: OperationSpec, observation: ObservationSpec, owner=None
+    *,
+    actor=None,
+    operation: OperationSpec,
+    observation: ObservationSpec,
+    owner=None,
+    system: bool = False,
 ):
     """Return (immutable observation, created). Never send or retry financial work.
 
     A trusted adapter supplies the already-authorized principal as actor. HTTP/tool
     callers must derive it from authentication, not a request-body owner identifier.
+    For system-owned operations (``CostOperation.owner = None``), pass either
+    ``actor=SYSTEM_ACTOR`` or ``system=True`` (with ``owner=None``). User-owned
+    authorization checks are never weakened.
     A conflict rolls back the entire transaction, including a newly created operation.
     """
-    owner = actor if owner is None else owner
-    _authorize(actor, owner)
+    is_system = bool(system or actor is SYSTEM_ACTOR)
+    if is_system:
+        _authorize(actor, owner, system=True)
+        effective_owner = None
+    else:
+        effective_owner = actor if owner is None else owner
+        _authorize(actor, effective_owner, system=False)
     operation_data = operation.payload()
     data = observation.payload()
     for key in ("occurred_at", "period_start", "period_end"):
@@ -123,13 +156,14 @@ def record_observation(
         name: operation_data[name]
         for name in ("provider", "account_ref", "operation_key")
     }
+    expected_owner_id = None if effective_owner is None else effective_owner.pk
     with transaction.atomic():
         economic, _ = CostOperation.objects.get_or_create(
             **identity,
-            defaults={"owner": owner, **operation_data},
+            defaults={"owner": effective_owner, **operation_data},
         )
         economic = CostOperation.objects.select_for_update().get(pk=economic.pk)
-        if economic.owner_id != owner.pk or any(
+        if economic.owner_id != expected_owner_id or any(
             getattr(economic, key) != value for key, value in operation_data.items()
         ):
             msg = "Economic identity conflicts with existing attribution"
@@ -233,8 +267,8 @@ def _window_filter(queryset, since, until):
     return queryset.filter(dated), undated
 
 
-def summarize_costs(  # noqa: C901 - one pass keeps ranking, window and counts together
-    actor, *, bot_name=None, project_ref=None, since=None, until=None
+def summarize_costs(  # noqa: C901, PLR0913 - one pass keeps ranking, window and counts together
+    actor, *, bot_name=None, project_ref=None, job_ref=None, since=None, until=None
 ):
     """Return category/currency buckets, including unknown counts, never FX totals.
 
@@ -255,6 +289,8 @@ def summarize_costs(  # noqa: C901 - one pass keeps ranking, window and counts t
         filters["operation__bot_name"] = bot_name
     if project_ref is not None:
         filters["operation__project_ref"] = project_ref
+    if job_ref is not None:
+        filters["operation__job_ref"] = job_ref
     rows = [
         effective_observations(actor).filter(**filters),
         latest_observations(actor).filter(kind__in=_SEPARATE, **filters),

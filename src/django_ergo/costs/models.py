@@ -7,6 +7,7 @@ from django.conf import settings
 from django.db import models
 from django.db.models import Q
 
+from .types import SYSTEM_ACTOR
 from .types import CostKind
 
 
@@ -34,6 +35,13 @@ class ImmutableCostQuerySet(models.QuerySet):
         raise TypeError(msg)
 
     def for_owner(self, actor):
+        if actor is SYSTEM_ACTOR:
+            field = (
+                "owner__isnull"
+                if self.model.__name__ == "CostOperation"
+                else "operation__owner__isnull"
+            )
+            return self.filter(**{field: True})
         if not actor or not actor.is_authenticated or not actor.is_active:
             return self.none()
         if actor.is_superuser:
@@ -67,7 +75,12 @@ class ImmutableCostModel(models.Model):
 
 class CostOperation(ImmutableCostModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    owner = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        null=True,
+        blank=True,
+    )
     provider = models.CharField(max_length=200)
     account_ref = models.CharField(max_length=200)
     operation_key = models.CharField(max_length=200)
