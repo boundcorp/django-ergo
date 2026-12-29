@@ -4386,21 +4386,19 @@ os.environ["DJANGO_SETTINGS_MODULE"] = "ergonaut.settings.test_settings"
 django.setup()
 from ergonaut.studio_bridge import recovery
 
-start_at = float(sys.argv[1])
-hold_s = float(sys.argv[2])
-now = time.time()
-if start_at > now:
-    time.sleep(start_at - now)
+hold_s = float(sys.argv[1])
+print("READY", flush=True)
+sys.stdin.readline()
 
 with recovery._sweep_lock() as acquired:
     if acquired:
         time.sleep(hold_s)
     print(json.dumps({"pid": os.getpid(), "acquired": bool(acquired)}))
 """
-    start_at = time.time() + 1.0
     mp_procs = [
         subprocess.Popen(
-            [sys.executable, "-c", mp_pg_script, str(start_at), "0.8"],
+            [sys.executable, "-c", mp_pg_script, "0.8"],
+            stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -4408,6 +4406,12 @@ with recovery._sweep_lock() as acquired:
         )
         for _ in range(4)
     ]
+    for proc in mp_procs:
+        ready = proc.stdout.readline().strip()
+        assert ready == "READY", f"PG child failed before barrier: {ready!r}, err={proc.stderr.read()}"
+    for proc in mp_procs:
+        proc.stdin.write("GO\n")
+        proc.stdin.flush()
     mp_outs = []
     for proc in mp_procs:
         out, err = proc.communicate(timeout=20)

@@ -77,7 +77,7 @@ async def test_claude_public_base_url_builds_client_and_sends():
     with patch.object(anthropic, "AsyncAnthropic", return_value=client) as sdk:
         result = await engine.generate("hi")
     sdk.assert_called_once_with(
-        api_key="test-key", base_url="https://proxy.example.com"
+        max_retries=0, api_key="test-key", base_url="https://proxy.example.com"
     )
     client.messages.create.assert_awaited_once()
     assert result.text == "ok"

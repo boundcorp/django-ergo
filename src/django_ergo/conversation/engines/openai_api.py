@@ -20,7 +20,7 @@ from django_ergo.conversation.engine import Completion
 from django_ergo.conversation.engine import Engine
 from django_ergo.conversation.engine import EngineResponse
 from django_ergo.conversation.engine import SeededToolCall
-from django_ergo.conversation.engine import automatic_request_retries
+from django_ergo.conversation.engine import client_without_sdk_retries
 from django_ergo.conversation.engine import session_system_prompt
 from django_ergo.conversation.identity import attributed_text
 from django_ergo.conversation.images import attachment_ref
@@ -396,20 +396,11 @@ class OpenAIAPIEngine(StoredMessagesMixin, Engine):
             options = enforce_request_limits(limits, kwargs, "max_completion_tokens")
             client = client.with_options(**options)
             return await with_deadline(limits, client.chat.completions.create(**kwargs))
-        if getattr(self, "spend_guard", None) is not None or (
-            not automatic_request_retries.get()
-            and getattr(self, "transport_type", "api") == "api"
-        ):
-            # Under a spend guard one call is one HTTP attempt: a retry is a
-            # new guarded call with its own reservation.
-            client = client.with_options(max_retries=0)
-        elif getattr(self, "transport_type", "api") == "api" and callable(
-            getattr(client, "with_options", None)
-        ):
-            # Disable hidden SDK retries on every API attempt so uncertain
-            # post-dispatch transport failures (e.g. ReadTimeout) are never
-            # silently resent; safe retries happen in the outer runner loop.
-            client = client.with_options(max_retries=0)
+        client = client_without_sdk_retries(
+            client,
+            transport_type=getattr(self, "transport_type", "api"),
+            spend_guard=getattr(self, "spend_guard", None),
+        )
         return await client.chat.completions.create(**kwargs)
 
     def get_tool_adapter(self) -> OpenAIToolAdapter:

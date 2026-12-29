@@ -240,6 +240,8 @@ def test_gate_losing_lease_during_observation_preserves_replacement(monkeypatch)
 
 
 def test_voice_sessions_block_idle_and_refuse_admission_while_draining(session, settings, monkeypatch):
+    from types import SimpleNamespace
+
     from django.utils import timezone
     from ninja.errors import HttpError
 
@@ -249,7 +251,17 @@ def test_voice_sessions_block_idle_and_refuse_admission_while_draining(session, 
     settings.REALTIME_VOICE_ENABLED = True
     settings.REALTIME_VOICE_STANDBY_ENABLED = True
     settings.REALTIME_VOICE_USERS = {session.user.get_username()}
-    monkeypatch.setattr(realtime_voice, "get_bot", lambda *a: object())
+    monkeypatch.setenv("OPENAI_API_KEY", "test-offline-openai")
+    monkeypatch.setenv("ELEVENLABS_API_KEY", "test-offline-elevenlabs")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    bot = SimpleNamespace(
+        name="test",
+        definition=SimpleNamespace(private=False, engine_type="openai", engine_config={}),
+        private_pool=None,
+        providers=None,
+    )
+    monkeypatch.setattr(realtime_voice, "get_bot", lambda *a: bot)
+    monkeypatch.setattr("ergonaut.api.bots.get_bot", lambda *a: bot)
 
     voice = RealtimeVoiceSession.objects.create(chat=session, user=session.user, state={})
     # Claim before drain: active live bridge must block busy(draining=True).

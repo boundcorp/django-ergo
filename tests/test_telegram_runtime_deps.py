@@ -67,7 +67,8 @@ def test_ergonaut_packaging_and_lock_include_telethon():
     assert re.search(r"/ergo\[[^\]]*\btelegram\b[^\]]*\]", dockerfile)
 
     workflow = (ROOT / ".github" / "workflows" / "ergonaut.yml").read_text()
-    assert len(re.findall(r"\.\.\[[^\]]*\btelegram\b[^\]]*\]", workflow)) == 2
+    assert len(re.findall(r"\.\.\[[^\]]*\btelegram\b[^\]]*\]", workflow)) == 1
+    assert "requirements.freeze.txt" in workflow
 
     pinned = _pinned_freeze()
     assert "telethon" in pinned
