@@ -131,6 +131,8 @@ schedules:
 Steps run in order:
 
 - `python: ergo.models.check_available` selects the registered built-in check.
+  `python: ergo.tables.query` and `python: ergo.tables.aggregate` run bounded,
+  bot-scoped queries over the bot's own tables.
   `python: tools/checks.py:check` calls a trusted bot-folder function via the
   same loader as bot tools, not an arbitrary installed Python import.
   It receives a context dictionary first, followed by optional `args` keyword
@@ -152,6 +154,52 @@ Bot repositories are trusted executable configuration. Python steps have the
 same process permissions as bot tools; the condition evaluator is not a
 sandbox for untrusted bot Python. Keep secrets in-process, never in returned
 results, prompt templates, or step arguments.
+
+### Built-in table queries (`ergo.tables.query` & `ergo.tables.aggregate`)
+
+Both steps resolve `table` strictly from `ctx["bot"].table(table)` (never
+across bots or arbitrary Django models), enforce `generic_reads`
+(`check_generic_reads`), validate argument shapes at config load and runtime,
+enforce all `table_query` bounds (`limit`, `offset`, predicate depth, term
+budget), and support [relative date/time filter tokens](tables.md#relative-datetime-filter-tokens).
+
+- **`python: ergo.tables.query`**
+  - Arguments: `table` (required), `filters`, `exclude`, `predicate`,
+    `order_by`, `fields`, `limit` (default `20`, max `200`), `offset` (default
+    `0`, max `100,000`), `count_only` (default `false`).
+  - Returns: `{"count": N, "rows": [...], "has_more": bool, "next_offset": int | null}`
+    (when `count_only: true`, returns `{"count": N, "rows": [], "has_more": false, "next_offset": null}`).
+- **`python: ergo.tables.aggregate`**
+  - Arguments: `table` (required), `metrics` (required), `group_by`,
+    `filters`, `exclude`, `predicate`, `order_by` (requires `group_by`; accepts
+    metric aliases or grouped fields with optional `-`), `limit` (default `100`,
+    max `200`).
+  - Returns: `{<alias>: value, ...}` when ungrouped, or `{"groups": [{...}, ...]}`
+    when `group_by` is set.
+
+```yaml
+schedules:
+  - name: stale-projects
+    cron: "0 9 * * mon"
+    timezone: UTC
+    users: [lee]
+    workflow:
+      - python: ergo.tables.query
+        args:
+          table: Project
+          filters:
+            status: open
+            updated_at__lt: "-14d"
+          order_by: [updated_at]
+          fields: [name, status, updated_at]
+          limit: 20
+        save_as: projects
+      - if: projects.count
+      - prompt: |
+          These open projects have not been updated in 14 days:
+          {projects}
+        to: { thread: "Stale projects {date:%Y-%m-%d}" }
+```
 
 ### Model availability
 

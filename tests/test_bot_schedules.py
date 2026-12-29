@@ -777,3 +777,348 @@ def test_catalog_fetch_failure_reaches_main_with_safe_source_details(
     assert notice.session.metadata["bot_role"] == "main"
     assert run.error in notice.content_blocks.get().text
     assert not ThreadMessage.objects.exists()
+
+
+TABLE_WORKFLOW_MODELS = """
+from django.db import models
+from django_ergo.bots import BotTable
+
+
+class Project(BotTable):
+    \"\"\"Tracked projects.\"\"\"
+
+    name = models.CharField(max_length=120)
+    status = models.CharField(max_length=20, default="open")
+    budget = models.IntegerField(default=0)
+    due_on = models.DateField(null=True, blank=True)
+
+
+class PrivateNote(BotTable):
+    \"\"\"Hidden internal notes.\"\"\"
+
+    generic_reads = False
+    note = models.TextField()
+"""
+
+
+@pytest.fixture
+def table_workflow_bot(tmp_path):
+    import yaml
+    from django.apps import apps
+    from django.core.management import call_command
+    from django.db import connection
+    from django.db.migrations.recorder import MigrationRecorder
+
+    from django_ergo.bots.runtime import Bot
+    from tests.test_bots import write_bot
+    from tests.test_conversation_structured import claude_engine
+
+    def factory(workflow, *, bot_name="projbot", timezone_name="UTC", models_text=None):
+        folder = write_bot(
+            tmp_path / bot_name,
+            yaml.safe_dump(
+                {
+                    "name": bot_name,
+                    "timezone": timezone_name,
+                    "tables": ["tables.py"],
+                    "schedules": [
+                        {
+                            "name": "project-digest",
+                            "cron": "0 9 * * *",
+                            "timezone": timezone_name,
+                            "users": ["lee"],
+                            "workflow": workflow,
+                        }
+                    ],
+                }
+            ),
+            name=bot_name,
+        )
+        (folder / "tables.py").write_text(models_text or TABLE_WORKFLOW_MODELS)
+        call_command("ergo_bot_makemigrations", str(folder), "--name", "init")
+        call_command("ergo_bot_migrate", str(folder))
+        return Bot.load(folder, engine_factory=claude_engine)
+
+    yield factory
+
+    for label in ("ergo_bot_projbot", "ergo_bot_otherbot"):
+        with connection.schema_editor() as editor:
+            for model in reversed(list(apps.all_models.get(label, {}).values())):
+                if model._meta.db_table in connection.introspection.table_names():
+                    editor.delete_model(model)
+        MigrationRecorder.Migration.objects.filter(app=label).delete()
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        {"python": "ergo.tables.query"},
+        {"python": "ergo.tables.query", "args": {}},
+        {"python": "ergo.tables.query", "args": {"table": ""}},
+        {"python": "ergo.tables.query", "args": {"table": "Project", "bogus": 1}},
+        {"python": "ergo.tables.query", "args": {"table": "Project", "filters": []}},
+        {"python": "ergo.tables.query", "args": {"table": "Project", "fields": []}},
+        {
+            "python": "ergo.tables.query",
+            "args": {"table": "Project", "fields": "name"},
+        },
+        {"python": "ergo.tables.query", "args": {"table": "Project", "limit": "20"}},
+        {"python": "ergo.tables.query", "args": {"table": "Project", "limit": True}},
+        {
+            "python": "ergo.tables.query",
+            "args": {"table": "Project", "count_only": "yes"},
+        },
+        {"python": "ergo.tables.aggregate", "args": {"table": "Project"}},
+        {
+            "python": "ergo.tables.aggregate",
+            "args": {"table": "Project", "metrics": {}},
+        },
+        {
+            "python": "ergo.tables.aggregate",
+            "args": {
+                "table": "Project",
+                "metrics": {"n": {"op": "count"}},
+                "order_by": ["-n"],
+            },
+        },
+        {
+            "python": "ergo.tables.aggregate",
+            "args": {
+                "table": "Project",
+                "metrics": {"n": {"op": "count"}},
+                "bogus": 1,
+            },
+        },
+    ],
+)
+def test_builtin_table_workflow_args_validated_on_parse(step):
+    from django_ergo.bots.schedules import Schedule
+
+    with pytest.raises(ScheduleError):
+        Schedule.from_config({"name": "s", "cron": "* * * * *", "workflow": [step]})
+
+
+@pytest.mark.django_db(transaction=True)
+def test_table_query_workflow_chains_save_as_if_and_prompt(
+    table_workflow_bot, settings, monkeypatch
+):
+    from datetime import date
+
+    from django.utils import timezone
+
+    from django_ergo.bots import schedules
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import ScheduleRun
+    from django_ergo.conversation.models import ThreadMessage
+
+    settings.DJANGO_ERGO = {"THREAD_MESSAGE_RUNNER": "tests.test_bots.record_message"}
+    fixed_now = datetime(2026, 6, 15, 9, 0, tzinfo=UTC)
+    monkeypatch.setattr(timezone, "now", lambda: fixed_now.replace(tzinfo=None))
+
+    bot = table_workflow_bot(
+        [
+            {
+                "python": "ergo.tables.query",
+                "args": {
+                    "table": "Project",
+                    "filters": {"status": "open", "due_on__gte": "-7d"},
+                    "order_by": ["-budget"],
+                    "fields": ["name", "budget", "due_on"],
+                    "limit": 10,
+                },
+                "save_as": "projects",
+            },
+            {"if": "projects.count"},
+            {
+                "prompt": "Open projects needing review: {projects}",
+                "to": {"thread": "Project digest {date:%Y-%m-%d}"},
+            },
+        ]
+    )
+    project = bot.table("Project")
+    project.objects.create(
+        name="Alpha", status="open", budget=500, due_on=date(2026, 6, 14)
+    )
+    project.objects.create(
+        name="Beta", status="open", budget=200, due_on=date(2026, 6, 15)
+    )
+    project.objects.create(
+        name="Old", status="open", budget=900, due_on=date(2026, 1, 1)
+    )
+    project.objects.create(
+        name="Done", status="closed", budget=300, due_on=date(2026, 6, 15)
+    )
+    User.objects.create(username="lee")
+
+    assert schedules.run_due([bot], fixed_now) == ["projbot/project-digest/lee"]
+    run = ScheduleRun.objects.get()
+    assert run.status == "completed"
+    step_result = run.steps[0]["result"]
+    assert step_result["count"] == 2
+    assert [row["name"] for row in step_result["rows"]] == ["Alpha", "Beta"]
+    assert step_result["has_more"] is False
+    assert step_result["next_offset"] is None
+    sent = ThreadMessage.objects.get()
+    assert "Open projects needing review:" in sent.text
+    assert '"Alpha"' in sent.text
+    assert '"count": 2' in sent.text
+
+    # When count == 0, `if: projects.count` ends quietly as noop without prompting.
+    project.objects.all().delete()
+    ThreadMessage.objects.all().delete()
+    ConversationSession.objects.all().delete()
+    later = datetime(2026, 6, 16, 9, 0, tzinfo=UTC)
+    assert schedules.run_due([bot], later) == ["projbot/project-digest/lee"]
+    noop_run = ScheduleRun.objects.get(minute=later)
+    assert noop_run.status == "noop"
+    assert len(noop_run.steps) == 2
+    assert noop_run.steps[0]["result"]["count"] == 0
+    assert noop_run.steps[1]["result"] is False
+    assert not ThreadMessage.objects.exists()
+    assert not ConversationSession.objects.exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_table_query_count_only_and_aggregate_workflow_steps(
+    table_workflow_bot, monkeypatch
+):
+    from datetime import date
+
+    from django.utils import timezone
+
+    from django_ergo.bots import schedules
+    from django_ergo.conversation.models import ScheduleRun
+    from django_ergo.conversation.models import SessionMessage
+
+    fixed_now = datetime(2026, 6, 15, 9, 0, tzinfo=UTC)
+    monkeypatch.setattr(timezone, "now", lambda: fixed_now.replace(tzinfo=None))
+
+    bot = table_workflow_bot(
+        [
+            {
+                "python": "ergo.tables.query",
+                "args": {"table": "Project", "count_only": True},
+                "save_as": "totals",
+            },
+            {
+                "python": "ergo.tables.aggregate",
+                "args": {
+                    "table": "Project",
+                    "filters": {"due_on__gte": "today-7d"},
+                    "metrics": {
+                        "n": {"op": "count"},
+                        "spend": {"op": "sum", "field": "budget"},
+                    },
+                    "group_by": ["status"],
+                    "order_by": ["-spend"],
+                    "limit": 5,
+                },
+                "save_as": "by_status",
+            },
+            {"if": "by_status.groups"},
+            {
+                "prompt": "Totals={totals}\nByStatus={by_status}",
+                "to": "main",
+                "llm": False,
+            },
+        ]
+    )
+    project = bot.table("Project")
+    project.objects.create(
+        name="A", status="open", budget=100, due_on=date(2026, 6, 15)
+    )
+    project.objects.create(
+        name="B", status="closed", budget=400, due_on=date(2026, 6, 15)
+    )
+    project.objects.create(name="C", status="open", budget=50, due_on=date(2026, 1, 1))
+    User.objects.create(username="lee")
+
+    schedules.run_due([bot], fixed_now)
+    run = ScheduleRun.objects.get()
+    assert run.status == "completed"
+    assert run.steps[0]["result"] == {
+        "count": 3,
+        "rows": [],
+        "has_more": False,
+        "next_offset": None,
+    }
+    assert run.steps[1]["result"] == {
+        "groups": [
+            {"status": "closed", "n": 1, "spend": 400},
+            {"status": "open", "n": 1, "spend": 100},
+        ]
+    }
+    body = SessionMessage.objects.get().content_blocks.get().text
+    assert '"count": 3' in body
+    assert '"spend": 400' in body
+
+
+@pytest.mark.django_db(transaction=True)
+def test_builtin_table_steps_enforce_scoping_reads_and_bounds(
+    table_workflow_bot, settings
+):
+    from django_ergo.bots import schedules
+    from django_ergo.bots.schedule_workflow import WorkflowError
+    from django_ergo.bots.schedules import Action
+    from django_ergo.bots.schedules import _run_python
+    from django_ergo.conversation.models import ScheduleRun
+
+    settings.DJANGO_ERGO = {"THREAD_MESSAGE_RUNNER": "tests.test_bots.record_message"}
+    User.objects.create(username="lee")
+
+    # 1. generic_reads = False is enforced
+    hidden_bot = table_workflow_bot(
+        [{"python": "ergo.tables.query", "args": {"table": "PrivateNote"}}],
+        bot_name="projbot",
+    )
+    schedules.run_due([hidden_bot], datetime(2026, 6, 15, 9, 0, tzinfo=UTC))
+    assert ScheduleRun.objects.get().status == "failed"
+
+    # 2. Unknown or cross-bot tables are rejected
+    other_bot = table_workflow_bot(
+        [{"python": "ergo.tables.query", "args": {"table": "Project"}}],
+        bot_name="otherbot",
+        models_text=(
+            "from django.db import models\n"
+            "from django_ergo.bots import BotTable\n"
+            "class OtherItem(BotTable):\n"
+            "    label = models.CharField(max_length=50)\n"
+        ),
+    )
+    schedules.run_due([other_bot], datetime(2026, 6, 15, 9, 0, tzinfo=UTC))
+    assert ScheduleRun.objects.get(bot_name="otherbot").status == "failed"
+
+    # 3. Direct _run_python checks missing table and bounds
+    with pytest.raises(WorkflowError, match="table"):
+        _run_python(
+            hidden_bot,
+            Action("python", function="ergo.tables.query", args={}),
+            {"bot": hidden_bot},
+        )
+    with pytest.raises(WorkflowError, match="limit"):
+        _run_python(
+            hidden_bot,
+            Action(
+                "python",
+                function="ergo.tables.query",
+                args={"table": "Project", "limit": 201},
+            ),
+            {"bot": hidden_bot},
+        )
+    deep = {"status": "open"}
+    for _ in range(6):
+        deep = {"not": deep}
+    with pytest.raises(WorkflowError, match="deeply nested"):
+        _run_python(
+            hidden_bot,
+            Action(
+                "python",
+                function="ergo.tables.aggregate",
+                args={
+                    "table": "Project",
+                    "metrics": {"n": {"op": "count"}},
+                    "predicate": deep,
+                },
+            ),
+            {"bot": hidden_bot},
+        )

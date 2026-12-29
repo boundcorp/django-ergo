@@ -70,7 +70,7 @@ fields, then offers:
 | --- | --- |
 | `ergo_table_schema(table)` | field metadata, writable names, related tables and declared unique keys; default values are never returned |
 | `ergo_table_query(table, filters, order_by, limit, count_only, fields, offset, exclude, predicate)` | validated lookups, projection and deterministic pages of at most 200 rows; returns total `count`, `rows`, `has_more`, `next_offset` |
-| `ergo_table_aggregate(table, metrics, group_by, filters, exclude, predicate, limit)` | bounded count, sum, avg, min and max summaries |
+| `ergo_table_aggregate(table, metrics, group_by, filters, exclude, predicate, limit, order_by)` | bounded count, sum, avg, min and max summaries |
 | `ergo_table_batch(table, operations)` | atomic add, update and unique-key upsert of at most 100 operations |
 | `ergo_table_add(table, values)` | add a validated row |
 | `ergo_table_update(table, id, values)` | change fields of one row |
@@ -102,6 +102,38 @@ or `{"not": {...}}`. `exclude` negates its lookup object. Predicate trees and
 nested JSON filter values have depth and size limits. Equivalent lookup aliases
 cannot be specified twice in the same lookup object. Pagination uses the primary
 key as a tie-breaker; concurrent writes can still shift offsets.
+
+### Relative date/time filter tokens
+
+For `DateTimeField` and `DateField` lookups `exact` (or bare field name), `gt`,
+`gte`, `lt`, `lte`, and `range`, string values can use relative date/time tokens
+as well as standard ISO 8601 date/datetime strings:
+
+- Grammar (case-strict, no surrounding whitespace):
+  - `now`, `today`
+  - `now(+|-)<N><unit>`, `today(+|-)<N><unit>`
+  - `(+|-)<N><unit>` (anchored to `now` on `DateTimeField` and UTC `today` on `DateField`)
+  - Units: `m` (minutes), `h` (hours), `d` (days), `w` (weeks)
+- Resolution and bounds:
+  - `DateTimeField` resolves to an aware UTC `datetime` using
+    `django.utils.timezone.now()` when `USE_TZ=True`, or a naive `datetime` in
+    the configured default timezone when `USE_TZ=False`; `today` resolves to
+    start-of-day UTC (`00:00:00+00:00`, or its naive equivalent in the default
+    timezone when `USE_TZ=False`).
+  - `DateField` resolves to a UTC `date`. Sub-day units (`m`, `h`) are rejected
+    with `TableQueryError` (`ValueError`) on `DateField` — use `d` or `w`.
+  - `<N>` must be a positive integer (`>= 1`) and the total offset must not
+    exceed `36,500` days (~100 years). Zero offsets (such as `"-0d"`), unknown
+    units, trailing characters, and malformed tokens raise `TableQueryError`.
+  - Non-date fields (`CharField`, `TextField`, `IntegerField`, `JSONField`,
+    etc.) never interpret relative-looking strings such as `"-7d"` or `"today"`.
+  - Both elements of a 2-element `range` list may be relative tokens or ISO
+    strings, e.g. `["today-7d", "today"]` or `["2026-06-01T00:00:00Z", "now"]`.
+- Examples: `{"created_at__gte": "-90d"}`, `{"updated_at__lt": "now-24h"}`,
+  `{"created_at__gte": "-30m"}`, `{"due_on__range": ["today", "+7d"]}`,
+  `{"created_at__gte": "today-90d"}`.
+- Relative tokens work across `ergo_table_query`, `ergo_table_aggregate`, and
+  the `ergo.tables.query` / `ergo.tables.aggregate` workflow steps.
 
 For a goal journal, first query `StrategicGoal`, then call
 `ergo_table_add` with `{"table":"GoalProgress","values":{"goal_id":42,"notes":"Made progress"}}`.
