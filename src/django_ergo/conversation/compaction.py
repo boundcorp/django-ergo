@@ -50,6 +50,7 @@ DEFAULT_CONFIG = {
 # so default delegated compaction scales to that prompt window unless the
 # session explicitly sets compact_at_tokens / max_context_tokens.
 DELEGATE_COMPACTION_WINDOW_TOKENS = 30_000
+DELEGATE_COMPACTION_MIN_FRESH_TURNS = 2
 
 
 def estimate_message_tokens(message: dict) -> int:
@@ -288,7 +289,13 @@ def _decide_context_size(
         total_tokens += estimate_message_tokens(claude_message_dict(row))
         row_count += 1
 
-    size = max(_prompt_tokens(last) if last else 0, total_tokens)
+    # Delegated usage can sum many internal agent requests, rather than the
+    # size of the conversation prompt.  Estimate its rendered history instead.
+    size = (
+        total_tokens
+        if delegated
+        else max(_prompt_tokens(last) if last else 0, total_tokens)
+    )
     if size >= config["compact_at_tokens"]:
         return CompactionDecision(
             reason=f"context reached {size} tokens",
@@ -348,6 +355,11 @@ async def decide_compaction(
         return None
 
     if mode == CompactionMode.CONTEXT_SIZE:
+        # Require fresh turns after a delegated summary before summarizing again.
+        if delegated and current:
+            fresh = rows.filter(role="user", created_at__gt=current.created_at)
+            if await fresh.acount() < DELEGATE_COMPACTION_MIN_FRESH_TURNS:
+                return None
         return await sync_to_async(_decide_context_size)(
             session,
             rows,

@@ -2027,6 +2027,10 @@ async def run_structured_call(  # noqa: PLR0913
             spec.pre_seed_each_turn or not await seeded.aexists()
         )
         metadata = dict(metadata or {})
+        metadata["subscription"] = (
+            getattr(active, "transport_type", "") == "cli"
+            or getattr(active, "engine_type", "") == "antigravity"
+        )
         if not delegated and seed:
             metadata["seeded"] = True
         call = await StructuredCall.objects.acreate(
@@ -2057,7 +2061,13 @@ async def run_structured_call(  # noqa: PLR0913
             request=message_text,
             engine_type=getattr(active, "engine_type", ""),
             system_prompt=spec.system_prompt,
-            metadata=metadata or {},
+            metadata={
+                **(metadata or {}),
+                "subscription": (
+                    getattr(active, "transport_type", "") == "cli"
+                    or getattr(active, "engine_type", "") == "antigravity"
+                ),
+            },
         )
         transcript = _MemoryTranscript(active, call, history)
 
@@ -2145,6 +2155,10 @@ async def _delegated_or_fallback(
         call.engine_type = getattr(fb_engine, "engine_type", "") or call.engine_type
         call.metadata = {
             **(call.metadata or {}),
+            "subscription": (
+                getattr(fb_engine, "transport_type", "") == "cli"
+                or getattr(fb_engine, "engine_type", "") == "antigravity"
+            ),
             "delegate_skipped": {
                 "reason": fb.reason,
                 "stage": fb.stage,

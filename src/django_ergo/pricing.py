@@ -36,6 +36,22 @@ from decimal import Decimal
 #   https://developers.openai.com/api/docs/models/gpt-6-luna
 #   https://developers.openai.com/api/docs/models/gpt-6-sol
 DEFAULT_PRICES: dict[str, dict[str, float]] = {
+    "gpt-6.1-terra": {"input": 1, "output": 5, "cache_write": 1.25, "cache_read": 0.05},
+    "gpt-6.1-sol": {
+        "input": 2,
+        "output": 10,
+        "cache_write": 2.5,
+        "cache_read": 0.10,
+        "long_context": {"threshold": 272_000, "input": 2, "output": 1.5},
+    },
+    "gpt-6.2-sol": {"input": 2, "output": 10, "cache_read": 0.10},
+    "gpt-6-astra": {"input": 10, "output": 50, "cache_read": 1},
+    "gpt-6.2-astra": {"input": 8, "output": 40, "cache_read": 0.40},
+    "gpt-5.6-terra-pro": {"input": 2, "output": 12, "cache_read": 0.20},
+    "deepseek-v4p1-flash-1017": {"input": 0.30, "output": 1.20, "cache_read": 0.006},
+    "gemini-4-helium": {"input": 1.50, "output": 7.50, "cache_read": 0.075},
+    "grok-4.7": {"input": 2, "output": 6, "cache_read": 0.50},
+    "grok-composer-2.5-fast": {"input": 1.25, "output": 2.50, "cache_read": 0.20},
     "gemini-decision-2": {"input": 0.10, "output": 0.0},
     "claude-fable-5-1": {
         "input": 10,
@@ -159,9 +175,8 @@ DEFAULT_PRICES: dict[str, dict[str, float]] = {
     # (text/image/video; audio is priced higher and isn't modeled here).
     # long_context multiplies a request's rates once its prompt passes
     # threshold: the page lists a ">200k tokens" tier for 2.5 Pro and 3.1 Pro.
-    # Not listed because the page gives a price that changes on a date, which
-    # this table can't express: gemini-4-carbon / gemini-4-argon (doubles
-    # 2026-12-01), gemini-3.8-flash / gemini-3.6-flash (doubles 2027-01-01).
+    # gemini-4-carbon, gemini-4-argon, gemini-3.8-flash and gemini-3.6-flash
+    # are omitted because their complete current tariffs are not established here.
     # gemini-3-pro-preview is not here: Google lists it as shut down
     # (2026-03-09, replaced by gemini-3.1-pro-preview).
     # gemini-2.5-pro and gemini-2.5-flash are deprecated: from 2026-12-01 their
@@ -258,6 +273,9 @@ def price_for(model: str) -> Price | None:
     model = model.removesuffix("[1m]")
     table = price_table()
     matches = [key for key in table if model == key or model.startswith(key)]
+    if not matches and "/" in model:
+        model = model.rsplit("/", 1)[-1]
+        matches = [key for key in table if model == key or model.startswith(key)]
     if not matches:
         return None
     row = table[max(matches, key=len)]
@@ -271,6 +289,15 @@ def price_for(model: str) -> Price | None:
     )
 
 
+def _subscription_call(call) -> bool:
+    metadata = getattr(call, "metadata", None) or {}
+    if "subscription" in metadata:
+        return metadata["subscription"] is True
+    if getattr(call, "engine_type", "") == "antigravity":
+        return True
+    return getattr(getattr(call, "session", None), "transport_type", None) == "cli"
+
+
 def call_cost_parts(call) -> dict[str, float] | None:
     """A StructuredCall's cost by part (input, cache_write, cache_read, output): what was
     recorded request by request, else (older calls) priced from its totals. None if
@@ -280,7 +307,7 @@ def call_cost_parts(call) -> dict[str, float] | None:
         if recorded is None or getattr(call, "cost_usd", None) is None:
             return None
         return {k: float(v) for k, v in recorded.items()}
-    if getattr(getattr(call, "session", None), "transport_type", None) == "cli":
+    if _subscription_call(call):
         return dict.fromkeys(("input", "cache_write", "cache_read", "output"), 0.0)
     recorded = (getattr(call, "metadata", None) or {}).get("cost_parts")
     if recorded and getattr(call, "cost_usd", None) is not None:
@@ -309,7 +336,7 @@ def add_request_cost(call, model: str, usage) -> None:
     message row). Once a request is unpriced, the call stays unpriced."""
     from decimal import Decimal
 
-    if getattr(getattr(call, "session", None), "transport_type", None) == "cli":
+    if _subscription_call(call):
         return
 
     fields = (

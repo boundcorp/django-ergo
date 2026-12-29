@@ -56,7 +56,7 @@ from django_ergo.conversation.models import (
 )
 from django_ergo.costs.coverage import coverage_manifest
 from django_ergo.costs.ledger import summarize_costs
-from django_ergo.pricing import price_for
+from django_ergo.pricing import Price, price_for
 from ninja import Router, Schema
 from ninja.errors import HttpError
 
@@ -64,6 +64,40 @@ from ergonaut.api.auth import user_auth
 from ergonaut.api.bots import registry, uuid_or_404, visible_sessions
 
 router = Router(tags=["costs"], auth=user_auth)
+
+
+def _historical_price(model: str, cache_writes: int = 0) -> Price | None:
+    """Price aggregate rows with an unambiguous configured tariff as fallback."""
+    price = price_for(model)
+    if price is not None:
+        return price
+    from django_ergo.bots import webhooks
+    from django_ergo.conversation.inference_policy import names_private_model
+
+    if not model or names_private_model(model):
+        return None
+    active = webhooks.get_registry()
+    if active is None:
+        return None
+    providers = active.latest().providers
+    found = providers.find(model)
+    if found:
+        candidates = [found[1]]
+    elif "/" not in model:
+        candidates = [entry for entry in providers.models() if entry.name == model]
+    else:
+        candidates = []
+    if len(candidates) != 1 or candidates[0].price is None:
+        return None
+    tariff = candidates[0].price
+    if cache_writes and tariff.cache_write is None:
+        return None
+    return Price(
+        input=float(tariff.input),
+        output=float(tariff.output),
+        cache_write=float(tariff.cache_write if tariff.cache_write is not None else tariff.input),
+        cache_read=float(tariff.cached),
+    )
 
 
 class Bucket(Schema):
@@ -806,8 +840,21 @@ def _grouped_call_rows(calls_qs):
                 default=Value(False),
                 output_field=BooleanField(),
             ),
+            has_cache_writes=Case(
+                When(cache_creation_input_tokens__gt=0, then=Value(True)),
+                default=Value(False),
+                output_field=BooleanField(),
+            ),
             session_bot=F("session__bot_name"),
             session_transport=F("session__transport_type"),
+            subscription_call=Case(
+                When(metadata__subscription=True, then=Value(True)),
+                When(metadata__subscription=False, then=Value(False)),
+                When(engine_type="antigravity", then=Value(True)),
+                When(session__transport_type="cli", then=Value(True)),
+                default=Value(False),
+                output_field=BooleanField(),
+            ),
         )
         .values(
             "kind",
@@ -817,7 +864,9 @@ def _grouped_call_rows(calls_qs):
             "for_chat_id",
             "session_bot",
             "session_transport",
+            "subscription_call",
             "has_recorded_cost",
+            "has_cache_writes",
         )
         .annotate(
             call_count=Count("id"),
@@ -919,7 +968,7 @@ def _stream_agents_and_estimate(agent_qs, since, *, limit: int) -> tuple[dict, d
     for usage in projected:
         counts = {part: usage[f"{part}_tokens"] or 0 for part in AGENT_PARTS}
         row_tokens = sum(counts.values())
-        price = price_for(usage["model"])
+        price = _historical_price(usage["model"], counts["cache_write"])
         est_parts = (
             None if price is None else {part: counts[part] * getattr(price, part) / 1_000_000 for part in AGENT_PARTS}
         )
@@ -1071,7 +1120,7 @@ def costs(request, days: int = DEFAULT_COST_DAYS, bot: str = "", limit: int = DE
         }
         group_tokens = sum(tokens.values())
         reasoning = row["reasoning_tokens"]
-        is_subscription = row["session_transport"] == "cli" and kind != "voice_transcription"
+        is_subscription = row["subscription_call"] and kind != "voice_transcription"
         sub_count = count if is_subscription else 0
 
         if is_subscription:
@@ -1086,7 +1135,7 @@ def costs(request, days: int = DEFAULT_COST_DAYS, bot: str = "", limit: int = DE
         elif kind == "voice_transcription":
             parts = None
         else:
-            price = price_for(model_name)
+            price = _historical_price(model_name, tokens["cache_write"])
             parts = (
                 None
                 if price is None
@@ -1171,7 +1220,7 @@ def costs(request, days: int = DEFAULT_COST_DAYS, bot: str = "", limit: int = DE
         bot_scope["no_usage_rows"] += no_usage_count
         usage_rows = count - no_usage_count
         if usage_rows > 0:
-            est_price = None if kind == "voice_transcription" else price_for(model_name)
+            est_price = None if kind == "voice_transcription" else _historical_price(model_name, tokens["cache_write"])
             if est_price is None:
                 bot_scope["unpriced_rows"] += usage_rows
                 bot_scope["unpriced_tokens"] += group_tokens

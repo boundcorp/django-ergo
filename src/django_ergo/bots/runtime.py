@@ -1101,13 +1101,28 @@ class Bot:
                 "no approved model for its ancillary calls"
             )
             raise PolicyError(msg)
+        model = decision.route if decision is not None else ""
+        if purpose == "compaction" and decision is None:
+            model = self._compaction_ref(ref)
+            if model and not self.providers.pools.legacy:
+                decision = pools.select_route(
+                    self, session, ref=model, consumer=pools.COMPACTION
+                )
+                model = decision.route
         return self.make_engine(
             selected_session,
-            decision.route if decision is not None else "",
+            model,
             purpose=purpose,
             decision=decision,
             privacy_session=session,
         )
+
+    def _compaction_ref(self, ref: str) -> str:
+        if self.providers.compaction:
+            return self.providers.compaction
+        if (not ref or is_auto(ref)) and self.providers.knows("auto/cheap"):
+            return "auto/cheap"
+        return ref
 
     def _delegate_compaction_engine_factory(
         self, session: ConversationSession
@@ -1402,6 +1417,8 @@ class Bot:
         if self.providers.pools.legacy or self.private_pool:
             return None
         ref = self.model_ref()
+        if consumer == pools.COMPACTION:
+            ref = self._compaction_ref(self.session_model(session) or ref)
         if not ref or self.providers.is_private(ref):
             return None
         return pools.select_route(self, session, ref=ref, consumer=consumer)

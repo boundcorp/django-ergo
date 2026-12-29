@@ -385,7 +385,10 @@ async def test_turn_compacts_with_a_structured_call_before_sending(user):
     call = compaction.structured_call
     assert call.kind == "compaction"
     assert call.session_id is None
-    assert call.metadata == {"compacted_session": str(session.pk)}
+    assert call.metadata == {
+        "compacted_session": str(session.pk),
+        "subscription": False,
+    }
     assert call.response["decisions"] == ["use postgres"]
 
 
@@ -703,3 +706,29 @@ async def test_personal_compaction_factory_routes_folded_history(user, monkeypat
     assert compaction.summary == "private summary"
     assert call.await_args.kwargs["engine"] is private
     assert "question 0" in call.await_args.args[1]
+
+
+async def test_delegated_compaction_ignores_cumulative_usage_and_debounces(user):
+    session = await sync_to_async(make_session)(
+        user, "context_size", {"compact_at_tokens": 30, "keep_tokens": 5}
+    )
+    await sync_to_async(add)(session, "user", "short")
+    await sync_to_async(add)(session, "assistant", "short", input_tokens=100_000)
+    assert await decide_compaction(session, delegated=True) is None
+    await sync_to_async(add)(session, "user", "x" * 200)
+    await sync_to_async(add)(session, "assistant", "done")
+    assert await decide_compaction(session, delegated=True) is not None
+    await ConversationCompaction.objects.acreate(
+        session=session,
+        mode="context_size",
+        reason="test",
+        from_sequence=0,
+        upto_sequence=1,
+        message_count=2,
+        summary="summary",
+    )
+    assert await decide_compaction(session, delegated=True) is None
+    await sync_to_async(add)(session, "user", "one")
+    assert await decide_compaction(session, delegated=True) is None
+    await sync_to_async(add)(session, "user", "two")
+    assert await decide_compaction(session, delegated=True) is not None

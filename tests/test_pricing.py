@@ -113,3 +113,28 @@ def test_requests_are_priced_one_by_one_with_the_long_context_surcharge():
 
 def test_million_context_suffix_uses_base_model_price():
     assert price_for("claude-opus-5-5[1m]") == price_for("claude-opus-5-5")
+
+
+@pytest.mark.parametrize(
+    ("selector", "expected"),
+    [
+        ("openai-codex/gpt-6.1-sol-xhigh", (2, 10, 0.1)),
+        ("antigravity/gemini-4-neon-high", (3, 15, 0.15)),
+        ("xai-oauth/grok-4.7", (2, 6, 0.5)),
+        ("accounts/fireworks/models/deepseek-v4p1-flash-1017", (0.3, 1.2, 0.006)),
+    ],
+)
+def test_provider_selectors_and_effort_suffixes(selector, expected):
+    price = price_for(selector)
+    assert (price.input, price.output, price.cache_read) == expected
+
+
+def test_subscription_attribution_uses_call_metadata_before_session_transport():
+    subscription = call("gemini-4-neon", 1_000_000)
+    subscription.engine_type = "antigravity"
+    subscription.session = SimpleNamespace(transport_type="api")
+    assert call_cost(subscription) == 0
+    subscription.engine_type = "google"
+    subscription.metadata = {"subscription": False}
+    subscription.session.transport_type = "cli"
+    assert call_cost(subscription) == 3
