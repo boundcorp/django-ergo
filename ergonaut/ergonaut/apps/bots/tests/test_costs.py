@@ -1310,3 +1310,30 @@ def test_costs_use_unambiguous_configured_price_fallback(client, lee, monkeypatc
     )
     total = client.get("/api/costs").json()["total"]
     assert total["unpriced_calls"] == 1
+
+
+@pytest.mark.django_db
+def test_historical_voice_and_delegated_subscription_usage(client, lee):
+    session = ConversationSession.objects.create(user=lee, engine_type="google", transport_type="api")
+    StructuredCall.objects.create(
+        user=lee,
+        session=session,
+        kind="voice_transcription",
+        model_name="gpt-transcribe",
+        input_tokens=100,
+        cost_usd="0.01",
+        metadata={},
+    )
+    StructuredCall.objects.create(
+        user=lee,
+        session=session,
+        kind="chat_reply",
+        engine_type="antigravity",
+        model_name="gemini-4-neon",
+        input_tokens=300,
+    )
+    data = client.get("/api/costs").json()
+    assert data["total"]["unpriced_calls"] == 0
+    assert "gpt-transcribe" not in data["estimate"]["bot"]["unpriced_models"]
+    assert data["usage"]["headline"]["subscription"] == pytest.approx(0.75)
+    assert next(row for row in data["usage"]["threads"] if row["tokens"] == 400)["subscription"]

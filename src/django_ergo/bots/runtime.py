@@ -1120,14 +1120,14 @@ class Bot:
     def _compaction_ref(self, ref: str) -> str:
         if self.providers.compaction:
             return self.providers.compaction
-        if (not ref or is_auto(ref)) and self.providers.knows("auto/cheap"):
+        if self.providers.knows("auto/cheap"):
             return "auto/cheap"
         return ref
 
-    def _delegate_compaction_engine_factory(
+    def _public_compaction_engine_factory(
         self, session: ConversationSession
     ) -> Callable[[], Engine]:
-        """Build a non-delegated ancillary engine for compacting a delegated session."""
+        """Build a public, non-delegated ancillary engine for compaction."""
 
         def build() -> Engine:
             decision = self.ancillary_decision(session, pools.COMPACTION)
@@ -1136,6 +1136,11 @@ class Bot:
             )
 
         return build
+
+    def _delegate_compaction_engine_factory(
+        self, session: ConversationSession
+    ) -> Callable[[], Engine]:
+        return self._public_compaction_engine_factory(session)
 
     def _try_delegate_spec(  # noqa: PLR0913
         self,
@@ -2069,7 +2074,7 @@ class Bot:
                 turn_metadata=turn_metadata,
             )
 
-    async def _ask(  # noqa: C901, PLR0912, PLR0913
+    async def _ask(  # noqa: C901, PLR0912, PLR0913, PLR0915
         self,
         session: ConversationSession,
         message: str,
@@ -2184,18 +2189,30 @@ class Bot:
             self.reply_spec(toolkits, session, budget), metadata
         )
         compaction_factory = None
+        allow_public_compaction_factory = False
         if self.private_pool:
             compaction_factory = lambda: self.make_ancillary_engine(  # noqa: E731
                 session, purpose="compaction"
             )
-        elif getattr(turn_engine, "delegates_turn", False):
-            compaction_factory = self._delegate_compaction_engine_factory(session)
+        elif getattr(turn_engine, "delegates_turn", False) or (
+            not self.providers.is_private(
+                self.session_model(session) or self.model_ref()
+            )
+            and (
+                self.providers.compaction
+                or self.providers.knows("auto/cheap")
+                or not self.providers.pools.legacy
+            )
+        ):
+            compaction_factory = self._public_compaction_engine_factory(session)
+            allow_public_compaction_factory = True
         outcome = await run_structured_call(
             spec,
             message,
             session=session,
             engine=turn_engine,
             compaction_engine_factory=compaction_factory,
+            allow_public_compaction_factory=allow_public_compaction_factory,
             attachments=attachments,
             context_builder=builder,
             allow_approvals=budget is None,

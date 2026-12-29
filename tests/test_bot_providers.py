@@ -410,7 +410,7 @@ def test_compaction_selector_defaults_to_cheap_and_supports_configuration():
     found = Providers.from_dict(data)
     bot = bot_with(found)
     assert bot._compaction_ref(bot.model_ref()) == "auto/cheap"
-    assert bot._compaction_ref("openai/gpt-6-sol") == "openai/gpt-6-sol"
+    assert bot._compaction_ref("openai/gpt-6-sol") == "auto/cheap"
     data["compaction"] = "openai/gpt-6-sol"
     found = Providers.from_dict(data)
     assert bot_with(found)._compaction_ref("auto/medium") == "openai/gpt-6-sol"
@@ -421,3 +421,22 @@ def test_compaction_selector_defaults_to_cheap_and_supports_configuration():
     data["compaction"] = "auto/does-not-exist"
     with pytest.raises(ProvidersError):
         Providers.from_dict(data)
+
+
+def test_public_compaction_factory_uses_cheap_tier(monkeypatch):
+    data = yaml.safe_load(PROVIDERS)
+    data["tiers"] = {"cheap": ["openai/gpt-6-luna"]}
+    bot = bot_with(Providers.from_dict(data))
+    session = object()
+    decision = object()
+    engine = object()
+    seen = []
+    monkeypatch.setattr(bot, "ancillary_decision", lambda sess, purpose: decision)
+    monkeypatch.setattr(
+        bot,
+        "make_ancillary_engine",
+        lambda sess, **kwargs: seen.append((sess, kwargs)) or engine,
+    )
+    assert bot._public_compaction_engine_factory(session)() is engine
+    assert seen == [(session, {"purpose": "compaction", "decision": decision})]
+    assert bot._compaction_ref("openai/gpt-6-sol") == "auto/cheap"

@@ -46,13 +46,27 @@ DEFAULT_PRICES: dict[str, dict[str, float]] = {
     },
     "gpt-6.2-sol": {"input": 2, "output": 10, "cache_read": 0.10},
     "gpt-6-astra": {"input": 10, "output": 50, "cache_read": 1},
+    "gpt-6.3-astra": {"input": 8, "output": 40, "cache_read": 0.40},
     "gpt-6.2-astra": {"input": 8, "output": 40, "cache_read": 0.40},
     "gpt-5.6-terra-pro": {"input": 2, "output": 12, "cache_read": 0.20},
     "deepseek-v4p1-flash-1017": {"input": 0.30, "output": 1.20, "cache_read": 0.006},
+    "gemini-4-carbon": {"input": 4, "output": 20, "cache_read": 0.2},
     "gemini-4-helium": {"input": 1.50, "output": 7.50, "cache_read": 0.075},
     "grok-4.7": {"input": 2, "output": 6, "cache_read": 0.50},
     "grok-composer-2.5-fast": {"input": 1.25, "output": 2.50, "cache_read": 0.20},
     "gemini-decision-2": {"input": 0.10, "output": 0.0},
+    "claude-fable-5-2": {
+        "input": 8,
+        "output": 40,
+        "cache_write": 10,
+        "cache_read": 0.2,
+    },
+    "claude-mythos-5-2": {
+        "input": 8,
+        "output": 40,
+        "cache_write": 10,
+        "cache_read": 0.2,
+    },
     "claude-fable-5-1": {
         "input": 10,
         "output": 50,
@@ -175,7 +189,7 @@ DEFAULT_PRICES: dict[str, dict[str, float]] = {
     # (text/image/video; audio is priced higher and isn't modeled here).
     # long_context multiplies a request's rates once its prompt passes
     # threshold: the page lists a ">200k tokens" tier for 2.5 Pro and 3.1 Pro.
-    # gemini-4-carbon, gemini-4-argon, gemini-3.8-flash and gemini-3.6-flash
+    # gemini-4-argon, gemini-3.8-flash and gemini-3.6-flash
     # are omitted because their complete current tariffs are not established here.
     # gemini-3-pro-preview is not here: Google lists it as shut down
     # (2026-03-09, replaced by gemini-3.1-pro-preview).
@@ -298,14 +312,21 @@ def _subscription_call(call) -> bool:
     return getattr(getattr(call, "session", None), "transport_type", None) == "cli"
 
 
-def call_cost_parts(call) -> dict[str, float] | None:
+def call_cost_parts(call) -> dict[str, float] | None:  # noqa: PLR0911
     """A StructuredCall's cost by part (input, cache_write, cache_read, output): what was
     recorded request by request, else (older calls) priced from its totals. None if
     unpriced."""
     if getattr(call, "kind", None) == "voice_transcription":
         recorded = (getattr(call, "metadata", None) or {}).get("cost_parts")
-        if recorded is None or getattr(call, "cost_usd", None) is None:
+        if getattr(call, "cost_usd", None) is None:
             return None
+        if recorded is None:
+            return {
+                "input": float(call.cost_usd),
+                "cache_write": 0.0,
+                "cache_read": 0.0,
+                "output": 0.0,
+            }
         return {k: float(v) for k, v in recorded.items()}
     if _subscription_call(call):
         return dict.fromkeys(("input", "cache_write", "cache_read", "output"), 0.0)

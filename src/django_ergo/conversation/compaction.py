@@ -260,13 +260,14 @@ def _prompt_tokens(row) -> int:
     )
 
 
-def _decide_context_size(
+def _decide_context_size(  # noqa: PLR0913
     session: ConversationSession,
     rows,
     *,
     context_window: int,
     delegated: bool,
     history_messages: int | None,
+    current: ConversationCompaction | None,
 ) -> CompactionDecision | None:
     from django_ergo.conversation.engines.claude_api import claude_message_dict
 
@@ -294,7 +295,13 @@ def _decide_context_size(
     size = (
         total_tokens
         if delegated
-        else max(_prompt_tokens(last) if last else 0, total_tokens)
+        else max(
+            _prompt_tokens(last)
+            if last is not None
+            and (current is None or last.created_at > current.created_at)
+            else 0,
+            total_tokens,
+        )
     )
     if size >= config["compact_at_tokens"]:
         return CompactionDecision(
@@ -366,20 +373,38 @@ async def decide_compaction(
             context_window=context_window,
             delegated=delegated,
             history_messages=history_messages,
+            current=current,
         )
 
     msg = f"Unknown compaction mode: {mode}"
     raise ValueError(msg)
 
 
-async def _resolve_compaction_engine(
-    engine: Engine, session: ConversationSession, engine_factory=None
+async def _resolve_compaction_engine(  # noqa: C901, PLR0912
+    engine: Engine,
+    session: ConversationSession,
+    engine_factory=None,
+    *,
+    allow_public_factory: bool = False,
 ) -> Engine:
     from django_ergo.conversation.inference_policy import FIREWORKS
     from django_ergo.conversation.inference_policy import PolicyError
     from django_ergo.conversation.inference_policy import check_grant
     from django_ergo.conversation.runtime import EngineSpec
     from django_ergo.conversation.runtime import build_engine
+
+    if engine_factory is not None and allow_public_factory:
+        if getattr(engine, "engine_type", "") == FIREWORKS:
+            msg = "Private turns cannot use a public compaction factory"
+            raise PolicyError(msg)
+        active = await sync_to_async(engine_factory, thread_sensitive=True)()
+        if (
+            getattr(active, "delegates_turn", False)
+            or getattr(active, "engine_type", "") == FIREWORKS
+        ):
+            msg = "Public compaction requires a public non-delegated engine"
+            raise PolicyError(msg)
+        return active
 
     if getattr(engine, "delegates_turn", False):
         if engine_factory is not None:
@@ -424,14 +449,17 @@ async def _resolve_compaction_engine(
 
 
 def structured_summarizer(
-    engine: Engine, session: ConversationSession, engine_factory=None
+    engine: Engine,
+    session: ConversationSession,
+    engine_factory=None,
+    *,
+    allow_public_factory: bool = False,
 ) -> Summarizer:
     """Summarize on the turn engine, or on ``engine_factory``'s engine.
 
-    For non-delegated turns, the bot runtime passes a factory only for a bot in
-    a private pool; that engine must then be private and hold a compaction
-    grant for this very session. Without a factory the summary runs on a public
-    engine only.
+    For non-delegated turns, a factory defaults to private-pool routing and
+    requires a compaction grant for this session. Public factory routing must
+    be explicitly enabled and cannot use private or delegated engines.
 
     For delegated turns (``engine.delegates_turn``), the delegate engine itself
     cannot serve model requests, so ``engine_factory`` (or ``engine.fallback_spec``)
@@ -442,7 +470,9 @@ def structured_summarizer(
         from django_ergo.conversation.structured import StructuredCallSpec
         from django_ergo.conversation.structured import run_structured_call
 
-        active = await _resolve_compaction_engine(engine, session, engine_factory)
+        active = await _resolve_compaction_engine(
+            engine, session, engine_factory, allow_public_factory=allow_public_factory
+        )
         spec = StructuredCallSpec(
             kind="compaction",
             system_prompt=SUMMARY_SYSTEM,
@@ -473,6 +503,7 @@ async def compact_session(  # noqa: PLR0913
     reason: str = "manual",
     summarizer: Summarizer | None = None,
     engine_factory=None,
+    allow_public_factory: bool = False,
 ) -> ConversationCompaction | None:
     """Fold older messages, retaining ``keep_tokens`` and complete turns.
 
@@ -507,7 +538,9 @@ async def compact_session(  # noqa: PLR0913
     renderer = ConversationRenderer(detail="digest")
     limit = max(1, min(100_000, int(engine.context_window * 0.4))) * 4
     chunks = renderer.render_chunks([message for _, message in folded], limit)
-    summarize = summarizer or structured_summarizer(engine, session, engine_factory)
+    summarize = summarizer or structured_summarizer(
+        engine, session, engine_factory, allow_public_factory=allow_public_factory
+    )
     summary = current.summary if current else ""
     call = None
     for chunk in chunks:
@@ -541,13 +574,14 @@ async def compact_session(  # noqa: PLR0913
     )
 
 
-async def maybe_compact(
+async def maybe_compact(  # noqa: PLR0913
     session: ConversationSession,
     engine: Engine,
     *,
     now: datetime | None = None,
     summarizer: Summarizer | None = None,
     engine_factory=None,
+    allow_public_factory: bool = False,
 ) -> ConversationCompaction | None:
     """Compact the session if its policy says so. Never raises.
 
@@ -580,6 +614,7 @@ async def maybe_compact(
             reason=decision.reason,
             summarizer=summarizer,
             engine_factory=engine_factory,
+            allow_public_factory=allow_public_factory,
         )
     except Exception:
         log.exception("compaction failed for session %s", session.pk)

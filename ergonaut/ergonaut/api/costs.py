@@ -807,12 +807,7 @@ def _session_info_map(session_ids: set[str]) -> dict[str, dict]:
 
 def _grouped_call_rows(calls_qs):
     """Aggregate StructuredCall rows in PostgreSQL without loading transcripts/prompts/metadata blobs."""
-    voice_recorded = (
-        Q(kind="voice_transcription")
-        & Q(cost_usd__isnull=False)
-        & Q(metadata__has_key="cost_parts")
-        & ~Q(metadata__cost_parts=Value(None, JSONField()))
-    )
+    voice_recorded = Q(kind="voice_transcription") & Q(cost_usd__isnull=False)
     other_recorded = (
         ~Q(kind="voice_transcription")
         & Q(cost_usd__isnull=False)
@@ -878,7 +873,14 @@ def _grouped_call_rows(calls_qs):
             reasoning_tokens=Coalesce(Sum("reasoning_tokens"), 0),
             rec_input=Coalesce(
                 Sum(
-                    Cast(KeyTextTransform("input", KeyTransform("cost_parts", "metadata")), FloatField()),
+                    Coalesce(
+                        Cast(KeyTextTransform("input", KeyTransform("cost_parts", "metadata")), FloatField()),
+                        Case(
+                            When(kind="voice_transcription", then=Cast("cost_usd", FloatField())),
+                            default=Value(0.0),
+                            output_field=FloatField(),
+                        ),
+                    ),
                     filter=recorded_q,
                 ),
                 0.0,
@@ -1104,6 +1106,7 @@ def costs(request, days: int = DEFAULT_COST_DAYS, bot: str = "", limit: int = DE
     unpriced: set[str] = set()
     session_buckets: dict[str, dict] = {}
     compaction_tokens = 0
+    subscription_tokens = 0
     bot_scope = _scope()
 
     for row in _grouped_call_rows(calls_qs):
@@ -1122,6 +1125,8 @@ def costs(request, days: int = DEFAULT_COST_DAYS, bot: str = "", limit: int = DE
         reasoning = row["reasoning_tokens"]
         is_subscription = row["subscription_call"] and kind != "voice_transcription"
         sub_count = count if is_subscription else 0
+        if is_subscription:
+            subscription_tokens += group_tokens
 
         if is_subscription:
             parts: dict[str, float] | None = dict.fromkeys(AGENT_PARTS, 0.0)
@@ -1221,7 +1226,13 @@ def costs(request, days: int = DEFAULT_COST_DAYS, bot: str = "", limit: int = DE
         usage_rows = count - no_usage_count
         if usage_rows > 0:
             est_price = None if kind == "voice_transcription" else _historical_price(model_name, tokens["cache_write"])
-            if est_price is None:
+            if kind == "voice_transcription" and parts is not None:
+                bot_scope["priced_rows"] += usage_rows
+                bot_scope["priced_tokens"] += group_tokens
+                for part in AGENT_PARTS:
+                    bot_scope[f"{part}_cost"] += parts.get(part, 0.0)
+                bot_scope["list_cost"] += sum(parts.values())
+            elif est_price is None:
                 bot_scope["unpriced_rows"] += usage_rows
                 bot_scope["unpriced_tokens"] += group_tokens
                 bot_scope["unpriced_models"].add(model_label)
@@ -1242,7 +1253,7 @@ def costs(request, days: int = DEFAULT_COST_DAYS, bot: str = "", limit: int = DE
 
     sessions_meta = _session_info_map(set(session_buckets))
     by_session: dict[str, dict] = {}
-    main_tokens = subscription_tokens = 0
+    main_tokens = 0
     for sid, entry in session_buckets.items():
         meta = sessions_meta.get(sid)
         if meta is None:
@@ -1251,10 +1262,9 @@ def costs(request, days: int = DEFAULT_COST_DAYS, bot: str = "", limit: int = DE
         session_tokens = _tokens(bucket)
         if meta["role"] != "thread":
             main_tokens += session_tokens
-        if meta["subscription"]:
-            subscription_tokens += session_tokens
         by_session[sid] = {
             **meta,
+            "subscription": meta["subscription"] or bucket["subscription_calls"] > 0,
             "model": entry["model"],
             "bucket": bucket,
         }

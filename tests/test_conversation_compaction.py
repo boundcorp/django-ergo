@@ -732,3 +732,44 @@ async def test_delegated_compaction_ignores_cumulative_usage_and_debounces(user)
     assert await decide_compaction(session, delegated=True) is None
     await sync_to_async(add)(session, "user", "two")
     assert await decide_compaction(session, delegated=True) is not None
+
+
+async def test_public_factory_rejects_private_and_delegated_engines(user):
+    from django_ergo.conversation.compaction import _resolve_compaction_engine
+
+    session = await sync_to_async(make_session)(user)
+    public = SimpleNamespace(engine_type="openai")
+    private = SimpleNamespace(engine_type="fireworks")
+    delegated = SimpleNamespace(engine_type="antigravity", delegates_turn=True)
+    assert (
+        await _resolve_compaction_engine(
+            public, session, lambda: public, allow_public_factory=True
+        )
+        is public
+    )
+    for turn, active in ((private, public), (public, private), (public, delegated)):
+        with pytest.raises(PolicyError):
+            await _resolve_compaction_engine(
+                turn, session, lambda active=active: active, allow_public_factory=True
+            )
+
+
+async def test_old_prompt_usage_does_not_retrigger_after_compaction(user):
+    session = await sync_to_async(make_session)(
+        user, "rolling", {"compact_at_tokens": 1000}
+    )
+    await sync_to_async(add)(session, "user", "hello")
+    await sync_to_async(add)(
+        session, "assistant", "hello", cache_read_input_tokens=1200
+    )
+    assert await decide_compaction(session) is not None
+    await ConversationCompaction.objects.acreate(
+        session=session,
+        mode="context_size",
+        reason="test",
+        from_sequence=0,
+        upto_sequence=0,
+        message_count=1,
+        summary="summary",
+    )
+    assert await decide_compaction(session) is None
