@@ -7,9 +7,7 @@ and private-bot privacy boundary.
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
-from urllib.parse import urlsplit
 
 from django.conf import settings
 from django.db import transaction
@@ -18,7 +16,12 @@ from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Cast
 from django_ergo.bots import messaging
 from django_ergo.conversation.identity import django_user_identity
-from django_ergo.conversation.inference_policy import PolicyError, assert_public_endpoint, effective_openai_base_url
+from django_ergo.conversation.inference_policy import (
+    PolicyError,
+    assert_public_endpoint,
+    effective_openai_base_url,
+    is_local_endpoint,
+)
 from django_ergo.conversation.models import StructuredCall, StructuredCallStatus, ThreadMessage
 from django_ergo.openai_credentials import voice_openai_key
 
@@ -28,26 +31,12 @@ from ergonaut.realtime_voice_tts import configured_tts_settings, get_tts_provide
 
 PRIVATE_BOT_REFUSAL = "Voice requires local/private STT and TTS for private bots."
 MAX_STT_PROMPT_CHARS = 600
-_LOCAL_HOST_SUFFIXES = (".local", ".internal", ".svc", ".svc.cluster.local")
-
-
-def _is_local_url(url: str) -> bool:
-    host = (urlsplit(str(url or "").strip()).hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return False
-    if host in ("localhost", "127.0.0.1", "::1") or any(host.endswith(suffix) for suffix in _LOCAL_HOST_SUFFIXES):
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return ip.is_private or ip.is_loopback
 
 
 def stt_is_cloud() -> bool:
     custom_base_url = str(getattr(settings, "DJANGO_ERGO", {}).get("VOICE_TRANSCRIPTION_BASE_URL") or "").strip()
     url = custom_base_url or effective_openai_base_url()
-    return not _is_local_url(url)
+    return not is_local_endpoint(url)
 
 
 def stt_prompt_for_session(session: RealtimeVoiceSession) -> str:

@@ -110,3 +110,109 @@ def test_unknown_model_and_failure(transcription, settings, caplog):
     provider.side_effect = RuntimeError("private words")
     assert send().status_code == 502
     assert StructuredCall.objects.filter(kind="voice_transcription").count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("model", ["whisper-large-v3", "whisper-1"])
+def test_local_stt_end_to_end_zero_cost_and_preserves_cloud_daily_cap(test_user, monkeypatch, caplog, model):
+    import httpx
+    import openai
+    from asgiref.sync import async_to_sync
+    from django.test import override_settings
+    from django_ergo.conversation import spend_guard
+    from django_ergo.conversation.attachments import openai_transcription
+    from django_ergo.conversation.models import StructuredCallStatus
+
+    user, client = test_user
+    session = ConversationSession.objects.create(user=user, bot_name="test", engine_type="openai")
+    monkeypatch.setenv("OPENAI_API_KEY", "test-cloud-key")
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+
+    seen_urls = []
+    real_async_openai = openai.AsyncOpenAI
+    monkeypatch.setattr(
+        openai,
+        "AsyncOpenAI",
+        lambda **kw: real_async_openai(
+            **kw,
+            http_client=httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda req: (
+                        seen_urls.append(str(req.url))
+                        or httpx.Response(
+                            200,
+                            json={"text": "ok", "usage": {"seconds": 90.0}},
+                        )
+                    )
+                )
+            ),
+        ),
+    )
+
+    large_audio = b"R" * 600_000
+    with override_settings(
+        DJANGO_ERGO={
+            "VOICE_TRANSCRIPTION_BASE_URL": "http://whisper.internal:8000/v1",
+            "VOICE_TRANSCRIPTION_MAX_BYTES": 1_000_000,
+            "VOICE_TRANSCRIPTION_MAX_COST_USD": "0.01",
+            "VOICE_TRANSCRIPTION_DAILY_USD": "0.01",
+        }
+    ):
+        with pytest.raises(spend_guard.SpendDenied, match="empty"):
+            async_to_sync(openai_transcription)(b"", "audio/wav", "empty.wav", model=model)
+        with pytest.raises(spend_guard.SpendDenied, match="exceeds transcription limit"):
+            async_to_sync(openai_transcription)(b"x" * 1_000_001, "audio/wav", "big.wav", model=model)
+
+        response = async_to_sync(openai_transcription)(large_audio, "audio/wav", "long.wav", model=model)
+        voice._record_transcription(user, session, model, response, 90.0)
+
+    assert seen_urls == ["http://whisper.internal:8000/v1/audio/transcriptions"]
+    assert f"No transcription price configured for model {model}" not in caplog.text
+    assert StructuredCall.objects.filter(kind="voice_transcription").count() == 1
+    row = StructuredCall.objects.get(kind="voice_transcription")
+    assert row.status == StructuredCallStatus.COMPLETED
+    assert row.cost_usd == Decimal(0)
+    assert row.metadata["transcription"] == {
+        "cost_source": "local",
+        "estimated": False,
+        "unpriced": False,
+        "local": True,
+        "seconds": 90.0,
+    }
+    assert row.metadata["cost_parts"] == {
+        "input": 0.0,
+        "cache_write": 0.0,
+        "cache_read": 0.0,
+        "output": 0.0,
+    }
+    assert call_cost_parts(row) == {
+        "input": 0.0,
+        "cache_write": 0.0,
+        "cache_read": 0.0,
+        "output": 0.0,
+    }
+    costs = client.get("/api/costs").json()
+    assert costs["total"]["unpriced_calls"] == 0
+    assert costs["total"]["cost"] == 0.0
+    assert spend_guard._daily_transcription_spent_usd() == Decimal(0)
+
+    # Cloud STT still enforces per-request cost & daily cap untouched by local usage.
+    with override_settings(
+        DJANGO_ERGO={
+            "VOICE_TRANSCRIPTION_BASE_URL": "",
+            "VOICE_TRANSCRIPTION_MAX_BYTES": 1_000_000,
+            "VOICE_TRANSCRIPTION_MAX_COST_USD": "0.01",
+            "VOICE_TRANSCRIPTION_DAILY_USD": "0.01",
+        }
+    ):
+        with pytest.raises(spend_guard.SpendDenied, match="Estimated transcription cost"):
+            async_to_sync(openai_transcription)(large_audio, "audio/wav", "cloud-big.wav", model="whisper-1")
+
+        cloud_resp = async_to_sync(openai_transcription)(
+            b"R" * 30_000, "audio/wav", "cloud-small.wav", model="whisper-1"
+        )
+        voice._record_transcription(user, session, "whisper-1", cloud_resp, 90.0)
+        assert spend_guard._daily_transcription_spent_usd() == Decimal("0.009")
+
+        with pytest.raises(spend_guard.SpendDenied, match="Daily transcription spend"):
+            async_to_sync(openai_transcription)(b"R" * 30_000, "audio/wav", "cloud-over-daily.wav", model="whisper-1")
