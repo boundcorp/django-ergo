@@ -43,7 +43,7 @@ class SessionManager:
         )
         engine = self._build_engine(session)
         session.session_id = await engine.start_session(session)
-        await session.asave()
+        await session.asave(update_fields=["session_id", "updated_at"])
         self._active_engines[session.id] = engine
         return session
 
@@ -61,7 +61,7 @@ class SessionManager:
         if engine := self._active_engines.pop(session.id, None):
             await engine.close_session(session)
         session.status = "completed"
-        await session.asave()
+        await session.asave(update_fields=["status", "updated_at"])
 
     def _build_engine(self, session: ConversationSession) -> Engine:
         return build_engine(

@@ -125,7 +125,7 @@ def refresh_pull_request(row: ConversationAttachment) -> bool:
                 "view",
                 row.url,
                 "--json",
-                "title,state,isDraft,headRefName,statusCheckRollup",
+                "title,state,isDraft,headRefName,statusCheckRollup,createdAt,mergedAt,mergeCommit,labels",
             ],
             capture_output=True,
             text=True,
@@ -144,8 +144,14 @@ def refresh_pull_request(row: ConversationAttachment) -> bool:
     if state == "open" and data.get("isDraft"):
         state = "draft"
     before = (row.metadata or {}).get("checks", "")
+    from django_ergo.conversation.pr_utils import classify_pr
+
     row.metadata = {
         **(row.metadata or {}),
+        "created_at": data.get("createdAt"),
+        "merged_at": data.get("mergedAt"),
+        "merge_commit_sha": (data.get("mergeCommit") or {}).get("oid"),
+        "kind": classify_pr(data),
         "title": data.get("title") or "",
         "state": state,
         "branch": data.get("headRefName") or "",

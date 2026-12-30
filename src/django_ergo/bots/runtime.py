@@ -77,6 +77,7 @@ from django_ergo.conversation.inference_policy import PRIVATE_ENGINE_TYPES
 from django_ergo.conversation.inference_policy import PRIVATE_RESERVED_CONFIG
 from django_ergo.conversation.inference_policy import PolicyError
 from django_ergo.conversation.inference_policy import mint_grant
+from django_ergo.conversation.metadata import update_metadata
 from django_ergo.conversation.models import CompactionMode
 from django_ergo.conversation.models import ConversationSession
 from django_ergo.conversation.models import StructuredCall
@@ -348,6 +349,20 @@ class Bot:
                 source="built-in",
             )
         )
+        from django_ergo.bots.cycle_time import ETA_INSTRUCTIONS
+        from django_ergo.bots.cycle_time import eta_toolkit
+
+        defs.append(
+            SkillDef(
+                "eta",
+                "Estimate delivery time and track ETA drift",
+                instructions=ETA_INSTRUCTIONS,
+                toolkits=lambda ctx: [eta_toolkit(ctx)],
+                always=True,
+                source="built-in",
+            )
+        )
+
         from django_ergo.bots.todos import todo_skills
 
         defs.extend(todo_skills(self))
@@ -634,7 +649,10 @@ class Bot:
             session.transport_type = spec.transport_type
             session.session_id = ""  # an engine-native session doesn't carry over
             fields += ["engine_type", "transport_type", "session_id"]
-        session.save(update_fields=fields)
+        if "metadata" in fields:
+            update_metadata(session, remove=("retry_route",), update_fields=fields)
+        else:
+            session.save(update_fields=fields)
 
     def session_effort(self, session: ConversationSession | None) -> str:
         """The reasoning effort picked for this chat ("" = the default)."""
@@ -650,10 +668,20 @@ class Bot:
         meta = dict(session.metadata or {})
         if effort:
             meta["effort"] = effort
+            session.metadata = meta
+            update_metadata(
+                session,
+                updates={"effort": effort},
+                update_fields=["metadata", "updated_at"],
+            )
         else:
             meta.pop("effort", None)
-        session.metadata = meta
-        session.save(update_fields=["metadata", "updated_at"])
+            session.metadata = meta
+            update_metadata(
+                session,
+                remove=("effort",),
+                update_fields=["metadata", "updated_at"],
+            )
 
     def session_model_ref(self, picked) -> str:
         picked = str(picked or "")
@@ -686,7 +714,11 @@ class Bot:
             if "retry_route" in (session.metadata or {}):
                 session.metadata = {**session.metadata}
                 session.metadata.pop("retry_route")
-                session.save(update_fields=["metadata", "updated_at"])
+                update_metadata(
+                    session,
+                    remove=("retry_route",),
+                    update_fields=["metadata", "updated_at"],
+                )
             return ""
         ensure_compiled(
             self.providers,
@@ -697,7 +729,11 @@ class Bot:
             meta = dict(session.metadata)
             meta.pop("retry_route")
             session.metadata = meta
-            session.save(update_fields=["metadata", "updated_at"])
+            update_metadata(
+                session,
+                remove=("retry_route",),
+                update_fields=["metadata", "updated_at"],
+            )
             if isinstance(pending, dict):
                 model = pending.get("model", "")
                 found = self.providers.find(model)
@@ -752,46 +788,85 @@ class Bot:
         except pools.PoolRefusal as refusal:
             meta[pools.SESSION_REFUSAL_KEY] = refusal.as_dict()
             session.metadata = meta
-            session.save(update_fields=["metadata", "updated_at"])
+            update_metadata(
+                session,
+                updates={pools.SESSION_REFUSAL_KEY: refusal.as_dict()},
+                remove=("retry_route",),
+                update_fields=["metadata", "updated_at"],
+            )
             raise
         # select_route may update session.metadata (chat-scoped rollover or auto-return).
+        route_summary = decision.summary()
         meta = dict(session.metadata or {})
         meta.pop("retry_route", None)
         meta.pop(pools.SESSION_REFUSAL_KEY, None)
-        meta[pools.SESSION_ROUTE_KEY] = decision.summary()
+        meta[pools.SESSION_ROUTE_KEY] = route_summary
         session.metadata = meta
         session._ergo_decision = decision  # noqa: SLF001 - this turn's spend authority
         if not is_auto(ref):
-            session.save(update_fields=["metadata", "updated_at"])
+            update_metadata(
+                session,
+                updates={pools.SESSION_ROUTE_KEY: route_summary},
+                remove=("retry_route", pools.SESSION_REFUSAL_KEY),
+                update_fields=["metadata", "updated_at"],
+            )
             return ""
         if decision.route == before:
-            session.save(update_fields=["metadata", "updated_at"])
+            update_metadata(
+                session,
+                updates={pools.SESSION_ROUTE_KEY: route_summary},
+                remove=("retry_route", pools.SESSION_REFUSAL_KEY),
+                update_fields=["metadata", "updated_at"],
+            )
             return decision.route
-        self._set_routed(session, tier_of(ref), decision.route, decision.reason)
+        self._set_routed(
+            session,
+            tier_of(ref),
+            decision.route,
+            decision.reason,
+            extra_updates={pools.SESSION_ROUTE_KEY: route_summary},
+            extra_remove=("retry_route", pools.SESSION_REFUSAL_KEY),
+        )
         return decision.route
 
-    def _set_routed(
+    def _set_routed(  # noqa: PLR0913
         self,
         session: ConversationSession,
         tier: str,
         picked: str,
         reason: str = "",
         retry_ref: str = "",
+        *,
+        extra_updates: dict | None = None,
+        extra_remove: tuple[str, ...] = (),
     ) -> None:
         meta = session.metadata or {}
         before = meta.get("routed_model", "")
-        if picked == before and not retry_ref:
+        if (
+            picked == before
+            and not retry_ref
+            and not extra_updates
+            and not extra_remove
+        ):
             return
         if before and picked != before:
             record_switch(self.providers, session, tier, before, picked, reason)
-        session.metadata = {**meta, "routed_model": picked}
+        updates = {**(extra_updates or {}), "routed_model": picked}
         if retry_ref:
-            session.metadata["retry_route"] = {"ref": retry_ref, "model": picked}
+            updates["retry_route"] = {"ref": retry_ref, "model": picked}
+        remove = tuple(key for key in extra_remove if key not in updates)
+        new_meta = {**meta, **updates}
+        for key in remove:
+            new_meta.pop(key, None)
+        session.metadata = new_meta
         spec = self.engine_spec(session)
         session.engine_type = spec.engine_type
         session.transport_type = spec.transport_type
-        session.save(
-            update_fields=["metadata", "engine_type", "transport_type", "updated_at"]
+        update_metadata(
+            session,
+            updates=updates,
+            remove=remove,
+            update_fields=["metadata", "engine_type", "transport_type", "updated_at"],
         )
 
     def retry_model(self, session: ConversationSession, error: str) -> str:
@@ -1823,14 +1898,7 @@ class Bot:
         )
 
         def save(state: dict) -> None:
-            fresh = (
-                ConversationSession.objects.filter(pk=session.pk)
-                .values_list("metadata", flat=True)
-                .first()
-            )
-            metadata = {**(fresh or {}), STATE_KEY: state}
-            ConversationSession.objects.filter(pk=session.pk).update(metadata=metadata)
-            session.metadata = metadata
+            update_metadata(session, updates={STATE_KEY: state})
 
         skill_defs = self.skill_defs
         state = (session.metadata or {}).get(STATE_KEY)
@@ -2023,14 +2091,10 @@ class Bot:
             if key not in applied
         }
         session.compaction_config = {**config, **wanted}
-        fresh = (
-            ConversationSession.objects.filter(pk=session.pk)
-            .values_list("metadata", flat=True)
-            .first()
-        )
-        session.metadata = {**(fresh or {}), COMPACTION_KEY: wanted}
-        ConversationSession.objects.filter(pk=session.pk).update(
-            compaction_config=session.compaction_config, metadata=session.metadata
+        update_metadata(
+            session,
+            updates={COMPACTION_KEY: wanted},
+            update_fields=["compaction_config", "metadata"],
         )
 
     # -- turns -------------------------------------------------------------
