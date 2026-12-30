@@ -1,7 +1,11 @@
 """Private local bootstrap, API credential and editable/frontend contracts."""
 
 import json
+import os
 import stat
+import subprocess
+import sys
+import textwrap
 from unittest.mock import patch
 
 import pytest
@@ -94,6 +98,100 @@ def test_frontend_resolution(tmp_path, monkeypatch):
     assert project.frontend_dist() == str(tmp_path / "ergonaut" / "frontend_dist")
     editable = tmp_path / "frontend" / "dist"
     editable.mkdir(parents=True)
+    # Empty directory without index.html still falls back to packaged frontend_dist.
+    assert project.frontend_dist() == str(tmp_path / "ergonaut" / "frontend_dist")
+    (editable / "index.html").write_text("<html></html>")
     assert project.frontend_dist() == str(editable)
     monkeypatch.setenv("FRONTEND_DIST", "/explicit/frontend")
     assert project.frontend_dist() == "/explicit/frontend"
+
+
+def test_cli_import_does_not_configure_settings_for_init_or_remote(tmp_path):
+    other_data = tmp_path / "other-data"
+    init_dir = tmp_path / "init-dir"
+    env = {
+        **os.environ,
+        "DATABASE_URL": "postgres://prod-db.invalid/prod",
+        "DATA_DIR": str(other_data),
+        "DJANGO_SETTINGS_MODULE": "ergonaut.settings",
+    }
+    env.pop("PYTEST_CURRENT_TEST", None)
+
+    for argv in (["ergonaut", "init", "--dir", str(init_dir)], ["ergonaut-remote", "--help"]):
+        script = textwrap.dedent(f"""
+            import sys
+            sys.argv = {argv!r}
+            import ergonaut
+            import ergonaut.cli
+            from django.conf import settings
+            assert ergonaut.celery_app is None
+            assert settings.configured is False
+            print("ok")
+        """)
+        result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "ok" in result.stdout
+
+    # Normal/worker invocations still expose the real Celery app without configuring settings eagerly.
+    worker_script = textwrap.dedent("""
+        import sys
+        sys.argv = ["celery", "-A", "ergonaut", "worker"]
+        from celery import Celery
+        from django.conf import settings
+        from ergonaut import celery_app
+        assert isinstance(celery_app, Celery)
+        assert settings.configured is False
+        print("worker ok")
+    """)
+    worker_result = subprocess.run(
+        [sys.executable, "-c", worker_script], env=env, capture_output=True, text=True, timeout=30
+    )
+    assert worker_result.returncode == 0, worker_result.stdout + worker_result.stderr
+    assert "worker ok" in worker_result.stdout
+
+
+def test_init_subprocess_ignores_ambient_database_url_and_data_dir(tmp_path):
+    other_data = tmp_path / "other-data"
+    init_dir = tmp_path / "init-data"
+    remote_cfg = tmp_path / "config" / "remote.json"
+    env = {
+        **os.environ,
+        "DATABASE_URL": "postgres://prod-db.invalid/prod",
+        "DATA_DIR": str(other_data),
+    }
+    env.pop("PYTEST_CURRENT_TEST", None)
+    env.pop("DJANGO_SETTINGS_MODULE", None)
+    env.pop("ERGONAUT_RUNTIME", None)
+    env.pop("ERGONAUT_BOTS", None)
+
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "ergonaut.cli",
+                "init",
+                "--dir",
+                str(init_dir),
+                "--remote-config",
+                str(remote_cfg),
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert (init_dir / "bots" / "dev" / "bot.yaml").is_file()
+        assert (init_dir / "pgdata").is_dir()
+        assert remote_cfg.is_file()
+        config = json.loads(remote_cfg.read_text())
+        assert config["default"] == "local"
+        assert config["servers"]["local"]["key"].startswith("ergo_")
+        assert not other_data.exists()
+    finally:
+        pgdata = init_dir / "pgdata"
+        if pgdata.exists():
+            import pgserver
+
+            pgserver.get_server(str(pgdata), cleanup_mode="stop").cleanup()

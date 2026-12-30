@@ -1117,21 +1117,31 @@ def report_work(request, data: SpokeReportIn):
         )
     except ValueError as exc:
         raise HttpError(400, str(exc)) from None
-    allowed = [bot for bot in registry() if may_use(bot, request.auth)]
-    target = data.bot or next((bot.name for bot in allowed if bot.name == "devbox"), allowed[0].name if allowed else "")
-    found = get_bot(target, request.auth)
     title = data.title.strip()[:200]
     with transaction.atomic():
         if data.session_id:
             # Even a superuser cannot write a different owner's spoke session.
-            session = (
-                ConversationSession.objects.select_for_update()
-                .filter(pk=data.session_id, user=request.auth, bot_name=target, metadata__spoke__isnull=False)
-                .first()
+            queryset = ConversationSession.objects.select_for_update().filter(
+                pk=data.session_id, user=request.auth, metadata__spoke__isnull=False
             )
-            if session is None:
-                raise HttpError(404, "No owned spoke session")
+            if data.bot:
+                found = get_bot(data.bot, request.auth)
+                target = data.bot
+                session = queryset.filter(bot_name=target).first()
+                if session is None:
+                    raise HttpError(404, "No owned spoke session")
+            else:
+                session = queryset.first()
+                if session is None:
+                    raise HttpError(404, "No owned spoke session")
+                target = session.bot_name
+                found = get_bot(target, request.auth)
         else:
+            allowed = [bot for bot in registry() if may_use(bot, request.auth)]
+            target = data.bot or next(
+                (bot.name for bot in allowed if bot.name == "devbox"), allowed[0].name if allowed else ""
+            )
+            found = get_bot(target, request.auth)
             session = ConversationSession.objects.create(
                 user=request.auth,
                 bot_name=target,

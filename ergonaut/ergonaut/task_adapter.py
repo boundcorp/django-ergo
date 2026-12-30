@@ -9,7 +9,12 @@ try:
     from celery import shared_task
     from celery.exceptions import Retry
 except ModuleNotFoundError as exc:
-    if exc.name != "celery" or os.environ.get("ERGONAUT_RUNTIME") != "local":
+    if (
+        exc.name != "celery"
+        or os.environ.get("CELERY_BROKER_URL", "").strip()
+        or os.environ.get("APP_ENV", "").strip().lower() == "production"
+        or os.environ.get("ERGONAUT_RUNTIME", "").strip().lower() not in {"", "local"}
+    ):
         raise
 
     local_tasks = {}
@@ -24,6 +29,7 @@ except ModuleNotFoundError as exc:
             self.run = function
             self.name = options.get("name", function.__name__)
             self.bind = options.get("bind", False)
+            self.queue = options.get("queue")
             self.max_retries = options.get("max_retries", 3)
             self.default_retry_delay = 180
             self._requests = contextvars.ContextVar(self.name, default=())
@@ -64,16 +70,18 @@ except ModuleNotFoundError as exc:
                 raise retry
             from ergonaut.apps.bots.local_runner import _current_local_execution
 
-            _current_local_execution.get().dispatch(
-                self,
-                args=tuple(sig.args),
-                kwargs=sig.kwargs,
-                countdown=sig.options["countdown"],
-                eta=eta,
-                retries=retries,
-                defer_on_commit=False,
-                task_id=request.id,
-            )
+            dispatcher = _current_local_execution.get()
+            if dispatcher is not None:
+                dispatcher.dispatch(
+                    self,
+                    args=tuple(sig.args),
+                    kwargs=sig.kwargs,
+                    countdown=sig.options["countdown"],
+                    eta=eta,
+                    retries=retries,
+                    defer_on_commit=False,
+                    task_id=request.id,
+                )
             return retry
 
         def delay(self, *args, **kwargs):
@@ -82,7 +90,8 @@ except ModuleNotFoundError as exc:
         def apply_async(self, args=(), kwargs=None, **options):
             from ergonaut.apps.bots.local_runner import get_local_runner
 
-            return get_local_runner().dispatcher.dispatch(self, args=tuple(args), kwargs=kwargs or {}, **options)
+            supported = {key: options[key] for key in ("countdown", "eta", "queue") if key in options}
+            return get_local_runner().dispatcher.dispatch(self, args=tuple(args), kwargs=kwargs or {}, **supported)
 
     def shared_task(function=None, **options):
         def decorate(func):

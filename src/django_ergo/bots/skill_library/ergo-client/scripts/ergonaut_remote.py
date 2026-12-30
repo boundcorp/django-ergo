@@ -696,10 +696,12 @@ def _extract_approval_from_show(
                 if req.get("approval_call_id")
                 and isinstance(req.get("approvals"), list)
             )
-        elif payload.get("id") and isinstance(payload.get("pending_approvals"), list):
+        elif (payload.get("approval_call_id") or payload.get("id")) and isinstance(
+            payload.get("pending_approvals"), list
+        ):
             candidates.append(
                 (
-                    str(payload.get("approval_call_id") or payload["id"]),
+                    str(payload.get("approval_call_id") or payload.get("id")),
                     payload["pending_approvals"],
                 )
             )
@@ -920,14 +922,20 @@ def cmd_status(client, args) -> int:
             raise ValueError(
                 "Local auto-start requires an http URL without a path"
             ) from None
+        sibling = Path(sys.executable).parent / "ergonaut"
+        ergonaut_bin = (
+            str(sibling)
+            if sibling.is_file() and os.access(sibling, os.X_OK)
+            else "ergonaut"
+        )
         data = Path(os.environ.get("DATA_DIR", "~/.ergonaut")).expanduser()
         data.mkdir(mode=0o700, parents=True, exist_ok=True)
         log = data / "ergonaut-local.log"
         fd = os.open(log, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "ab") as stream:
-            subprocess.Popen(  # noqa: S603 - fixed executable and validated loopback arguments
-                [  # noqa: S607 - the installed CLI on PATH
-                    "ergonaut",
+            proc = subprocess.Popen(  # noqa: S603 - fixed executable and validated loopback arguments
+                [
+                    ergonaut_bin,
                     "up",
                     "--local",
                     "--host",
@@ -947,7 +955,15 @@ def cmd_status(client, args) -> int:
                 identity = probe.get("/auth/me")
                 break
             except ApiError as retry:
-                if retry.status != 0 or time.monotonic() >= deadline:
+                if retry.status != 0:
+                    raise
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    raise ApiError(
+                        0,
+                        f"local ergonaut exited with status {exit_code} before becoming ready; see {log}",
+                    ) from None
+                if time.monotonic() >= deadline:
                     raise
                 time.sleep(min(0.5, max(0, deadline - time.monotonic())))
     result = {
@@ -967,9 +983,14 @@ def cmd_status(client, args) -> int:
 def sanitized_remote(value: str) -> str:
     """Remove credentials before the git remote is sent or printed."""
     if "://" not in value:
-        match = re.fullmatch(r"(?:[^/@:\s]+@)?([^/:\s]+):(.+)", value)
+        if re.match(r"^[A-Za-z]:[\\/]", value):
+            return value
+        match = re.fullmatch(
+            r"(?:[^/@:\s]+@([^/:\s]+)|([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)):(.+)", value
+        )
         if match:
-            value = f"ssh://{match[1]}/{match[2]}"
+            host_part = match[1] or match[2]
+            value = f"ssh://{host_part}/{match[3].lstrip('/')}"
         else:
             return value
     parsed = urllib.parse.urlsplit(value)

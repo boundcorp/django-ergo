@@ -7,7 +7,8 @@ import tempfile
 # importing the ergonaut package loads these settings, before the CLI gets a chance, and
 # without the broker every task (a bot's whole turn) would run inside the command.
 # Never under pytest, so tests can't reach a running instance.
-if sys.argv[1:2] != ["up"] and "pytest" not in sys.modules:
+_argv0 = os.path.basename(sys.argv[0]) if sys.argv else ""
+if sys.argv[1:2] not in (["up"], ["init"], ["remote"]) and _argv0 != "ergonaut-remote" and "pytest" not in sys.modules:
     from ergonaut.up import attach
 
     attach()
@@ -211,7 +212,9 @@ def frontend_dist():
     if override:
         return override
     editable = Path(__file__).resolve().parents[2] / "frontend" / "dist"
-    return str(editable if editable.is_dir() else Path(__file__).resolve().parents[1] / "frontend_dist")
+    return str(
+        editable if (editable / "index.html").is_file() else Path(__file__).resolve().parents[1] / "frontend_dist"
+    )
 
 
 FRONTEND_DIST = frontend_dist()
@@ -579,7 +582,12 @@ CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 try:
     from celery.schedules import crontab
 except ModuleNotFoundError as exc:
-    if exc.name != "celery" or os.environ.get("ERGONAUT_RUNTIME") != "local":
+    if (
+        exc.name != "celery"
+        or os.environ.get("CELERY_BROKER_URL", "").strip()
+        or os.environ.get("APP_ENV", "").strip().lower() == "production"
+        or os.environ.get("ERGONAUT_RUNTIME", "").strip().lower() not in {"", "local"}
+    ):
         raise
 
     from ergonaut.task_adapter import local_crontab as crontab

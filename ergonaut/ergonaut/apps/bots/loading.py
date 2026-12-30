@@ -72,7 +72,7 @@ def bot_paths(value: str | None = None) -> list[Path]:
         else os.environ.get("ERGONAUT_BOTS")
         or (
             str(Path(os.environ.get("DATA_DIR", "~/.ergonaut")).expanduser() / "bots")
-            if os.environ.get("ERGONAUT_RUNTIME") == "local"
+            if os.environ.get("ERGONAUT_RUNTIME", "").strip().lower() == "local"
             else DEFAULT_BOTS
         )
     )

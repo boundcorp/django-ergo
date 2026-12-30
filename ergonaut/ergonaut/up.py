@@ -336,8 +336,9 @@ def up(argv: list[str]) -> int:
         write_state(sup, data)
         subprocess.run([python, "-m", "ergonaut.cli", "manage", "migrate", "--noinput"], env=sup.env, check=True)
         # Bot tables: each bot folder's own migrations/ (see django_ergo.bots.tables).
-        # The same default as ergonaut.apps.bots.loading.DEFAULT_BOTS (which needs Django set up).
-        bots = [p for p in (sup.env.get("ERGONAUT_BOTS") or "/bot").split(":") if p.strip()]
+        # Match ergonaut.apps.bots.loading.bot_paths() (which needs Django set up).
+        default_bots = str(data / "bots") if args.local else "/bot"
+        bots = [p for p in (sup.env.get("ERGONAUT_BOTS") or default_bots).split(":") if p.strip()]
         if bots:
             subprocess.run([python, "-m", "ergonaut.cli", "manage", "ergo_bot_migrate", *bots], env=sup.env, check=True)
         if "web" in roles:

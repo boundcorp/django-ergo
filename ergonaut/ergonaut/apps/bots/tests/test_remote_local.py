@@ -50,6 +50,9 @@ def test_approval_id_display_and_submission(remote, capsys, tmp_path):
     )
     del call["approval_call_id"]
     assert remote._extract_approval_from_show(json.dumps(call))[0] == "outer-id"
+    # Single-call payload with approval_call_id and no id key is also accepted.
+    approval_only = {"approval_call_id": "paused-only-id", "pending_approvals": approvals}
+    assert remote._extract_approval_from_show(json.dumps(approval_only)) == ("paused-only-id", approvals)
 
 
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]"])
@@ -59,15 +62,41 @@ def test_status_ensure_up(remote, tmp_path, monkeypatch, capsys, host):
     probe.get.side_effect = [remote.ApiError(0, "offline"), remote.ApiError(0, "starting"), {"username": "local"}]
     monkeypatch.setattr(remote, "Client", Mock(return_value=probe))
     popen = Mock()
+    popen.return_value.poll.return_value = None
     monkeypatch.setattr(remote.subprocess, "Popen", popen)
     monkeypatch.setattr(remote.time, "sleep", lambda seconds: None)
+    fake_bin = tmp_path / "venv" / "bin"
+    fake_bin.mkdir(parents=True)
+    fake_python = fake_bin / "python"
+    fake_python.write_text("")
+    fake_ergonaut = fake_bin / "ergonaut"
+    fake_ergonaut.write_text("#!/bin/sh\n")
+    fake_ergonaut.chmod(0o755)
+    monkeypatch.setattr(remote.sys, "executable", str(fake_python))
     args = SimpleNamespace(ensure_up=True, wait_timeout=1, json=True)
     assert remote.cmd_status(SimpleNamespace(url=f"http://{host}:8823", key="secret"), args) == 0
     assert json.loads(capsys.readouterr().out)["healthy"] is True
     command = popen.call_args.args[0]
-    assert command == ["ergonaut", "up", "--local", "--host", host.strip("[]"), "--port", "8823"]
+    assert command == [str(fake_ergonaut), "up", "--local", "--host", host.strip("[]"), "--port", "8823"]
     assert popen.call_args.kwargs["start_new_session"] is True
     assert (tmp_path / "ergonaut-local.log").exists()
+
+
+def test_status_ensure_up_falls_back_to_path_and_fails_fast_on_crash(remote, tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    probe = Mock()
+    probe.get.side_effect = remote.ApiError(0, "offline")
+    monkeypatch.setattr(remote, "Client", Mock(return_value=probe))
+    popen = Mock()
+    popen.return_value.poll.return_value = 2
+    monkeypatch.setattr(remote.subprocess, "Popen", popen)
+    monkeypatch.setattr(remote.time, "sleep", lambda seconds: pytest.fail("must fail fast when child exits"))
+    # No sibling ergonaut binary next to sys.executable -> falls back to "ergonaut" on PATH.
+    monkeypatch.setattr(remote.sys, "executable", str(tmp_path / "no-bin" / "python"))
+    args = SimpleNamespace(ensure_up=True, wait_timeout=60, json=False)
+    with pytest.raises(remote.ApiError, match="exited with status 2.*ergonaut-local.log"):
+        remote.cmd_status(SimpleNamespace(url="http://127.0.0.1:8823", key="secret"), args)
+    assert popen.call_args.args[0][0] == "ergonaut"
 
 
 def test_status_remote_refused_and_auth_error_not_started(remote, monkeypatch):
@@ -89,7 +118,9 @@ def test_status_healthy_and_timeout(remote, monkeypatch, capsys, tmp_path):
     probe = Mock()
     probe.get.return_value = {"username": "local"}
     monkeypatch.setattr(remote, "Client", Mock(return_value=probe))
-    monkeypatch.setattr(remote.subprocess, "Popen", Mock())
+    popen = Mock()
+    popen.return_value.poll.return_value = None
+    monkeypatch.setattr(remote.subprocess, "Popen", popen)
     args = SimpleNamespace(ensure_up=False, wait_timeout=0, json=False)
     assert remote.cmd_status(SimpleNamespace(url="http://localhost:8822", key="secret"), args) == 0
     assert "Healthy and authenticated" in capsys.readouterr().out
@@ -135,3 +166,11 @@ def test_report_no_remote_uses_local_root(remote, tmp_path):
     args = remote.parser().parse_args(["report-work", "--summary", "Local work", "--cwd", str(tmp_path)])
     remote.cmd_report_work(client, args)
     assert client.post.call_args.args[1]["repo"] == str(tmp_path)
+
+
+def test_sanitized_remote_preserves_windows_paths_and_rejects_arbitrary_schemes(remote):
+    assert remote.sanitized_remote(r"C:\Users\dev\repo") == r"C:\Users\dev\repo"
+    assert remote.sanitized_remote("C:/Users/dev/repo") == "C:/Users/dev/repo"
+    assert remote.sanitized_remote("javascript:alert(1)") == "javascript:alert(1)"
+    assert remote.sanitized_remote("git@github.com:org/repo.git") == "ssh://github.com/org/repo.git"
+    assert remote.sanitized_remote("github.com:org/repo.git") == "ssh://github.com/org/repo.git"

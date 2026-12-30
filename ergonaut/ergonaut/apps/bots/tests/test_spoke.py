@@ -6,7 +6,7 @@ import pytest
 from django_ergo.bots import webhooks
 from django_ergo.conversation.models import ConversationSession, ThreadTag, Worker
 
-from ergonaut.api.spoke import project_identity
+from ergonaut.api.spoke import project_identity, sync_dev_project
 from ergonaut.apps.bots.loading import load_registry
 from ergonaut.apps.bots.tests.fakes import fake_registry
 from ergonaut.apps.users.models import ApiKey, User
@@ -38,6 +38,7 @@ def post(client, **values):
     "repo",
     [
         "git@github.com:org/repo.git",
+        "github.com:org/repo.git",
         "https://token@github.com/org/repo.git/?token=secret#frag",
         "ssh://git@github.com/org/repo.git",
     ],
@@ -49,7 +50,7 @@ def test_remote_identity(repo):
     canonical = "https://github.com/org/repo" if repo.startswith("https:") else "ssh://github.com/org/repo"
     assert project["remote"] == canonical
     assert project["key"] == "remote:" + hashlib.sha256(canonical.encode()).hexdigest()[:24]
-    if "?" not in repo:
+    if "?" not in repo and ("@" in repo or "://" in repo):
         assert project["remote"] == canonical_remote(repo)
     assert set(project) == {"confidence", "remote", "key", "name", "repo_root", "branch", "default_branch"}
 
@@ -62,12 +63,29 @@ def test_local_identity(tmp_path):
     assert project["remote"] == ""
     assert project["repo_root"] == normalized
 
+    win = project_identity(r"C:\Users\dev\sub\..\repo")
+    assert win["confidence"] == "local"
+    assert win["remote"] == ""
+    assert win["name"] == "repo"
+    assert win["repo_root"] == r"C:\Users\dev\repo"
+    assert win["key"] == "local:" + hashlib.sha256(rb"C:\Users\dev\repo").hexdigest()[:24]
+
 
 @pytest.mark.parametrize(
     "repo",
     [
         "",
         "\n",
+        "~",
+        "~/repo",
+        ".",
+        "./repo",
+        "../repo",
+        "relative/repo",
+        "C:relative",
+        "javascript:alert(1)",
+        "data:text/html,hi",
+        "mailto:user@example.com",
         "https://host/repo\x00",
         "ftp://host/repo",
         "https:example.com/repo",
@@ -123,6 +141,9 @@ def test_best_effort_sync(spoke, monkeypatch):
     class Skills:
         def has_tool(self, name):
             return name == "sync_projects"
+
+        def requires_approval(self, name):
+            return False
 
         def execute_tool(self, name, args):
             calls.append((name, args))
@@ -191,6 +212,9 @@ def test_async_project_sync_and_error_result(spoke, monkeypatch):
         def has_tool(self, name):
             return True
 
+        def requires_approval(self, name):
+            return False
+
         async def execute_tool(self, name, args):
             return {"ok": True}
 
@@ -198,6 +222,88 @@ def test_async_project_sync_and_error_result(spoke, monkeypatch):
     assert post(client).json()["dev_project_synced"] is True
     monkeypatch.setattr(Skills, "execute_tool", lambda *args: {"error": "sync unavailable"})
     assert post(client).json()["dev_project_synced"] is False
+
+
+def test_sync_dev_project_with_real_bot_tool_and_function_toolkit():
+    from types import SimpleNamespace
+
+    from django_ergo.bots import bot_tool
+    from django_ergo.conversation.images import ToolResult
+    from django_ergo.conversation.toolkit import FunctionToolkit
+
+    @bot_tool
+    def sync_projects_fail() -> dict:
+        return {"error": "sync unavailable", "ok": False}
+
+    sync_projects_fail.__ergo_tool__.name = "sync_projects"
+    bot_fail = SimpleNamespace(skillset=lambda session: FunctionToolkit([sync_projects_fail]))
+    assert sync_dev_project(bot_fail, None) is False
+
+    @bot_tool
+    def sync_projects_ok() -> dict:
+        return {"ok": True}
+
+    sync_projects_ok.__ergo_tool__.name = "sync_projects"
+    bot_ok = SimpleNamespace(skillset=lambda session: FunctionToolkit([sync_projects_ok]))
+    assert sync_dev_project(bot_ok, None) is True
+
+    executed = []
+
+    @bot_tool(requires_approval=True)
+    def sync_projects_gated() -> dict:
+        executed.append(True)
+        return {"ok": True}
+
+    sync_projects_gated.__ergo_tool__.name = "sync_projects"
+    bot_gated = SimpleNamespace(skillset=lambda session: FunctionToolkit([sync_projects_gated]))
+    assert sync_dev_project(bot_gated, None) is False
+    assert executed == []
+
+    @bot_tool
+    def sync_projects_tool_result() -> ToolResult:
+        return ToolResult(text='{"error": "boom", "ok": false}')
+
+    sync_projects_tool_result.__ergo_tool__.name = "sync_projects"
+    bot_tool_result = SimpleNamespace(skillset=lambda session: FunctionToolkit([sync_projects_tool_result]))
+    assert sync_dev_project(bot_tool_result, None) is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_report_update_with_session_id_and_empty_bot_uses_session_bot(spoke, tmp_path):
+    from django_ergo.bots.runtime import Bot
+
+    client, _user, _ = spoke
+    devbox_dir = tmp_path / "multi" / "devbox"
+    alpha_dir = tmp_path / "multi" / "alpha"
+    devbox_dir.mkdir(parents=True)
+    alpha_dir.mkdir(parents=True)
+    (devbox_dir / "bot.yaml").write_text("name: devbox\nengine: {type: claude}\n")
+    (alpha_dir / "bot.yaml").write_text("name: alpha\nengine: {type: claude}\n")
+    registry, _ = fake_registry(devbox_dir)
+    registry.add(Bot.load(alpha_dir))
+    webhooks.set_registry(registry)
+
+    created = post(client, bot="alpha", summary="Initial alpha work")
+    assert created.status_code == 200, created.content
+    session_id = created.json()["session_id"]
+    assert created.json()["bot"] == "alpha"
+
+    # Updating with session_id and empty bot resolves the owned session's bot ("alpha").
+    updated = post(client, session_id=session_id, bot="", summary="Follow-up alpha work")
+    assert updated.status_code == 200, updated.content
+    assert updated.json()["bot"] == "alpha"
+    session = ConversationSession.objects.get(pk=session_id)
+    assert session.bot_name == "alpha"
+    assert session.metadata["spoke"]["summary"] == "Follow-up alpha work"
+
+    # Revoking access to alpha returns 404 even when bot is omitted.
+    registry.get("alpha").definition.allowed_users = ["someone-else"]
+    assert post(client, session_id=session_id, bot="", summary="Unauthorized").status_code == 404
+
+    # Rejects relative/tilde/script repos with 400.
+    assert post(client, repo="~/repo").status_code == 400
+    assert post(client, repo=".").status_code == 400
+    assert post(client, repo="javascript:alert(1)").status_code == 400
 
 
 @pytest.mark.django_db(transaction=True)
