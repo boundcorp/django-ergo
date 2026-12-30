@@ -7,6 +7,7 @@ rollback changes Django state and permission aliases, never physical storage.
 from django.apps import apps as global_apps
 from django.conf import settings
 from django.db import migrations
+from django.db import router
 
 GRANT_BATCH_SIZE = 1000
 
@@ -61,10 +62,17 @@ def mirror_permissions(apps, schema_editor, target_label, names, *, reverse=Fals
     for overlapping application versions and a later re-upgrade.
     """
     alias = schema_editor.connection.alias
-    content_type = apps.get_model("contenttypes", "ContentType")
-    permission = apps.get_model("auth", "Permission")
-    group = apps.get_model("auth", "Group")
-    user = apps.get_model(settings.AUTH_USER_MODEL)
+    try:
+        content_type = apps.get_model("contenttypes", "ContentType")
+        permission = apps.get_model("auth", "Permission")
+        group = apps.get_model("auth", "Group")
+        user = apps.get_model(settings.AUTH_USER_MODEL)
+    except (LookupError, ValueError):
+        return
+    if not all(
+        router.allow_migrate_model(alias, model) for model in (content_type, permission)
+    ):
+        return
     source_label, destination_label = (
         (target_label, "django_ergo") if reverse else ("django_ergo", target_label)
     )
@@ -93,8 +101,12 @@ def _mirror_grants(model, relation, original, mirrored, alias):
     # Custom AUTH_USER_MODEL implementations need not use PermissionsMixin.
     if relation not in {field.name for field in model._meta.get_fields()}:  # noqa: SLF001
         return
+    if not router.allow_migrate_model(alias, model):
+        return
     field = model._meta.get_field(relation)  # noqa: SLF001
     through = field.remote_field.through
+    if not router.allow_migrate_model(alias, through):
+        return
     source_name = field.m2m_field_name()
     permission_name = field.m2m_reverse_field_name()
     owners = through.objects.using(alias).filter(

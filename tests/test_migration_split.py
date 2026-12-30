@@ -157,3 +157,55 @@ run_probe({topology!r})
         "FRESH_FACTORY_PASS" if topology == "fresh" else topology.upper() + "_PASS"
     )
     assert expected in _run(script, tmp_path)
+
+
+@pytest.mark.parametrize("decisions_installed", [False, True])
+def test_decision_admin_registration(tmp_path, decisions_installed):
+    script = f"""
+import django
+from django.conf import settings
+from tests.example_app import settings as base
+values = {{k: getattr(base, k) for k in dir(base) if k.isupper()}}
+values["INSTALLED_APPS"] = [app for app in base.INSTALLED_APPS if app != 'django_ergo.decisions'] + (['django_ergo.decisions'] if {decisions_installed!r} else [])
+settings.configure(**values)
+django.setup()
+from django.contrib import admin
+from django.test import RequestFactory
+from django_ergo.decisions.models import DecisionCall
+admin.autodiscover()
+request = RequestFactory().get('/admin/')
+class User:
+    is_active = True
+    is_staff = True
+    def has_module_perms(self, app_label): return True
+    def has_perm(self, perm): return True
+request.user = User()
+admin.site.get_app_list(request)
+assert (DecisionCall in admin.site._registry) is {decisions_installed!r}
+if {decisions_installed!r}:
+    from django_ergo.decisions.admin import DecisionCallAdmin
+    assert isinstance(admin.site._registry[DecisionCall], DecisionCallAdmin)
+"""
+    _run(script, tmp_path)
+
+
+def test_moved_model_reexports_are_lazy(tmp_path):
+    script = """
+import sys
+import django
+from django.conf import settings
+from tests.example_app import settings as base
+values = {k: getattr(base, k) for k in dir(base) if k.isupper()}
+values["INSTALLED_APPS"] = [a for a in base.INSTALLED_APPS if a not in ('django_ergo.analysis', 'django_ergo.costs', 'django_ergo.decisions', 'django_ergo.telegram', 'django.contrib.admin')]
+settings.configure(**values)
+from django_ergo.apps import DjangoErgoConfig
+DjangoErgoConfig.ready = lambda self: None
+django.setup()
+from django_ergo import models
+for app in ('analysis', 'costs', 'decisions', 'telegram'):
+    assert 'django_ergo.' + app + '.models' not in sys.modules
+from django_ergo.models import AnalysisDataset, AnalysisJob, AnalysisWorkspace, CostObservation, CostOperation, DecisionCall, TelegramMediaDelivery, TelegramNotice
+for model in (AnalysisDataset, AnalysisJob, AnalysisWorkspace, CostObservation, CostOperation, DecisionCall, TelegramMediaDelivery, TelegramNotice):
+    assert getattr(models, model.__name__) is model
+"""
+    _run(script, tmp_path)

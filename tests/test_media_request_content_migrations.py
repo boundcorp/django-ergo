@@ -149,6 +149,36 @@ def test_0072_gives_up_on_a_held_table_lock_and_retries_cleanly():
         _restore()
 
 
+def _stop_before_recording(record):
+    def stop(executor, *args, **kwargs):
+        if isinstance(args[0], str):
+            key = args[:2]
+            forward = args[2] if len(args) > 2 else kwargs.get("forward", True)
+        else:
+            key = (args[0].app_label, args[0].name)
+            forward = args[1] if len(args) > 1 else kwargs.get("forward", True)
+        if key == INDEX_MIGRATION and forward:
+            raise StoppedBeforeRecordingError
+        return record(executor, *args, **kwargs)
+
+    return stop
+
+
+def test_stop_before_recording_supports_executor_signatures():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    record = Mock()
+    stop = _stop_before_recording(record)
+    migration = SimpleNamespace(app_label=INDEX_MIGRATION[0], name=INDEX_MIGRATION[1])
+    with pytest.raises(StoppedBeforeRecordingError):
+        stop(None, migration)
+    with pytest.raises(StoppedBeforeRecordingError):
+        stop(None, *INDEX_MIGRATION, forward=True)
+    stop(None, *INDEX_MIGRATION, forward=False)
+    record.assert_called_once_with(None, *INDEX_MIGRATION, forward=False)
+
+
 @pytest.mark.skipif(connection.vendor != "postgresql", reason="CONCURRENTLY")
 @pytest.mark.django_db(transaction=True)
 def test_0073_retry_accepts_its_built_index_after_a_stop_before_recording():
@@ -158,10 +188,7 @@ def test_0073_retry_accepts_its_built_index_after_a_stop_before_recording():
         _seed(MigrationExecutor(connection).migrate([COLUMNS]))
         record = MigrationExecutor.record_migration
 
-        def stop_before_recording(executor, migration, forward=True):
-            if (migration.app_label, migration.name) == INDEX_MIGRATION and forward:
-                raise StoppedBeforeRecordingError
-            return record(executor, migration, forward)
+        stop_before_recording = _stop_before_recording(record)
 
         with (
             patch.object(MigrationExecutor, "record_migration", stop_before_recording),
@@ -280,10 +307,7 @@ def test_0073_retry_finds_its_index_in_the_tables_later_schema():
         _behind_a_first_schema()
         record = MigrationExecutor.record_migration
 
-        def stop_before_recording(executor, migration, forward=True):
-            if (migration.app_label, migration.name) == INDEX_MIGRATION and forward:
-                raise StoppedBeforeRecordingError
-            return record(executor, migration, forward)
+        stop_before_recording = _stop_before_recording(record)
 
         with (
             patch.object(MigrationExecutor, "record_migration", stop_before_recording),
