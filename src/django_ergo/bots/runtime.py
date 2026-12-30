@@ -1657,7 +1657,12 @@ class Bot:
     # -- per-turn wiring ---------------------------------------------------
 
     def tool_context(self, session: ConversationSession) -> ToolContext:
-        return ToolContext(bot=self, session=session, user=session.user)
+        return ToolContext(
+            bot=self,
+            session=session,
+            user=session.user,
+            chat=self.chat_name(session),
+        )
 
     @staticmethod
     def is_root(session: ConversationSession) -> bool:

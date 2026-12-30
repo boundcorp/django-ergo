@@ -293,7 +293,9 @@ schedules:
 ```
 
 `python` selects the registered core check or a trusted bot file callable
-(`tools/check.py:check`), receiving the context dictionary and optional `args`.
+(`tools/check.py:check`), receiving a unified `BotContext` (supporting both
+attribute access like `ctx.table(...)` / `ctx.bot` / `ctx.result` and mapping
+access like `ctx["bot"]` / `ctx["models"]`) and optional `args`.
 `save_as` exposes its result to later conditions and `{name}` prompt templates.
 False `if` ends silently without a chat message or LLM turn. Conditions read
 JSON data only; no function calls or arbitrary Python evaluation.
@@ -443,9 +445,11 @@ group="campaign") }} {% for row in table("AdStat").order_by("-date").limit(10)
 
 Pages run in Jinja's sandbox and can only read: `table(name)` is a view with
 `filter`, `exclude`, `order_by`, `limit`, `count`, `sum`, `avg`, `min`,
-max`, `group(...)`, `first`and`rows`, never a queryset. `blocks.*`(heading,
-markdown, metric, form, table, button, chart, html) render common pieces;`now`, `today`, `days_ago(n)`, `user`, `bot`and the`money`, `number`,
-`percent`and`markdown`filters are there too, and`{% include %}`loads other files from
+`max`, `group(...)`, `first` and `rows`, never a queryset. `blocks.*` (`heading`,
+`markdown`, `metric`, `form`, `table`, `button`, `action_button`, `filter_bar`,
+`badge`, `card_grid`, `chart`, `html`) render common pieces; `now`, `today`,
+`days_ago(n)`, `user`, `bot` and the `money`, `number`, `percent` and `markdown`
+filters are there too, and `{% include %}` loads other files from
 the bot folder. Rows give dates as ISO strings, so for date math use`as_datetime`(back to a datetime),`seconds_until`(seconds from now,
 negative once past) and`duration`(seconds as`2h 15m`):
 `{{ row.resets_at | seconds_until | duration }}`. A page without an `<html>` tag gets a layout with Chart.js.
@@ -528,9 +532,10 @@ def restock(ctx, item: str, qty: int = 1) -> dict:
 </button>
 ```
 
-- The first parameter is the `ToolContext`: `ctx.user` is the viewer,
-  `ctx.session` the chat the page was opened from (or `None`), `ctx.page` the
-  page (a bot-folder path or a chat file's id). Other parameters come from
+- The first parameter is the unified `BotContext` (`ToolContext` is an alias):
+  `ctx.user` is the viewer, `ctx.session` the chat the page was opened from (or
+  `None`), `ctx.page` the page (a bot-folder path or a chat file's id), and
+  `ctx.table(...)` opens the bot's tables. Other parameters come from
   type hints like `@bot_tool`'s, or pass `parameters=` and `required=`. `name=`
   and `description=` override the function's.
 - A function may carry both `@bot_tool` and `@page_action`; they're independent,
@@ -563,29 +568,51 @@ the bot sees the last 20 on its next turn in the context section "Page
 actions since your last reply". Without Ergonaut the host runs
 `call_page_action(bot, name, args, ...)` in `django_ergo.bots.page_actions`.
 
-### Page forms and asks
+### Interactive dashboard blocks (zero hand-rolled JS)
 
-Pages can write a table without declaring Python actions. `blocks.form` adds a
-validated add form; `blocks.table(edit=true, delete=true)` adds per-row edit
-and approved delete controls; and `blocks.button` invokes a page action:
+Pages can write tables and build interactive dashboards declaratively without
+writing DOM scripts.
+
+- `blocks.action_button(action, label, args=..., confirm=..., style=..., refresh=True)`:
+  calls a `@page_action` via `ergo.call` with built-in disabled/busy loading
+  state, inline error display, optional confirmation prompt, allowlisted style
+  (`primary`, `secondary`, `danger`, `ghost`), and automatic refresh on
+  success.
+- `blocks.filter_bar(target_id, fields=[...], search=True)`:
+  adds client-side search and dropdown filtering for a `blocks.table(id=target_id, ...)`.
+  `fields` accepts column key strings (auto-populated from the table's unique
+  values) or `{"key": ..., "label": ..., "options": [...]}` objects, with a
+  Clear button and empty-match message.
+- `blocks.badge(text, tone="neutral")`:
+  renders a status pill with allowlisted tones (`neutral`, `info`, `success`,
+  `warning`, `danger`).
+- `blocks.card_grid(items=[...], columns=None)`:
+  responsive grid of cards supporting `title`/`label`, `value`,
+  `subtitle`/`description`, `badge`/`tone`, `href`, `meta`, and `actions`.
+- `blocks.form(table=...)` and `blocks.table(table=..., edit=True, delete=True, id=...)`:
+  call the built-in `ergo.table.add`, `ergo.table.update`, and
+  `ergo.table.delete` actions using the model's `full_clean` validation. Set
+  `page_writes = False` on a `BotTable` model to opt out.
+- `blocks.button(label, action, args={}, confirm="", ask="")` / `ergo.ask(text, {chat})`:
+  invokes an action or sends `From the <page> page: <text>` to `"main"`, a
+  named chat, or `"new"` (new thread).
+
+Example interactive dashboard in under 30 lines with zero custom JS:
 
 ```html
-{{ blocks.form(table="Pantry", fields=["name", "quantity"], submit="Add item")
-}} {{ blocks.table(table="Pantry", columns=["name", "quantity"], edit=true,
-delete=true) }} {{ blocks.button(label="Review the list", ask="What should I buy
-next?", args={"chat": "main"}) }}
+{{ blocks.heading(text="Pantry Operations", level=1) }}
+{{ blocks.action_button("sync_inventory", "Sync now", style="primary", confirm="Refresh stock from supplier?") }}
+{{ blocks.action_button("ergo.ask", "Review shortages", args={"text": "What should I order?", "chat": "main"}, style="ghost") }}
+
+{{ blocks.card_grid(items=[
+  {"label": "Total items", "value": table("Pantry").count(), "badge": "Live", "tone": "success"},
+  {"label": "Low stock", "value": table("Pantry").filter(quantity__lte=2).count(), "badge": "Attention", "tone": "warning",
+   "actions": [{"action": "restock_low", "label": "Restock low", "style": "secondary"}]}
+]) }}
+
+{{ blocks.filter_bar(target_id="pantry-rows", fields=["status", "owner"], search=True) }}
+{{ blocks.table(id="pantry-rows", table="Pantry", columns=["name", "status", "owner", "quantity"], edit=True, delete=True) }}
 ```
-
-The built-in actions are `ergo.table.add`, `ergo.table.update` and
-`ergo.table.delete`. They use the same `full_clean` validation as the table
-tools, show field errors next to a form input, and delete only after the
-viewer's approval. Set `page_writes = False` on a `BotTable` model to hide
-row controls and reject page writes.
-
-`ergo.ask(text, {chat})` sends `From the <page> page: <text>` through the
-normal chat message path. `chat` is `"main"` (the default), a named chat, or
-`"new"` for a new thread under main. The viewer toasts the destination with an
-Open link; its reply and approvals remain in that chat.
 
 ### Live refresh
 
