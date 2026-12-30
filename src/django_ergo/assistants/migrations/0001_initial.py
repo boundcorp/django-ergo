@@ -5,6 +5,8 @@ import uuid
 from django.conf import settings
 from django.db import migrations, models
 
+from django_ergo.migration_operations import adopt_models
+
 
 class Migration(migrations.Migration):
 
@@ -14,7 +16,7 @@ class Migration(migrations.Migration):
         migrations.swappable_dependency(settings.AUTH_USER_MODEL),
     ]
 
-    operations = [
+    model_operations = [
         migrations.CreateModel(
             name='StructuredCall',
             fields=[
@@ -51,3 +53,5 @@ class Migration(migrations.Migration):
             },
         ),
     ]
+
+    operations = [adopt_models(model_operations)]

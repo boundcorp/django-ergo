@@ -59,7 +59,9 @@ jobs:
       # -n auto: one pytest-xdist worker per CPU, each with its own test database.
       - name: Run tests on embedded PostgreSQL (without the Studio closure suites)
         run: >-
-          env -u DATABASE_URL .venv/bin/python -m pytest -q -n auto --durations=25
+          env -u DATABASE_URL -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u TEST_OPENAI
+          -u GEMINI_API_KEY -u GOOGLE_API_KEY -u DECISIONS_API_KEY
+          .venv/bin/python -m pytest -q -n auto --durations=25
           --ignore-glob='*/test_studio_no_work_*.py'
       - name: Check migrations
         run: env -u DATABASE_URL .venv/bin/python manage.py makemigrations --check --dry-run

@@ -56,6 +56,7 @@ jobs:
       - name: Run isolated PostgreSQL tests
         run: >-
           env -u DATABASE_URL -u OPENAI_API_KEY -u ANTHROPIC_API_KEY -u TEST_OPENAI
+          -u GEMINI_API_KEY -u GOOGLE_API_KEY -u DECISIONS_API_KEY
           python -m pytest tests -q --tb=short -o addopts='' --reuse-db
           --ds=tests.example_app.settings -n auto --durations=25
           --junitxml=test-results.xml

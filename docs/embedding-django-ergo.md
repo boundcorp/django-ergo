@@ -174,3 +174,9 @@ hooks enabled. Migration drift is checked across all installed apps.
 Existing boundary suites remain in place: `test_embeddable_core_boundary.py`,
 `test_knowledge_boundary.py` and `test_import_layers.py`. The minimal-wheel CI job
 runs the standalone persistence probe with zero extras and `ERGO_TEST_INSTALLED=1`.
+
+Isolated full-suite runs clear Google/Gemini credentials as well as
+OpenAI/Anthropic credentials. This keeps background tagging provider-free during
+database teardown without changing application defaults or skipping its tests.
+Standalone assistants rollback/re-upgrade also retains its call rows and runs
+without DDL, using the same adoption primitive as the transferred apps.

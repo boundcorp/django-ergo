@@ -93,6 +93,19 @@ assert all(created for _, created in record_structured_call(call=call, actor=use
 assert not any(created for _, created in record_structured_call(call=call, actor=user))
 system_call = StructuredCall.objects.create(kind='system', status='completed', session_id=uuid4())
 assert record_structured_call(call=system_call, system=True)
+# Standalone rollback adopts the same storage on re-upgrade, without DDL.
+from django.db import connection
+statements = []
+def capture(execute, sql, params, many, context):
+    statements.append(sql)
+    return execute(sql, params, many, context)
+with connection.execute_wrapper(capture):
+    call_command('migrate', 'ergo_assistants', 'zero', verbosity=0)
+    call_command('migrate', verbosity=0)
+assert StructuredCall.objects.filter(pk=call.pk).exists()
+assert StructuredCall.objects.get(pk=child.pk).parent_id == call.pk
+assert not any(sql.lstrip().upper().startswith(('CREATE ', 'ALTER ', 'DROP ', 'TRUNCATE '))
+    for sql in statements), statements
 AttentionItem.objects.create(subject_type='call', subject_id=str(call.pk), title='Review')
 CorpusRevision.objects.create(collection_id='test', scope='test', revision='v1', payload={{}})
 head = CorpusHead.objects.create(collection_id='test', scope='test', revision='v1')
