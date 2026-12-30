@@ -39,10 +39,17 @@ class BotsConfig(AppConfig):
                 notify(instance.recipient_session_id)
                 notify(instance.sender_session_id)
                 return
+            if sender is ergo_models.ConversationSession:
+                notify(instance.pk)
+                return
             session_id = getattr(instance, "session_id", None)
             if session_id is None and sender is ergo_models.MessageBlock:
                 session_id = getattr(instance.message, "session_id", None)
             notify(session_id)
+            if sender is ergo_models.StructuredCall and session_id is not None:
+                session_obj = instance._state.fields_cache.get("session")
+                if session_obj is not None and getattr(session_obj, "parent_id", None):
+                    notify(session_obj.parent_id)
 
         for model in (
             ergo_models.SessionMessage,
@@ -50,6 +57,10 @@ class BotsConfig(AppConfig):
             ergo_models.StructuredCall,
             ergo_models.ConversationAttachment,
             ergo_models.ThreadMessage,
+            ergo_models.Worker,
+            ergo_models.Wake,
+            ergo_models.RecurringWake,
+            ergo_models.ConversationSession,
         ):
             post_save.connect(changed, sender=model, dispatch_uid=f"ergonaut-live-{model.__name__}")
 

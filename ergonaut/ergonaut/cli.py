@@ -1,6 +1,7 @@
 """The ``ergonaut`` command.
 
 ergonaut up       # everything in one process tree; see ergonaut/up.py
+ergonaut up --local  # single-process local runtime (no Redis/Celery/Garage)
 ergonaut web      # migrate, then serve the web app, API, admin and webhooks
 ergonaut worker   # Celery worker
 ergonaut beat     # Celery beat

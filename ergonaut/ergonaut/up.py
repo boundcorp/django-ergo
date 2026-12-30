@@ -19,6 +19,7 @@ lives under ``DATA_DIR`` (``/data`` in the image).
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import json
 import os
@@ -30,6 +31,8 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from ergonaut.apps.bots.local_runner import is_loopback_host, local_auto_login_enabled, validate_local_auto_login
 
 GARAGE_CONFIG = """\
 metadata_dir = "{data}/meta"
@@ -260,21 +263,59 @@ def start_garage(sup: Supervisor, data: Path) -> None:
 # -- the app ------------------------------------------------------------------
 
 
+def _parse_up_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="ergonaut up", add_help=True)
+    parser.add_argument(
+        "--local", action="store_true", help="Run single-process local runtime without Redis/Celery/Garage."
+    )
+    parser.add_argument("--host", default=None, help="Bind host for the web server.")
+    parser.add_argument("--port", default=None, help="Bind port for the web server.")
+    parser.add_argument("roles", nargs="*", help="Roles to start (default: all).")
+    return parser.parse_args(argv)
+
+
 def up(argv: list[str]) -> int:
+    try:
+        args = _parse_up_args(argv)
+    except SystemExit as exc:
+        return int(exc.code) if isinstance(exc.code, int) else 2
+
     sup = Supervisor()
+    default_host = "127.0.0.1" if args.local else "0.0.0.0"
+    default_port = "8822" if args.local else "8000"
+    host = args.host or sup.env.get("ERGONAUT_HOST") or sup.env.get("UVICORN_HOST") or default_host
+    port = str(args.port or sup.env.get("ERGONAUT_PORT") or sup.env.get("PORT") or default_port)
+
+    if local_auto_login_enabled(sup.env):
+        if not is_loopback_host(host):
+            log(
+                f"refusing to start: ERGONAUT_LOCAL_AUTO_LOGIN requires a loopback bind host "
+                f"(127.0.0.1, localhost, ::1), got {host!r}"
+            )
+            return 1
+        try:
+            validate_local_auto_login(bind_host=host, env=sup.env)
+        except ValueError as exc:
+            log(f"refusing to start: {exc}")
+            return 1
+
     data = data_dir()
     sup.env["DATA_DIR"] = str(data)
+    sup.env["ERGONAUT_BIND_HOST"] = host
+    if args.local:
+        sup.env["ERGONAUT_RUNTIME"] = "local"
+        sup.env.pop("CELERY_BROKER_URL", None)
+        sup.env.pop("REDIS_URL", None)
+        sup.env.setdefault("ERGONAUT_LIVE_ROLES", "web")
     if not sup.env.get("SECRET_KEY"):
         # A key of its own, kept with the data, instead of the insecure default.
         key_file = data / "secret_key"
         if not key_file.exists():
-            import secrets
-
             key_file.write_text(secrets.token_urlsafe(50))
             key_file.chmod(0o600)
         sup.env["SECRET_KEY"] = key_file.read_text().strip()
     python = sys.executable
-    roles = set(argv) or {"web", "worker", "beat", "bots"}
+    roles = {"web"} if args.local else (set(args.roles) or {"web", "worker", "beat", "bots"})
 
     def handle(signum, _frame):
         raise KeyboardInterrupt
@@ -283,9 +324,14 @@ def up(argv: list[str]) -> int:
     try:
         if not sup.env.get("DATABASE_URL"):
             start_postgres(sup, data)
-        broker = bool(sup.env.get("CELERY_BROKER_URL")) or start_redis(sup, data)
-        if not sup.env.get("S3_ENDPOINT_URL"):
-            start_garage(sup, data)
+        if args.local:
+            broker = False
+            if not sup.env.get("S3_ENDPOINT_URL"):
+                sup.env.setdefault("MEDIA_ROOT", str(data / "media"))
+        else:
+            broker = bool(sup.env.get("CELERY_BROKER_URL")) or start_redis(sup, data)
+            if not sup.env.get("S3_ENDPOINT_URL"):
+                start_garage(sup, data)
 
         write_state(sup, data)
         subprocess.run([python, "-m", "ergonaut.cli", "manage", "migrate", "--noinput"], env=sup.env, check=True)
@@ -295,8 +341,19 @@ def up(argv: list[str]) -> int:
         if bots:
             subprocess.run([python, "-m", "ergonaut.cli", "manage", "ergo_bot_migrate", *bots], env=sup.env, check=True)
         if "web" in roles:
-            port = sup.env.get("PORT", "8000")
-            sup.start("web", python, "-m", "uvicorn", "ergonaut.asgi:application", "--host", "0.0.0.0", "--port", port)
+            sup.start(
+                "web",
+                python,
+                "-m",
+                "uvicorn",
+                "ergonaut.asgi:application",
+                "--host",
+                host,
+                "--port",
+                port,
+                "--lifespan",
+                "on",
+            )
         if broker and "worker" in roles:
             sup.start("worker", python, "-m", "celery", "-A", "ergonaut", "worker", "-l", "info")
             # @bot_task work gets its own worker, so turns waiting on it can't starve it.

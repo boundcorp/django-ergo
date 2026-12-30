@@ -436,6 +436,7 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "ergonaut.api.auth.LocalAutoLoginMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
@@ -622,8 +623,23 @@ if float(os.environ.get("ERGONAUT_AUTO_UPGRADE_SECONDS") or 0) > 0:
         "task": "ergonaut.auto_upgrade",
         "schedule": float(os.environ["ERGONAUT_AUTO_UPGRADE_SECONDS"]),
     }
-if CELERY_BROKER_URL:
+from ergonaut.apps.bots.local_runner import is_local_runtime as _is_local_runtime  # noqa: E402
+from ergonaut.apps.bots.local_runner import local_auto_login_enabled as _local_auto_login_enabled
+from ergonaut.apps.bots.local_runner import validate_local_auto_login as _validate_local_auto_login
+
+ERGONAUT_LOCAL_AUTO_LOGIN = _local_auto_login_enabled()
+if ERGONAUT_LOCAL_AUTO_LOGIN:
+    try:
+        _validate_local_auto_login()
+    except ValueError as exc:
+        from django.core.exceptions import ImproperlyConfigured
+
+        raise ImproperlyConfigured(str(exc)) from exc
+
+if CELERY_BROKER_URL and os.environ.get("ERGONAUT_RUNTIME", "").strip().lower() != "local":
     CELERY_RESULT_BACKEND = os.environ.get("CELERY_RESULT_BACKEND", CELERY_BROKER_URL)
+elif _is_local_runtime():
+    CELERY_TASK_ALWAYS_EAGER = False
 else:
     CELERY_TASK_ALWAYS_EAGER = True
     CELERY_TASK_EAGER_PROPAGATES = True

@@ -92,3 +92,23 @@ def test_admission_drain_environment_toggle_is_opt_in(monkeypatch):
                 assert importlib.reload(project).DJANGO_ERGO["ADMISSION_DRAIN_ENABLED"] is False
     finally:
         importlib.reload(project)
+
+
+def test_local_auto_login_settings_rejects_non_loopback_bind_host(monkeypatch):
+    import pytest
+    from django.core.exceptions import ImproperlyConfigured
+
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("ERGONAUT_RUNTIME", "local")
+            env.setenv("ERGONAUT_LOCAL_AUTO_LOGIN", "true")
+            env.setenv("ERGONAUT_BIND_HOST", "0.0.0.0")
+            with pytest.raises(ImproperlyConfigured, match="non-loopback"):
+                importlib.reload(project)
+
+            env.setenv("ERGONAUT_BIND_HOST", "127.0.0.1")
+            reloaded = importlib.reload(project)
+            assert reloaded.ERGONAUT_LOCAL_AUTO_LOGIN is True
+            assert reloaded.CELERY_TASK_ALWAYS_EAGER is False
+    finally:
+        importlib.reload(project)
