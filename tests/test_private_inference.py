@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from django.contrib.auth import get_user_model
+from django.utils import timezone
 from pydantic import BaseModel
 
 from django_ergo.bots import agents
@@ -40,12 +41,15 @@ from django_ergo.conversation.inference_policy import check_grant
 from django_ergo.conversation.inference_policy import mint_grant
 from django_ergo.conversation.models import ConversationSession
 from django_ergo.conversation.models import InferenceRequest
+from django_ergo.conversation.models import PaidDispatchState
 from django_ergo.conversation.models import StructuredCall
 from django_ergo.conversation.runtime import EngineSpec
 from django_ergo.conversation.runtime import build_engine
 from django_ergo.conversation.runtime import generate_once
 from django_ergo.conversation.runtime import get_default_engine_spec
 from django_ergo.conversation.runtime import run_workflow_task
+from django_ergo.conversation.spend_guard import SpendDenied
+from django_ergo.conversation.spend_guard import zero_cash_mode
 from django_ergo.pricing import exact_price
 from django_ergo.pricing import price_for
 from tests.coding_subscriptions import fresh_usage_snapshot
@@ -874,6 +878,33 @@ async def test_cost_hook_failure_does_not_repeat_private_dispatch(
     assert row.outcome == "ok"
     assert row.cost_ledger_state == "pending"
     assert not await CostObservation.objects.aexists()
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_private_dispatch_honors_global_controls_after_pool_activation(
+    found, fireworks
+):
+    await PaidDispatchState.objects.aupdate_or_create(
+        pk=1, defaults={"activated_at": timezone.now(), "paused": False}
+    )
+    user = await User.objects.acreate(username="private-dispatch-controls")
+    personal = bots(found, personal={"config": {"model": "personal"}})["personal"]
+    session = await personal.create_session(user)
+    engine = personal.make_engine(session)
+    kwargs = {"model": FLASH, "messages": [{"role": "user", "content": "hello"}]}
+
+    with zero_cash_mode(), pytest.raises(SpendDenied, match="Zero-cash"):
+        await engine._create_completion(kwargs)
+    await PaidDispatchState.objects.filter(pk=1).aupdate(paused=True)
+    with pytest.raises(SpendDenied, match="paused"):
+        await engine._create_completion(kwargs)
+    assert not fireworks.requests
+    assert not await InferenceRequest.objects.aexists()
+
+    await PaidDispatchState.objects.filter(pk=1).aupdate(paused=False)
+    await engine._create_completion(kwargs)
+    assert len(fireworks.requests) == 1
+    assert await InferenceRequest.objects.filter(outcome="ok").aexists()
 
 
 @pytest.mark.django_db(transaction=True)
