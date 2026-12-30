@@ -142,6 +142,12 @@ class SkillSet(Toolkit):
             loaded = {name: turn for name in state if name in self.skills}
         else:
             loaded = {k: int(v) for k, v in (state or {}).items() if k in self.skills}
+        order = state.get("_active_order", []) if isinstance(state, dict) else []
+        self.active_order = list(
+            dict.fromkeys(
+                [n for n in order if n in loaded] + sorted(set(loaded) - set(order))
+            )
+        )
         self.auto_skills: set[str] = {
             str(name) for name in (auto_skills or ()) if str(name) in loaded
         }
@@ -215,7 +221,11 @@ class SkillSet(Toolkit):
     @property
     def active(self) -> list[str]:
         base = [n for n in self.skills if n in self.always]
-        dynamic = [n for n in self.loaded if n not in self.always and n in self.skills]
+        dynamic = [
+            n
+            for n in self.active_order
+            if n in self.loaded and n not in self.always and n in self.skills
+        ]
         return [*base, *dynamic]
 
     def active_skill_names(self) -> list[str]:
@@ -228,9 +238,10 @@ class SkillSet(Toolkit):
         return len(self.get_tools_schema(ClaudeToolAdapter()))
 
     def persist(self) -> None:
+        self.active_order = [n for n in self.active_order if n in self.loaded]
         if self._save is not None:
             try:
-                self._save(dict(self.loaded))
+                self._save({**self.loaded, "_active_order": list(self.active_order)})
             except Exception:
                 logger.exception("Could not save loaded skills")
         if self._save_auto is not None:
@@ -249,6 +260,7 @@ class SkillSet(Toolkit):
         for each in sorted(self.closure({name})):
             if not self.is_loaded(each):
                 added.append(each)
+                self.active_order.append(each)
             if each not in self.always:
                 self.loaded[each] = self.turn
                 self.auto_skills.discard(each)
@@ -270,6 +282,7 @@ class SkillSet(Toolkit):
         for each in closure_names:
             if not self.is_loaded(each):
                 self.auto_skills.add(each)
+                self.active_order.append(each)
             self.loaded[each] = self.turn
         self.persist()
         return newly_added
@@ -495,7 +508,9 @@ class SkillSet(Toolkit):
         ):
             # Using a tool keeps its skill loaded (and loads it if it wasn't);
             # an offered tool stays the only one offered.
-            for each in self.closure({name}) - self.always:
+            for each in sorted(self.closure({name}) - self.always):
+                if each not in self.loaded:
+                    self.active_order.append(each)
                 self.loaded[each] = self.turn
             self.persist()
         return toolkit.execute_tool(tool_name, arguments)

@@ -9,9 +9,13 @@ import logging
 import re
 import time
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
+from contextvars import copy_context
 from dataclasses import dataclass
 from dataclasses import field
 from dataclasses import replace
+from functools import wraps
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
@@ -59,10 +63,76 @@ _MAX_ENTRY_SUMMARY_CHARS = 180
 _MAX_RERANK_SNIPPET_CHARS = 800
 _MIN_KEY_ROOM = 10
 _ELLIPSIS_CHARS = 3
+_ROUTER_READS = ThreadPoolExecutor(
+    max_workers=8, thread_name_prefix="ergo-preturn-read"
+)
+_ROUTE_DEADLINE: ContextVar[float | None] = ContextVar("preturn_deadline", default=None)
+
+
+async def run_router_read(function, *args, **kwargs):
+    """Bound read workers independently of an event loop's shutdown/executor.
+
+    Cancelling a route cannot interrupt a running Python function, but it never
+    waits for that function or strands Django's thread-sensitive ORM executor.
+    """
+    context = copy_context()
+
+    def run():
+        try:
+            return function(*args, **kwargs)
+        finally:
+            from django.conf import settings
+
+            if settings.configured:
+                from django.db import connections
+
+                connections.close_all()
+
+    return await asyncio.get_running_loop().run_in_executor(
+        _ROUTER_READS, context.run, run
+    )
+
+
+def _remaining(timeout_seconds: float) -> float:
+    deadline = _ROUTE_DEADLINE.get()
+    return (
+        max(0.0, min(timeout_seconds, deadline - time.monotonic()))
+        if deadline is not None
+        else timeout_seconds
+    )
 
 
 class ReadOnlyRetrieverError(PermissionError, ValueError):
     """Raised when a retriever is not strictly ``read_only=True`` or implies mutation."""
+
+
+def _optional_route(method):
+    """One wall-clock budget and fail-open boundary for the entire route."""
+
+    @wraps(method)
+    async def bounded(self, *args, **kwargs):
+        started = time.monotonic()
+        inherited = _ROUTE_DEADLINE.get()
+        deadline = (
+            min(inherited, started + self.config.timeout_seconds)
+            if inherited is not None
+            else started + self.config.timeout_seconds
+        )
+        token = _ROUTE_DEADLINE.set(deadline)
+        try:
+            return await asyncio.wait_for(
+                method(self, *args, **kwargs), _remaining(self.config.timeout_seconds)
+            )
+        except Exception as exc:  # noqa: BLE001 - optional enrichment must fail open
+            reason = "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__
+            logger.warning("Optional routing failed open: %s", reason)
+            if isinstance(self, PreTurnDecisionRouter):
+                return self._fail_open(reason=reason, started=started)
+            return RAGRoutingResult(used_fallback=True, fallback_reason=reason)
+        finally:
+            _ROUTE_DEADLINE.reset(token)
+
+    return bounded
 
 
 def _estimate_tokens(text: str) -> int:
@@ -83,6 +153,7 @@ def _trim_to_token_budget(text: str, max_tokens: int) -> str:
 
 
 def _safe_wire_key(prefix: str, raw: str, existing: set[str] | None = None) -> str:
+    prefix = _SAFE_SLUG_RE.sub("_", str(prefix))[:32]
     slug = _SAFE_SLUG_RE.sub("_", str(raw)).strip("_-") or "item"
     candidate = f"{prefix}{slug}"
     if len(candidate) > _MAX_KEY_CHARS or (
@@ -124,7 +195,7 @@ async def _arun_decision_with_timeout(  # noqa: PLR0913
                 client=client,
                 metadata=metadata,
             ),
-            timeout=timeout_seconds,
+            timeout=_remaining(timeout_seconds),
         )
     except TimeoutError:
         return None, "timeout"
@@ -149,7 +220,9 @@ def _fit_store_snippets(hits: Sequence[RAGSnippet], remaining: int) -> list[RAGS
             selected.append(snippet)
             continue
         if not selected:
-            trimmed = _trim_to_token_budget(snippet.text, remaining)
+            header = _format_snippets([replace(snippet, text="")])
+            room = remaining - _estimate_tokens(header)
+            trimmed = _trim_to_token_budget(snippet.text, room)
             if trimmed:
                 selected.append(
                     RAGSnippet(
@@ -205,6 +278,21 @@ def _toolkit_tool_info(toolkit: Any) -> tuple[int, tuple[str, ...]]:
         clean = tuple(n for n in names if n)
         return len(clean), clean
     return 0, ()
+
+
+def _safe_acknowledgement(input_data: DecisionInput) -> bool:
+    text = re.sub(r"[^a-z ]", "", _message_text(input_data).lower()).strip()
+    return text in {
+        "hi",
+        "hello",
+        "hey",
+        "thanks",
+        "thank you",
+        "ok",
+        "okay",
+        "got it",
+        "cheers",
+    }
 
 
 def _message_text(input_data: DecisionInput) -> str:
@@ -478,12 +566,14 @@ class DecisionToolkitSelector:
             key_map[wire_key] = skill
         return questions, key_map
 
-    def interpret_answers(  # noqa: PLR0913
+    def interpret_answers(  # noqa: C901, PLR0912, PLR0913, PLR0915
         self,
         answers: Mapping[str, Any],
         key_map: Mapping[str, SkillDescriptor],
         *,
         base_tool_count: int = 0,
+        loaded_skills: Collection[str] = (),
+        allowed_skills: Collection[str] | None = None,
         mode: str = "auto",
         auto_threshold: float | None = None,
         suggest_threshold: float | None = None,
@@ -539,13 +629,34 @@ class DecisionToolkitSelector:
         if mode == "auto":
             running_tools = max(0, int(base_tool_count))
             for _prob, skill in high_candidates:
-                under_skill_cap = len(auto_loaded) < max_skills
-                under_tool_cap = running_tools + skill.tool_count <= max_tools
+                by_name = self.skills
+                closure = set()
+                pending = [skill.name]
+                while pending:
+                    name = pending.pop()
+                    if name in closure or name not in by_name:
+                        continue
+                    item = by_name[name]
+                    if (
+                        item.loaded
+                        or item.always
+                        or name in auto_loaded
+                        or name in loaded_skills
+                    ):
+                        continue
+                    closure.add(name)
+                    pending.extend(item.requires)
+                added_tools = sum(by_name[n].tool_count for n in closure)
+                authorized = allowed_skills is None or closure <= set(allowed_skills)
+                under_skill_cap = (
+                    authorized and len(auto_loaded) + len(closure) <= max_skills
+                )
+                under_tool_cap = running_tools + added_tools <= max_tools
                 if under_skill_cap and under_tool_cap:
-                    auto_loaded.append(skill.name)
+                    auto_loaded.extend(sorted(closure))
                     if skill.toolkit is not None:
                         auto_toolkits.append(skill.toolkit)
-                    running_tools += skill.tool_count
+                    running_tools += added_tools
                 else:
                     suggested.append(skill.name)
             suggested.extend(skill.name for _prob, skill in medium_candidates)
@@ -647,6 +758,8 @@ class DecisionToolkitSelector:
         return self.interpret_answers(
             result.answers,
             key_map,
+            loaded_skills=loaded_skills,
+            allowed_skills=allowed_skills,
             base_tool_count=base_tool_count,
             mode=mode,
             decision_result=result,
@@ -702,6 +815,8 @@ class DecisionToolkitSelector:
         return self.interpret_answers(
             result.answers,
             key_map,
+            loaded_skills=loaded_skills,
+            allowed_skills=allowed_skills,
             base_tool_count=base_tool_count,
             mode=mode,
             decision_result=result,
@@ -747,7 +862,7 @@ class RAGSnippet:
         object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
 
-def _validate_read_only_retriever(retriever: RAGRetriever) -> None:
+def _validate_read_only_retriever(retriever: RAGRetriever) -> None:  # noqa: C901
     if not isinstance(retriever, RAGRetriever):
         msg = f"Expected RAGRetriever, got {type(retriever).__name__}"
         raise ReadOnlyRetrieverError(msg)
@@ -764,28 +879,34 @@ def _validate_read_only_retriever(retriever: RAGRetriever) -> None:
                 f"read-only pre-turn retrieval cannot use {flag}=True"
             )
             raise ReadOnlyRetrieverError(msg)
-    handler = retriever.handler
-    if handler is not None:
-        if getattr(handler, "requires_approval", False):
-            msg = (
-                f"Retriever {retriever.store_key!r} handler refused: "
-                "requires_approval=True is not permitted"
+    pending = [retriever.handler]
+    seen = set()
+    while pending:
+        handler = pending.pop()
+        if handler is None or id(handler) in seen:
+            continue
+        seen.add(id(handler))
+        for flag in ("requires_approval", "mutates", "writes", "spend"):
+            if getattr(handler, flag, False):
+                msg = f"Retriever handler refused: {flag}=True is not permitted"
+                raise ReadOnlyRetrieverError(msg)
+        for flag in ("readonly", "read_only"):
+            if getattr(handler, flag, None) is False:
+                msg = f"Retriever handler refused: {flag}=False is not permitted"
+                raise ReadOnlyRetrieverError(msg)
+        pending.extend(
+            getattr(handler, name, None)
+            for name in (
+                "__wrapped__",
+                "__func__",
+                "__self__",
+                "__bot_tool__",
+                "handler",
+                "func",
+                "function",
+                "__ergo_tool__",
             )
-            raise ReadOnlyRetrieverError(msg)
-        handler_ro = getattr(handler, "readonly", None)
-        if handler_ro is False:
-            msg = (
-                f"Retriever {retriever.store_key!r} handler refused: "
-                "readonly=False is not permitted"
-            )
-            raise ReadOnlyRetrieverError(msg)
-        handler_ro2 = getattr(handler, "read_only", None)
-        if handler_ro2 is False:
-            msg = (
-                f"Retriever {retriever.store_key!r} handler refused: "
-                "read_only=False is not permitted"
-            )
-            raise ReadOnlyRetrieverError(msg)
+        )
 
 
 @dataclass
@@ -917,19 +1038,6 @@ def _coerce_snippets(raw: Any, store_key: str) -> list[RAGSnippet]:
     return snippets
 
 
-def _invoke_handler_sync(
-    retriever: RAGRetriever,
-    query: str,
-    selected_entries: Sequence[str],
-    top_k: int,
-) -> Any:
-    _validate_read_only_retriever(retriever)
-    handler = retriever.handler
-    if handler is None:
-        return ()
-    return _call_with_accepted_kwargs(handler, query, selected_entries, top_k)
-
-
 async def _invoke_handler_async(
     retriever: RAGRetriever,
     query: str,
@@ -940,7 +1048,12 @@ async def _invoke_handler_async(
     handler = retriever.handler
     if handler is None:
         return ()
-    result = _call_with_accepted_kwargs(handler, query, selected_entries, top_k)
+    if inspect.iscoroutinefunction(handler):
+        result = _call_with_accepted_kwargs(handler, query, selected_entries, top_k)
+    else:
+        result = await run_router_read(
+            _call_with_accepted_kwargs, handler, query, selected_entries, top_k
+        )
     if inspect.isawaitable(result):
         return await result
     return result
@@ -952,7 +1065,7 @@ def _call_with_accepted_kwargs(
     selected_entries: Sequence[str],
     top_k: int,
 ) -> Any:
-    sig = inspect.signature(handler)
+    sig = inspect.signature(handler, follow_wrapped=False)
     params = sig.parameters
     accepts_kwargs = any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
@@ -1068,6 +1181,17 @@ class DecisionRAGRouter:
                     f"The message is trivial, self-contained, or unrelated to '{retriever.store_key}'."
                 ),
             )
+            if retriever.store_key == "hindsight":
+                questions[wire_key] = BinaryQuestion(
+                    instructions=(
+                        "Is this unmistakably ONLY a pure greeting, pleasantry, or bare "
+                        "acknowledgement, with NO substantive question or request? "
+                        "Any recommendation, implicit preference, follow-up, or pronoun "
+                        "may need prior memory and must be answered false."
+                    ),
+                    true_description="Only a greeting or acknowledgement; memory cannot matter.",
+                    false_description="Any substantive request or question, or uncertainty.",
+                )
             store_key_map[wire_key] = retriever.store_key
 
         for retriever in active_retrievers:
@@ -1138,9 +1262,10 @@ class DecisionRAGRouter:
 
         hindsight_skipped = (
             cfg.gate_hindsight
-            and cfg.mode != "off"
+            and cfg.mode == "auto"
             and "hindsight" in store_scores
-            and store_scores["hindsight"] < cfg.suggest_threshold
+            and store_scores["hindsight"]
+            >= max(DEFAULT_AUTO_THRESHOLD, cfg.auto_threshold)
         )
 
         return {
@@ -1303,91 +1428,6 @@ class DecisionRAGRouter:
             client=self.client if client is None else client,
         )
 
-    def _execute_retrievals_sync(
-        self,
-        input_data: DecisionInput,
-        stage1: dict[str, Any],
-        call_ctx: Mapping[str, Any],
-        cfg: PreTurnRouterConfig | None = None,
-    ) -> tuple[tuple[RAGPreSeed, ...], int, tuple[str, ...], DecisionResult | None]:
-        user = call_ctx.get("user")
-        client = call_ctx.get("client")
-        metadata = call_ctx.get("metadata")
-        active_cfg = self.config if cfg is None else cfg
-        query = _message_text(input_data)
-        hits_by_store: dict[str, list[RAGSnippet]] = {}
-        auto_entries: dict[str, list[ExactEntry]] = stage1["auto_entries"]
-        for store_key in stage1["auto_stores"]:
-            retriever = self.retrievers.get(store_key)
-            if retriever is None or retriever.gate_only:
-                continue
-            _validate_read_only_retriever(retriever)
-            entries = auto_entries.get(store_key, [])
-            selected_ids = [e.entry_id for e in entries]
-            raw = (
-                _invoke_handler_sync(
-                    retriever,
-                    query,
-                    selected_ids,
-                    active_cfg.rerank_max_keep,
-                )
-                if retriever.handler is not None
-                else None
-            )
-            hits_by_store[store_key] = self._collect_hits_for_entries(
-                retriever, entries, raw
-            )
-
-        batches = [
-            (store_key, hits)
-            for store_key, hits in hits_by_store.items()
-            if len(hits) > active_cfg.rerank_trigger_count
-        ]
-        reranked: set[str] = set()
-        rerank_fallback: set[str] = set()
-        stage2_result: DecisionResult | None = None
-        if batches:
-            blocks, q_map, idx_map = self._rerank_request(input_data, batches)
-            if q_map:
-                active_client = self.client if client is None else client
-                if (
-                    active_client is not None
-                    or self.replay_cache is not None
-                    or _has_credentials(
-                        client=active_client,
-                        credential_resolver=self.credential_resolver,
-                    )
-                ):
-                    try:
-                        assistant = self._rerank_assistant(q_map, client=active_client)
-                        stage2_result = run_decision_call(
-                            assistant.spec,
-                            blocks,
-                            user=user,
-                            client=active_client,
-                            metadata=metadata,
-                        )
-                    except Exception:  # noqa: BLE001 - fail-open reranker
-                        logger.warning(
-                            "RAG Stage-2 reranker failed open", exc_info=True
-                        )
-                hits_by_store, reranked, rerank_fallback = self._apply_rerank(
-                    hits_by_store,
-                    batches,
-                    idx_map,
-                    stage2_result,
-                    suggest_threshold=active_cfg.suggest_threshold,
-                )
-
-        preseeds, used_tokens = self._build_preseeds(
-            stage1,
-            hits_by_store,
-            (reranked, rerank_fallback),
-            query=query,
-            max_preseed_tokens=active_cfg.max_preseed_tokens,
-        )
-        return preseeds, used_tokens, tuple(sorted(reranked)), stage2_result
-
     async def _execute_retrievals_async(
         self,
         input_data: DecisionInput,
@@ -1406,22 +1446,30 @@ class DecisionRAGRouter:
             retriever = self.retrievers.get(store_key)
             if retriever is None or retriever.gate_only:
                 continue
-            _validate_read_only_retriever(retriever)
-            entries = auto_entries.get(store_key, [])
-            selected_ids = [e.entry_id for e in entries]
-            raw = (
-                await _invoke_handler_async(
-                    retriever,
-                    query,
-                    selected_ids,
-                    active_cfg.rerank_max_keep,
+            try:
+                _validate_read_only_retriever(retriever)
+                entries = auto_entries.get(store_key, [])
+                selected_ids = [e.entry_id for e in entries]
+                raw = (
+                    await asyncio.wait_for(
+                        _invoke_handler_async(
+                            retriever,
+                            query,
+                            selected_ids,
+                            active_cfg.rerank_max_keep,
+                        ),
+                        timeout=_remaining(active_cfg.timeout_seconds),
+                    )
+                    if retriever.handler is not None
+                    else None
                 )
-                if retriever.handler is not None
-                else None
-            )
-            hits_by_store[store_key] = self._collect_hits_for_entries(
-                retriever, entries, raw
-            )
+                hits_by_store[store_key] = await run_router_read(
+                    self._collect_hits_for_entries, retriever, entries, raw
+                )
+            except TimeoutError:
+                raise
+            except Exception:  # noqa: BLE001 - isolate optional retrievers
+                logger.warning("Retriever %s failed open", store_key, exc_info=True)
 
         batches = [
             (store_key, hits)
@@ -1432,7 +1480,9 @@ class DecisionRAGRouter:
         rerank_fallback: set[str] = set()
         stage2_result: DecisionResult | None = None
         if batches:
-            blocks, q_map, idx_map = self._rerank_request(input_data, batches)
+            blocks, q_map, idx_map = await run_router_read(
+                self._rerank_request, input_data, batches
+            )
             if q_map:
                 active_client = self.client if client is None else client
                 if (
@@ -1443,7 +1493,9 @@ class DecisionRAGRouter:
                         credential_resolver=self.credential_resolver,
                     )
                 ):
-                    assistant = self._rerank_assistant(q_map, client=active_client)
+                    assistant = await run_router_read(
+                        self._rerank_assistant, q_map, client=active_client
+                    )
                     stage2_result, _ = await _arun_decision_with_timeout(
                         assistant.spec,
                         blocks,
@@ -1460,7 +1512,8 @@ class DecisionRAGRouter:
                     suggest_threshold=active_cfg.suggest_threshold,
                 )
 
-        preseeds, used_tokens = self._build_preseeds(
+        preseeds, used_tokens = await run_router_read(
+            self._build_preseeds,
             stage1,
             hits_by_store,
             (reranked, rerank_fallback),
@@ -1479,100 +1532,18 @@ class DecisionRAGRouter:
         client: Any = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> RAGRoutingResult:
-        """Synchronously gate stores, pick exact entries, execute read-only retrieval, and rerank."""
-        if mode == "off" or not _message_text(input_data).strip():
-            return RAGRoutingResult()
-        questions, store_key_map, entry_key_map = self.build_stage1_questions(
-            allowed_stores=allowed_stores
-        )
-        if not questions:
-            return RAGRoutingResult()
-        active_client = self.client if client is None else client
-        if (
-            active_client is None
-            and self.replay_cache is None
-            and not _has_credentials(
-                client=active_client,
-                credential_resolver=self.credential_resolver,
-            )
-        ):
-            return RAGRoutingResult(
-                used_fallback=True, fallback_reason="missing_credentials"
-            )
-        assistant = DecisionAssistant(
-            kind="preturn_rag_gate",
-            questions=questions,
-            model=self.model,
-            timeout_seconds=self.config.timeout_seconds,
-            persist=self.persist,
-            spend_hook=self.spend_hook,
-            spend_guard=self.spend_guard,
-            credential_resolver=self.credential_resolver,
-            use_cache=self.use_cache,
-            replay_cache=self.replay_cache,
-            client=active_client,
-        )
-        try:
-            stage1_res = run_decision_call(
-                assistant.spec,
-                input_data,
-                user=user,
-                client=active_client,
-                metadata=metadata,
-            )
-        except Exception as exc:  # noqa: BLE001 - fail-open router
-            logger.warning("RAG Stage-1 router failed open: %s", type(exc).__name__)
-            return RAGRoutingResult(
-                used_fallback=True, fallback_reason=type(exc).__name__
-            )
-        if not stage1_res.ok:
-            reason = (
-                stage1_res.error_code.value
-                if stage1_res.error_code is not None
-                else "provider_error"
-            )
-            return RAGRoutingResult(
-                used_fallback=True,
-                fallback_reason=reason,
-                stage1_result=stage1_res,
-            )
-        active_cfg = replace(self.config, mode=mode)
-        stage1 = self._collect_stage1_decisions(
-            stage1_res.answers,
-            store_key_map,
-            entry_key_map,
-            cfg=active_cfg,
-        )
-        preseeds, used_tokens, reranked_stores, stage2_res = (
-            self._execute_retrievals_sync(
-                input_data,
-                stage1,
-                {"user": user, "client": active_client, "metadata": metadata},
-                cfg=active_cfg,
-            )
-            if mode == "auto" and stage1["auto_stores"]
-            else ((), 0, (), None)
-        )
-        hints = tuple(stage1["hint_labels"])
-        hint_text = _truncate_hint_lines(
-            (), hints, max_tokens=self.config.max_hint_tokens
-        )
-        return RAGRoutingResult(
-            preseeds=preseeds,
-            hints=hints,
-            hint_text=hint_text,
-            store_scores=MappingProxyType(stage1["store_scores"]),
-            entry_scores=MappingProxyType(stage1["entry_scores"]),
-            hindsight_skipped=stage1["hindsight_skipped"],
-            tokens_injected=used_tokens + _estimate_tokens(hint_text),
-            reranked_stores=reranked_stores,
-            used_fallback=False,
-            fallback_reason="",
-            replayed=bool(stage1_res.replayed),
-            stage1_result=stage1_res,
-            stage2_result=stage2_res,
+        """Bridge to the bounded asynchronous implementation."""
+        return _run_coro_sync(
+            self.aroute,
+            input_data,
+            allowed_stores=allowed_stores,
+            mode=mode,
+            user=user,
+            client=client,
+            metadata=metadata,
         )
 
+    @_optional_route
     async def aroute(  # noqa: PLR0913
         self,
         input_data: DecisionInput,
@@ -1586,8 +1557,8 @@ class DecisionRAGRouter:
         """Asynchronously gate stores, pick exact entries, execute read-only retrieval, and rerank."""
         if mode == "off" or not _message_text(input_data).strip():
             return RAGRoutingResult()
-        questions, store_key_map, entry_key_map = self.build_stage1_questions(
-            allowed_stores=allowed_stores
+        questions, store_key_map, entry_key_map = await run_router_read(
+            self.build_stage1_questions, allowed_stores=allowed_stores
         )
         if not questions:
             return RAGRoutingResult()
@@ -1603,7 +1574,8 @@ class DecisionRAGRouter:
             return RAGRoutingResult(
                 used_fallback=True, fallback_reason="missing_credentials"
             )
-        assistant = DecisionAssistant(
+        assistant = await run_router_read(
+            DecisionAssistant,
             kind="preturn_rag_gate",
             questions=questions,
             model=self.model,
@@ -1647,6 +1619,7 @@ class DecisionRAGRouter:
             if mode == "auto" and stage1["auto_stores"]
             else ((), 0, (), None)
         )
+        stage1["hindsight_skipped"] &= _safe_acknowledgement(input_data)
         hints = tuple(stage1["hint_labels"])
         hint_text = _truncate_hint_lines(
             (), hints, max_tokens=self.config.max_hint_tokens
@@ -1816,14 +1789,21 @@ class PreTurnDecisionRouter:
                 allowed_skills=allowed_skills,
                 used_keys=used_keys,
             )
-            questions.update(s_qs)
+            questions.update(list(s_qs.items())[:DEFAULT_MAX_QUESTIONS_PER_BATCH])
+            skill_key_map = {k: v for k, v in skill_key_map.items() if k in questions}
 
         extra_key_map: dict[str, tuple[QuestionGroup, str]] = {}
         message_text = _message_text(input_data)
+        group_ids = [str(g.group_id) for g in self.extra_question_groups]
+        if len(set(group_ids)) != len(group_ids):
+            message = "Question group_id values must be unique"
+            raise ValueError(message)
         for group in self.extra_question_groups:
             group_qs = group.build_questions(message_text, context) or {}
             prefix = f"ext__{_SAFE_SLUG_RE.sub('_', str(group.group_id))}__"
             for orig_key, question in group_qs.items():
+                if len(questions) >= DEFAULT_MAX_QUESTIONS_PER_BATCH:
+                    break
                 wire_key = _safe_wire_key(prefix, str(orig_key), used_keys)
                 questions[wire_key] = question
                 extra_key_map[wire_key] = (group, str(orig_key))
@@ -1844,6 +1824,8 @@ class PreTurnDecisionRouter:
 
         return {
             "questions": questions,
+            "loaded_skills": loaded_skills,
+            "allowed_skills": allowed_skills,
             "skill_key_map": skill_key_map,
             "store_key_map": store_key_map,
             "entry_key_map": entry_key_map,
@@ -1912,6 +1894,8 @@ class PreTurnDecisionRouter:
             self.skill_selector.interpret_answers(
                 stage1_res.answers,
                 bundle["skill_key_map"],
+                loaded_skills=bundle["loaded_skills"],
+                allowed_skills=bundle["allowed_skills"],
                 base_tool_count=base_tool_count,
                 mode=mode,
                 auto_threshold=self.config.auto_threshold,
@@ -1992,97 +1976,21 @@ class PreTurnDecisionRouter:
         client: Any = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> PreTurnRouterResult:
-        """Synchronously execute combined Stage-1 routing + Stage-2 RAG execution/rerank."""
-        started = time.monotonic()
-        mode = self.config.mode
-        if mode == "off" or not _message_text(input_data).strip():
-            return PreTurnRouterResult(
-                mode=mode, router_ms=int((time.monotonic() - started) * 1000)
-            )
-        bundle = self._build_combined_stage1(
+        """Bridge to the bounded asynchronous implementation."""
+        return _run_coro_sync(
+            self.aroute,
             input_data,
             loaded_skills=loaded_skills,
             allowed_skills=allowed_skills,
             allowed_stores=allowed_stores,
-            context=context,
-        )
-        questions = bundle["questions"]
-        if not questions:
-            return PreTurnRouterResult(
-                mode=mode, router_ms=int((time.monotonic() - started) * 1000)
-            )
-        active_client = self.client if client is None else client
-        if (
-            active_client is None
-            and self.replay_cache is None
-            and not _has_credentials(
-                client=active_client,
-                credential_resolver=self.credential_resolver,
-            )
-        ):
-            return self._fail_open(reason="missing_credentials", started=started)
-        assistant = self._stage1_assistant(questions, client=active_client)
-        try:
-            stage1_res = run_decision_call(
-                assistant.spec,
-                input_data,
-                user=user,
-                client=active_client,
-                metadata=metadata,
-            )
-        except Exception as exc:  # noqa: BLE001 - fail-open pre-turn router
-            logger.warning("PreTurnDecisionRouter failed open: %s", type(exc).__name__)
-            return self._fail_open(reason=type(exc).__name__, started=started)
-        if not stage1_res.ok:
-            reason = (
-                stage1_res.error_code.value
-                if stage1_res.error_code is not None
-                else "provider_error"
-            )
-            return self._fail_open(
-                reason=reason, started=started, stage1_result=stage1_res
-            )
-
-        stage1_rag = (
-            self.rag_router._collect_stage1_decisions(  # noqa: SLF001
-                stage1_res.answers,
-                bundle["store_key_map"],
-                bundle["entry_key_map"],
-                cfg=self.config,
-            )
-            if self.rag_router is not None
-            else {
-                "store_scores": {},
-                "entry_scores": {},
-                "auto_stores": [],
-                "auto_entries": {},
-                "hint_labels": [],
-                "hindsight_skipped": False,
-            }
-        )
-        rag_preseeds: tuple[RAGPreSeed, ...] = ()
-        rag_tokens = 0
-        stage2_res: DecisionResult | None = None
-        if self.rag_router is not None and mode == "auto" and stage1_rag["auto_stores"]:
-            rag_preseeds, rag_tokens, _, stage2_res = (
-                self.rag_router._execute_retrievals_sync(  # noqa: SLF001
-                    input_data,
-                    stage1_rag,
-                    {"user": user, "client": active_client, "metadata": metadata},
-                    cfg=self.config,
-                )
-            )
-        return self._finalize(
-            bundle=bundle,
-            stage1_res=stage1_res,
-            stage2_res=stage2_res,
-            rag_preseeds=rag_preseeds,
-            rag_tokens=rag_tokens,
-            stage1_rag=stage1_rag,
             base_tool_count=base_tool_count,
-            started=started,
+            context=context,
+            user=user,
+            client=client,
+            metadata=metadata,
         )
 
+    @_optional_route
     async def aroute(  # noqa: PLR0913
         self,
         input_data: DecisionInput,
@@ -2103,7 +2011,8 @@ class PreTurnDecisionRouter:
             return PreTurnRouterResult(
                 mode=mode, router_ms=int((time.monotonic() - started) * 1000)
             )
-        bundle = self._build_combined_stage1(
+        bundle = await run_router_read(
+            self._build_combined_stage1,
             input_data,
             loaded_skills=loaded_skills,
             allowed_skills=allowed_skills,
@@ -2125,7 +2034,9 @@ class PreTurnDecisionRouter:
             )
         ):
             return self._fail_open(reason="missing_credentials", started=started)
-        assistant = self._stage1_assistant(questions, client=active_client)
+        assistant = await run_router_read(
+            self._stage1_assistant, questions, client=active_client
+        )
         stage1_res, fail_reason = await _arun_decision_with_timeout(
             assistant.spec,
             input_data,
@@ -2156,6 +2067,7 @@ class PreTurnDecisionRouter:
                 "hindsight_skipped": False,
             }
         )
+        stage1_rag["hindsight_skipped"] &= _safe_acknowledgement(input_data)
         rag_preseeds: tuple[RAGPreSeed, ...] = ()
         rag_tokens = 0
         stage2_res: DecisionResult | None = None
@@ -2171,7 +2083,8 @@ class PreTurnDecisionRouter:
                 {"user": user, "client": active_client, "metadata": metadata},
                 cfg=self.config,
             )
-        return self._finalize(
+        return await run_router_read(
+            self._finalize,
             bundle=bundle,
             stage1_res=stage1_res,
             stage2_res=stage2_res,

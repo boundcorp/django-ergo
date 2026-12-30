@@ -12,6 +12,7 @@ def pytest_configure(config):
     config.addinivalue_line(
         "markers", "openai_mocked: mark test as using mocked OpenAI API"
     )
+    config.addinivalue_line("markers", "live: explicitly allow live provider HTTP")
     config.addinivalue_line("markers", "slow: mark test as slow")
     config.addinivalue_line("markers", "integration: mark test as integration test")
 
@@ -48,3 +49,67 @@ def _isolated_openai_aliases(monkeypatch):
     from django_ergo import openai_env
 
     monkeypatch.setattr(openai_env, "_NAMES", set())
+
+
+@pytest.fixture(autouse=True)
+def _offline_provider_http(request, monkeypatch):
+    """Inherited credentials never authorize a real HTTP transport in offline tests."""
+    import os
+
+    import httpx
+
+    if (
+        request.node.get_closest_marker("live")
+        or os.environ.get("ERGO_TEST_LIVE") == "1"
+    ):
+        return
+
+    def refuse(*args, **kwargs):
+        message = "Real provider HTTP dispatch is forbidden in offline tests"
+        raise AssertionError(message)
+
+    async def arefuse(*args, **kwargs):
+        refuse()
+
+    monkeypatch.setattr(httpx.HTTPTransport, "handle_request", refuse)
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", arefuse)
+
+
+@pytest.fixture(autouse=True)
+def _offline_decisions_client(request, monkeypatch):
+    """Default Decisions clients are zero-cash; explicit mock transports still work."""
+    import os
+
+    from django_ergo.assistants import is_zero_cash_mode
+    from django_ergo.assistants import zero_cash_mode
+    from django_ergo.decisions.client import GeminiDecision2Client
+
+    if (
+        request.node.get_closest_marker("live")
+        or os.environ.get("ERGO_TEST_LIVE") == "1"
+    ):
+        return
+    decide = GeminiDecision2Client.decide
+    adecide = GeminiDecision2Client.adecide
+
+    def explicit_transport(client):
+        return any(
+            getattr(client, name, None) is not None
+            for name in (
+                "_transport",
+                "_async_transport",
+                "_http_client",
+                "_async_http_client",
+            )
+        )
+
+    def offline(self, *args, **kwargs):
+        with zero_cash_mode(is_zero_cash_mode() or not explicit_transport(self)):
+            return decide(self, *args, **kwargs)
+
+    async def aoffline(self, *args, **kwargs):
+        with zero_cash_mode(is_zero_cash_mode() or not explicit_transport(self)):
+            return await adecide(self, *args, **kwargs)
+
+    monkeypatch.setattr(GeminiDecision2Client, "decide", offline)
+    monkeypatch.setattr(GeminiDecision2Client, "adecide", aoffline)
