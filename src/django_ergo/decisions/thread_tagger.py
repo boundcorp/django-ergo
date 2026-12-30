@@ -9,11 +9,11 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
 
-from django_ergo.bots.tags import TagError
-from django_ergo.bots.tags import TagHints
-from django_ergo.bots.tags import format_tag
-from django_ergo.bots.tags import parse_tag
-from django_ergo.bots.tags import slugify_tag_value
+from django_ergo.conversation.tag_syntax import TagError
+from django_ergo.conversation.tag_syntax import TagHints
+from django_ergo.conversation.tag_syntax import format_tag
+from django_ergo.conversation.tag_syntax import parse_tag
+from django_ergo.conversation.tag_syntax import slugify_tag_value
 from django_ergo.decisions.assistant import DecisionAssistant
 from django_ergo.decisions.assistant import arun_decision_call
 from django_ergo.decisions.assistant import run_decision_call
