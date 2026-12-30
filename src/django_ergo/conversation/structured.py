@@ -1921,6 +1921,24 @@ async def _session_engine(
     return engine
 
 
+def _prune_compacted_skills(toolkits, session, engine, upto_sequence, message):
+    """Keep skills named in the retained tail or the incoming turn."""
+    from django_ergo.bots.skillset import SkillSet
+
+    skills = [kit for kit in toolkits if isinstance(kit, SkillSet)]
+    if not skills:
+        return
+    try:
+        rows = engine.history_rows(session, upto_sequence)
+        retained = json.dumps([message, *[item for _, item in rows]], default=str)
+        for skillset in skills:
+            skillset.prune_compacted(retained)
+    except Exception:
+        log.exception(
+            "Could not prune skills after compaction for session %s", session.pk
+        )
+
+
 async def _extra_system(
     spec: StructuredCallSpec, context_builder
 ) -> tuple[str, list[dict]]:
@@ -1969,7 +1987,7 @@ def _should_skip_delegated_compaction(
 
 
 @budgeted
-async def run_structured_call(  # noqa: PLR0913
+async def run_structured_call(  # noqa: C901, PLR0913
     spec: StructuredCallSpec,
     message: str | Sequence[str | MediaPart],
     *,
@@ -2015,12 +2033,20 @@ async def run_structured_call(  # noqa: PLR0913
                 _should_skip_delegated_compaction, thread_sensitive=True
             )(session, active, metadata)
         if spec.budget is None and not skip_delegated_compaction:
-            await maybe_compact(
+            compacted = await maybe_compact(
                 session,
                 active,
                 engine_factory=compaction_engine_factory,
                 allow_public_factory=allow_public_compaction_factory,
             )
+            if compacted is not None:
+                await sync_to_async(_prune_compacted_skills, thread_sensitive=True)(
+                    spec.toolkits,
+                    session,
+                    active,
+                    compacted.upto_sequence,
+                    message_text,
+                )
         from django_ergo.conversation.compaction import latest_compaction
 
         current = await sync_to_async(latest_compaction)(session)
@@ -2163,12 +2189,20 @@ async def _delegated_or_fallback(
         if session is not None:
             fb_engine = await _session_engine(run.spec, session, fb_engine)
             if run.spec.budget is None:
-                await maybe_compact(
+                compacted = await maybe_compact(
                     session,
                     fb_engine,
                     engine_factory=compaction_engine_factory,
                     allow_public_factory=allow_public_compaction_factory,
                 )
+                if compacted is not None:
+                    await sync_to_async(_prune_compacted_skills, thread_sensitive=True)(
+                        run.spec.toolkits,
+                        session,
+                        fb_engine,
+                        compacted.upto_sequence,
+                        run.call.request or "",
+                    )
         call = run.call
         call.engine_type = getattr(fb_engine, "engine_type", "") or call.engine_type
         call.metadata = {

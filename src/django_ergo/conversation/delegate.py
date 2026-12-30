@@ -748,6 +748,36 @@ def _tool_result(
 # ---------------------------------------------------------------------------
 
 
+def _delegate_context(run, prompt: str, rules: str, usage: dict) -> dict:
+    """Record sizes and names only; never retain the delegate prompt or rules."""
+    from django_ergo.bots.skillset import SkillSet
+
+    sections = getattr(run.transcript, "sections", None) or []
+    context = {
+        "tool_count": len(run.tool_schemas or []),
+        "active_skills": sorted(
+            {
+                name
+                for kit in run.toolkits
+                if isinstance(kit, SkillSet)
+                for name in kit.active
+            }
+        ),
+        "section_tokens": {
+            section["title"]: section["tokens"]
+            for section in sections
+            if isinstance(section, dict)
+            and isinstance(section.get("title"), str)
+            and isinstance(section.get("tokens"), int)
+        },
+        "prompt_chars": len(prompt) + len(rules),
+    }
+    largest = usage.get("largest_request_tokens")
+    if isinstance(largest, int) and not isinstance(largest, bool) and largest >= 0:
+        context["largest_request_tokens"] = largest
+    return context
+
+
 async def run_delegated(run, *, continuation=None, initial_seed=None):  # noqa: C901, PLR0912, PLR0915
     """Run ``run``'s turn on its delegate engine; returns a StructuredCallResult."""
     from django_ergo.conversation.models import StructuredCallStatus
@@ -986,6 +1016,7 @@ async def run_delegated(run, *, continuation=None, initial_seed=None):  # noqa: 
     )
     updated_meta = dict(call.metadata or {})
     updated_meta.pop("delegate_timeout_summary", None)
+    updated_meta["context"] = _delegate_context(run, prompt, rules, outcome.usage or {})
     call.metadata = {
         **updated_meta,
         "delegate_tool_call_count": previous_calls + bridge.calls,
