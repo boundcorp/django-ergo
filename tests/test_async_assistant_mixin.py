@@ -85,19 +85,28 @@ def test_presets_and_lazy_exports():
     assert other is make_async_assistant_mixin
     runner = Mock(spec=Assistant)
     default = make_async_assistant_mixin("first", runner)._django_ergo_async_task_spec
-    safe = make_async_assistant_mixin(
-        "second", runner, preset=AsyncTaskPreset.IDEMPOTENT
-    )._django_ergo_async_task_spec
     assert (default.acks_late, default.reject_on_worker_lost, default.max_retries) == (
         False,
         False,
         0,
     )
-    assert (safe.acks_late, safe.reject_on_worker_lost) == (True, True)
-    with pytest.raises(ValueError, match="retry"):
-        make_async_assistant_mixin(
-            "third", runner, preset=AsyncTaskPreset.IDEMPOTENT, max_retries=1
-        )
+    safe = make_async_assistant_mixin(
+        "second", runner, preset=None
+    )._django_ergo_async_task_spec
+    assert (safe.acks_late, safe.reject_on_worker_lost, safe.max_retries) == (
+        False,
+        False,
+        0,
+    )
+    for options in (
+        {"preset": AsyncTaskPreset.IDEMPOTENT},
+        {"preset": None, "acks_late": True},
+        {"preset": None, "reject_on_worker_lost": True},
+        {"preset": None, "max_retries": 1},
+        {"preset": None, "retry_on": (RuntimeError,)},
+    ):
+        with pytest.raises(ValueError, match="retry|redeliver"):
+            make_async_assistant_mixin("third", runner, **options)
 
 
 @pytest.mark.django_db(transaction=True)
@@ -268,3 +277,107 @@ def test_spend_hook_and_zero_cash_context(task_model):
     with zero_cash_mode():
         cls.async_reply_run_direct(task.pk, "hello")
     assert observed == [(True, hook)]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_runner_resolution(task_model):
+    cls, runner = task_model
+    task = cls.objects.create()
+    seen = []
+
+    class Runner(Assistant):
+        kind = "test"
+
+        def run(self, *args, **kwargs):
+            seen.append("subclass")
+            return SimpleNamespace(ok=True, parsed="answer")
+
+    class Factory:
+        def __call__(self, obj):
+            seen.append(obj)
+            return runner
+
+        def run(self):
+            msg = "factory run must not be used"
+            raise AssertionError(msg)
+
+    class FactoryClass:
+        def __init__(self, obj):
+            seen.append(obj)
+
+    class RunnerFactoryClass:
+        def __new__(cls, obj):
+            seen.append(obj)
+            return runner
+
+    for source in (
+        runner,
+        Runner,
+        lambda obj: (seen.append(obj), runner)[1],
+        Factory(),
+        RunnerFactoryClass,
+    ):
+        mixin = make_async_assistant_mixin("reply", source)
+        mixin.async_reply_run_async_impl(task, "hello")
+    assert "subclass" in seen
+    assert seen.count(task) == 3
+    for source in (FactoryClass, lambda obj: object()):
+        mixin = make_async_assistant_mixin("reply", source)
+        with pytest.raises(TypeError, match="must return"):
+            mixin.async_reply_run_async_impl(task, "hello")
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("error_type", [UncertainTransportError, RuntimeError])
+def test_escalation_failure_preserves_original(
+    task_model, monkeypatch, caplog, error_type
+):
+    from django_ergo.assistants import SpendDeniedError
+
+    cls, runner = task_model
+    task = cls.objects.create()
+    monkeypatch.setattr(
+        "django_ergo.attention.escalate",
+        Mock(side_effect=RuntimeError("escalation failed")),
+    )
+    for exc in (error_type("paid failure"), SpendDeniedError("paid failure")):
+        runner.run.side_effect = exc
+        mixin = make_async_assistant_mixin("reply", runner, attention_policy=object())
+        with pytest.raises(type(exc), match="paid failure"):
+            mixin.async_reply_run_async_impl(task, "hello")
+    assert "Attention escalation failed" in caplog.text
+
+
+@pytest.mark.django_db(transaction=True)
+def test_cancellation_and_lock_use_instance_database(task_model, monkeypatch):
+    from django_ergo.async_tasks.mixin import _set_active_lease
+    from django_ergo.async_tasks.types import ExecutionLease
+
+    cls, runner = task_model
+    task = cls.objects.create()
+    task._state.db = "other"
+    manager = cls._default_manager
+    original_using = manager.using
+    aliases = []
+
+    def using(alias):
+        aliases.append(alias)
+        return original_using("default")
+
+    monkeypatch.setattr(manager, "using", using)
+    monkeypatch.setattr(
+        "django_ergo.assistants.async_task.connections",
+        {"other": connection, "default": connection},
+    )
+    monkeypatch.setattr(
+        "django_ergo.assistants.async_task.transaction.atomic",
+        lambda using: transaction.Atomic("default", True, False),
+    )
+    task.async_reply_run_async_impl("hello")
+    assert aliases == ["other"] * 5
+    aliases.clear()
+    _set_active_lease(
+        task, "reply", ExecutionLease(run_id="wrong", claim_token="wrong")
+    )
+    assert task.async_reply_is_cancelled()
+    assert aliases == ["other"]

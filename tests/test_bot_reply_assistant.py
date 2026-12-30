@@ -82,3 +82,38 @@ def test_standalone_and_threaded_turns():
     assert second.parsed.suggestions == ["A", "B"]
     assert third.ok and third.parsed.text == "Done"
     assert session.messages.count() >= 4
+
+
+def test_subclass_defaults_and_kind():
+    updates = Mock()
+
+    class CustomBot(BotReplyAssistant):
+        kind = "custom"
+        instructions = "Subclass instructions"
+        toolkits = ()
+        max_turns = 12
+        max_tokens = 123
+
+    bot = CustomBot(engine=Mock())
+    assert bot.kind == "custom"
+    assert "Subclass instructions" in bot.spec.system_prompt
+    assert bot.max_turns == 12 and bot.max_tokens == 123
+    assert CustomBot(engine=Mock(), kind="override").kind == "override"
+    CustomBot.updates = updates
+    assert CustomBot(engine=Mock()).spec.response_model is UpdatingChatReply
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "output",
+        "response_model",
+        "wrap_up",
+        "output_tool_name",
+        "text_output",
+        "output_check",
+    ],
+)
+def test_controlled_kwargs_rejected(name):
+    with pytest.raises(TypeError, match="Chat reply spec controls"):
+        BotReplyAssistant(engine=Mock(), **{name: object()})

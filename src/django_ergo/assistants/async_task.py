@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from django.db import connections
@@ -12,6 +13,9 @@ from django_ergo.assistants.spend import SpendDeniedError
 from django_ergo.async_tasks.mixin import make_async_task_mixin
 from django_ergo.async_tasks.types import AsyncTaskPreset
 from django_ergo.conversation.structured_types import UncertainTransportError
+from django_ergo.decisions.assistant import DecisionAssistant
+
+logger = logging.getLogger(__name__)
 
 
 def make_async_assistant_mixin(  # noqa: C901, PLR0913, PLR0915
@@ -37,10 +41,16 @@ def make_async_assistant_mixin(  # noqa: C901, PLR0913, PLR0915
     if (assistant is None) == (decision is None):
         msg = "Specify exactly one of assistant or decision"
         raise ValueError(msg)
-    if task_options.get("max_retries", 0) or task_options.get("retry_on"):
-        msg = "Assistant tasks cannot automatically retry paid I/O"
-        raise ValueError(msg)
     base = make_async_task_mixin(task_name, preset=preset, **task_options)
+    spec = base._django_ergo_async_task_spec  # noqa: SLF001
+    if (
+        spec.acks_late
+        or spec.reject_on_worker_lost
+        or spec.max_retries
+        or spec.retry_on
+    ):
+        msg = "Assistant tasks cannot automatically retry or redeliver paid I/O"
+        raise ValueError(msg)
     prefix = f"async_{task_name}"
     source = decision if decision is not None else assistant
 
@@ -51,10 +61,16 @@ def make_async_assistant_mixin(  # noqa: C901, PLR0913, PLR0915
             raise RuntimeError(msg)
         if getattr(self, f"{prefix}_is_cancelled")():
             return
-        runner = source() if isinstance(source, type) else source
-        if not hasattr(runner, "run"):
+        if isinstance(source, Assistant | DecisionAssistant):
+            runner = source
+        elif isinstance(source, type) and issubclass(
+            source, Assistant | DecisionAssistant
+        ):
+            runner = source()
+        elif callable(source):
             runner = source(self)
-        from django_ergo.decisions.assistant import DecisionAssistant
+        else:
+            runner = source
 
         is_decision = isinstance(runner, DecisionAssistant)
         if not isinstance(runner, Assistant | DecisionAssistant):
@@ -116,15 +132,22 @@ def make_async_assistant_mixin(  # noqa: C901, PLR0913, PLR0915
                 from django_ergo.attention import EscalationContext
                 from django_ergo.attention import escalate
 
-                escalate(
-                    attention_policy,
-                    EscalationContext(
-                        subject_type=f"{self._meta.app_label}.{self._meta.model_name}",
-                        subject_id=str(self.pk),
-                        error=exc,
-                        metadata=extra,
-                    ),
-                )
+                try:
+                    escalate(
+                        attention_policy,
+                        EscalationContext(
+                            subject_type=f"{self._meta.app_label}.{self._meta.model_name}",
+                            subject_id=str(self.pk),
+                            error=exc,
+                            metadata=extra,
+                        ),
+                    )
+                except Exception as escalation_error:
+                    logger.exception(
+                        "Attention escalation failed (%s)",
+                        type(escalation_error).__name__,
+                        exc_info=False,
+                    )
             if isinstance(exc, UncertainTransportError):
                 msg = f"uncertain_transport: {exc}"
                 raise UncertainTransportError(
