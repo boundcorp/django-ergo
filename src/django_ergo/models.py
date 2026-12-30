@@ -871,7 +871,24 @@ class LifecycleEvent(models.Model):
         return super().save(force_insert=True, using=using)
 
 
-from django_ergo.analysis.models import AnalysisDataset  # noqa: E402,F401
-from django_ergo.analysis.models import AnalysisJob  # noqa: E402,F401
-from django_ergo.analysis.models import AnalysisWorkspace  # noqa: E402,F401
-from django_ergo.decisions.models import DecisionCall  # noqa: E402,F401
+def __getattr__(name):
+    modules = {
+        "AnalysisDataset": "analysis",
+        "AnalysisJob": "analysis",
+        "AnalysisWorkspace": "analysis",
+        "CostObservation": "costs",
+        "CostOperation": "costs",
+        "DecisionCall": "decisions",
+        "TelegramMediaDelivery": "telegram",
+        "TelegramNotice": "telegram",
+    }
+    if name in modules:
+        from importlib import import_module
+
+        return getattr(import_module(f"django_ergo.{modules[name]}.models"), name)
+    if name in {"StructuredCall", "StructuredCallStatus"}:
+        from django_ergo.conversation import models as conversation_models
+
+        return getattr(conversation_models, name)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

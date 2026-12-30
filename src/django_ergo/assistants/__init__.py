@@ -58,6 +58,7 @@ __all__ = [
     "SpendHook",
     "SpendRecord",
     "StructuredAssistant",
+    "StructuredCall",
     "TieredBatchFunnel",
     "TieredFunnelItemResult",
     "TieredFunnelResult",
@@ -68,6 +69,7 @@ __all__ = [
     "arun_batch_chunk",
     "arun_batch_continuation",
     "get_provider_batch_client",
+    "get_structured_call_model",
     "is_zero_cash_mode",
     "make_async_assistant_mixin",
     "normalize_batch_items",
@@ -126,6 +128,14 @@ _LAZY_PROVIDER_BATCH_EXPORTS = frozenset(
 
 
 def __getattr__(name: str):
+    if name in {"StructuredCall", "get_structured_call_model"}:
+        from django_ergo.assistants.persistence import get_structured_call_model
+
+        return (
+            get_structured_call_model()
+            if name == "StructuredCall"
+            else get_structured_call_model
+        )
     if name == "BotReplyAssistant":
         from django_ergo.assistants.bot_reply import BotReplyAssistant
 

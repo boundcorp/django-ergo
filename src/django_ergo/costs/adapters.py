@@ -203,7 +203,7 @@ def record_structured_call(  # noqa: C901, PLR0913
     and unowned/background calls via explicit ``system=True`` or ``actor=SYSTEM_ACTOR``.
     Returns ``[(CostObservation, created)]``.
     """
-    from django_ergo.conversation.models import StructuredCallStatus
+    from django_ergo.assistants.base_models import StructuredCallStatus
 
     persisted = (
         call.__class__.objects.select_for_update()
@@ -218,19 +218,20 @@ def record_structured_call(  # noqa: C901, PLR0913
         msg = "StructuredCall ownership changed"
         raise PermissionDenied(msg)
 
+    session = getattr(call, "session", None)
     is_system_request = bool(system or actor is SYSTEM_ACTOR)
     if call.user_id is not None:
         if is_system_request:
             msg = "User-owned structured call cannot be recorded as system-owned"
             raise PermissionDenied(msg)
         owner = call.user
-        require_owned(owner, call.session)
+        require_owned(owner, session)
         effective_actor = actor
         effective_system = False
     else:
         if (
             call.session_id is not None
-            and getattr(call.session, "user_id", None) is not None
+            and getattr(session, "user_id", None) is not None
         ):
             msg = "Unowned structured call attached to a user-owned session"
             raise PermissionDenied(msg)

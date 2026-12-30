@@ -9,8 +9,12 @@ from django.db import router
 from django.db import transaction
 from django.db.models import Q
 
+from django_ergo.assistants.base_models import AbstractStructuredCall
+from django_ergo.assistants.base_models import StructuredCallStatus  # noqa: F401
 from django_ergo.mixins import TimeStampedMixin
 from django_ergo.models import Workflow
+from django_ergo.telegram.models import TelegramMediaDelivery  # noqa: F401
+from django_ergo.telegram.models import TelegramNotice  # noqa: F401
 
 User = get_user_model()
 
@@ -527,40 +531,9 @@ class OpenAIMessage(TimeStampedMixin):
         return f"{self.session} - {self.role} [{self.sequence}]"
 
 
-class StructuredCallStatus(models.TextChoices):
-    IN_PROGRESS = "in_progress", "In progress"
-    AWAITING_APPROVAL = "awaiting_approval", "Awaiting approval"
-    COMPLETED = "completed", "Completed"
-    FAILED = "failed", "Failed"
-    TURN_LIMITED = "turn_limited", "Turn limited"
-    STOPPED = "stopped", "Stopped"
+class StructuredCall(AbstractStructuredCall):
+    """Factory call identity, including its existing conversation relation."""
 
-
-class StructuredCall(TimeStampedMixin):
-    """One structured call: a request, a kind, and a validated response.
-
-    A call stands on its own. Its tool loop is kept in ``transcript``
-    (engine-native messages) so it can be audited and revised. A call made
-    inside a conversation is a turn of that session instead: ``session`` is
-    set, the loop lives in the session's messages, and first_sequence and
-    last_sequence give its span. Sessions can mix structured calls with
-    ordinary chat turns.
-
-    ``parent`` links a revision ("make the title shorter") to the call it
-    corrects.
-    """
-
-    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    # Free-form label for the job ("planner", "summarizer"). A varchar so new
-    # kinds don't need migrations.
-    kind = models.CharField(max_length=64)
-    user = models.ForeignKey(
-        User,
-        on_delete=models.CASCADE,
-        null=True,
-        blank=True,
-        related_name="structured_calls",
-    )
     session = models.ForeignKey(
         ConversationSession,
         on_delete=models.CASCADE,
@@ -568,52 +541,17 @@ class StructuredCall(TimeStampedMixin):
         blank=True,
         related_name="structured_calls",
     )
-    parent = models.ForeignKey(
-        "self",
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="revisions",
-    )
-    request = models.TextField(blank=True, default="")
-    status = models.CharField(
-        max_length=20,
-        choices=StructuredCallStatus.choices,
-        default=StructuredCallStatus.IN_PROGRESS,
-    )
-    response = models.JSONField(null=True, blank=True)
-    error = models.TextField(blank=True, default="")
-    error_category = models.CharField(max_length=20, blank=True, default="")
-    turns_used = models.IntegerField(default=0)
-    engine_type = models.CharField(max_length=20, blank=True, default="")
-    model_name = models.CharField(max_length=100, blank=True, default="")
-    # Standalone calls: what was sent, so revisions can replay it.
-    system_prompt = models.TextField(blank=True, default="")
-    transcript = models.JSONField(default=list, blank=True)
-    # Calls inside a session: the span of session messages this call wrote.
-    first_sequence = models.IntegerField(null=True, blank=True)
-    last_sequence = models.IntegerField(null=True, blank=True)
-    input_tokens = models.IntegerField(default=0)
-    output_tokens = models.IntegerField(default=0)
-    cache_creation_input_tokens = models.IntegerField(default=0)
-    cache_read_input_tokens = models.IntegerField(default=0)
-    reasoning_tokens = models.IntegerField(default=0)  # included in output_tokens
-    # What the call cost, priced request by request as it ran, so per-request tiers
-    # (the long-context surcharge) apply. None: unpriced, or recorded before this.
-    cost_usd = models.DecimalField(
-        max_digits=14, decimal_places=8, null=True, blank=True
-    )
-    metadata = models.JSONField(default=dict, blank=True)
 
     class Meta:
         ordering = ["created_at"]
         indexes = [
-            models.Index(fields=["kind", "-created_at"]),
-            models.Index(fields=["session", "created_at"]),
+            models.Index(
+                fields=["kind", "-created_at"], name="django_ergo_kind_1550df_idx"
+            ),
+            models.Index(
+                fields=["session", "created_at"], name="django_ergo_session_bfa2bf_idx"
+            ),
         ]
-
-    def __str__(self):
-        return f"{self.kind} call {self.id} ({self.status})"
 
 
 class ConversationCompaction(TimeStampedMixin):
@@ -2293,99 +2231,6 @@ class RoutingDenial(models.Model):
 
     def __str__(self):
         return f"{self.kind} via {self.tool_name} from {self.source_bot}"
-
-
-class TelegramMediaDelivery(models.Model):
-    """One Telegram media upload operation, claimed before it is sent.
-
-    The at-most-once record behind ``TelegramPlugin.deliver_media``: one row
-    per ``operation_key`` (unique), never evicted while the operation could be
-    replayed. Only confirmed (``sent``) or refused (``rejected``) rows older
-    than ``KEEP_MEDIA_RECORDS`` are ever removed; ``sending`` and ``uncertain``
-    rows stay. ``notice`` is the "may already be here" notice's own state
-    (``TelegramPlugin`` notice states: ``due``, ``sending``, ``sent``,
-    ``unconfirmed``, ``followup_due``, ``followup_sending``, ``followup_sent``,
-    ``followup_unsure``, ``failed``, or ``suppressed`` for a group room, which
-    never gets one), kept apart from the upload's so a missed notice is posted
-    later. ``notice_attempts`` and ``notice_retry_at`` bound
-    and space out its retries.
-
-    ``room_request`` (the group-room request the upload was made for, as its
-    upload scope ``room:<bot>:<request key>``) and ``content_sha256`` (the
-    source file's hash) are its provenance: an upload of the same bytes for
-    the same request is found by them, whatever key it was claimed under.
-    Both are NULL on rows recorded before 0072 (and ``room_request`` on
-    uploads made for no room request).
-    """
-
-    operation_key = models.CharField(max_length=64, unique=True)
-    bot_name = models.CharField(max_length=100, blank=True, default="")
-    session = models.ForeignKey(
-        ConversationSession,
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        related_name="+",
-    )
-    chat_id = models.BigIntegerField()
-    filename = models.CharField(max_length=255, blank=True, default="")
-    state = models.CharField(max_length=16)
-    reason = models.CharField(max_length=64, blank=True, default="")
-    claimed_at = models.DateTimeField()
-    message_id = models.BigIntegerField(null=True, blank=True)
-    receipt = models.JSONField(default=dict, blank=True)
-    notice = models.CharField(max_length=16, blank=True, default="")
-    notice_target = models.JSONField(default=dict, blank=True)
-    notice_at = models.DateTimeField(null=True, blank=True)
-    notice_attempts = models.PositiveSmallIntegerField(null=True, blank=True)
-    notice_retry_at = models.DateTimeField(null=True, blank=True)
-    # NULL: recorded before 0072 (and, for room_request, made for no request).
-    room_request = models.CharField(max_length=255, null=True, blank=True)  # noqa: DJ001
-    content_sha256 = models.CharField(max_length=64, null=True, blank=True)  # noqa: DJ001
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        indexes = [
-            models.Index(fields=["bot_name", "state", "claimed_at"]),
-            models.Index(fields=["bot_name", "notice"]),
-            models.Index(
-                fields=["room_request", "content_sha256"],
-                name="django_ergo_tgmedia_req_sha",
-            ),
-        ]
-
-    def __str__(self):
-        return f"{self.operation_key} {self.state}"
-
-
-class TelegramNotice(models.Model):
-    """A durable runtime notice to a Telegram room/topic (no model turn).
-
-    Used for refusals (``policy_review.announce_refusal``): one row per
-    ``notice_key`` (unique, so announcing the same refusal twice posts it
-    once), with the same notice states, bounded retries and crash recovery
-    as ``TelegramMediaDelivery.notice``. Settled rows older than
-    ``KEEP_MEDIA_RECORDS`` are deleted by the plugin's sweep.
-    """
-
-    notice_key = models.CharField(max_length=64, unique=True)
-    bot_name = models.CharField(max_length=100, blank=True, default="")
-    kind = models.CharField(max_length=32, blank=True, default="")
-    text = models.TextField()
-    notice = models.CharField(max_length=16, default="due")
-    notice_target = models.JSONField(default=dict, blank=True)
-    notice_at = models.DateTimeField(null=True, blank=True)
-    notice_attempts = models.PositiveSmallIntegerField(null=True, blank=True)
-    notice_retry_at = models.DateTimeField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        indexes = [models.Index(fields=["bot_name", "notice"])]
-
-    def __str__(self):
-        return f"{self.notice_key} {self.notice}"
 
 
 class ExternalServiceRequestStatus(models.TextChoices):

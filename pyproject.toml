@@ -38,10 +38,10 @@ Changelog = "https://github.com/boundcorp/django-ergo/blob/master/HISTORY.md"
 
 [project.optional-dependencies]
 # --- Embeddable core (no heavy factory/K8s/browser/telethon deps) ---
-# Minimal embeddable core: assistants, async_tasks, costs, and standalone
-# django_ergo.knowledge (MemoryCorpus / SQLite / Git). Uses only base deps.
+# Standalone persistence: assistants, decisions, costs, attention and knowledge.
+# Core APIs and SQLite persistence use only base dependencies.
 core = []
-# Reserved for the forthcoming standalone attention package.
+# Standalone attention inbox; no additional dependencies.
 attention = []
 # Live HTTP transport for django_ergo.decisions (GeminiDecision2Client).
 # Offline FakeDecisionClient / StubDecisionClient and types need no extra.
