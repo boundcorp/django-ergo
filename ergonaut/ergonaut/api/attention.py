@@ -6,8 +6,6 @@ import uuid
 from typing import Any
 
 from django.db.models import Count, Q
-from django.db.models.fields import CharField
-from django.db.models.functions import Cast
 from django.utils import timezone
 from django_ergo.attention.models import AttentionItem
 from django_ergo.attention.service import AttentionInbox
@@ -53,14 +51,23 @@ def _visible_attention_qs(user):
     qs = AttentionItem.objects.filter(status=STATUS_OPEN).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
     if getattr(user, "is_superuser", False):
         return qs
-    session_ids = (
-        ConversationSession.objects.filter(user=user)
-        .annotate(id_str=Cast("id", output_field=CharField()))
-        .values("id_str")
-    )
-    return qs.filter(
-        Q(subject_type=SUBJECT_TYPE_SESSION, subject_id__in=session_ids) | Q(context__user_id=str(user.pk))
-    )
+    from django_ergo.attention.adapters import list_subject_adapters
+
+    owned_pks = ConversationSession.objects.filter(user=user).values_list("id", flat=True)
+    session_ids = {value for pk in owned_pks for value in (str(pk), pk.hex)}
+    adapters = {
+        key: adapter
+        for key, adapter in list_subject_adapters().items()
+        if key != SUBJECT_TYPE_SESSION and callable(getattr(adapter, "can_act", None))
+    }
+    allowed_ids = []
+    for item in qs.filter(subject_type__in=adapters):
+        try:
+            if adapters[item.subject_type].can_act(item, user) is True:
+                allowed_ids.append(item.pk)
+        except Exception:  # noqa: BLE001 — authorization fails closed
+            continue
+    return qs.filter(Q(subject_type=SUBJECT_TYPE_SESSION, subject_id__in=session_ids) | Q(pk__in=allowed_ids))
 
 
 @router.get("/attention/inbox")

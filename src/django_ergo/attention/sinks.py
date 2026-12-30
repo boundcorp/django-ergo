@@ -116,9 +116,9 @@ def dispatch_sinks(event: str, item: Any) -> None:
         with _LOCK:
             entries = list(_SINKS.items())
         for name, (sink, sink_filter) in entries:
-            if sink_filter is not None and not sink_filter.matches(event, item):
-                continue
             try:
+                if sink_filter is not None and not sink_filter.matches(event, item):
+                    continue
                 sink.notify(event, item)
             except Exception:
                 logger.exception(

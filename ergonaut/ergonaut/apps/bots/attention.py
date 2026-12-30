@@ -6,6 +6,7 @@ completion/archival, and Ergonaut's principal/choice resolution validator.
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
 from django.apps import apps
@@ -74,17 +75,23 @@ def ergonaut_resolution_validator(
         raise PermissionError(msg)
 
     if not getattr(principal, "is_superuser", False):
+        authorized = False
         if item.subject_type == SUBJECT_TYPE_SESSION:
-            session = ConversationSession.objects.filter(pk=item.subject_id).only("id", "user_id").first()
-            if session is None or session.user_id != principal.pk:
-                msg = "You do not have permission to act on this attention item"
-                raise PermissionError(msg)
+            try:
+                session_id = uuid.UUID(str(item.subject_id))
+            except (ValueError, TypeError, AttributeError):
+                pass
+            else:
+                authorized = ConversationSession.objects.filter(pk=session_id, user_id=principal.pk).exists()
         else:
-            owner_id = str((item.context or {}).get("user_id") or "")
-            if not owner_id or owner_id != str(principal.pk):
-                msg = "You do not have permission to act on this attention item"
-                raise PermissionError(msg)
+            from django_ergo.attention.adapters import get_subject_adapter
 
+            adapter = get_subject_adapter(item.subject_type)
+            can_act = getattr(adapter, "can_act", None)
+            authorized = callable(can_act) and can_act(item, principal) is True
+        if not authorized:
+            msg = "You do not have permission to act on this attention item"
+            raise PermissionError(msg)
     if current_resolution_action() == "resolve" and item.choices:
         valid_ids = [
             str(choice.get("id"))
@@ -156,6 +163,20 @@ def _extract_transcript_tool_names(transcript: Any) -> list[str] | None:
     return names
 
 
+def _tool_is_verified_read_only(skillset: Any, tool_name: str) -> bool:
+    return bool(
+        tool_name
+        and not skillset.requires_approval(tool_name)
+        and (
+            skillset.repeat_safe(tool_name)
+            or (
+                tool_name in VERIFIED_PURE_READ_ONLY_TOOLS
+                and (tool_name == "ergo_skills_list" or skillset.owner_of(tool_name) is not None)
+            )
+        )
+    )
+
+
 def turn_is_verified_read_only(call: Any, *, bot_loader=None) -> tuple[bool, str]:
     """Fail-closed check: True ONLY when zero mutating/approved/unknown tools ran.
 
@@ -205,34 +226,27 @@ def turn_is_verified_read_only(call: Any, *, bot_loader=None) -> tuple[bool, str
         return False, "unparseable_transcript"
     tool_names.extend(transcript_tools)
 
-    if not tool_names:
-        return True, "zero_tool_calls"
-
     if bot_loader is None:
         from ergonaut.apps.bots.tasks import loaded_bot
 
         bot_loader = loaded_bot
 
     try:
+        from django_ergo.conversation.adapters import ClaudeToolAdapter
+
         bot = bot_loader(call.session)
         skillset = bot.skillset(call.session)
-    except Exception:  # noqa: BLE001 — fail closed when bot/skillset cannot verify tools
+        for tname in tool_names:
+            if not _tool_is_verified_read_only(skillset, tname):
+                return False, f"unverified_or_mutating_tool:{tname}"
+        for schema in skillset.get_tools_schema(ClaudeToolAdapter()):
+            tname = schema.get("name", "")
+            if not _tool_is_verified_read_only(skillset, tname):
+                return False, f"active_skillset_has_non_read_only_tool:{tname}"
+    except Exception:  # noqa: BLE001 — verification must fail closed
         return False, "bot_unavailable_for_tool_verification"
 
-    for tname in tool_names:
-        if not tname:
-            return False, "unnamed_tool"
-        if skillset.requires_approval(tname):
-            return False, f"requires_approval:{tname}"
-        if tname == "ergo_skills_list":
-            continue
-        if skillset.repeat_safe(tname):
-            continue
-        if tname in VERIFIED_PURE_READ_ONLY_TOOLS and skillset.owner_of(tname) is not None:
-            continue
-        return False, f"unverified_or_mutating_tool:{tname}"
-
-    return True, "all_tools_verified_read_only"
+    return True, "verified_read_only_turn"
 
 
 def evaluate_dead_turn_escalation(
@@ -242,6 +256,7 @@ def evaluate_dead_turn_escalation(
     bot_loader=None,
 ):
     """Run the 4-stage escalation policy for a dead turn and emit blocking items."""
+    from django.db import transaction
     from django_ergo.attention.escalation import (
         DictScarTracker,
         EscalationContext,
@@ -270,44 +285,47 @@ def evaluate_dead_turn_escalation(
 
     is_read_only, safety_reason = turn_is_verified_read_only(call, bot_loader=bot_loader)
     session = call.session
-    session_meta = dict(getattr(session, "metadata", None) or {})
-    scar_store = (
-        {}
-        if (prev is not None and prev.status == "completed")
-        else dict(session_meta.get("attention_dead_turn_scars") or {})
-    )
-    scope = f"bot:{session.bot_name}" if getattr(session, "bot_name", "") else ""
+    with transaction.atomic():
+        locked_session = ConversationSession.objects.select_for_update().get(pk=session.pk)
+        session_meta = dict(locked_session.metadata or {})
+        scar_store = (
+            {}
+            if (prev is not None and prev.status == "completed")
+            else dict(session_meta.get("attention_dead_turn_scars") or {})
+        )
+        scope = f"bot:{session.bot_name}" if getattr(session, "bot_name", "") else ""
 
-    policy = EscalationLadderPolicy(
-        max_auto_attempts=1,
-        scar_threshold=2,
-        exhausted_stage=EscalationStage.NEEDS_HUMAN,
-        scar_promoted_stage=EscalationStage.NEEDS_HUMAN,
-        scar_tracker=DictScarTracker(scar_store),
-        retry_predicate=lambda ctx: bool(ctx.metadata.get("verified_read_only")),
-    )
-    context = EscalationContext(
-        subject_type=SUBJECT_TYPE_SESSION,
-        subject_id=str(call.session_id),
-        scope=scope,
-        attempt=attempt,
-        error=error_text,
-        failure_signature=f"dead_turn:{safety_reason}",
-        kind="exception",
-        urgency="high",
-        title=f"Dead turn stopped ({session.bot_name or 'bot'})",
-        summary=(f"{error_text} Safety check: {safety_reason}."),
-        idempotency_key=f"dead_turn:{call.pk}",
-        metadata={
-            "call_id": str(call.pk),
-            "verified_read_only": is_read_only,
-            "safety_reason": safety_reason,
-            "bot_name": getattr(session, "bot_name", "") or "",
-            "user_id": str(getattr(session, "user_id", "") or ""),
-        },
-    )
-    result = escalate(policy, context)
-    session_meta["attention_dead_turn_scars"] = scar_store
-    ConversationSession.objects.filter(pk=session.pk).update(metadata=session_meta)
-    session.metadata = session_meta
+        policy = EscalationLadderPolicy(
+            max_auto_attempts=1,
+            scar_threshold=2,
+            exhausted_stage=EscalationStage.NEEDS_HUMAN,
+            scar_promoted_stage=EscalationStage.NEEDS_HUMAN,
+            scar_tracker=DictScarTracker(scar_store),
+            retry_predicate=lambda ctx: bool(ctx.metadata.get("verified_read_only")),
+        )
+        context = EscalationContext(
+            subject_type=SUBJECT_TYPE_SESSION,
+            subject_id=str(call.session_id),
+            scope=scope,
+            attempt=attempt,
+            error=error_text,
+            failure_signature=f"dead_turn:{safety_reason}",
+            kind="exception",
+            urgency="high",
+            title=f"Dead turn stopped ({session.bot_name or 'bot'})",
+            summary=(f"{error_text} Safety check: {safety_reason}."),
+            idempotency_key=f"dead_turn:{call.pk}",
+            metadata={
+                "call_id": str(call.pk),
+                "verified_read_only": is_read_only,
+                "safety_reason": safety_reason,
+                "bot_name": getattr(session, "bot_name", "") or "",
+                "user_id": str(getattr(session, "user_id", "") or ""),
+            },
+        )
+        result = escalate(policy, context)
+        session_meta["attention_dead_turn_scars"] = scar_store
+        locked_session.metadata = session_meta
+        locked_session.save(update_fields=["metadata"])
+        session.metadata = session_meta
     return result

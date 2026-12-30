@@ -368,35 +368,17 @@ def test_recover_dead_turns_failsafe_stage1_auto_retry_and_escalation(cook, kitc
         StructuredCall.objects.filter(pk=row.pk).update(updated_at=old_ts)
         return row, msg
 
-    # 1. Zero tool calls -> positively verified safe -> Stage 1 auto_retry ONCE.
+    # Zero recorded calls and read-only recorded calls are unsafe when the
+    # active skillset also exposes mutating tools or the dynamic skill loader.
     s_zero = ConversationSession.objects.create(user=cook, bot_name="kitchen")
     c_zero, _ = make_dead_call(s_zero, first_sequence=0)
     assert tasks.recover_dead_turns() == 1
     c_zero.refresh_from_db()
     assert c_zero.status == "failed"
-    assert c_zero.metadata.get("dead_turn_auto_retried") is True
-    assert len(enqueued) == 1
-    assert enqueued[0][0] == str(s_zero.pk)
-    assert AttentionItem.objects.filter(subject_id=str(s_zero.pk), status="open").count() == 0
-
-    # Second crash on s_zero -> exceeds max_auto_attempts=1 -> escalates to Stage 3 needs_human, NO retry!
-    enqueued.clear()
-    c_zero_2 = StructuredCall.objects.create(
-        kind="chat_reply",
-        session=s_zero,
-        user=cook,
-        engine_type="claude",
-        request="retry",
-        first_sequence=1,
-    )
-    StructuredCall.objects.filter(pk=c_zero_2.pk).update(updated_at=old_ts)
-    assert tasks.recover_dead_turns() == 1
+    assert not c_zero.metadata.get("dead_turn_auto_retried")
     assert enqueued == []
-    item_zero = AttentionItem.objects.get(subject_id=str(s_zero.pk), status="open")
-    assert item_zero.stage == "blocking"
+    assert AttentionItem.objects.get(subject_id=str(s_zero.pk), status="open").stage == "blocking"
 
-    # 2. Only verified read-only (repeat_safe=True + pure read-only) tools -> Stage 1 auto_retry ONCE.
-    enqueued.clear()
     s_ro = ConversationSession.objects.create(user=cook, bot_name="kitchen")
     c_ro, _ = make_dead_call(
         s_ro,
@@ -405,9 +387,9 @@ def test_recover_dead_turns_failsafe_stage1_auto_retry_and_escalation(cook, kitc
     )
     assert tasks.recover_dead_turns() == 1
     c_ro.refresh_from_db()
-    assert c_ro.metadata.get("dead_turn_auto_retried") is True
-    assert len(enqueued) == 1
-    assert AttentionItem.objects.filter(subject_id=str(s_ro.pk), status="open").count() == 0
+    assert not c_ro.metadata.get("dead_turn_auto_retried")
+    assert enqueued == []
+    assert AttentionItem.objects.get(subject_id=str(s_ro.pk), status="open").stage == "blocking"
 
     # 3. Unverified/mutating tool (repeat_safe=False) -> IMMEDIATELY Stage 3 needs_human, ZERO retry!
     enqueued.clear()
@@ -447,3 +429,131 @@ def test_recover_dead_turns_failsafe_stage1_auto_retry_and_escalation(cook, kitc
     assert "dead_turn_auto_retried" not in (c_stop.metadata or {})
     assert enqueued == []
     assert AttentionItem.objects.filter(subject_id=str(s_stop.pk)).count() == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_untrusted_context_does_not_authorize_attention(client, cook):  # noqa: F811
+    from ergonaut.api.attention import _visible_attention_qs
+
+    other = get_user_model().objects.create_user("other-owner", password="pw")
+    own = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    foreign = ConversationSession.objects.create(user=other, bot_name="kitchen")
+    own_item = AttentionInbox.emit(subject_type="conversation_session", subject_id=str(own.pk), title="Own")
+    foreign_item = AttentionInbox.emit(
+        subject_type="conversation_session",
+        subject_id=str(foreign.pk),
+        title="Foreign",
+        context={"user_id": str(cook.pk)},
+    )
+    non_session = AttentionInbox.emit(
+        subject_type="untrusted", subject_id="1", title="Untrusted", context={"user_id": str(cook.pk)}
+    )
+    assert set(_visible_attention_qs(cook).values_list("id", flat=True)) == {own_item.pk}
+    for item in (foreign_item, non_session):
+        for action in ("resolve", "dismiss"):
+            response = client.post(f"/api/attention/{item.pk}/{action}", data="{}", content_type="application/json")
+            assert response.status_code == 403
+    response = client.post(f"/api/attention/{own_item.pk}/resolve", data="{}", content_type="application/json")
+    assert response.status_code == 200
+
+
+@pytest.mark.django_db
+def test_attach_attention_matches_both_uuid_encodings(cook):  # noqa: F811
+    from ergonaut.api.bots import attach_attention
+
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    for encoded in (str(session.pk), session.pk.hex):
+        AttentionInbox.emit(
+            subject_type="conversation_session",
+            subject_id=encoded,
+            kind="question",
+            stage="blocking",
+            title="UUID matching",
+        )
+    attach_attention([session])
+    assert len(session.open_attention_items) == 2
+    assert AttentionInbox.close_for_subject("conversation_session", session.pk) == 2
+
+
+@pytest.mark.django_db
+def test_custom_adapter_controls_visibility_and_resolution(cook):  # noqa: F811
+    from django_ergo.attention.adapters import register_subject_adapter, unregister_subject_adapter
+
+    from ergonaut.api.attention import _visible_attention_qs
+    from ergonaut.apps.bots.attention import ergonaut_resolution_validator
+
+    class Adapter:
+        def can_act(self, item, principal):
+            return item.subject_id == "allowed" and principal.pk == cook.pk
+
+    register_subject_adapter("custom-test", Adapter())
+    try:
+        allowed = AttentionInbox.emit(
+            subject_type="custom-test", subject_id="allowed", kind="question", stage="blocking", title="Allowed"
+        )
+        denied = AttentionInbox.emit(
+            subject_type="custom-test", subject_id="denied", kind="question", stage="blocking", title="Denied"
+        )
+        assert set(_visible_attention_qs(cook).values_list("pk", flat=True)) == {allowed.pk}
+        ergonaut_resolution_validator(allowed, principal=cook)
+        with pytest.raises(PermissionError):
+            ergonaut_resolution_validator(denied, principal=cook)
+    finally:
+        unregister_subject_adapter("custom-test")
+
+
+def test_ergonaut_api_initializes_without_attention_app():
+    import os
+    import subprocess
+    import sys
+
+    script = """
+import os
+import pytest  # noqa: F401 - select the isolated test database settings
+os.environ['ERGO_TEST_ISOLATED'] = '1'
+os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'ergonaut.settings.project')
+from django.conf import settings
+settings.INSTALLED_APPS = [app for app in settings.INSTALLED_APPS if app != 'django_ergo.attention']
+import django
+django.setup()
+from ergonaut.api import api
+assert 'ergonaut.api.attention' not in __import__('sys').modules
+assert all('/attention/' not in str(route) for _, router in api._routers for route in router.path_operations)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], env=os.environ.copy(), capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.django_db
+def test_read_only_verification_checks_all_active_tools(cook):  # noqa: F811
+    from types import SimpleNamespace
+
+    from ergonaut.apps.bots.attention import turn_is_verified_read_only
+
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    call = StructuredCall.objects.create(kind="chat_reply", session=session, user=cook, first_sequence=1)
+
+    class Skillset:
+        names = ["read"]
+
+        def get_tools_schema(self, adapter):
+            return [{"name": name} for name in self.names]
+
+        def requires_approval(self, name):
+            return name == "approved"
+
+        def repeat_safe(self, name):
+            return name in {"read", "approved"}
+
+        def owner_of(self, name):
+            return None
+
+    skills = Skillset()
+    bot = SimpleNamespace(skillset=lambda session: skills)
+    loader = lambda session: bot  # noqa: E731
+    assert turn_is_verified_read_only(call, bot_loader=loader)[0]
+    for unsafe in ("mutate", "approved", "ergo_skills_load"):
+        skills.names = ["read", unsafe]
+        assert not turn_is_verified_read_only(call, bot_loader=loader)[0]

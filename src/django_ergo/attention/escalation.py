@@ -77,20 +77,24 @@ class DictScarTracker:
 
     def __init__(self, store: dict[str, int] | None = None) -> None:
         self.store: dict[str, int] = store if store is not None else {}
+        self._lock = threading.Lock()
 
     def _key(self, signature: str, scope: str) -> str:
         return f"{scope}|{signature}" if scope else signature
 
     def record(self, signature: str, *, scope: str = "") -> int:
         key = self._key(signature, scope)
-        self.store[key] = int(self.store.get(key, 0)) + 1
-        return self.store[key]
+        with self._lock:
+            self.store[key] = int(self.store.get(key, 0)) + 1
+            return self.store[key]
 
     def count(self, signature: str, *, scope: str = "") -> int:
-        return int(self.store.get(self._key(signature, scope), 0))
+        with self._lock:
+            return int(self.store.get(self._key(signature, scope), 0))
 
     def reset(self, signature: str, *, scope: str = "") -> None:
-        self.store.pop(self._key(signature, scope), None)
+        with self._lock:
+            self.store.pop(self._key(signature, scope), None)
 
 
 @dataclass

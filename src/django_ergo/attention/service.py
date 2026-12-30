@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hmac
+import uuid
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -470,11 +471,19 @@ class AttentionInbox:
         now = timezone.now()
         payload = {"reason": reason} if reason else {}
 
+        subject_ids = {str(subject_id)}
+        try:
+            subject_uuid = uuid.UUID(str(subject_id))
+        except (ValueError, TypeError, AttributeError):
+            pass
+        else:
+            subject_ids.update((str(subject_uuid), subject_uuid.hex))
+
         with transaction.atomic():
             items = list(
                 item_cls.objects.select_for_update().filter(
                     subject_type=subject_type,
-                    subject_id=str(subject_id),
+                    subject_id__in=subject_ids,
                     status=STATUS_OPEN,
                 )
             )

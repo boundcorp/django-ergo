@@ -703,13 +703,17 @@ def attach_attention(sessions: list[ConversationSession]) -> list[ConversationSe
     for item in (
         AttentionItem.objects.filter(
             subject_type="conversation_session",
-            subject_id__in=[str(s.id) for s in sessions],
+            subject_id__in=[value for s in sessions for value in (str(s.id), s.id.hex)],
             status=STATUS_OPEN,
         )
         .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
         .order_by("-created_at")
     ):
-        by_session.setdefault(item.subject_id, []).append(item)
+        try:
+            subject_id = str(uuid.UUID(item.subject_id))
+        except ValueError:
+            continue
+        by_session.setdefault(subject_id, []).append(item)
     for session in sessions:
         session.open_attention_items = [] if session.status == "completed" else by_session.get(str(session.id), [])
     return sessions

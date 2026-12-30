@@ -58,6 +58,14 @@ assert AttentionInbox.summary(scopes=['app:main'])['blocking_count'] == 1
 resolved = AttentionInbox.resolve(item.id, resolved_by='alice', expected_payload_hash=h)
 assert resolved.status == 'resolved'
 
+# Both UUID encodings must close the same subject on SQLite.
+import uuid
+subject_uuid = uuid.uuid4()
+for encoded in (str(subject_uuid), subject_uuid.hex):
+    AttentionInbox.emit(subject_type='uuid-subject', subject_id=encoded, kind='question',
+                        stage='blocking', title='UUID matching')
+assert AttentionInbox.close_for_subject('uuid-subject', subject_uuid.hex) == 2
+
 policy = EscalationLadderPolicy(max_auto_attempts=1)
 d1 = escalate(policy, EscalationContext(subject_type='job', subject_id='j2', attempt=0, error='boom'))
 assert d1.decision.stage == EscalationStage.AUTO_RETRY
@@ -580,3 +588,30 @@ def test_ergo_ask_human_bot_tool_and_session_archive_auto_close(tmp_path):
     # Archiving/resolving the session automatically closes its open AttentionItems.
     archival.archive(session, reason="done", resolved_by="helper · Main")
     assert AttentionInbox.summary(scopes=["bot:helper"])["blocking_count"] == 0
+
+
+@pytest.mark.django_db(transaction=True)
+def test_raising_sink_filter_does_not_skip_other_sinks():
+    from django_ergo.attention import AttentionInbox
+    from django_ergo.attention import clear_sinks
+    from django_ergo.attention import register_sink
+
+    seen = []
+
+    class BrokenFilter:
+        def matches(self, event, item):
+            msg = "bad filter"
+            raise ValueError(msg)
+
+    class Sink:
+        def notify(self, event, item):
+            seen.append(event)
+
+    clear_sinks()
+    try:
+        register_sink("bad-filter", Sink(), sink_filter=BrokenFilter())
+        register_sink("good", Sink())
+        AttentionInbox.emit(subject_type="test", subject_id="1", title="Test")
+        assert seen == ["opened"]
+    finally:
+        clear_sinks()
