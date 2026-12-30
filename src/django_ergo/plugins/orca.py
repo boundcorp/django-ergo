@@ -1058,7 +1058,6 @@ class OrcaPlugin(BotPlugin):
 
     def _create_mailbox(self, ctx: ToolContext, worktree: str) -> tuple[str, str]:
         """Create a fresh coordinator mailbox terminal and Orca Run for this chat."""
-        from django_ergo.conversation.models import ConversationSession
 
         session = ctx.session
         meta = dict(session.metadata or {})
@@ -1089,42 +1088,43 @@ class OrcaPlugin(BotPlugin):
             ]
         )
         run_id = _first_key(run, ("runId", "run_id", "id"))
-        orca = dict(meta.get("orca") or {})
-        orca[place] = {"mailbox": handle, "run": run_id}
-        meta["orca"] = orca
-        ConversationSession.objects.filter(pk=session.pk).update(metadata=meta)
-        session.metadata = meta
+        from django_ergo.conversation.metadata import update_metadata
+
+        def _set_mailbox(meta: dict) -> None:
+            orca_meta = dict(meta.get("orca") or {})
+            orca_meta[place] = {"mailbox": handle, "run": run_id}
+            meta["orca"] = orca_meta
+
+        if not update_metadata(session, mutate=_set_mailbox):
+            orca = dict(meta.get("orca") or {})
+            orca[place] = {"mailbox": handle, "run": run_id}
+            meta["orca"] = orca
+            session.metadata = meta
         return handle, run_id
 
     def _forget_matching_mailbox(
         self, ctx: ToolContext | None, mailbox: str, run_id: str
     ) -> bool:
         """Drop the chat's saved mailbox only if it still matches the stale pair."""
-        from django_ergo.conversation.models import ConversationSession
+        from django_ergo.conversation.metadata import update_metadata
 
         session = getattr(ctx, "session", None)
         if session is None:
             return False
         place = self.environment or "local"
-        fresh_meta = (
-            ConversationSession.objects.filter(pk=session.pk)
-            .values_list("metadata", flat=True)
-            .first()
-        )
-        meta = dict(
-            fresh_meta if isinstance(fresh_meta, dict) else (session.metadata or {})
-        )
-        orca = dict(meta.get("orca") or {})
-        saved = orca.get(place)
-        if not isinstance(saved, dict) or (
-            saved.get("mailbox") != mailbox or saved.get("run") != run_id
-        ):
-            return False
-        orca.pop(place, None)
-        meta["orca"] = orca
-        ConversationSession.objects.filter(pk=session.pk).update(metadata=meta)
-        session.metadata = meta
-        return True
+
+        def _drop_if_matching(meta: dict) -> bool:
+            orca_meta = dict(meta.get("orca") or {})
+            saved = orca_meta.get(place)
+            if not isinstance(saved, dict) or (
+                saved.get("mailbox") != mailbox or saved.get("run") != run_id
+            ):
+                return False
+            orca_meta.pop(place, None)
+            meta["orca"] = orca_meta
+            return True
+
+        return update_metadata(session, mutate=_drop_if_matching)
 
     def mailbox(
         self, ctx: ToolContext, worktree: str, *, force_new: bool = False
@@ -1683,16 +1683,18 @@ class OrcaPlugin(BotPlugin):
 
     def forget_mailbox(self, ctx: ToolContext) -> bool:
         """Drop the chat's saved mailbox and Run; returns whether there was one."""
-        from django_ergo.conversation.models import ConversationSession
+        from django_ergo.conversation.metadata import update_metadata
 
-        meta = dict(ctx.session.metadata or {})
-        orca = dict(meta.get("orca") or {})
-        if orca.pop(self.environment or "local", None) is None:
-            return False
-        meta["orca"] = orca
-        ConversationSession.objects.filter(pk=ctx.session.pk).update(metadata=meta)
-        ctx.session.metadata = meta
-        return True
+        place = self.environment or "local"
+
+        def _drop_mailbox(meta: dict) -> bool:
+            orca_meta = dict(meta.get("orca") or {})
+            if orca_meta.pop(place, None) is None:
+                return False
+            meta["orca"] = orca_meta
+            return True
+
+        return update_metadata(ctx.session, mutate=_drop_mailbox)
 
     def start_worker(  # noqa: PLR0913
         self,

@@ -44,9 +44,9 @@ class Migration(migrations.Migration):
 
     dependencies += [migrations.swappable_dependency(settings.AUTH_USER_MODEL)]
     if legacy_installed():
-        dependencies += [("django_ergo", "0077_decisioncall")]
+        dependencies += [("django_ergo", "0078_message_tags")]
     run_before = (
-        [("django_ergo", "0078_split_persistence_state")] if legacy_installed() else []
+        [("django_ergo", "0079_split_persistence_state")] if legacy_installed() else []
     )
 
     model_operations = [

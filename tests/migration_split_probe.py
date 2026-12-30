@@ -26,7 +26,7 @@ def _historical_database():
         node
         for node in executor.loader.graph.leaf_nodes()
         if node[0] not in {*SPLITS, "django_ergo", "ergo_assistants"}
-    ] + [("django_ergo", "0077_decisioncall")]
+    ] + [("django_ergo", "0078_message_tags")]
     executor.migrate(targets)
     historical = executor.loader.project_state(targets).apps
     # A real legacy migrate also initializes sites, content types and permissions.
@@ -56,6 +56,15 @@ def _seed(historical):
         upto_sequence=1,
         message_count=1,
         summary="snapshot",
+    )
+    message = model("SessionMessage").objects.create(
+        session=session, role="user", sequence=1, tags=["fixture"]
+    )
+    model("MessageTag").objects.create(
+        message=message,
+        session=session,
+        key="fixture",
+        source="user",
     )
     model("DecisionCall").objects.create(
         kind="migration", rubric_hash="0" * 64, model="offline", user=user
@@ -216,7 +225,7 @@ def run_probe(topology):
         )
     with connection.execute_wrapper(capture):
         call_command(
-            "migrate", "django_ergo", "0077_decisioncall", verbosity=0, skip_checks=True
+            "migrate", "django_ergo", "0078_message_tags", verbosity=0, skip_checks=True
         )
     _assert_preserved(before, _snapshot())
     if topology != "storytime":

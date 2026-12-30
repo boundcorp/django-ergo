@@ -107,19 +107,13 @@ def _item(item: dict, number: int) -> dict:
 
 def save_todos(session: ConversationSession, items: list[dict]) -> list[dict]:
     """Store the list on the session, keeping the rest of its metadata as it is now."""
-    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.metadata import update_metadata
 
     items = normalize(items)
-    fresh = (
-        ConversationSession.objects.filter(pk=session.pk)
-        .values_list("metadata", flat=True)
-        .first()
-    )
-    metadata = {**(fresh or {}), STATE_KEY: items}
-    if not items:
-        metadata.pop(STATE_KEY)
-    ConversationSession.objects.filter(pk=session.pk).update(metadata=metadata)
-    session.metadata = metadata
+    if items:
+        update_metadata(session, updates={STATE_KEY: items})
+    else:
+        update_metadata(session, remove=(STATE_KEY,))
     notify_session(session)
     return items
 

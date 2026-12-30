@@ -78,6 +78,7 @@ class HistoryMessage:
     timestamp: datetime | None = None
     author: dict = field(default_factory=dict)
     provenance: dict = field(default_factory=dict)
+    tags: list[str] = field(default_factory=list)
 
     def text(self) -> str:
         return "\n".join(b["text"] for b in self.blocks if b["type"] == "text")
@@ -445,6 +446,7 @@ class SessionSource(MessageSource):
                 timestamp=as_aware(row.created_at),
                 author=row.author,
                 provenance=row.provenance,
+                tags=list(getattr(row, "tags", None) or []),
             )
             for row in rows
         ]

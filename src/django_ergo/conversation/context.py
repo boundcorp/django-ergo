@@ -30,9 +30,14 @@ from django_ergo.conversation.compaction import native_turn_start
 from django_ergo.conversation.history import Granularity
 from django_ergo.conversation.history import is_visible
 from django_ergo.conversation.history import render_message
+from django_ergo.conversation.tag_syntax import MessageTagCatalog
+from django_ergo.conversation.tag_syntax import validate_key
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Mapping
+    from collections.abc import Sequence
+    from typing import Any
 
     from django_ergo.conversation.history import HistoryMessage
     from django_ergo.conversation.history import MessageSource
@@ -122,6 +127,8 @@ class MessageContextSource(ContextSource):
         before_line: int | None = None,
         skip_native_turn: bool = False,
         incoming: bool = True,
+        tags: Sequence[str] = (),
+        tag_catalog: MessageTagCatalog | None = None,
     ):
         self.source = source
         self.weight = weight
@@ -133,6 +140,9 @@ class MessageContextSource(ContextSource):
         self.before_line = before_line
         self.skip_native_turn = skip_native_turn
         self.incoming = incoming
+        self.tag_catalog = tag_catalog
+        self.tags = tuple(_normalize_scope_tags(tags, tag_catalog))
+        self.last_rendered_lines: set[int] = set()
 
     def _candidates(self) -> list[Granularity]:
         if self.granularity:
@@ -149,9 +159,15 @@ class MessageContextSource(ContextSource):
                 [_api_shape(m) for m in messages], incoming=self.incoming
             )
             messages = messages[: start or 0]
+        if self.tags:
+            tag_set = set(self.tags)
+            messages = [
+                m for m in messages if set(getattr(m, "tags", None) or ()) & tag_set
+            ]
         return messages
 
     def render(self, budget_tokens: int) -> ContextSection | None:
+        self.last_rendered_lines = set()
         messages = self._messages()
         if not messages:
             return None
@@ -169,8 +185,9 @@ class MessageContextSource(ContextSource):
         if not lines:
             return None
         lines.reverse()
-        visible_total = self._visible(messages, granularity)
+        self.last_rendered_lines = {line for line, _ in lines}
         first_line = lines[0][0]
+        visible_total = self._visible(messages, granularity)
         complete = len(lines) >= visible_total and not any(
             "… [truncated" in text for _, text in lines
         )
@@ -195,7 +212,11 @@ class MessageContextSource(ContextSource):
             body,
             estimate_tokens(body) + estimate_tokens(title),
             complete=complete,
-            details={"granularity": granularity.value, "count": len(lines)},
+            details={
+                "granularity": granularity.value,
+                "count": len(lines),
+                **({"tags": list(self.tags)} if self.tags else {}),
+            },
         )
 
     @staticmethod
@@ -234,6 +255,185 @@ class MessageContextSource(ContextSource):
         return selected
 
 
+def _normalize_scope_tags(
+    tags: Sequence[str] | None,
+    catalog: MessageTagCatalog | None,
+) -> list[str]:
+    if not tags:
+        return []
+    if catalog:
+        return catalog.normalize_many(tags)
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in tags:
+        slug = validate_key(str(raw).strip())
+        if slug not in seen:
+            seen.add(slug)
+            out.append(slug)
+    return out
+
+
+class AutoRecallContextSource(ContextSource):
+    """Unfiltered auto-recall of older tagged turns that scrolled out of window."""
+
+    def __init__(  # noqa: PLR0913
+        self,
+        source: MessageSource,
+        *,
+        incoming_message: str,
+        catalog: MessageTagCatalog,
+        max_turns: int = 5,
+        weight: float = 1.0,
+        window_source: MessageContextSource | None = None,
+        before_line: int | None = None,
+        only_when_window_or_before: bool = True,
+        skip_native_turn: bool = True,
+        incoming: bool = True,
+        decision_client: Any = None,
+        user: Any = None,
+        persist: bool | None = None,
+        replay_cache: Any = None,
+        confidence_threshold: float | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ):
+        self.source = source
+        self.incoming_message = incoming_message
+        self.catalog = catalog
+        self.max_turns = max(1, int(max_turns))
+        self.weight = weight
+        self.window_source = window_source
+        self.before_line = before_line
+        self.only_when_window_or_before = only_when_window_or_before
+        self.skip_native_turn = skip_native_turn
+        self.incoming = incoming
+        self.decision_client = decision_client
+        self.user = user
+        self.persist = persist
+        self.replay_cache = replay_cache
+        self.confidence_threshold = confidence_threshold
+        self.metadata = metadata
+
+    def _excluded_lines(self, all_messages: list) -> set[int]:
+        excluded: set[int] = set()
+        if self.window_source is not None:
+            excluded.update(self.window_source.last_rendered_lines)
+        if self.skip_native_turn:
+            start = native_turn_start(
+                [_api_shape(m) for m in all_messages], incoming=self.incoming
+            )
+            if start is not None:
+                excluded.update(m.line for m in all_messages[start:])
+        return excluded
+
+    def _predict_tags(self, all_messages: list) -> tuple[str, ...]:
+        from django_ergo.decisions.message_tagger import (
+            DEFAULT_MESSAGE_TAG_CONFIDENCE_THRESHOLD,
+        )
+        from django_ergo.decisions.message_tagger import classify_message_tags
+
+        recent_turns = [
+            (m.role, m.text())
+            for m in all_messages
+            if is_visible(m, Granularity.CONVERSATION) and m.text().strip()
+        ][-3:]
+        threshold = (
+            DEFAULT_MESSAGE_TAG_CONFIDENCE_THRESHOLD
+            if self.confidence_threshold is None
+            else self.confidence_threshold
+        )
+        try:
+            prediction = classify_message_tags(
+                self.incoming_message,
+                catalog=self.catalog,
+                role="user",
+                recent_turns=recent_turns,
+                client=self.decision_client,
+                user=self.user,
+                confidence_threshold=threshold,
+                persist=self.persist,
+                replay_cache=self.replay_cache,
+                metadata=self.metadata,
+            )
+        except Exception:  # noqa: BLE001 - auto-recall must fail open
+            return ()
+        return () if prediction.used_fallback else prediction.tags
+
+    def _render_recall_slice(
+        self, slice_msgs: list, budget_tokens: int
+    ) -> list[tuple[int, str]]:
+        rendered: list[tuple[int, str]] = []
+        used = 0
+        for message in reversed(slice_msgs):
+            text = render_message(
+                message, Granularity.CONVERSATION, include_source=False
+            )
+            cost = estimate_tokens(text) + 1
+            if used + cost > budget_tokens:
+                if not rendered and budget_tokens > 0:
+                    suffix = "… [truncated]"
+                    size = max(0, budget_tokens * CHARS_PER_TOKEN - len(suffix))
+                    rendered.append(
+                        (
+                            message.line,
+                            (text[:size] + suffix)[: budget_tokens * CHARS_PER_TOKEN],
+                        )
+                    )
+                break
+            rendered.append((message.line, text))
+            used += cost
+        rendered.reverse()
+        return rendered
+
+    def render(self, budget_tokens: int) -> ContextSection | None:
+        if budget_tokens <= 0 or not self.catalog or not self.incoming_message.strip():
+            return None
+        if (
+            self.only_when_window_or_before
+            and self.window_source is None
+            and self.before_line is None
+        ):
+            return None
+        all_messages = self.source.messages()
+        predicted_tags = self._predict_tags(all_messages) if all_messages else ()
+        if not predicted_tags:
+            return None
+
+        excluded_lines = self._excluded_lines(all_messages)
+        wanted = set(predicted_tags)
+        candidates = [
+            m
+            for m in all_messages
+            if m.line not in excluded_lines
+            and (self.before_line is None or m.line <= self.before_line)
+            and is_visible(m, Granularity.CONVERSATION)
+            and (set(getattr(m, "tags", None) or ()) & wanted)
+        ]
+        slice_msgs = candidates[-self.max_turns :]
+        rendered = (
+            self._render_recall_slice(slice_msgs, budget_tokens) if slice_msgs else []
+        )
+        if not rendered:
+            return None
+        matched_tags = [
+            t for t in predicted_tags if any(t in (m.tags or ()) for m in slice_msgs)
+        ]
+        title = (
+            f"Recalled earlier messages ({', '.join(matched_tags or predicted_tags)})"
+        )
+        body = "\n".join(text for _, text in rendered)
+        return ContextSection(
+            title,
+            body,
+            estimate_tokens(body) + estimate_tokens(title),
+            complete=len(rendered) == len(candidates),
+            details={
+                "tags": list(matched_tags or predicted_tags),
+                "lines": [line for line, _ in rendered],
+                "auto_recall": True,
+            },
+        )
+
+
 def _api_shape(message: HistoryMessage) -> dict:
     """Enough of an API message for native_turn_start to read."""
     blocks = [
@@ -261,8 +461,18 @@ class BuiltContext:
 
 
 class ContextBuilder:
-    def __init__(self, budget_tokens: int = 8000):
+    def __init__(
+        self,
+        budget_tokens: int = 8000,
+        *,
+        tag_catalog: MessageTagCatalog | None = None,
+        active_tag_scope: Sequence[str] = (),
+    ):
         self.budget_tokens = budget_tokens
+        self.tag_catalog = tag_catalog
+        self.active_tag_scope = tuple(
+            _normalize_scope_tags(active_tag_scope, tag_catalog)
+        )
         self.sources: list[ContextSource] = []
         self._dynamic_sources: list[Callable[[], list[ContextSource]]] = []
         self._excluded_types: tuple[type[ContextSource], ...] = ()
@@ -309,6 +519,18 @@ class ContextBuilder:
                 assert current is not None
                 base = min(shares[index], current.tokens)
                 sections[index] = sources[index].render(base + bonus) or current
+        # Re-evaluate AutoRecallContextSource if any linked window expanded during bonus pass.
+        for index, source in enumerate(sources):
+            if (
+                isinstance(source, AutoRecallContextSource)
+                and source.window_source is not None
+            ):
+                sections[index] = source.render(
+                    max(
+                        shares[index],
+                        sections[index].tokens if sections[index] else shares[index],
+                    )
+                )
         return BuiltContext(
             sections=[s for s in sections if s], budget_tokens=self.budget_tokens
         )

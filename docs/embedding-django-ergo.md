@@ -87,8 +87,8 @@ INSTALLED_APPS = [
 ]
 ```
 
-Fresh migration and upgrades from `0077_decisioncall` both work without installing
-any new sub-apps. Migration `0078_split_persistence_state` has **no dependency on
+Fresh migration and upgrades from `0078_message_tags` both work without installing
+any new sub-apps. Migration `0079_split_persistence_state` has **no dependency on
 optional apps**. It removes transferred models from legacy migration state only;
 historical tables and rows remain. Legacy Knowledgebase/Article labels and all
 their storage identities are unchanged.
@@ -127,20 +127,20 @@ constraint names retain their legacy identities.
 
 ## Phase 2 migration and rolling-deployment behavior
 
-1. Add the desired new sub-apps to an existing host **before applying 0078**.
-   Their initial migrations depend on legacy 0077 only when it is installed and
-   declare `run_before` 0078. Legacy 0078 never depends on an absent optional app.
+1. Add the desired new sub-apps to an existing host **before applying 0079**.
+   Their initial migrations depend on legacy 0078 only when it is installed and
+   declare `run_before` 0079. Legacy 0079 never depends on an absent optional app.
 2. Each initial migration carries frozen equivalent model state inside
    `SeparateDatabaseAndState`. Its database operations adopt an existing table
    without DDL, or create it if absent. Fresh factory installs get the historical
    legacy tables once; fresh standalone installs create only their core tables.
-3. Legacy 0078 deletes source model state using `SeparateDatabaseAndState` with
+3. Legacy 0079 deletes source model state using `SeparateDatabaseAndState` with
    an empty `database_operations` list. No table is renamed, rebuilt or dropped.
 4. Content types and permissions in the old `django_ergo` namespace are never
    renamed or deleted. Existing user and group grants are mirrored additively to
    the new namespaces. Older pods retain their original permission identities;
    newer pods receive equivalent grants.
-5. Reversing legacy 0078 mirrors grants back, including grants made under a new
+5. Reversing legacy 0079 mirrors grants back, including grants made under a new
    namespace since upgrade. Reversing an initial adoption migration also mirrors
    back and retains physical tables. Additive content types, permission rows and
    grants remain available through rollback and re-upgrade; no identity is
@@ -148,8 +148,8 @@ constraint names retain their legacy identities.
    migrations remain applied.
 
 App ordering is a rollout requirement: adding a split app to a database that has
-already applied 0078 without it would introduce an unapplied predecessor in the
-migration graph. Reverse the legacy boundary to 0077 first, add the app, and
+already applied 0079 without it would introduce an unapplied predecessor in the
+migration graph. Reverse the legacy boundary to 0078 first, add the app, and
 reapply migrations; do not use `--fake` to bypass consistency checks. Converting
 an existing standalone assistants database into a factory database is a separate
 data-adoption task; the two call identities are intentionally distinct.
@@ -163,7 +163,7 @@ the rollback window.
 
 ## Verification
 
-`tests/test_migration_split.py` exercises fresh factory PostgreSQL, a seeded 0077
+`tests/test_migration_split.py` exercises fresh factory PostgreSQL, a seeded 0078
 upgrade/rollback/re-upgrade, a legacy-only Storytime graph, and standalone core
 migration/CRUD/import isolation. Seeded probes capture SQL and assert zero DDL,
 preserve table/index/constraint OIDs and column identities, and check original

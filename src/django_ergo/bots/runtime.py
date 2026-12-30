@@ -66,6 +66,7 @@ from django_ergo.conversation.budget import TurnBudget
 from django_ergo.conversation.budget import apply_budget
 from django_ergo.conversation.chat_reply import ChatReply
 from django_ergo.conversation.chat_reply import chat_reply_spec
+from django_ergo.conversation.context import AutoRecallContextSource
 from django_ergo.conversation.context import ContextBuilder
 from django_ergo.conversation.context import MessageContextSource
 from django_ergo.conversation.context import TextContextSource
@@ -77,6 +78,7 @@ from django_ergo.conversation.inference_policy import PRIVATE_ENGINE_TYPES
 from django_ergo.conversation.inference_policy import PRIVATE_RESERVED_CONFIG
 from django_ergo.conversation.inference_policy import PolicyError
 from django_ergo.conversation.inference_policy import mint_grant
+from django_ergo.conversation.metadata import update_metadata
 from django_ergo.conversation.models import CompactionMode
 from django_ergo.conversation.models import ConversationSession
 from django_ergo.conversation.models import StructuredCall
@@ -229,6 +231,9 @@ class Bot:
             specs.append(PluginSpec("ergo_kb", {"path": "kb"}))
         specs = self._with_skill_plugins(specs)
         messaging.KNOWN_BOTS[definition.name] = self
+        from django_ergo.bots.message_tags import install_auto_tag_hook
+
+        install_auto_tag_hook()
         self.warn_if_instructions_large()
         self.plugins: list[BotPlugin] = [
             resolve_plugin_class(spec.name)(self, spec.config) for spec in specs
@@ -331,6 +336,7 @@ class Bot:
                             ctx.session, session_id, ctx=ctx
                         ),
                         scope_note=self.history_scope_note(ctx),
+                        tag_catalog=self.definition.message_tags or None,
                     )
                 ],
                 always=True,
@@ -348,6 +354,20 @@ class Bot:
                 source="built-in",
             )
         )
+        from django_ergo.bots.cycle_time import ETA_INSTRUCTIONS
+        from django_ergo.bots.cycle_time import eta_toolkit
+
+        defs.append(
+            SkillDef(
+                "eta",
+                "Estimate delivery time and track ETA drift",
+                instructions=ETA_INSTRUCTIONS,
+                toolkits=lambda ctx: [eta_toolkit(ctx)],
+                always=True,
+                source="built-in",
+            )
+        )
+
         from django_ergo.bots.todos import todo_skills
 
         defs.extend(todo_skills(self))
@@ -634,7 +654,10 @@ class Bot:
             session.transport_type = spec.transport_type
             session.session_id = ""  # an engine-native session doesn't carry over
             fields += ["engine_type", "transport_type", "session_id"]
-        session.save(update_fields=fields)
+        if "metadata" in fields:
+            update_metadata(session, remove=("retry_route",), update_fields=fields)
+        else:
+            session.save(update_fields=fields)
 
     def session_effort(self, session: ConversationSession | None) -> str:
         """The reasoning effort picked for this chat ("" = the default)."""
@@ -650,10 +673,20 @@ class Bot:
         meta = dict(session.metadata or {})
         if effort:
             meta["effort"] = effort
+            session.metadata = meta
+            update_metadata(
+                session,
+                updates={"effort": effort},
+                update_fields=["metadata", "updated_at"],
+            )
         else:
             meta.pop("effort", None)
-        session.metadata = meta
-        session.save(update_fields=["metadata", "updated_at"])
+            session.metadata = meta
+            update_metadata(
+                session,
+                remove=("effort",),
+                update_fields=["metadata", "updated_at"],
+            )
 
     def session_model_ref(self, picked) -> str:
         picked = str(picked or "")
@@ -686,7 +719,11 @@ class Bot:
             if "retry_route" in (session.metadata or {}):
                 session.metadata = {**session.metadata}
                 session.metadata.pop("retry_route")
-                session.save(update_fields=["metadata", "updated_at"])
+                update_metadata(
+                    session,
+                    remove=("retry_route",),
+                    update_fields=["metadata", "updated_at"],
+                )
             return ""
         ensure_compiled(
             self.providers,
@@ -697,7 +734,11 @@ class Bot:
             meta = dict(session.metadata)
             meta.pop("retry_route")
             session.metadata = meta
-            session.save(update_fields=["metadata", "updated_at"])
+            update_metadata(
+                session,
+                remove=("retry_route",),
+                update_fields=["metadata", "updated_at"],
+            )
             if isinstance(pending, dict):
                 model = pending.get("model", "")
                 found = self.providers.find(model)
@@ -752,46 +793,85 @@ class Bot:
         except pools.PoolRefusal as refusal:
             meta[pools.SESSION_REFUSAL_KEY] = refusal.as_dict()
             session.metadata = meta
-            session.save(update_fields=["metadata", "updated_at"])
+            update_metadata(
+                session,
+                updates={pools.SESSION_REFUSAL_KEY: refusal.as_dict()},
+                remove=("retry_route",),
+                update_fields=["metadata", "updated_at"],
+            )
             raise
         # select_route may update session.metadata (chat-scoped rollover or auto-return).
+        route_summary = decision.summary()
         meta = dict(session.metadata or {})
         meta.pop("retry_route", None)
         meta.pop(pools.SESSION_REFUSAL_KEY, None)
-        meta[pools.SESSION_ROUTE_KEY] = decision.summary()
+        meta[pools.SESSION_ROUTE_KEY] = route_summary
         session.metadata = meta
         session._ergo_decision = decision  # noqa: SLF001 - this turn's spend authority
         if not is_auto(ref):
-            session.save(update_fields=["metadata", "updated_at"])
+            update_metadata(
+                session,
+                updates={pools.SESSION_ROUTE_KEY: route_summary},
+                remove=("retry_route", pools.SESSION_REFUSAL_KEY),
+                update_fields=["metadata", "updated_at"],
+            )
             return ""
         if decision.route == before:
-            session.save(update_fields=["metadata", "updated_at"])
+            update_metadata(
+                session,
+                updates={pools.SESSION_ROUTE_KEY: route_summary},
+                remove=("retry_route", pools.SESSION_REFUSAL_KEY),
+                update_fields=["metadata", "updated_at"],
+            )
             return decision.route
-        self._set_routed(session, tier_of(ref), decision.route, decision.reason)
+        self._set_routed(
+            session,
+            tier_of(ref),
+            decision.route,
+            decision.reason,
+            extra_updates={pools.SESSION_ROUTE_KEY: route_summary},
+            extra_remove=("retry_route", pools.SESSION_REFUSAL_KEY),
+        )
         return decision.route
 
-    def _set_routed(
+    def _set_routed(  # noqa: PLR0913
         self,
         session: ConversationSession,
         tier: str,
         picked: str,
         reason: str = "",
         retry_ref: str = "",
+        *,
+        extra_updates: dict | None = None,
+        extra_remove: tuple[str, ...] = (),
     ) -> None:
         meta = session.metadata or {}
         before = meta.get("routed_model", "")
-        if picked == before and not retry_ref:
+        if (
+            picked == before
+            and not retry_ref
+            and not extra_updates
+            and not extra_remove
+        ):
             return
         if before and picked != before:
             record_switch(self.providers, session, tier, before, picked, reason)
-        session.metadata = {**meta, "routed_model": picked}
+        updates = {**(extra_updates or {}), "routed_model": picked}
         if retry_ref:
-            session.metadata["retry_route"] = {"ref": retry_ref, "model": picked}
+            updates["retry_route"] = {"ref": retry_ref, "model": picked}
+        remove = tuple(key for key in extra_remove if key not in updates)
+        new_meta = {**meta, **updates}
+        for key in remove:
+            new_meta.pop(key, None)
+        session.metadata = new_meta
         spec = self.engine_spec(session)
         session.engine_type = spec.engine_type
         session.transport_type = spec.transport_type
-        session.save(
-            update_fields=["metadata", "engine_type", "transport_type", "updated_at"]
+        update_metadata(
+            session,
+            updates=updates,
+            remove=remove,
+            update_fields=["metadata", "engine_type", "transport_type", "updated_at"],
         )
 
     def retry_model(self, session: ConversationSession, error: str) -> str:
@@ -1571,6 +1651,23 @@ class Bot:
             metadata={**(metadata or {}), **({"title": title} if title else {})},
         )
 
+    def _initial_message_tagging_enabled(self) -> bool:
+        raw = getattr(self.definition, "raw", None) or {}
+        if (
+            "message_tagging_enabled" in raw
+            and raw["message_tagging_enabled"] is not None
+        ):
+            return bool(self.definition.message_tagging_enabled)
+        registry = getattr(self, "registry", None)
+        reg_default = (
+            getattr(registry, "message_tagging_enabled", None)
+            if registry is not None
+            else None
+        )
+        if reg_default is not None:
+            return bool(reg_default)
+        return bool(self.definition.message_tagging_enabled)
+
     async def _create(  # noqa: PLR0913
         self,
         *,
@@ -1609,6 +1706,7 @@ class Bot:
             is_permanent=role in roles.TOP
             or bool(metadata.get("telegram_thread"))
             or bool(metadata.get("telegram_room")),
+            message_tagging_enabled=self._initial_message_tagging_enabled(),
             metadata={**(metadata or {}), "bot_role": role},
             compaction_mode=compaction_mode,
             compaction_config=compaction_config or {},
@@ -1823,14 +1921,7 @@ class Bot:
         )
 
         def save(state: dict) -> None:
-            fresh = (
-                ConversationSession.objects.filter(pk=session.pk)
-                .values_list("metadata", flat=True)
-                .first()
-            )
-            metadata = {**(fresh or {}), STATE_KEY: state}
-            ConversationSession.objects.filter(pk=session.pk).update(metadata=metadata)
-            session.metadata = metadata
+            update_metadata(session, updates={STATE_KEY: state})
 
         skill_defs = self.skill_defs
         state = (session.metadata or {}).get(STATE_KEY)
@@ -1893,6 +1984,66 @@ class Bot:
     def toolkits(self, session: ConversationSession) -> list[Toolkit]:
         return [self.skillset(session)]
 
+    def _attach_message_tag_sources(
+        self,
+        builder: ContextBuilder,
+        session: ConversationSession,
+        message: str,
+        *,
+        incoming: bool,
+        normalized_scope: list[str],
+    ) -> None:
+        catalog = self.definition.message_tags or None
+        window_source = None
+        if self.is_window(session) or normalized_scope:
+            window_source = MessageContextSource(
+                SessionSource(session),
+                weight=3,
+                title=(
+                    f"Recent messages tagged {', '.join(normalized_scope)}"
+                    if normalized_scope
+                    else "Recent messages in this conversation"
+                ),
+                min_messages=self.definition.recent,
+                max_messages=self.definition.recent,
+                max_granularity=self.definition.granularity,
+                # What the engine sends natively isn't repeated here.
+                skip_native_turn=True,
+                incoming=incoming,
+                tags=normalized_scope,
+                tag_catalog=catalog,
+            )
+            builder.add(window_source)
+        if (
+            normalized_scope
+            or catalog is None
+            or not getattr(session, "message_tagging_enabled", True)
+            or session.pk is None
+            or not message.strip()
+        ):
+            return
+        before_line = None
+        if window_source is None:
+            from django_ergo.conversation.compaction import latest_compaction
+
+            compacted = latest_compaction(session)
+            if compacted is not None:
+                before_line = compacted.upto_sequence
+        if window_source is not None or before_line is not None:
+            builder.add(
+                AutoRecallContextSource(
+                    SessionSource(session),
+                    incoming_message=message,
+                    catalog=catalog,
+                    window_source=window_source,
+                    before_line=before_line,
+                    skip_native_turn=True,
+                    incoming=incoming,
+                    user=getattr(session, "user", None),
+                    metadata={"bot": self.name, "session_id": str(session.pk)},
+                )
+            )
+
     def context_builder(
         self,
         session: ConversationSession,
@@ -1910,7 +2061,18 @@ class Bot:
         ctx = self.tool_context(session)
         ctx.turn = dict(turn or {})
         skills = skillset or self.skillset(session, turn=turn)
-        builder = ContextBuilder(budget_tokens=self.definition.budget_tokens)
+        catalog = self.definition.message_tags or None
+        raw_scope = (turn or {}).get("active_tag_scope") or ()
+        normalized_scope = (
+            catalog.normalize_many(raw_scope)
+            if raw_scope and catalog is not None
+            else ([] if not raw_scope else list(raw_scope))
+        )
+        builder = ContextBuilder(
+            budget_tokens=self.definition.budget_tokens,
+            tag_catalog=catalog,
+            active_tag_scope=normalized_scope,
+        )
         from django_ergo.bots.orchestrator import chat_identity
 
         builder.add(
@@ -1937,20 +2099,13 @@ class Bot:
                     weight=1,
                 )
             )
-        if self.is_window(session):
-            builder.add(
-                MessageContextSource(
-                    SessionSource(session),
-                    weight=3,
-                    title="Recent messages in this conversation",
-                    min_messages=self.definition.recent,
-                    max_messages=self.definition.recent,
-                    max_granularity=self.definition.granularity,
-                    # What the engine sends natively isn't repeated here.
-                    skip_native_turn=True,
-                    incoming=incoming,
-                )
-            )
+        self._attach_message_tag_sources(
+            builder,
+            session,
+            message,
+            incoming=incoming,
+            normalized_scope=normalized_scope,
+        )
         from django_ergo.bots.policy_review import allowed_skills_for_actor
 
         allowed_skills = allowed_skills_for_actor(ctx)
@@ -2023,14 +2178,10 @@ class Bot:
             if key not in applied
         }
         session.compaction_config = {**config, **wanted}
-        fresh = (
-            ConversationSession.objects.filter(pk=session.pk)
-            .values_list("metadata", flat=True)
-            .first()
-        )
-        session.metadata = {**(fresh or {}), COMPACTION_KEY: wanted}
-        ConversationSession.objects.filter(pk=session.pk).update(
-            compaction_config=session.compaction_config, metadata=session.metadata
+        update_metadata(
+            session,
+            updates={COMPACTION_KEY: wanted},
+            update_fields=["compaction_config", "metadata"],
         )
 
     # -- turns -------------------------------------------------------------
@@ -2062,6 +2213,7 @@ class Bot:
         control: TurnControl | None = None,
         budget: TurnBudget | None = None,
         turn_metadata: dict | None = None,
+        active_tag_scope: list[str] | tuple[str, ...] | None = None,
     ) -> TurnResult:
         """Answer one message with a ChatReply. Plugins see before/after hooks.
 
@@ -2092,6 +2244,7 @@ class Bot:
                 control=control,
                 budget=budget,
                 turn_metadata=turn_metadata,
+                active_tag_scope=active_tag_scope,
             )
 
     async def _ask(  # noqa: C901, PLR0912, PLR0913, PLR0915
@@ -2105,6 +2258,7 @@ class Bot:
         control: TurnControl | None = None,
         budget: TurnBudget | None = None,
         turn_metadata: dict | None = None,
+        active_tag_scope: list[str] | tuple[str, ...] | None = None,
     ) -> TurnResult:
         """Answer one message with a ChatReply. Plugins see before/after hooks.
 
@@ -2119,6 +2273,22 @@ class Bot:
         carry their original author and origin separately from their raw body.
         """
         metadata = dict(turn_metadata or {})
+        raw_scope = (
+            list(active_tag_scope)
+            if active_tag_scope is not None
+            else list(metadata.get("active_tag_scope") or ())
+        )
+        if raw_scope:
+            from django_ergo.conversation.tag_syntax import TagError
+
+            if not self.definition.message_tags:
+                msg = f"Bot {self.name!r} has no message_tags catalog configured"
+                raise TagError(msg)
+            metadata["active_tag_scope"] = self.definition.message_tags.normalize_many(
+                raw_scope
+            )
+        else:
+            metadata.pop("active_tag_scope", None)
         if thread_message is not None:
             metadata["thread_message"] = str(thread_message.id)
             for key in (
@@ -2227,19 +2397,33 @@ class Bot:
         ):
             compaction_factory = self._public_compaction_engine_factory(session)
             allow_public_compaction_factory = True
-        outcome = await run_structured_call(
-            spec,
-            message,
-            session=session,
-            engine=turn_engine,
-            compaction_engine_factory=compaction_factory,
-            allow_public_compaction_factory=allow_public_compaction_factory,
-            attachments=attachments,
-            context_builder=builder,
-            allow_approvals=budget is None,
-            control=control,
-            metadata=metadata,
-        )
+        prev_scope = getattr(session, "active_tag_scope", None)
+        prev_catalog = getattr(session, "active_tag_catalog", None)
+        session.active_tag_scope = tuple(metadata.get("active_tag_scope") or ())
+        session.active_tag_catalog = self.definition.message_tags
+        try:
+            outcome = await run_structured_call(
+                spec,
+                message,
+                session=session,
+                engine=turn_engine,
+                compaction_engine_factory=compaction_factory,
+                allow_public_compaction_factory=allow_public_compaction_factory,
+                attachments=attachments,
+                context_builder=builder,
+                allow_approvals=budget is None,
+                control=control,
+                metadata=metadata,
+            )
+        finally:
+            if prev_catalog is None:
+                session.__dict__.pop("active_tag_catalog", None)
+            else:
+                session.active_tag_catalog = prev_catalog
+            if prev_scope is None:
+                session.__dict__.pop("active_tag_scope", None)
+            else:
+                session.active_tag_scope = prev_scope
         result = TurnResult.from_call(session, outcome)
         for plugin in self.plugins:
             await _maybe_await(plugin.after_turn(session, message, result))

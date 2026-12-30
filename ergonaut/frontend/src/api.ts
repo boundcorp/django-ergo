@@ -2,6 +2,47 @@
 
 export type User = { id: string; username: string; email: string; first_name: string; last_name: string }
 
+export type MessageTagDef = {
+  slug: string
+  label: string
+  description: string
+  icon: string
+  aliases: string[]
+}
+
+export type MessageTagEntry = {
+  key: string
+  value: string
+  tag: string
+  source: string
+  confidence: number | null
+  actor: string
+  reason: string
+  created_at: string
+}
+
+export type MessageTagsResult = {
+  session_id: string
+  line: number
+  tags: string[]
+  entries: MessageTagEntry[]
+}
+
+export type SessionMessageTagInventory = {
+  slug: string
+  label: string
+  description: string
+  icon: string
+  aliases: string[]
+  count: number
+  last_used: string | null
+}
+
+export type BotMessageTagsResult = {
+  message_tags: MessageTagDef[]
+  message_tagging_enabled: boolean
+}
+
 export type Bot = {
   name: string
   description: string
@@ -12,6 +53,8 @@ export type Bot = {
   parent: string
   root_session_id: string | null
   chats?: { name: string; description: string; session_id: string | null }[]
+  message_tags?: MessageTagDef[]
+  message_tagging_enabled?: boolean
 }
 
 export type Session = {
@@ -53,6 +96,7 @@ export type Session = {
   pool_route?: { pool?: string; pool_label?: string; route?: string; billing?: string; mode?: string }
   pool_refusal?: PoolRefusal | null // what the chat is stopped on, with the next choices
   tags?: string[] // open key-value tags ("key:value" or bare "key")
+  message_tagging_enabled?: boolean
 }
 
 export type TagValueHint = { value: string; description: string }
@@ -478,6 +522,7 @@ export type Message = {
   timestamp: string | null
   author?: MessageIdentity | Record<string, never>
   provenance?: MessageProvenance | Record<string, never>
+  tags?: string[]
 }
 
 export type Approval = { id: string; name: string; input: unknown; preview?: string; preview_error?: boolean }
@@ -1326,9 +1371,18 @@ export const api = {
     return request<Session[]>('GET', `/sessions?${query}`)
   },
   botTags: (bot: string) => request<TagHints>('GET', `/bots/${encodeURIComponent(bot)}/tags`),
+  botMessageTags: (bot: string) =>
+    request<BotMessageTagsResult>('GET', `/bots/${encodeURIComponent(bot)}/message-tags`),
   setSessionTags: (id: string, tags: string[]) => request<SessionTagsResult>('POST', `/sessions/${id}/tags`, { tags }),
   patchSessionTags: (id: string, body: { add?: string[]; remove?: string[]; reason?: string }) =>
     request<SessionTagsResult>('PATCH', `/sessions/${id}/tags`, body),
+  setMessageTagging: (id: string, enabled: boolean) =>
+    request<Session>('POST', `/sessions/${id}/message-tagging`, { enabled }),
+  sessionMessageTags: (id: string) => request<SessionMessageTagInventory[]>('GET', `/sessions/${id}/message-tags`),
+  patchMessageTags: (id: string, line: number, body: { add?: string[]; remove?: string[]; reason?: string }) =>
+    request<MessageTagsResult>('PATCH', `/sessions/${id}/messages/${line}/tags`, body),
+  removeMessageTag: (id: string, line: number, tag: string) =>
+    request<MessageTagsResult>('DELETE', `/sessions/${id}/messages/${line}/tags/${encodeURIComponent(tag)}`),
   searchSessions: (q: string) =>
     request<SessionSearchResult[]>('GET', `/bots/session-search?q=${encodeURIComponent(q)}`),
   activeWorkers: () => request<Worker[]>('GET', '/workers'),
@@ -1389,10 +1443,14 @@ export const api = {
   setEffort: (id: string, effort: string) => request<Session>('POST', `/sessions/${id}/effort`, { effort }),
   renameSession: (id: string, title: string) => request<{ title: string }>('POST', `/sessions/${id}/title`, { title }),
   // The newest page of messages, or the page before line `before` (`limit` messages, default 50).
-  session: (id: string, before?: number, limit?: number) => {
+  session: (id: string, before?: number, limit?: number, tag?: string | string[]) => {
     const query = new URLSearchParams()
     if (before != null) query.set('before', String(before))
     if (limit != null) query.set('limit', String(limit))
+    const tags = Array.isArray(tag) ? tag : tag ? [tag] : []
+    for (const item of tags) {
+      if (item) query.append('tag', item)
+    }
     const qs = query.toString()
     return request<SessionDetail>('GET', `/sessions/${id}${qs ? `?${qs}` : ''}`)
   },
@@ -1425,8 +1483,19 @@ export const api = {
   call: (id: string) =>
     request<Call & { system_prompt: string; transcript: unknown[]; metadata: unknown }>('GET', `/calls/${id}`),
   // While a turn runs, "send" steers it and "interrupt" stops it and starts a new one.
-  send: (id: string, text: string, attachmentIds: string[] = [], mode: 'send' | 'interrupt' = 'send') =>
-    request<Turn>('POST', `/sessions/${id}/messages`, { text, attachment_ids: attachmentIds, mode }),
+  send: (
+    id: string,
+    text: string,
+    attachmentIds: string[] = [],
+    mode: 'send' | 'interrupt' = 'send',
+    activeTagScope: string[] = [],
+  ) =>
+    request<Turn>('POST', `/sessions/${id}/messages`, {
+      text,
+      attachment_ids: attachmentIds,
+      mode,
+      ...(activeTagScope.length ? { active_tag_scope: activeTagScope } : {}),
+    }),
   stop: (id: string) => request<Turn>('POST', `/sessions/${id}/stop`),
   resume: (id: string, model = '') =>
     request<Turn>('POST', `/sessions/${id}/resume${model ? `?model=${encodeURIComponent(model)}` : ''}`),

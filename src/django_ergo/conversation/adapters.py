@@ -34,6 +34,8 @@ class ClaudeToolAdapter(ToolAdapter):
             properties[param_name] = {"type": param_info.get("type", "string")}
             if "description" in param_info:
                 properties[param_name]["description"] = param_info["description"]
+            if "items" in param_info:
+                properties[param_name]["items"] = param_info["items"]
             if param_info.get("required"):
                 required.append(param_name)
         return {
@@ -66,6 +68,8 @@ class OpenAIToolAdapter(ToolAdapter):
             properties[param_name] = {"type": param_info.get("type", "string")}
             if "description" in param_info:
                 properties[param_name]["description"] = param_info["description"]
+            if "items" in param_info:
+                properties[param_name]["items"] = param_info["items"]
             if param_info.get("required"):
                 required.append(param_name)
         return {

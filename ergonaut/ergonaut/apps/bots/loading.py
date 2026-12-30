@@ -36,6 +36,7 @@ from django_ergo.bots.definition import CONFIG_FILE
 from django_ergo.bots.providers import PROVIDERS_FILE, Providers, load_providers
 from django_ergo.bots.registry import BotRegistry, find_bot_folders
 from django_ergo.bots.tags import TagError, TagHints, merge_tag_hints, parse_tag_hints
+from django_ergo.conversation.tag_syntax import MessageTagCatalog, parse_message_tags
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +64,8 @@ class Setup:
     failed: dict[str, str] = field(default_factory=dict)  # bot folder -> why it was skipped
     providers: Providers = field(default_factory=Providers)
     tag_hints: TagHints = field(default_factory=TagHints)
+    message_tags: MessageTagCatalog = field(default_factory=MessageTagCatalog)
+    message_tagging_enabled: bool | None = None
 
 
 def bot_paths(value: str | None = None) -> list[Path]:
@@ -111,6 +114,7 @@ def find_setup(paths: list[Path] | None = None) -> Setup:
             data = _read_yaml(path / HOST_CONFIG)
             _add_people(setup, data, path / HOST_CONFIG)
             _add_tag_hints(setup, data.get("tags"), path / HOST_CONFIG)
+            _add_message_tag_config(setup, data, path / HOST_CONFIG)
             folders = []
             for listed in data.get("bots") or []:
                 folder = (path / listed).resolve()
@@ -157,12 +161,34 @@ def _add_tag_hints(setup: Setup, raw_tags, source: Path) -> None:
         setup.failed[f"{source}:tags"] = f"{type(exc).__name__}: {exc}"[:2000]
 
 
+def _add_message_tag_config(setup: Setup, data: dict, source: Path) -> None:
+    """Validate optional host-level ``message_tags:`` / ``message_tagging_enabled:``."""
+    if "message_tagging_enabled" in data and data["message_tagging_enabled"] is not None:
+        val = data["message_tagging_enabled"]
+        if isinstance(val, bool):
+            setup.message_tagging_enabled = val
+        else:
+            setup.failed[f"{source}:message_tagging_enabled"] = (
+                "ErgonautConfigError: message_tagging_enabled must be true or false"
+            )
+    raw_message_tags = data.get("message_tags")
+    if raw_message_tags is None:
+        return
+    try:
+        setup.message_tags = parse_message_tags(raw_message_tags)
+    except TagError as exc:
+        logger.exception("Skipping message_tags in %s", source)
+        setup.failed[f"{source}:message_tags"] = f"{type(exc).__name__}: {exc}"[:2000]
+
+
 def load_registry(setup: Setup | None = None) -> BotRegistry:
     setup = setup or find_setup()
     registry = BotRegistry.from_paths(setup.folders, skip_broken=True)
     registry.failed = {**setup.failed, **registry.failed}
     registry.providers = setup.providers
     registry.tag_hints = setup.tag_hints
+    registry.message_tags = setup.message_tags
+    registry.message_tagging_enabled = setup.message_tagging_enabled
     telegram_ids = {str(p.telegram): p.username for p in setup.people.values() if p.telegram}
     for bot in registry:
         plugin = bot.plugin("telegram")

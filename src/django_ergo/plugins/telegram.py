@@ -5739,8 +5739,6 @@ class TelegramPlugin(BotPlugin):
         """Remember the chat (and message) a session last heard from, for the tool."""
         from asgiref.sync import sync_to_async
 
-        from django_ergo.conversation.models import ConversationSession
-
         chat = message.get("chat") or {}
         room = self.room_for_chat(chat)
         reply_target = self.reply_target_for_message(message, room=room)
@@ -5766,21 +5764,17 @@ class TelegramPlugin(BotPlugin):
         skill = self.skill_name
 
         def save():
-            fresh = (
-                ConversationSession.objects.filter(pk=session.pk)
-                .values_list("metadata", flat=True)
-                .first()
-            ) or {}
-            skills = list(fresh.get("always_skills") or [])
-            if self.replies == "tool" and skill not in skills:
-                skills.append(skill)
-            metadata = {
-                **fresh,
-                "telegram": link,
-                **({"always_skills": skills} if skills else {}),
-            }
-            ConversationSession.objects.filter(pk=session.pk).update(metadata=metadata)
-            session.metadata = metadata
+            from django_ergo.conversation.metadata import update_metadata
+
+            def _save_telegram(meta: dict) -> None:
+                skills = list(meta.get("always_skills") or [])
+                if self.replies == "tool" and skill not in skills:
+                    skills.append(skill)
+                meta["telegram"] = link
+                if skills:
+                    meta["always_skills"] = skills
+
+            update_metadata(session, mutate=_save_telegram)
 
         await sync_to_async(save)()
 

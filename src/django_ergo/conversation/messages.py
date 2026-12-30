@@ -127,6 +127,17 @@ async def add_message(session, role: str, blocks: list[dict], **fields):
             # One by one, not bulk_create: post_save on blocks wakes live views.
             for i, block in enumerate(blocks):
                 MessageBlock.objects.create(message=message, sequence=i, **block)
+            if role == "user" and not any(
+                block.get("block_type") == "tool_result" for block in blocks
+            ):
+                from django_ergo.conversation.message_tags import notify_message_created
+                from django_ergo.conversation.message_tags import set_message_tags
+
+                scope = getattr(session, "active_tag_scope", ())
+                catalog = getattr(session, "active_tag_catalog", None)
+                if scope and catalog:
+                    set_message_tags(message, add=scope, source="lens", catalog=catalog)
+                notify_message_created(message)
             return message
 
     return await sync_to_async(save, thread_sensitive=True)()

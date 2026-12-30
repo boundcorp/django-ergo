@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING
 from asgiref.sync import sync_to_async
 
 from django_ergo.conversation.compaction import maybe_compact
+from django_ergo.conversation.message_tags import notify_message_created
+from django_ergo.conversation.messages import anext_sequence
+from django_ergo.conversation.tag_syntax import TagError
 from django_ergo.conversation.tool_dispatch import collect_toolkit_schemas
 from django_ergo.conversation.tool_dispatch import dispatch_tool
 from django_ergo.conversation.tool_dispatch import record_kb_usage
@@ -15,6 +18,7 @@ from django_ergo.conversation.tool_dispatch import requires_approval
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from collections.abc import Sequence
     from typing import Any
 
     from django_ergo.conversation.context import ContextBuilder
@@ -51,6 +55,28 @@ async def _split_events(
     return other_events, tool_events
 
 
+async def _notify_final_reply(session: ConversationSession, pre_seq: int) -> None:
+    reply_msg = (
+        await session.messages.filter(role="assistant", sequence__gte=pre_seq)
+        .prefetch_related("content_blocks")
+        .order_by("-sequence")
+        .afirst()
+    )
+    if (
+        reply_msg is not None
+        and not await reply_msg.content_blocks.filter(block_type="tool_use").aexists()
+    ):
+        await sync_to_async(notify_message_created, thread_sensitive=True)(reply_msg)
+
+
+def _restore_tag_scope(session: ConversationSession, previous: dict) -> None:
+    for name, value in previous.items():
+        if value is None:
+            session.__dict__.pop(name, None)
+        else:
+            setattr(session, name, value)
+
+
 async def run_conversation_turn(  # noqa: PLR0913
     engine: Engine,
     session: ConversationSession,
@@ -59,6 +85,7 @@ async def run_conversation_turn(  # noqa: PLR0913
     max_rounds: int = MAX_TOOL_ROUNDS,
     attachments: list | None = None,
     context_builder: ContextBuilder | None = None,
+    active_tag_scope: Sequence[str] = (),
 ) -> AsyncIterator[EngineResponse | PendingApproval]:
     """Send a message and handle multi-round tool calls until the LLM is done.
 
@@ -73,12 +100,26 @@ async def run_conversation_turn(  # noqa: PLR0913
     )
     if toolkits:
         await record_kb_usage(session, toolkits)
-    await maybe_compact(session, engine)
-
-    if context_builder is not None:
-        built = await sync_to_async(context_builder.build, thread_sensitive=True)()
-        engine.ephemeral_context = built.text
+    scope = list(active_tag_scope or getattr(context_builder, "active_tag_scope", ()))
+    tag_catalog = getattr(context_builder, "tag_catalog", None)
+    if scope:
+        if not tag_catalog:
+            msg = "Tag Lens requires a configured message_tags catalog"
+            raise TagError(msg)
+        scope = tag_catalog.normalize_many(scope)
+    previous = {
+        name: getattr(session, name, None)
+        for name in ("active_tag_scope", "active_tag_catalog")
+    }
+    session.active_tag_scope = tuple(scope)
+    session.active_tag_catalog = tag_catalog
     try:
+        await maybe_compact(session, engine)
+        pre_seq = await anext_sequence(session)
+        if context_builder is not None:
+            built = await sync_to_async(context_builder.build, thread_sensitive=True)()
+            engine.ephemeral_context = built.text
+        saw_pending = False
         async for event in _run_rounds(
             engine,
             session,
@@ -89,8 +130,13 @@ async def run_conversation_turn(  # noqa: PLR0913
             max_rounds,
             attachments,
         ):
+            if isinstance(event, PendingApproval):
+                saw_pending = True
             yield event
+        if not saw_pending:
+            await _notify_final_reply(session, pre_seq)
     finally:
+        _restore_tag_scope(session, previous)
         if context_builder is not None:
             engine.ephemeral_context = ""
 

@@ -131,6 +131,8 @@ class ConversationSession(TimeStampedMixin):
     # Active tags ("key:value" or bare "key"), denormalized from ThreadTag.
     # Written only by bots.tags.set_tags().
     tags = ArrayField(models.CharField(max_length=200), default=list, blank=True)
+    # Whether tier-1 message auto-tagging runs for turns in this session.
+    message_tagging_enabled = models.BooleanField(default=True, db_default=True)
 
     class Meta:
         ordering = ["-created_at"]
@@ -175,12 +177,13 @@ class ConversationSession(TimeStampedMixin):
         )
         if not preserve:
             return super().save(*args, **kwargs)
-        title, permanent, initialized, updates, tags = (
+        title, permanent, initialized, updates, tags, msg_tagging = (
             self.user_title,
             self.is_permanent,
             self.permanence_initialized,
             self.reply_updates,
             self.tags,
+            self.message_tagging_enabled,
         )
         try:
             self.user_title = models.F("user_title")
@@ -188,6 +191,7 @@ class ConversationSession(TimeStampedMixin):
             self.permanence_initialized = models.F("permanence_initialized")
             self.reply_updates = models.F("reply_updates")
             self.tags = models.F("tags")
+            self.message_tagging_enabled = models.F("message_tagging_enabled")
             return super().save(*args, **kwargs)
         finally:
             (
@@ -196,7 +200,8 @@ class ConversationSession(TimeStampedMixin):
                 self.permanence_initialized,
                 self.reply_updates,
                 self.tags,
-            ) = (title, permanent, initialized, updates, tags)
+                self.message_tagging_enabled,
+            ) = (title, permanent, initialized, updates, tags, msg_tagging)
 
     def require_closable(self):
         if self.is_permanent:
@@ -290,15 +295,96 @@ class SessionMessage(TimeStampedMixin):
     sequence = models.IntegerField()
     author = models.JSONField(default=dict, blank=True)
     provenance = models.JSONField(default=dict, blank=True)
+    # Active message-level tag slugs, denormalized from MessageTag.
+    # Written only by bots.message_tags / conversation.message_tags.
+    tags = ArrayField(
+        models.CharField(max_length=200), default=list, db_default=[], blank=True
+    )
 
     class Meta:
         ordering = ["sequence"]
         indexes = [
             models.Index(fields=["session", "sequence"]),
+            GinIndex(fields=["tags"], name="message_tags_gin"),
         ]
+
+    def save(self, *args, **kwargs):
+        update_fields = kwargs.get("update_fields", args[3] if len(args) > 3 else None)  # noqa: PLR2004
+        if not self._state.adding and update_fields is None and "tags" in self.__dict__:
+            tags = self.tags
+            try:
+                self.tags = models.F("tags")
+                return super().save(*args, **kwargs)
+            finally:
+                self.tags = tags
+        return super().save(*args, **kwargs)
 
     def __str__(self):
         return f"{self.session} - {self.role} [{self.sequence}]"
+
+
+class MessageTagSource(models.TextChoices):
+    USER = "user", "User"
+    LENS = "lens", "Lens"
+    AGENT = "agent", "Agent"
+    DECISION = "decision", "Decision"
+
+
+class MessageTag(models.Model):
+    """One catalog-defined tag on a ``SessionMessage``, active or removed.
+
+    ``SessionMessage.tags`` mirrors active rows for GIN-indexed filtering.
+    """
+
+    message = models.ForeignKey(
+        SessionMessage,
+        related_name="message_tags",
+        on_delete=models.CASCADE,
+    )
+    session = models.ForeignKey(
+        ConversationSession,
+        related_name="message_tags",
+        on_delete=models.CASCADE,
+    )
+    key = models.CharField(max_length=64)
+    value = models.CharField(max_length=128, blank=True, default="")
+    source = models.CharField(
+        max_length=10,
+        choices=MessageTagSource.choices,
+    )
+    confidence = models.FloatField(null=True, blank=True)
+    actor = models.CharField(max_length=120, blank=True, default="")
+    reason = models.CharField(max_length=300, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    removed_at = models.DateTimeField(null=True, blank=True, default=None)
+    removed_by = models.CharField(max_length=120, blank=True, default="")
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["message", "key", "value"],
+                condition=Q(removed_at__isnull=True),
+                name="unique_active_message_tag",
+            )
+        ]
+        indexes = [
+            models.Index(
+                fields=["session", "key", "value", "removed_at"],
+                name="msg_tag_sess_kv_rem_idx",
+            ),
+            models.Index(
+                fields=["message", "removed_at"],
+                name="msg_tag_msg_rem_idx",
+            ),
+            models.Index(
+                fields=["key", "value"],
+                name="msg_tag_kv_idx",
+            ),
+        ]
+
+    def __str__(self):
+        label = f"{self.key}:{self.value}" if self.value else self.key
+        return f"{label} ({self.source})"
 
 
 class ReplyRevision(TimeStampedMixin):

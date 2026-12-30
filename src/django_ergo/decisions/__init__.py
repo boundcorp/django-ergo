@@ -49,6 +49,18 @@ from django_ergo.decisions.memory_gate import aclassify_turn_retention
 from django_ergo.decisions.memory_gate import aclassify_turns_batch
 from django_ergo.decisions.memory_gate import classify_turn_retention
 from django_ergo.decisions.memory_gate import classify_turns_batch
+from django_ergo.decisions.message_tagger import (
+    DEFAULT_MESSAGE_TAG_CONFIDENCE_THRESHOLD,
+)
+from django_ergo.decisions.message_tagger import DEFAULT_MESSAGE_TAGGER_TIMEOUT_SECONDS
+from django_ergo.decisions.message_tagger import MAX_TAGS_PER_MESSAGE
+from django_ergo.decisions.message_tagger import MessageAutoTaggerDecision
+from django_ergo.decisions.message_tagger import MessageTagPrediction
+from django_ergo.decisions.message_tagger import aclassify_message_tags
+from django_ergo.decisions.message_tagger import build_message_tag_questions
+from django_ergo.decisions.message_tagger import classify_message_tags
+from django_ergo.decisions.message_tagger import format_message_tag_input
+from django_ergo.decisions.message_tagger import message_tag_question_map
 from django_ergo.decisions.ranking import Candidate
 from django_ergo.decisions.ranking import RankedCandidate
 from django_ergo.decisions.ranking import RankingResult
@@ -108,6 +120,8 @@ __all__ = [
     "DECISIONS_PRICE_PER_MILLION_INPUT_TOKENS_USD",
     "DEFAULT_DECISIONS_MODEL",
     "DEFAULT_MAX_QUESTIONS_PER_BATCH",
+    "DEFAULT_MESSAGE_TAGGER_TIMEOUT_SECONDS",
+    "DEFAULT_MESSAGE_TAG_CONFIDENCE_THRESHOLD",
     "DEFAULT_RETENTION_CONFIDENCE_THRESHOLD",
     "DEFAULT_TAG_CONFIDENCE_THRESHOLD",
     "DEFAULT_TIMEOUT_SECONDS",
@@ -118,6 +132,7 @@ __all__ = [
     "MAX_CRITERIA_COUNT",
     "MAX_IMAGE_BYTES",
     "MAX_QUESTIONS_PER_REQUEST",
+    "MAX_TAGS_PER_MESSAGE",
     "MAX_TOTAL_IMAGE_BYTES",
     "MAX_VIDEO_BYTES",
     "MIN_CRITERIA_COUNT",
@@ -158,6 +173,8 @@ __all__ = [
     "FakeDecisionClient",
     "GeminiDecision2Client",
     "MemoryRetentionGateDecision",
+    "MessageAutoTaggerDecision",
+    "MessageTagPrediction",
     "NoulAnswer",
     "NoulQuestion",
     "RankedCandidate",
@@ -174,13 +191,16 @@ __all__ = [
     "ThreadTagPrediction",
     "WorkerLivenessClassifierDecision",
     "WorkerLivenessResult",
+    "aclassify_message_tags",
     "aclassify_thread_tags",
     "aclassify_turn_retention",
     "aclassify_turns_batch",
     "arank_candidates",
     "arun_decision_call",
     "bound_terminal_lines",
+    "build_message_tag_questions",
     "build_thread_tag_questions",
+    "classify_message_tags",
     "classify_thread_tags",
     "classify_threads_batch",
     "classify_turn_retention",
@@ -190,7 +210,9 @@ __all__ = [
     "estimate_decision_cost",
     "estimate_worst_case_cost_usd",
     "estimate_worst_case_input_tokens",
+    "format_message_tag_input",
     "format_worker_liveness_input",
+    "message_tag_question_map",
     "rank_candidates",
     "rank_candidates_sync",
     "resolve_decisions_api_key",

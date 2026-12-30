@@ -26,6 +26,10 @@ from django.http import FileResponse, HttpResponse
 from django.shortcuts import aget_object_or_404
 from django.utils import timezone
 from django_ergo.bots import archival, messaging, recurring_wakes, webhooks
+from django_ergo.bots.message_tags import (
+    active_message_tag_entries,
+    set_message_tags,
+)
 from django_ergo.bots.pages import text_page, view_kind
 from django_ergo.bots.registry import may_use
 from django_ergo.bots.runtime import Bot
@@ -42,7 +46,7 @@ from django_ergo.bots.todos import get_todos
 from django_ergo.bots.wakes import pending_wakes
 from django_ergo.conversation import roles
 from django_ergo.conversation.attachments import save_session_file
-from django_ergo.conversation.history import SessionSource
+from django_ergo.conversation.history import Granularity, SessionSource, is_visible
 from django_ergo.conversation.inference_policy import FIREWORKS_KEY_ENV, PolicyError
 from django_ergo.conversation.links import GITHUB_PR, pull_request_out, pull_request_urls
 from django_ergo.conversation.models import (
@@ -54,6 +58,7 @@ from django_ergo.conversation.models import (
     ThreadMessage,
     Worker,
 )
+from django_ergo.conversation.tag_syntax import MessageTagCatalog, validate_key
 from django_ergo.protected_env import scrubbed_env
 from ninja import File, Query, Router, Schema, UploadedFile
 from ninja.errors import HttpError
@@ -88,6 +93,47 @@ class ChatOut(Schema):
     session_id: str | None  # None until the user first opens it
 
 
+class MessageTagDefOut(Schema):
+    slug: str
+    label: str
+    description: str
+    icon: str = ""
+    aliases: list[str] = []
+
+
+class MessageTagOut(Schema):
+    key: str
+    value: str = ""
+    tag: str
+    source: str
+    confidence: float | None = None
+    actor: str = ""
+    reason: str = ""
+    created_at: datetime
+
+
+class MessageTagsOut(Schema):
+    session_id: str
+    line: int
+    tags: list[str]
+    entries: list[MessageTagOut]
+
+
+class BotMessageTagsOut(Schema):
+    message_tags: list[MessageTagDefOut] = []
+    message_tagging_enabled: bool = True
+
+
+class SessionMessageTagInventoryOut(Schema):
+    slug: str
+    label: str
+    description: str = ""
+    icon: str = ""
+    aliases: list[str] = []
+    count: int = 0
+    last_used: datetime | None = None
+
+
 class BotOut(Schema):
     name: str
     description: str
@@ -98,6 +144,8 @@ class BotOut(Schema):
     parent: str
     root_session_id: str | None  # the main chat's session (name kept for clients)
     chats: list[ChatOut] = []
+    message_tags: list[MessageTagDefOut] = []
+    message_tagging_enabled: bool = True
 
 
 class ToolOut(Schema):
@@ -164,6 +212,8 @@ class BotDetailOut(BotOut):
     tables: list[dict] = []
     pages: list[dict] = []
     tags: TagHintsOut = TagHintsOut()
+    message_tags: list[MessageTagDefOut] = []
+    message_tagging_enabled: bool = True
 
 
 class SessionOut(Schema):
@@ -205,6 +255,7 @@ class SessionOut(Schema):
     workers_total: int = 0
     prs: list[dict] = []
     tags: list[str] = []
+    message_tagging_enabled: bool = True
     # Model pools (django_ergo.bots.pools): this chat's own pool ("" = the user's
     # default or preferred order), its last routed pool/route, and the refusal
     # it is stopped on (pool exhausted, budget, ...), with the next choices.
@@ -246,6 +297,7 @@ class MessageOut(Schema):
     timestamp: datetime | None
     author: dict
     provenance: dict
+    tags: list[str] = []
 
 
 class CallOut(Schema):
@@ -485,6 +537,9 @@ class MessageIn(Schema):
     # "send" steers a running turn (or starts one); "interrupt" stops the running
     # turn first, so the message starts the next one.
     mode: Literal["send", "interrupt"] = "send"
+    # Active Tag Lens slugs: stamped synchronously on the human message (source='lens')
+    # and used to scope context loading for this turn.
+    active_tag_scope: list[str] = []
 
 
 class ApprovalIn(Schema):
@@ -806,6 +861,7 @@ def session_out(session: ConversationSession) -> dict:
         "pool_route": meta.get("pool_route") or {},
         "pool_refusal": meta.get("pool_refusal"),
         "tags": list(getattr(session, "tags", None) or []),
+        "message_tagging_enabled": bool(getattr(session, "message_tagging_enabled", True)),
         **resolution(session),
         **threads_by_status(session),
     }
@@ -1389,6 +1445,8 @@ async def list_bots(request):
                 "parent": bot.parent_name,
                 "root_session_id": chats[0]["session_id"],
                 "chats": chats,
+                "message_tags": bot.definition.message_tags.to_dict(),
+                "message_tagging_enabled": bot._initial_message_tagging_enabled(),
             }
         )
     return out
@@ -1619,6 +1677,8 @@ async def bot_detail(request, bot: str):
         "tables": await sync_to_async(tables_out)(found),
         "pages": pages_out(found),
         "tags": tag_hints_for(found).to_dict(),
+        "message_tags": found.definition.message_tags.to_dict(),
+        "message_tagging_enabled": found._initial_message_tagging_enabled(),
         **await sync_to_async(_tools_and_skills)(found, request.auth),
     }
 
@@ -1628,6 +1688,16 @@ async def bot_tag_hints(request, bot: str):
     """Optional tag autocomplete hints from bot.yaml / ergonaut.yaml."""
     found = get_bot(bot, request.auth)
     return tag_hints_for(found).to_dict()
+
+
+@router.get("/bots/{bot}/message-tags", response=BotMessageTagsOut)
+async def bot_message_tags(request, bot: str):
+    """Closed YAML-defined message tag catalog and default enabled flag for ``bot``."""
+    found = get_bot(bot, request.auth)
+    return {
+        "message_tags": found.definition.message_tags.to_dict(),
+        "message_tagging_enabled": found._initial_message_tagging_enabled(),
+    }
 
 
 @router.post("/bots/{bot}/threads", response=SessionOut)
@@ -1656,34 +1726,97 @@ def provisional_title(message: str) -> str:
     return " ".join(words[:6]) + ("…" if len(words) > 6 else "") if words else ""
 
 
+def _session_message_catalog(session: ConversationSession, user) -> MessageTagCatalog:
+    bots = registry()
+    if session.bot_name not in bots:
+        return MessageTagCatalog()
+    found = bots.get(session.bot_name)
+    if not may_use(found, user):
+        raise HttpError(404, f"No bot {session.bot_name!r}")
+    return found.definition.message_tags
+
+
+def _normalize_message_tag_query(raw_tags: list[str], catalog: MessageTagCatalog) -> list[str]:
+    terms: list[str] = []
+    for raw in raw_tags:
+        for part in str(raw).split(","):
+            cleaned = part.strip()
+            if cleaned:
+                terms.append(cleaned)
+    if not terms:
+        return []
+    try:
+        if catalog:
+            return catalog.normalize_many(terms)
+        seen: set[str] = set()
+        out: list[str] = []
+        for term in terms:
+            slug = validate_key(term)
+            if slug not in seen:
+                seen.add(slug)
+                out.append(slug)
+        return out
+    except TagError as exc:
+        raise HttpError(400, str(exc)) from None
+
+
+def _serialize_history_message(m) -> dict:
+    return {
+        "line": m.line,
+        "role": m.role,
+        "blocks": m.blocks,
+        "timestamp": m.timestamp,
+        "author": m.author,
+        "provenance": m.provenance,
+        "tags": list(getattr(m, "tags", None) or []),
+    }
+
+
 @router.get("/sessions/{session_id}", response=SessionDetailOut)
 def session_detail(
-    request, session_id: str, before: int | None = None, limit: int = PAGE_MESSAGES, around: int | None = None
+    request,
+    session_id: str,
+    before: int | None = None,
+    limit: int = PAGE_MESSAGES,
+    around: int | None = None,
+    tag: list[str] = Query(default=[]),  # noqa: B008
 ):
     """The session with its newest ``limit`` messages, or the ``limit`` before line ``before``,
     or the ``limit`` around line ``around`` (a message link, /s/<id>#m-<line>)."""
+    if isinstance(tag, Param):
+        tag = []
     with request_phase("session_lookup"):
         session = visible_sessions(request.auth).filter(id=uuid_or_404(session_id)).first()
         if session is None:
             raise HttpError(404, "No such session")
+    catalog = _session_message_catalog(session, request.auth)
+    wanted_tags = _normalize_message_tag_query(tag, catalog) if tag else []
     with request_phase("history"):
         limit = max(1, min(limit, 500))
-        if around is not None and before is None:
-            before = page_end_around(session, around, limit)
-        first_line = page_start(session, before, limit)
-        messages = [
-            {
-                "line": m.line,
-                "role": m.role,
-                "blocks": m.blocks,
-                "timestamp": m.timestamp,
-                "author": m.author,
-                "provenance": m.provenance,
-            }
-            for m in SessionSource(
-                session, first_line=first_line, before_line=before, include_attribution=False
-            ).messages()
-        ]
+        if wanted_tags:
+            rows = session.messages.filter(tags__overlap=wanted_tags)
+            if before is not None:
+                rows = rows.filter(sequence__lt=before)
+            seqs = list(rows.order_by("-sequence").values_list("sequence", flat=True)[: limit + 1])
+            has_more_filtered = len(seqs) > limit
+            selected_seqs = set(seqs[:limit])
+            first_line = min(selected_seqs) if selected_seqs else None
+            messages = [
+                _serialize_history_message(m)
+                for m in SessionSource(session, include_attribution=False).messages()
+                if m.line in selected_seqs
+            ]
+        else:
+            if around is not None and before is None:
+                before = page_end_around(session, around, limit)
+            first_line = page_start(session, before, limit)
+            has_more_filtered = first_line is not None
+            messages = [
+                _serialize_history_message(m)
+                for m in SessionSource(
+                    session, first_line=first_line, before_line=before, include_attribution=False
+                ).messages()
+            ]
     with request_phase("serialization"):
         calls = [call_out(c) for c in calls_in(session, first_line, before)]
     with request_phase("session_lookup"):
@@ -1719,12 +1852,97 @@ def session_detail(
                 for item in peek_inbox(session.id)
             ],
             "first_line": messages[0]["line"] if messages else first_line,
-            "has_more": first_line is not None,
+            "has_more": has_more_filtered,
             "message_count": session.messages.count(),
             "sent": sent_out(session),
             "retry_model": retry_model_for(session, request.auth),
             "prs": session_prs(session),
         }
+
+
+@router.get("/sessions/{session_id}/messages", response=list[MessageOut])
+def list_session_messages(
+    request,
+    session_id: str,
+    before: int | None = None,
+    limit: int = PAGE_MESSAGES,
+    tag: list[str] = Query(default=[]),  # noqa: B008
+):
+    """List messages of ``session_id``, optionally filtered by ``?tag=<slug>``."""
+    if isinstance(tag, Param):
+        tag = []
+    session = visible_sessions(request.auth).filter(id=uuid_or_404(session_id)).first()
+    if session is None:
+        raise HttpError(404, "No such session")
+    catalog = _session_message_catalog(session, request.auth)
+    wanted_tags = _normalize_message_tag_query(tag, catalog) if tag else []
+    limit = max(1, min(limit, 500))
+    if wanted_tags:
+        rows = session.messages.filter(tags__overlap=wanted_tags)
+        if before is not None:
+            rows = rows.filter(sequence__lt=before)
+        selected_seqs = set(rows.order_by("-sequence").values_list("sequence", flat=True)[:limit])
+        return [
+            _serialize_history_message(m)
+            for m in SessionSource(session, include_attribution=False).messages()
+            if m.line in selected_seqs
+        ]
+    first_line = page_start(session, before, limit)
+    return [
+        _serialize_history_message(m)
+        for m in SessionSource(session, first_line=first_line, before_line=before, include_attribution=False).messages()
+    ]
+
+
+@router.get("/sessions/{session_id}/message-tags", response=list[SessionMessageTagInventoryOut])
+def session_message_tag_inventory(request, session_id: str):
+    """Catalog tags + active conversational message counts and last-used timestamps for ``session_id``."""
+    session = visible_sessions(request.auth).filter(id=uuid_or_404(session_id)).first()
+    if session is None:
+        raise HttpError(404, "No such session")
+    catalog = _session_message_catalog(session, request.auth)
+    counts: dict[str, int] = {}
+    last_used: dict[str, datetime | None] = {}
+    for m in SessionSource(session, include_attribution=False).messages():
+        if not is_visible(m, Granularity.CONVERSATION):
+            continue
+        for raw_tag in getattr(m, "tags", None) or ():
+            slug = str(raw_tag).strip()
+            if not slug:
+                continue
+            counts[slug] = counts.get(slug, 0) + 1
+            ts = m.timestamp
+            if ts is not None and (last_used.get(slug) is None or ts > last_used[slug]):
+                last_used[slug] = ts
+    out: list[dict] = []
+    seen: set[str] = set()
+    for item in catalog:
+        seen.add(item.slug)
+        out.append(
+            {
+                "slug": item.slug,
+                "label": item.label,
+                "description": item.description,
+                "icon": item.icon,
+                "aliases": list(item.aliases),
+                "count": counts.get(item.slug, 0),
+                "last_used": last_used.get(item.slug),
+            }
+        )
+    for slug in sorted(counts):
+        if slug not in seen:
+            out.append(
+                {
+                    "slug": slug,
+                    "label": slug,
+                    "description": "",
+                    "icon": "",
+                    "aliases": [],
+                    "count": counts[slug],
+                    "last_used": last_used.get(slug),
+                }
+            )
+    return out
 
 
 class RecurringWakeControlIn(Schema):
@@ -1870,7 +2088,13 @@ async def send_message(request, session_id: str, data: MessageIn):
     session = await get_session(request, session_id)
     if not data.text.strip() and not data.attachment_ids:
         raise HttpError(400, "Say something")
-    get_bot(session.bot_name, request.auth)
+    found_bot = get_bot(session.bot_name, request.auth)
+    active_tag_scope: list[str] = []
+    if data.active_tag_scope:
+        try:
+            active_tag_scope = found_bot.definition.message_tags.normalize_many(data.active_tag_scope)
+        except TagError as exc:
+            raise HttpError(400, str(exc)) from None
     if data.attachment_ids:
         try:
             [uuid.UUID(str(a)) for a in data.attachment_ids]
@@ -1907,6 +2131,7 @@ async def send_message(request, session_id: str, data: MessageIn):
         author_user_id=author_user_id,
         api_key_user_id=api_key_user_id,
         interrupt=data.mode == "interrupt",
+        active_tag_scope=active_tag_scope or None,
     )
     return await sync_to_async(latest_turn)(session, queued=queued)
 
@@ -2598,6 +2823,95 @@ async def patch_session_tags(request, session_id: str, data: PatchTagsIn):
         raise HttpError(400, str(exc)) from None
     entries = await sync_to_async(active_tag_entries)(session)
     return {"id": str(session.id), "tags": tags, "entries": entries}
+
+
+class MessageTaggingIn(Schema):
+    enabled: bool
+
+
+@router.post("/sessions/{session_id}/message-tagging", response=SessionOut)
+async def set_message_tagging(request, session_id: str, data: MessageTaggingIn):
+    """Toggle Tier-1 message auto-tagging on this chat (works for every thread including main)."""
+    session = await get_session(request, session_id)
+    if not request.auth.is_active or (session.user_id != request.auth.pk and not request.auth.is_superuser):
+        raise HttpError(403, "You cannot manage this chat")
+    await ConversationSession.objects.filter(pk=session.pk).aupdate(message_tagging_enabled=data.enabled)
+    await sync_to_async(notify)(str(session.pk))
+    session = await with_open_counts(ConversationSession.objects.filter(pk=session.pk)).select_related("user").aget()
+    return await sync_to_async(session_out)(session)
+
+
+class SetMessageTagsIn(Schema):
+    tags: list[str]
+
+
+class PatchMessageTagsIn(Schema):
+    add: list[str] = []
+    remove: list[str] = []
+    reason: str = ""
+
+
+@router.post("/sessions/{session_id}/messages/{line}/tags", response=MessageTagsOut)
+async def set_one_message_tags(request, session_id: str, line: int, data: SetMessageTagsIn):
+    """Replace active tags on message ``line`` as the user (``source='user'``)."""
+    session = await get_session(request, session_id)
+    message = await aget_object_or_404(SessionMessage, session=session, sequence=line)
+    catalog = _session_message_catalog(session, request.auth)
+    try:
+        tags = await sync_to_async(set_message_tags)(
+            message,
+            add=data.tags,
+            replace=True,
+            source="user",
+            actor=request.auth.get_username(),
+            catalog=catalog,
+        )
+    except TagError as exc:
+        raise HttpError(400, str(exc)) from None
+    entries = await sync_to_async(active_message_tag_entries)(message)
+    return {"session_id": str(session.id), "line": message.sequence, "tags": tags, "entries": entries}
+
+
+@router.patch("/sessions/{session_id}/messages/{line}/tags", response=MessageTagsOut)
+async def patch_one_message_tags(request, session_id: str, line: int, data: PatchMessageTagsIn):
+    """Add and/or remove catalog tags on message ``line`` as the user (``source='user'``)."""
+    session = await get_session(request, session_id)
+    message = await aget_object_or_404(SessionMessage, session=session, sequence=line)
+    catalog = _session_message_catalog(session, request.auth)
+    try:
+        tags = await sync_to_async(set_message_tags)(
+            message,
+            add=data.add,
+            remove=data.remove,
+            source="user",
+            actor=request.auth.get_username(),
+            reason=data.reason,
+            catalog=catalog,
+        )
+    except TagError as exc:
+        raise HttpError(400, str(exc)) from None
+    entries = await sync_to_async(active_message_tag_entries)(message)
+    return {"session_id": str(session.id), "line": message.sequence, "tags": tags, "entries": entries}
+
+
+@router.delete("/sessions/{session_id}/messages/{line}/tags/{tag}", response=MessageTagsOut)
+async def remove_one_message_tag(request, session_id: str, line: int, tag: str):
+    """Remove one tag from message ``line`` as the user (``source='user'``)."""
+    session = await get_session(request, session_id)
+    message = await aget_object_or_404(SessionMessage, session=session, sequence=line)
+    catalog = _session_message_catalog(session, request.auth)
+    try:
+        tags = await sync_to_async(set_message_tags)(
+            message,
+            remove=[tag],
+            source="user",
+            actor=request.auth.get_username(),
+            catalog=catalog,
+        )
+    except TagError as exc:
+        raise HttpError(400, str(exc)) from None
+    entries = await sync_to_async(active_message_tag_entries)(message)
+    return {"session_id": str(session.id), "line": message.sequence, "tags": tags, "entries": entries}
 
 
 # -- knowledge bases ---------------------------------------------------------

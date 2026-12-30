@@ -32,6 +32,8 @@ from django_ergo.conversation.history import MessageSource
 from django_ergo.conversation.history import SessionSource
 from django_ergo.conversation.history import is_visible
 from django_ergo.conversation.history import render_message
+from django_ergo.conversation.tag_syntax import MessageTagCatalog
+from django_ergo.conversation.tag_syntax import validate_key
 from django_ergo.conversation.toolkit import Toolkit
 
 if TYPE_CHECKING:
@@ -74,6 +76,14 @@ _LIMIT = {
     "type": "integer",
     "required": False,
     "description": f"Max messages to return (default {DEFAULT_LIMIT})",
+}
+_TAGS_FILTER = {
+    "type": "array",
+    "items": {"type": "string"},
+    "required": False,
+    "description": (
+        "Optional list of message tag slugs (or aliases) to filter matching messages"
+    ),
 }
 
 TOOLS = [
@@ -123,6 +133,7 @@ TOOLS = [
             "source_id": _SOURCE,
             "limit": _LIMIT,
             "granularity": _GRANULARITY,
+            "tags": _TAGS_FILTER,
         },
     },
     {
@@ -163,6 +174,7 @@ TOOLS = [
             "source_id": _ANY_SOURCE,
             "limit": _LIMIT,
             "granularity": _GRANULARITY,
+            "tags": _TAGS_FILTER,
         },
     },
     {
@@ -178,6 +190,29 @@ TOOLS = [
             "source_id": _ANY_SOURCE,
             "since": {"type": "string", "required": False},
             "until": {"type": "string", "required": False},
+            "limit": _LIMIT,
+            "tags": _TAGS_FILTER,
+        },
+    },
+    {
+        "name": "ergo_chat_history_tags",
+        "description": (
+            "List message tag inventory, message counts, and last-used timestamps "
+            "across all sources or one."
+        ),
+        "parameters": {
+            "source_id": _ANY_SOURCE,
+        },
+    },
+    {
+        "name": "ergo_chat_history_by_tag",
+        "description": (
+            "Read conversational turns carrying a specific message tag slug (or "
+            "alias), newest first, across all sources or one."
+        ),
+        "parameters": {
+            "tag": {"type": "string", "required": True},
+            "source_id": _ANY_SOURCE,
             "limit": _LIMIT,
         },
     },
@@ -234,7 +269,7 @@ def source_owner(source: MessageSource) -> str:
 
 
 class MessageHistoryToolkit(Toolkit):
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         sources: list[MessageSource],
         *,
@@ -242,12 +277,14 @@ class MessageHistoryToolkit(Toolkit):
         source_loader: Callable[[], list[MessageSource]] | None = None,
         link_loader: Callable[[str], MessageSource | None] | None = None,
         scope_note: str = "",
+        tag_catalog: MessageTagCatalog | None = None,
     ):
         self.sources: dict[str, MessageSource] = {}
         # Why only these sources are readable and where to look instead
         # (a restricted actor's turn); added to the overview and to the
         # error for a chat that is not among them.
         self.scope_note = scope_note
+        self.tag_catalog = tag_catalog
         for source in sources:
             self.add_source(source)
         self.default_granularity = Granularity.parse(default_granularity)
@@ -360,6 +397,33 @@ class MessageHistoryToolkit(Toolkit):
             arguments.get("granularity") or self.default_granularity
         )
 
+    def _normalize_tags(self, raw_tags) -> list[str]:
+        if raw_tags is None or raw_tags in ("", []):
+            return []
+        if isinstance(raw_tags, str):
+            items = [part.strip() for part in raw_tags.split(",") if part.strip()]
+        else:
+            items = [str(part).strip() for part in raw_tags if str(part).strip()]
+        if not items:
+            return []
+        if self.tag_catalog:
+            return self.tag_catalog.normalize_many(items)
+        seen: set[str] = set()
+        out: list[str] = []
+        for item in items:
+            slug = validate_key(item)
+            if slug not in seen:
+                seen.add(slug)
+                out.append(slug)
+        return out
+
+    @staticmethod
+    def _matches_tags(message: HistoryMessage, wanted_tags: list[str]) -> bool:
+        if not wanted_tags:
+            return True
+        msg_tags = set(getattr(message, "tags", None) or ())
+        return bool(msg_tags & set(wanted_tags))
+
     def _render(
         self,
         messages: list[HistoryMessage],
@@ -461,11 +525,16 @@ class MessageHistoryToolkit(Toolkit):
     def _tail(self, arguments: dict) -> str:
         source = self._source(arguments)
         granularity = self._granularity(arguments)
+        wanted_tags = self._normalize_tags(arguments.get("tags"))
         limit = _limit(arguments, default=15)
-        visible = [m for m in source.messages() if is_visible(m, granularity)]
+        visible = [
+            m
+            for m in source.messages()
+            if is_visible(m, granularity) and self._matches_tags(m, wanted_tags)
+        ]
         page = visible[-limit:]
         body = self._render(page, granularity, include_source=len(self.sources) > 1)
-        if len(visible) > len(page):
+        if not wanted_tags and len(visible) > len(page):
             source_arg = (
                 f" source_id={source.info().source_id}" if len(self.sources) > 1 else ""
             )
@@ -526,6 +595,7 @@ class MessageHistoryToolkit(Toolkit):
 
     def _by_date(self, arguments: dict) -> str:
         granularity = self._granularity(arguments)
+        wanted_tags = self._normalize_tags(arguments.get("tags"))
         since = _parse_date(arguments.get("since"))
         until = _parse_date(arguments.get("until"), end=True)
         limit = _limit(arguments)
@@ -537,6 +607,7 @@ class MessageHistoryToolkit(Toolkit):
             and (since is None or m.timestamp >= since)
             and (until is None or m.timestamp <= until)
             and is_visible(m, granularity)
+            and self._matches_tags(m, wanted_tags)
         ]
         matches.sort(key=lambda m: (m.timestamp, m.source_id, m.line))
         page = matches[:limit]
@@ -546,17 +617,35 @@ class MessageHistoryToolkit(Toolkit):
             body += f"\nMore: ergo_chat_history_by_date since={next_since}"
         return body
 
+    @staticmethod
+    def _format_search_hit(message, text: str, position: int) -> str:
+        start = max(position - SNIPPET_CHARS // 3, 0)
+        snippet = text[start : start + SNIPPET_CHARS].replace("\n", " ")
+        prefix = "..." if start else ""
+        stamp = (
+            message.timestamp.isoformat(timespec="seconds")
+            if message.timestamp
+            else "-"
+        )
+        return (
+            f"[{message.source_id} L{message.line} {stamp} "
+            f"{message.role_label()}] {prefix}{snippet}"
+        )
+
     def _search(self, arguments: dict) -> str:
         terms = [t.lower() for t in str(arguments["query"]).split() if t]
         if not terms:
             msg = "query is empty"
             raise ValueError(msg)
+        wanted_tags = self._normalize_tags(arguments.get("tags"))
         since = _parse_date(arguments.get("since"))
         until = _parse_date(arguments.get("until"), end=True)
         limit = _limit(arguments)
         hits = []
         for source in self._all_sources(arguments):
             for message in source.messages():
+                if not self._matches_tags(message, wanted_tags):
+                    continue
                 if since and (not message.timestamp or message.timestamp < since):
                     continue
                 if until and (not message.timestamp or message.timestamp > until):
@@ -569,20 +658,10 @@ class MessageHistoryToolkit(Toolkit):
             return "(no matches)"
         min_dt = datetime.min.replace(tzinfo=UTC)
         hits.sort(key=lambda h: (h[0].timestamp or min_dt, h[0].line), reverse=True)
-        lines = []
-        for message, text, position in hits[:limit]:
-            start = max(position - SNIPPET_CHARS // 3, 0)
-            snippet = text[start : start + SNIPPET_CHARS].replace("\n", " ")
-            prefix = "..." if start else ""
-            stamp = (
-                message.timestamp.isoformat(timespec="seconds")
-                if message.timestamp
-                else "-"
-            )
-            lines.append(
-                f"[{message.source_id} L{message.line} {stamp} "
-                f"{message.role_label()}] {prefix}{snippet}"
-            )
+        lines = [
+            self._format_search_hit(message, text, position)
+            for message, text, position in hits[:limit]
+        ]
         more = len(hits) - len(lines)
         if more > 0:
             lines.append(f"({more} more matches; narrow the query or dates)")
@@ -590,3 +669,79 @@ class MessageHistoryToolkit(Toolkit):
             "Expand a hit with ergo_chat_history_around source_id=... line=..."
         )
         return "\n".join(lines)
+
+    def _collect_tag_stats(
+        self, arguments: dict
+    ) -> tuple[dict[str, int], dict[str, datetime | None]]:
+        counts: dict[str, int] = {}
+        last_used: dict[str, datetime | None] = {}
+        for source in self._all_sources(arguments):
+            for message in source.messages():
+                if not is_visible(message, Granularity.CONVERSATION):
+                    continue
+                for raw_tag in getattr(message, "tags", None) or ():
+                    tag = str(raw_tag).strip()
+                    if not tag:
+                        continue
+                    counts[tag] = counts.get(tag, 0) + 1
+                    ts = message.timestamp
+                    prev = last_used.get(tag)
+                    if ts is not None and (prev is None or ts > prev):
+                        last_used[tag] = ts
+        return counts, last_used
+
+    def _tags(self, arguments: dict) -> str:
+        counts, last_used = self._collect_tag_stats(arguments)
+        ordered_slugs: list[str] = []
+        if self.tag_catalog:
+            ordered_slugs.extend(item.slug for item in self.tag_catalog)
+        ordered_slugs.extend(
+            slug for slug in sorted(counts) if slug not in ordered_slugs
+        )
+        if not ordered_slugs:
+            return "(no message tags)"
+
+        lines: list[str] = []
+        for slug in ordered_slugs:
+            count = counts.get(slug, 0)
+            ts = last_used.get(slug)
+            last_str = ts.isoformat(timespec="seconds") if ts else "-"
+            meta = self.tag_catalog.get(slug) if self.tag_catalog else None
+            if meta is None:
+                lines.append(f"- {slug}: {count} messages, last_used={last_str}")
+                continue
+            icon = f"{meta.icon} " if meta.icon else ""
+            aliases = f" (aliases: {', '.join(meta.aliases)})" if meta.aliases else ""
+            lines.append(
+                f"- {slug} [{icon}{meta.label}]{aliases}: {count} messages, "
+                f"last_used={last_str} — {meta.description}"
+            )
+        return "\n".join(lines)
+
+    def _by_tag(self, arguments: dict) -> str:
+        raw_tag = str(arguments.get("tag") or "").strip()
+        if not raw_tag:
+            msg = "tag is required"
+            raise ValueError(msg)
+        slug = self._normalize_tags([raw_tag])[0]
+        limit = _limit(arguments)
+        matches = [
+            m
+            for source in self._all_sources(arguments)
+            for m in source.messages()
+            if is_visible(m, Granularity.CONVERSATION) and self._matches_tags(m, [slug])
+        ]
+        if not matches:
+            return f"(no messages tagged {slug!r})"
+        min_dt = datetime.min.replace(tzinfo=UTC)
+        matches.sort(key=lambda m: (m.timestamp or min_dt, m.line), reverse=True)
+        page = matches[:limit]
+        page.reverse()
+        meta = self.tag_catalog.get(slug) if self.tag_catalog else None
+        header = (
+            f"Messages tagged {slug}"
+            + (f" ({meta.icon} {meta.label})".replace("( ", "(") if meta else "")
+            + f" ({len(page)} of {len(matches)}):"
+        )
+        body = self._render(page, Granularity.CONVERSATION, include_source=True)
+        return f"{header}\n{body}"

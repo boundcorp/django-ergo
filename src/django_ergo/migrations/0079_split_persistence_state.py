@@ -21,14 +21,14 @@ def forward_permissions(apps, schema_editor):
 
 
 def reverse_permissions(apps, schema_editor):
-    # migrate django_ergo 0077 need not unapply other apps. Restore grant aliases
+    # migrate django_ergo 0078 need not unapply other apps. Restore grant aliases
     # at this legacy boundary too, including grants made by the newer version.
     for label, names in SPLITS.items():
         mirror_permissions(apps, schema_editor, label, names, reverse=True)
 
 
 class Migration(migrations.Migration):
-    dependencies = [("django_ergo", "0077_decisioncall")]
+    dependencies = [("django_ergo", "0078_message_tags")]
     operations = [
         migrations.SeparateDatabaseAndState(
             database_operations=[],
