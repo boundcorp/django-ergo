@@ -7,6 +7,7 @@ recipients that were busy or already had one queued.
 """
 
 import fnmatch
+import json
 import time
 
 import pytest
@@ -83,8 +84,56 @@ class FakeRedis:
     def ttl(self, key):
         return self.ttls.get(key, -1)
 
+    def _slice_bounds(self, items, start, end):
+        n = len(items)
+        if start < 0:
+            start = max(0, n + start)
+        if end < 0:
+            end = n + end
+        if start > end or start >= n:
+            return None
+        return start, end + 1
+
     def lrange(self, key, start, end):
-        return list(self.lists.get(key, []))
+        items = self.lists.get(key, [])
+        bounds = self._slice_bounds(items, start, end)
+        if bounds is None:
+            return []
+        return list(items[bounds[0] : bounds[1]])
+
+    def ltrim(self, key, start, end):
+        items = self.lists.get(key, [])
+        bounds = self._slice_bounds(items, start, end)
+        if bounds is None:
+            self.lists.pop(key, None)
+        else:
+            self.lists[key] = items[bounds[0] : bounds[1]]
+        return True
+
+    def eval(self, script, numkeys, *keys_and_args):
+        if script != tasks._DRAIN_SCOPE_BATCH:
+            raise NotImplementedError(f"Unsupported Lua script in FakeRedis: {script[:60]!r}")
+        assert numkeys == 1
+        assert len(keys_and_args) == 2
+        key, wanted = keys_and_args
+        rows = self.lrange(key, 0, -1)
+        batch = []
+        for raw in rows:
+            item = json.loads(raw)
+            raw_scope = item.get("active_tag_scope")
+            if isinstance(raw_scope, list):
+                scope = sorted({tag for tag in raw_scope if isinstance(tag, str)})
+            else:
+                scope = []
+            signature = ",".join(scope)
+            if wanted == "__first__":
+                wanted = signature
+            if signature != wanted:
+                break
+            batch.append(raw)
+        if batch:
+            self.ltrim(key, len(batch), -1)
+        return batch
 
     def llen(self, key):
         return len(self.lists.get(key, []))
@@ -156,6 +205,43 @@ def test_a_stranded_inbox_in_an_idle_session_is_answered_and_drained(session, re
     assert tasks.stranded_inboxes() == []
     assert tasks.redispatch_inboxes() == []  # idempotent: nothing runs twice
     assert session.structured_calls.count() == 1
+
+
+@pytest.mark.django_db
+def test_drain_inbox_via_fake_redis_handles_null_missing_duplicates_and_lenses(session, redis):
+    key = tasks._inbox_key(session.id)
+    redis.rpush(key, json.dumps({"id": "1", "text": "Null scope", "active_tag_scope": None}))
+    redis.rpush(key, json.dumps({"id": "2", "text": "Missing scope"}))
+    redis.rpush(key, json.dumps({"id": "3", "text": "Dup scope 1", "active_tag_scope": ["b", "a", "b"]}))
+    redis.rpush(key, json.dumps({"id": "4", "text": "Dup scope 2", "active_tag_scope": ["a", "b"]}))
+    redis.rpush(key, json.dumps({"id": "5", "text": "Trailing unfiltered", "active_tag_scope": []}))
+
+    # First contiguous batch combines null and missing active_tag_scope, stopping at ["a", "b"].
+    assert [item["text"] for item in tasks.drain_inbox(session.id)] == ["Null scope", "Missing scope"]
+    # Asking for an inactive scope leaves the head of the queue untouched.
+    assert tasks.drain_inbox(session.id, active_tag_scope=["other"]) == []
+    # Deduplicated + sorted signature matches ["b", "a", "b"] and ["a", "b"] together.
+    assert [item["text"] for item in tasks.drain_inbox(session.id, active_tag_scope=("b", "a"))] == [
+        "Dup scope 1",
+        "Dup scope 2",
+    ]
+    # Draining the final item trims the list empty.
+    assert [item["text"] for item in tasks.drain_inbox(session.id)] == ["Trailing unfiltered"]
+    assert tasks.peek_inbox(session.id) == []
+    assert key not in redis.lists
+
+
+def test_drain_scope_batch_lua_script_guards_cjson_null_and_deduplicates_tags():
+    script = tasks._DRAIN_SCOPE_BATCH
+    # Guard against cjson.null (truthy userdata in Redis Lua) instead of `item.active_tag_scope or {}`.
+    assert "item.active_tag_scope or {}" not in script
+    assert "type(raw_scope) == 'table'" in script
+    assert "type(tag) == 'string'" in script
+    assert "seen[tag]" in script
+    assert "table.sort(scope)" in script
+    assert "if wanted == '__first__' then wanted = signature end" in script
+    assert "if signature ~= wanted then break end" in script
+    assert "redis.call('LTRIM', KEYS[1], #batch, -1)" in script
 
 
 @pytest.mark.django_db

@@ -62,6 +62,8 @@ READ_ONLY_TOOLS = (
     "ergo_chat_history_open_link",
     "ergo_chat_history_by_date",
     "ergo_chat_history_search",
+    "ergo_chat_history_tags",
+    "ergo_chat_history_by_tag",
 )
 AGENTS = {"claude", "claude-code", "omp", "codex", "antigravity", "agy"}
 # agy lists a workspace server's tools as "Lazy:" names under "# ergo-chats" in
@@ -74,8 +76,8 @@ AGENTS = {"claude", "claude-code", "omp", "codex", "antigravity", "agy"}
 # a shell fallback.
 AGY_BRIEF_NOTE = (
     "Ergo chat history (read-only): this worktree's `ergo-chats` MCP server "
-    "has ergo_chat_history_sources, _search, _read, _around, _by_date, _tail "
-    "and _open_link. agy loads them lazily: they appear under `# ergo-chats` / "
+    "has ergo_chat_history_sources, _search, _read, _around, _by_date, _tail, "
+    "_open_link, _tags and _by_tag. agy loads them lazily: they appear under `# ergo-chats` / "
     "`Lazy:` in your MCP servers list, not as separate tools. If you have "
     'call_mcp_tool, call them with it, e.g. {"ServerName": "ergo-chats", '
     '"ToolName": "ergo_chat_history_sources", "Arguments": {"limit": 20}}. '
