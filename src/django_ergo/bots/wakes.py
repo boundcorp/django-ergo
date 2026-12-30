@@ -527,12 +527,17 @@ def _gate_applies(
 
 
 def _evaluate_gates(
-    gates: list[_RegisteredPreWakeGate], ctx: PreWakeGateContext
+    gates: list[_RegisteredPreWakeGate],
+    ctx: PreWakeGateContext,
+    extended: list[tuple[_RegisteredPreWakeGate, PreWakeGateDecision]],
 ) -> PreWakeGateDecision:
     decisions: list[PreWakeGateDecision] = []
     for entry in gates:
         try:
-            decisions.append(entry.evaluate(ctx))
+            result = entry.evaluate(ctx)
+            decisions.append(result)
+            if result.action == "extend":
+                extended.append((entry, result))
         except Exception as exc:  # noqa: BLE001 — fail-open to immediate wake
             logger.warning(
                 "Pre-wake gate %s failed for wake %s; failing open",
@@ -575,19 +580,18 @@ def _evaluate_gates(
     return PreWakeGateDecision(action="skip")
 
 
-def _prime_registry(registry):
+def _prime_registry(registry, *, failed=None):
     from django_ergo.bots import webhooks
 
-    reg = registry if registry is not None else webhooks.get_registry()
-    current = getattr(reg, "current", None)
-    if callable(current):
-        try:
-            current()
-        except Exception:  # noqa: BLE001
-            logger.warning(
-                "Failed to initialize bot registry before wake", exc_info=True
-            )
-    return reg
+    try:
+        reg = registry if registry is not None else webhooks.get_registry()
+        current = getattr(reg, "current", None)
+        return current() if callable(current) else reg
+    except Exception:  # noqa: BLE001
+        if failed is not None:
+            failed.append(True)
+        logger.warning("Failed to initialize bot registry before wake", exc_info=True)
+        return None
 
 
 def fire_due(
@@ -595,7 +599,6 @@ def fire_due(
 ) -> list[str]:
     """Fire every pending wake that is due. Returns the ids of those fired here
     (a wake another process fired first or silently extended is skipped)."""
-    registry = _prime_registry(registry)
     now = now or timezone.now()
     due = Wake.objects.filter(status=WakeStatus.PENDING, due_at__lte=now).order_by(
         "due_at"
@@ -634,20 +637,15 @@ def _commit_fire(
             "updated_at",
         ]
     )
-    _notify(wake.session)
     return wake
 
 
-def fire(  # noqa: C901, PLR0912, PLR0915
+def _fire(  # noqa: C901, PLR0912, PLR0915
     wake_id, *, now: datetime | None = None, registry: BotRegistry | None = None
-) -> Wake | None:
-    """Send one due wake's message to its chat, once, or silently extend it when
-    registered pre-wake gates confirm active work is progressing cleanly.
-
-    Returns ``None`` when the wake isn't pending and due, was claimed
-    concurrently, or was silently extended without firing.
-    """
-    registry = _prime_registry(registry)
+) -> tuple[Wake, bool] | None:
+    """Process a due wake and return it with whether it fired, if changed."""
+    registry_failed = []
+    registry = _prime_registry(registry, failed=registry_failed)
     now = now or timezone.now()
     gates = list(_PRE_WAKE_GATES.values())
     wake_snapshot: Wake | None = None
@@ -660,7 +658,7 @@ def fire(  # noqa: C901, PLR0912, PLR0915
         # Claim under row lock; skip_locked prevents concurrent beat ticks from
         # duplicating either pre-wake classification or firing.
         wake = (
-            Wake.objects.select_for_update(skip_locked=True)
+            Wake.objects.select_for_update(skip_locked=True, of=("self",))
             .select_related("session__user")
             .filter(id=wake_id, status=WakeStatus.PENDING, due_at__lte=now)
             .first()
@@ -675,20 +673,27 @@ def fire(  # noqa: C901, PLR0912, PLR0915
                     gate_state["claim_original_due_at"]
                 )
             _clear_gate_state(wake.session_id, [wake.id])
-            return _commit_fire(
-                wake,
-                now,
-                registry,
-                diagnosis="Previous pre-wake gate evaluation timed out; failing open.",
+            return (
+                _commit_fire(
+                    wake,
+                    now,
+                    registry,
+                    diagnosis="Previous pre-wake gate evaluation timed out; failing open.",
+                ),
+                True,
             )
 
-        if gates and not human_wrote_since(wake.session, wake.created_at):
+        if (
+            not registry_failed
+            and gates
+            and not human_wrote_since(wake.session, wake.created_at)
+        ):
             applicable = [g for g in gates if _gate_applies(g, wake, registry)]
 
         if not applicable:
             if _GATE_METADATA_KEY in (wake.session.metadata or {}):
                 _clear_gate_state(wake.session_id, [wake.id])
-            return _commit_fire(wake, now, registry)
+            return (_commit_fire(wake, now, registry), True)
 
         # Hold a short lease on due_at so external classifier/Orca reads run
         # outside transaction.atomic() (required by Decisions spend accounting).
@@ -729,11 +734,12 @@ def fire(  # noqa: C901, PLR0912, PLR0915
         watch_started_at=watch_started_at,
         fingerprints=dict(gate_state.get("fingerprints") or {}),
     )
-    decision = _evaluate_gates(applicable, gate_ctx)
+    extended = []
+    decision = _evaluate_gates(applicable, gate_ctx, extended)
 
     with transaction.atomic():
         wake = (
-            Wake.objects.select_for_update()
+            Wake.objects.select_for_update(of=("self",))
             .select_related("session__user")
             .filter(id=wake_id, status=WakeStatus.PENDING)
             .first()
@@ -754,11 +760,11 @@ def fire(  # noqa: C901, PLR0912, PLR0915
             )
 
         if decision.action == "extend":
-            for entry in applicable:
+            for entry, individual_decision in extended:
                 if entry.recheck is None:
                     continue
                 try:
-                    checked = entry.recheck(gate_ctx, decision)
+                    checked = entry.recheck(gate_ctx, individual_decision)
                 except Exception:  # noqa: BLE001
                     logger.warning(
                         "Pre-wake recheck failed; failing open", exc_info=True
@@ -791,12 +797,23 @@ def fire(  # noqa: C901, PLR0912, PLR0915
                 },
             }
             _write_gate_state(wake.session_id, wake.id, new_state)
-            _notify(wake.session)
-            return None
+            return (wake, False)
 
         wake.due_at = original_due_at
         _clear_gate_state(wake.session_id, [wake.id])
-        return _commit_fire(wake, now, registry, diagnosis=decision.diagnosis)
+        return (_commit_fire(wake, now, registry, diagnosis=decision.diagnosis), True)
+
+
+def fire(
+    wake_id, *, now: datetime | None = None, registry: BotRegistry | None = None
+) -> Wake | None:
+    """Fire or extend a due wake and notify after its transaction commits."""
+    result = _fire(wake_id, now=now, registry=registry)
+    if result is None:
+        return None
+    wake, fired = result
+    _notify(wake.session)
+    return wake if fired else None
 
 
 def _send(

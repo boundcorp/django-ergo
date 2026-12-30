@@ -1045,3 +1045,146 @@ def test_terminal_secrets_never_reach_classifier_or_wake(tmp_path):
 )
 def test_known_token_prefixes_are_redacted(secret):
     assert secret not in "\n".join(bound_terminal_lines([f"value is {secret}"]))
+
+
+def test_redacts_additional_credentials_and_pem():
+    from django_ergo.decisions.worker_liveness import redact_terminal_text
+
+    text = "\n".join(
+        [
+            "--dispatch-capability dcap_abc123",
+            "--dispatch-capability=dcap_def456",
+            "redis://:myredispass@redis.internal:6379/0",
+            "https://mysecrettoken@github.com/org/repo.git",
+            "https://github.com/org/repo",
+            "Authorization: ApiKey secret123",
+            r'{"api_key": "abc\"def_rest"}',
+            "  -----BEGIN " + "PRIVATE KEY-----",
+            "  verysecretprivatekey",
+            "  -----END " + "PRIVATE KEY-----",
+            " | ABCDEFGHIJKLMNOPQRSTUVWXYZabcdef",
+            " | shortbase64",
+            " | -----END " + "PRIVATE KEY-----",
+            "glpat-abc sk_test_abc",
+        ]
+    )
+    result = redact_terminal_text(text)
+    for secret in (
+        "dcap_abc123",
+        "dcap_def456",
+        "myredispass",
+        "mysecrettoken",
+        "secret123",
+        "def_rest",
+        "verysecretprivatekey",
+        "shortbase64",
+        "glpat-abc",
+        "sk_test_abc",
+    ):
+        assert secret not in result
+    assert "https://github.com/org/repo" in result
+
+
+def test_redaction_long_input_is_fast():
+    from django_ergo.decisions.worker_liveness import redact_terminal_text
+
+    for text in (
+        "a-" * 5000,
+        "--a" * 3333,
+        "12345678-1234-1234-1234-123456789abc " * 280,
+    ):
+        start = time.perf_counter()
+        redact_terminal_text(text)
+        assert time.perf_counter() - start < 0.1
+        start = time.perf_counter()
+        bound_terminal_lines([text])
+        assert time.perf_counter() - start < 0.1
+
+
+def test_only_extending_gates_are_rechecked():
+    from types import SimpleNamespace
+
+    skip = SimpleNamespace(
+        name="skip", evaluate=lambda ctx: wakes.PreWakeGateDecision(action="skip")
+    )
+    extend = SimpleNamespace(
+        name="extend", evaluate=lambda ctx: wakes.PreWakeGateDecision(action="extend")
+    )
+    selected = []
+    decision = wakes._evaluate_gates([skip, extend], SimpleNamespace(), selected)
+    assert decision.action == "extend"
+    assert selected == [(extend, selected[0][1])]
+    assert selected[0][1].action == "extend"
+
+
+def test_registry_failure_is_caught_once():
+    class BrokenRegistry:
+        def __init__(self):
+            self.calls = 0
+
+        def current(self):
+            self.calls += 1
+            msg = "cold start"
+            raise RuntimeError(msg)
+
+    registry = BrokenRegistry()
+    assert wakes._prime_registry(registry) is None
+    assert registry.calls == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_only_extending_gate_rechecked_and_wake_locks_are_scoped(tmp_path, monkeypatch):
+    from django.db.models.query import QuerySet
+
+    _, _, session, _ = _setup_orca_chat(tmp_path)
+    monkeypatch.setattr(wakes, "_PRE_WAKE_GATES", {})
+    calls = []
+    locks = []
+    original = QuerySet.select_for_update
+
+    def select_for_update(queryset, *args, **kwargs):
+        result = original(queryset, *args, **kwargs)
+        if queryset.model is wakes.Wake:
+            locks.append(result.query.select_for_update_of)
+        return result
+
+    monkeypatch.setattr(QuerySet, "select_for_update", select_for_update)
+    wakes.register_pre_wake_gate(
+        "skip",
+        lambda ctx: wakes.PreWakeGateDecision(action="skip"),
+        recheck=lambda ctx, decision: calls.append("skip"),
+    )
+    wakes.register_pre_wake_gate(
+        "extend",
+        lambda ctx: wakes.PreWakeGateDecision(action="extend", reason="individual"),
+        recheck=lambda ctx, decision: calls.append(decision.reason),
+    )
+    wake = wakes.schedule(session, "watch", delay_minutes=5)
+    assert wakes.fire(wake.id, now=wake.due_at + timedelta(seconds=1)) is None
+    assert calls == ["individual"]
+    assert locks == [("self",), ("self",)]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_cold_registry_failure_skips_gate_inside_transaction(tmp_path, monkeypatch):
+    from django.db import connection
+
+    _, _, session, _ = _setup_orca_chat(tmp_path)
+    calls = []
+
+    class BrokenRegistry:
+        def current(self):
+            calls.append(connection.in_atomic_block)
+            msg = "cold start"
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(wakes, "_PRE_WAKE_GATES", {})
+    wakes.register_pre_wake_gate("unexpected", lambda ctx: pytest.fail("gate ran"))
+    wake = wakes.schedule(session, "watch", delay_minutes=5)
+    assert (
+        wakes.fire(
+            wake.id, now=wake.due_at + timedelta(seconds=1), registry=BrokenRegistry()
+        )
+        is not None
+    )
+    assert calls == [False]

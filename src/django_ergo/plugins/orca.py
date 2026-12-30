@@ -609,7 +609,6 @@ class OrcaPlugin(BotPlugin):
         return not getattr(self, "approve_changes", True)
 
     def on_load(self) -> None:
-        register_wake_liveness_gate()
         self.environment = str(self.config.get("environment") or "")
         self.executable = str(
             self.config.get("executable")
