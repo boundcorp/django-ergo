@@ -765,6 +765,26 @@ class Assistant:
         """Synchronously execute this assistant (delegates to ``run_sync``)."""
         return self.run_sync(message, **kwargs)
 
+    async def arun_batch(
+        self,
+        items: Sequence[Any] | Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Any:
+        """Asynchronously execute a batch of items through this assistant."""
+        from django_ergo.assistants.batch import arun_batch
+
+        return await arun_batch(self, items, **kwargs)
+
+    def run_batch(
+        self,
+        items: Sequence[Any] | Mapping[str, Any],
+        **kwargs: Any,
+    ) -> Any:
+        """Synchronously execute a batch of items through this assistant."""
+        from django_ergo.assistants.batch import run_batch
+
+        return run_batch(self, items, **kwargs)
+
     async def arevise(  # noqa: PLR0913
         self,
         call: StructuredCall,
