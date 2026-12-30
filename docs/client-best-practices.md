@@ -2,6 +2,20 @@
 
 Start with a deterministic operation, then a cheap decision, then a bounded assistant; dispatch paid work after commit and apply its result in a separate transaction. Keep a human approval boundary for consequential actions. See [tiered thinking](tiered-thinking.md), [async assistants](async-assistants.md), and [batching](batching-for-cost.md).
 
+## Golden path
+
+For an incoming request, validate ownership and policy in ordinary application
+code. Use a fixed decision rubric to classify the remaining uncertainty, then a
+bounded assistant only for cases requiring generation or tool use. Persist the
+intent and dispatch after commit; run model I/O outside the request and database
+transaction, then lock a fresh row to apply the result. A proposal becomes an
+external action only after the application's authorization and approval checks.
+
+Keep the rubric version, tenant scope, input identity, result, spend attribution
+and approval record together so an operator can explain why an item advanced.
+The [async task reference](async-tasks.md) describes durable execution; the
+[assistant reference](assistants.md) describes structured results and tool budgets.
+
 ## Ten engineering rules
 
 1. Route application model calls through Ergo's assistant and decision abstractions, not raw provider SDKs. Configure spend hooks, telemetry and replay deliberately; these benefits require the relevant integration and are not automatic for arbitrary SDK calls.
@@ -25,3 +39,30 @@ Start with a deterministic operation, then a cheap decision, then a bounded assi
 | Bot | `BotReplyAssistant` handles structured replies and threads; full `django_ergo.bots` adds personality, skills, `BotTable`s, schedules, memory and `AttentionInbox`. | Adopt the factory only when those lifecycle capabilities are needed. |
 
 See the [assistant](assistants.md), [decision](decisions.md) and [embedding](embedding-django-ergo.md) references.
+
+## Anti-patterns and shipped patterns
+
+| Anti-pattern | Shipped Ergo pattern |
+| --- | --- |
+| Expensive generation for every item | Deterministic checks → `DecisionAssistant.rank_candidates` → bounded `Assistant`. |
+| Model calls inside request transactions | `make_async_assistant_mixin`, commit-before-dispatch, fresh locked apply. |
+| Retry every timeout or worker crash | Non-idempotent paid preset, `UncertainTransportError`, operator reconciliation. |
+| Treat cost observations as permission | `SpendHook` admission plus `zero_cash_mode()` for paid-call refusal; passive ledger for reporting. |
+| Let unresolved failures disappear | Attention escalation policy and `bind_auto_close_signal`. |
+| Expose an entire application's write surface | `FunctionToolkit` allowlist, capped results, proposal then authorized apply. |
+| Bust every cache on every deploy | Content-addressed replay with semantic versions and tenant/privacy scope. |
+| Infer provider readiness from mocks | Offline fake contracts, then separately controlled live integration verification. |
+| Fall back to an ambient account key | Explicit `*_API_KEY_ENV` selection that fails closed when absent. |
+| Store all text in one memory bucket | One rubric source; relational authority, reviewed corpora and scoped working memory with separate retention. |
+
+## Choose the next guide
+
+- [Tiered thinking](tiered-thinking.md): confidence calibration, ranking and fake-engine execution.
+- [Async assistants](async-assistants.md): worker lifecycle, cancellation and safe application.
+- [Batching for cost](batching-for-cost.md): packed decisions, concurrency, continuations and provider batches.
+- [RAG and memory](rag-and-memory.md): storage authority, bounded retrieval and retention.
+- [Toolkits and bots](toolkits-and-bots.md): bot-free tools, structured replies and the bot factory.
+
+Use the [attention](attention.md), [embedding](embedding-django-ergo.md),
+[decisions](decisions.md), [assistants](assistants.md), [async tasks](async-tasks.md)
+and [cost ledger](cost-ledger.md) references for API details and installation.
