@@ -27,7 +27,7 @@ from ergonaut.apps.bots.local_runner import (  # noqa: E402
 )
 
 try:
-    validate_local_auto_login()
+    validate_local_auto_login(require_bind_host=True)
 except ValueError as exc:
     from django.core.exceptions import ImproperlyConfigured
 
@@ -37,7 +37,8 @@ except ValueError as exc:
 # unless ERGONAUT_BOTS_PULL_SECONDS is set).
 from ergonaut.apps.bots.reloading import start_pulling  # noqa: E402
 
-start_pulling()
+if not is_local_runtime():
+    start_pulling()
 
 # Metrics on their own port (TELEMETRY_EXPORTER_PORT), for the in-cluster scrape.
 from ergonaut.observability.exporter import start_exporter  # noqa: E402
@@ -51,7 +52,7 @@ start_runtime_report(["web"], ready=True)
 
 
 async def _on_startup() -> None:
-    validate_local_auto_login()
+    validate_local_auto_login(require_bind_host=True)
     if is_local_runtime():
         await asyncio.to_thread(get_local_runner().start)
 

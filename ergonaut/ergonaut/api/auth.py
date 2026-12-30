@@ -13,6 +13,7 @@ from ergonaut.apps.bots.local_runner import (
     is_loopback_http_host,
     is_loopback_remote_addr,
     local_auto_login_enabled,
+    validate_local_auto_login,
 )
 from ergonaut.utils.throttle import login_blocked, login_failed, login_succeeded
 
@@ -42,8 +43,19 @@ class LocalAutoLoginMiddleware:
         self.get_response = get_response
 
     def __call__(self, request):
+        safe_configuration = False
+        if local_auto_login_enabled():
+            try:
+                validate_local_auto_login()
+            except ValueError:
+                pass
+            else:
+                safe_configuration = not any(
+                    name.lower() == "forwarded" or name.lower().startswith(("x-forwarded-", "x-real-ip"))
+                    for name in request.headers
+                )
         if (
-            local_auto_login_enabled()
+            safe_configuration
             and is_local_runtime()
             and not request.path.startswith("/api/auth/logout")
             and not request.user.is_authenticated

@@ -479,7 +479,9 @@ TEMPLATES = [
 ]
 
 
-ALLOWED_HOSTS = ["127.0.0.1", "localhost", "*"]
+from ergonaut.apps.bots.local_runner import local_auto_login_enabled as _auto_login_hosts_enabled  # noqa: E402
+
+ALLOWED_HOSTS = ["127.0.0.1", "localhost", "::1"] if _auto_login_hosts_enabled() else ["127.0.0.1", "localhost", "*"]
 if os.environ.get("ERGONAUT_ALLOWED_HOSTS"):
     # Comma-separated; localhost stays so probes and `ergonaut` commands still reach it.
     ALLOWED_HOSTS = ["127.0.0.1", "localhost"] + [
@@ -630,7 +632,7 @@ from ergonaut.apps.bots.local_runner import validate_local_auto_login as _valida
 ERGONAUT_LOCAL_AUTO_LOGIN = _local_auto_login_enabled()
 if ERGONAUT_LOCAL_AUTO_LOGIN:
     try:
-        _validate_local_auto_login()
+        _validate_local_auto_login(allowed_hosts=ALLOWED_HOSTS, proxy_settings=sys.modules[__name__])
     except ValueError as exc:
         from django.core.exceptions import ImproperlyConfigured
 

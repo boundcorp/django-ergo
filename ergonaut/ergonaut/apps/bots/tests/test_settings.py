@@ -109,6 +109,7 @@ def test_local_auto_login_settings_rejects_non_loopback_bind_host(monkeypatch):
             env.setenv("ERGONAUT_BIND_HOST", "127.0.0.1")
             reloaded = importlib.reload(project)
             assert reloaded.ERGONAUT_LOCAL_AUTO_LOGIN is True
+            assert reloaded.ALLOWED_HOSTS == ["127.0.0.1", "localhost", "::1"]
             assert reloaded.CELERY_TASK_ALWAYS_EAGER is False
     finally:
         importlib.reload(project)

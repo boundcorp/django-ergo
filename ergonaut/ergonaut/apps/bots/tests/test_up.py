@@ -2,6 +2,7 @@ import shutil
 import sys
 
 import pytest
+from django.test import override_settings
 
 from ergonaut import up
 
@@ -165,6 +166,7 @@ def test_up_local_auto_login_refuses_non_loopback_hosts(tmp_path, monkeypatch, c
 
 
 @pytest.mark.parametrize("good_host", ["127.0.0.1", "localhost", "::1"])
+@override_settings(ALLOWED_HOSTS=["127.0.0.1", "localhost", "::1"])
 def test_up_local_auto_login_allows_loopback_hosts(tmp_path, monkeypatch, good_host):
     monkeypatch.setenv("DATA_DIR", str(tmp_path))
     monkeypatch.setenv("DATABASE_URL", "postgres://explicit-db")
@@ -177,3 +179,21 @@ def test_up_local_auto_login_allows_loopback_hosts(tmp_path, monkeypatch, good_h
 
     assert up.up(["--local", "--host", good_host]) == 0
     assert started and started[0][0] == "web"
+
+
+@pytest.mark.parametrize("source", ["HOST", "UVICORN_HOST", "ERGONAUT_BIND_HOST"])
+@override_settings(ALLOWED_HOSTS=["localhost"])
+def test_up_auto_login_refuses_conflicting_bind_sources(monkeypatch, source):
+    monkeypatch.setenv("ERGONAUT_LOCAL_AUTO_LOGIN", "true")
+    monkeypatch.setenv(source, "0.0.0.0")
+    monkeypatch.setattr(up.Supervisor, "start", lambda *a, **kw: pytest.fail("must reject before starting"))
+    assert up.up(["--local", "--host", "localhost"]) == 1
+
+
+def test_cli_web_refuses_auto_login_before_migrations(monkeypatch):
+    from ergonaut import cli
+
+    monkeypatch.setenv("ERGONAUT_LOCAL_AUTO_LOGIN", "true")
+    monkeypatch.setattr(up, "attach", lambda: None)
+    monkeypatch.setattr(cli, "manage", lambda *a: pytest.fail("must reject before migrations"))
+    assert cli.main(["web"]) == 1

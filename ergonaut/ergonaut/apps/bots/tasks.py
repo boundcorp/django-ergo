@@ -505,7 +505,7 @@ def remove_persisted_uploads(session, rows) -> None:
     remove_uploads([row for row in rows if str(row.id) in persisted_ids])
 
 
-def notify(session_id) -> None:
+def notify(session_id, *, using: str | None = None) -> None:
     """Tell SSE streams that a session changed. Never raises."""
     if not session_id:
         return
@@ -516,9 +516,15 @@ def notify(session_id) -> None:
         except Exception:  # noqa: BLE001 — live updates are best-effort
             logger.debug("Could not publish a session change", exc_info=True)
     try:
+        from django.db import connections, transaction
+
         from ergonaut.apps.bots.local_runner import notify_session
 
-        notify_session(session_id)
+        connection = connections[using or "default"]
+        if connection.connection is None and not connection.in_atomic_block:
+            notify_session(session_id)
+        else:
+            transaction.on_commit(lambda: notify_session(session_id), using=using)
     except Exception:  # noqa: BLE001 — live updates are best-effort
         logger.debug("Could not notify local SSE subscribers", exc_info=True)
 

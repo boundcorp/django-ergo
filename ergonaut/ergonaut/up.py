@@ -294,7 +294,7 @@ def up(argv: list[str]) -> int:
             )
             return 1
         try:
-            validate_local_auto_login(bind_host=host, env=sup.env)
+            validate_local_auto_login(bind_host=host, env=sup.env, argv=argv, require_bind_host=True)
         except ValueError as exc:
             log(f"refusing to start: {exc}")
             return 1

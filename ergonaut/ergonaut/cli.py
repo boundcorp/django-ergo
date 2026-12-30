@@ -70,6 +70,13 @@ def main(argv: list[str] | None = None) -> int:
 
         return up(rest)
     if command == "web":
+        from ergonaut.apps.bots.local_runner import validate_local_auto_login
+
+        try:
+            validate_local_auto_login(bind_host="0.0.0.0", argv=rest, require_bind_host=True)
+        except ValueError as exc:
+            print(f"refusing to start: {exc}", file=sys.stderr)
+            return 1
         manage("migrate", "--noinput")
         return run(
             sys.executable,

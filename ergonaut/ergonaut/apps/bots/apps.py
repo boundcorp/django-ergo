@@ -36,20 +36,20 @@ class BotsConfig(AppConfig):
 
         def changed(sender, instance, **kwargs):
             if sender is ergo_models.ThreadMessage:
-                notify(instance.recipient_session_id)
-                notify(instance.sender_session_id)
+                notify(instance.recipient_session_id, using=kwargs.get("using"))
+                notify(instance.sender_session_id, using=kwargs.get("using"))
                 return
             if sender is ergo_models.ConversationSession:
-                notify(instance.pk)
+                notify(instance.pk, using=kwargs.get("using"))
                 return
             session_id = getattr(instance, "session_id", None)
             if session_id is None and sender is ergo_models.MessageBlock:
                 session_id = getattr(instance.message, "session_id", None)
-            notify(session_id)
+            notify(session_id, using=kwargs.get("using"))
             if sender is ergo_models.StructuredCall and session_id is not None:
                 session_obj = instance._state.fields_cache.get("session")
                 if session_obj is not None and getattr(session_obj, "parent_id", None):
-                    notify(session_obj.parent_id)
+                    notify(session_obj.parent_id, using=kwargs.get("using"))
 
         for model in (
             ergo_models.SessionMessage,

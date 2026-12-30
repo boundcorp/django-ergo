@@ -16,7 +16,7 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connection, connections, transaction
-from django.test import RequestFactory
+from django.test import RequestFactory, override_settings
 from django.utils import timezone
 from django_ergo.conversation.models import ConversationSession, StructuredCall
 
@@ -457,7 +457,8 @@ async def test_asgi_lifespan_starts_and_stops_local_runner(monkeypatch):
     stopped_msg = await asyncio.wait_for(outbox.get(), timeout=3.0)
     assert stopped_msg == {"type": "lifespan.shutdown.complete"}
     await task
-    assert local_runner._runner is None
+    assert local_runner._runner is not None
+    assert not local_runner._runner.started
 
     # Celery mode: lifespan must NOT start LocalRunner.
     monkeypatch.setenv("ERGONAUT_RUNTIME", "celery")
@@ -467,11 +468,13 @@ async def test_asgi_lifespan_starts_and_stops_local_runner(monkeypatch):
     await inbox2.put({"type": "lifespan.shutdown"})
     await asgi.application({"type": "lifespan"}, inbox2.get, outbox2.put)
     assert await outbox2.get() == {"type": "lifespan.startup.complete"}
-    assert local_runner._runner is None
+    assert local_runner._runner is not None
+    assert not local_runner._runner.started
     assert await outbox2.get() == {"type": "lifespan.shutdown.complete"}
 
 
 @pytest.mark.django_db
+@override_settings(ALLOWED_HOSTS=["127.0.0.1", "localhost", "::1"])
 def test_local_auto_login_security_gate_and_middleware(monkeypatch):
     for bad_host in ("0.0.0.0", "::", "192.168.1.10", "0.0.0.0:8822", "myhost.local"):
         assert local_runner.is_loopback_host(bad_host) is False
@@ -602,3 +605,284 @@ async def test_stream_wakes_immediately_in_local_mode_without_redis(async_client
         )
     finally:
         local_runner.shutdown_local_runner(timeout=2.0)
+
+
+def test_service_turns_cannot_starve_child_tasks(monkeypatch):
+    dispatcher = local_runner.LocalDispatcher(turn_workers=4, task_workers=4)
+    barrier = threading.Barrier(4)
+    child_barrier = threading.Barrier(4)
+
+    def service(_request_pk):
+        barrier.wait(timeout=2)
+
+        def child():
+            child_barrier.wait(timeout=2)
+            return threading.current_thread().name
+
+        return dispatcher.dispatch(child, defer_on_commit=False).get(timeout=3)
+
+    monkeypatch.setattr(tasks, "_run_service_request_now", service)
+    try:
+        results = [
+            dispatcher.dispatch(tasks.run_service_request, args=(str(i),), defer_on_commit=False) for i in range(8)
+        ]
+        assert all(result.get(timeout=5).startswith("ergonaut-task") for result in results)
+        for task in (tasks.run_worker, tasks.run_schedule, tasks.name_thread):
+            assert dispatcher.pool_for(task) == "turn"
+    finally:
+        dispatcher.shutdown(timeout=1)
+
+
+def test_shutdown_rejects_nested_dispatch_without_replacement(monkeypatch):
+    runner = local_runner.LocalRunner(enable_boot_recovery=False, enable_scheduler=False)
+    monkeypatch.setattr(local_runner, "_runner", runner)
+    monkeypatch.setenv("ERGONAUT_RUNTIME", "local")
+    runner.start()
+    started = threading.Event()
+    release = threading.Event()
+    children = []
+
+    def turn():
+        started.set()
+        release.wait(timeout=2)
+        children.append(tasks._dispatch(lambda: pytest.fail("child escaped shutdown"), defer_on_commit=False))
+
+    result = runner.dispatcher.dispatch(turn, defer_on_commit=False)
+    assert started.wait(timeout=1)
+    stopping = threading.Thread(target=local_runner.shutdown_local_runner, kwargs={"timeout": 1})
+    stopping.start()
+    try:
+        deadline = time.monotonic() + 1
+        while not runner.dispatcher._stopping and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert runner.dispatcher._stopping
+        release.set()
+        result.get(timeout=1)
+        stopping.join(timeout=2)
+        assert not stopping.is_alive()
+        assert local_runner.get_local_runner() is runner
+        assert children[0].cancelled()
+        assert runner.dispatcher.dispatch(lambda: None, defer_on_commit=False).cancelled()
+    finally:
+        release.set()
+        stopping.join(timeout=2)
+        runner.shutdown(timeout=1)
+
+
+def test_shutdown_deadline_cancels_queued_results_and_releases_scheduler(monkeypatch):
+    dispatcher = local_runner.LocalDispatcher(turn_workers=1, task_workers=1)
+    scheduler = local_runner.LocalScheduler(dispatcher)
+    started = threading.Event()
+    release = threading.Event()
+    completed = []
+
+    def blocking():
+        started.set()
+        release.wait(timeout=5)
+
+    active = dispatcher.dispatch(blocking, defer_on_commit=False)
+    assert started.wait(timeout=1)
+    queued = [dispatcher.dispatch(lambda: None, defer_on_commit=False) for _ in range(3)]
+    for result in queued:
+        result.add_done_callback(lambda res: completed.append(res.id))
+    monkeypatch.setattr(scheduler, "_schedule_entries", lambda: {"job": {"task": "queued", "schedule": 1}})
+    monkeypatch.setattr(scheduler, "resolve_task", lambda _: lambda: None)
+    scheduler._last_run["job"] = datetime.now(UTC) - timedelta(seconds=2)
+    assert scheduler.tick() == ["job"]
+    assert "job" in scheduler._in_flight
+    try:
+        start = time.monotonic()
+        dispatcher.shutdown(timeout=0.05)
+        elapsed = time.monotonic() - start
+        assert 0.04 <= elapsed < 0.5
+        assert not active.ready()
+        for result in queued:
+            assert result.ready()
+            with pytest.raises(RuntimeError, match="cancelled"):
+                result.get(timeout=0.01)
+        assert len(completed) == len(queued)
+        assert scheduler._in_flight == set()
+    finally:
+        release.set()
+        active.get(timeout=1)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [["--host", "0.0.0.0"], ["-b", "0.0.0.0:8000"], ["--bind=0.0.0.0:8000"], ["--host", "localhost", "--host=0.0.0.0"]],
+)
+@override_settings(ALLOWED_HOSTS=["localhost"])
+def test_auto_login_rejects_every_bind_source(argv):
+    with pytest.raises(ValueError, match="non-loopback"):
+        local_runner.validate_local_auto_login(
+            bind_host="127.0.0.1",
+            argv=argv,
+            env={"ERGONAUT_LOCAL_AUTO_LOGIN": "true", "ERGONAUT_BIND_HOST": "127.0.0.1"},
+        )
+
+
+@override_settings(ALLOWED_HOSTS=["localhost"])
+def test_auto_login_rejects_conflicting_host_env_and_unestablished_bind():
+    with pytest.raises(ValueError, match="non-loopback"):
+        local_runner.validate_local_auto_login(
+            argv=[],
+            env={
+                "ERGONAUT_LOCAL_AUTO_LOGIN": "true",
+                "ERGONAUT_BIND_HOST": "127.0.0.1",
+                "HOST": "0.0.0.0",
+            },
+        )
+    with pytest.raises(ValueError, match="established"):
+        local_runner.validate_local_auto_login(
+            argv=[], env={"ERGONAUT_LOCAL_AUTO_LOGIN": "true"}, require_bind_host=True
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"ALLOWED_HOSTS": ["127.0.0.1", "localhost", "*"]},
+        {"ALLOWED_HOSTS": ["external.example"]},
+        {"ALLOWED_HOSTS": []},
+        {"ALLOWED_HOSTS": [".localhost"]},
+        {"USE_X_FORWARDED_HOST": True},
+        {"USE_X_FORWARDED_PORT": True},
+        {"SECURE_PROXY_SSL_HEADER": ("HTTP_X_FORWARDED_PROTO", "https")},
+    ],
+)
+def test_auto_login_rejects_unsafe_effective_settings(overrides):
+    with override_settings(**{"ALLOWED_HOSTS": ["localhost"], **overrides}), pytest.raises(ValueError):
+        local_runner.validate_local_auto_login(
+            bind_host="localhost", argv=[], env={"ERGONAUT_LOCAL_AUTO_LOGIN": "true"}
+        )
+
+
+@override_settings(ALLOWED_HOSTS=["localhost"])
+def test_auto_login_rejects_tls_proxy_env():
+    with pytest.raises(ValueError, match="proxy"):
+        local_runner.validate_local_auto_login(
+            argv=[], env={"ERGONAUT_LOCAL_AUTO_LOGIN": "true", "ERGONAUT_BEHIND_TLS_PROXY": "1"}
+        )
+
+
+@pytest.mark.parametrize(
+    "header", ["X-Forwarded-For", "Forwarded", "X-Real-IP", "X-Forwarded-Host", "X-Forwarded-Proto"]
+)
+@override_settings(ALLOWED_HOSTS=["localhost"])
+def test_auto_login_middleware_refuses_forwarding_headers(monkeypatch, header):
+    from django.contrib.auth.models import AnonymousUser
+
+    monkeypatch.setenv("ERGONAUT_LOCAL_AUTO_LOGIN", "true")
+    monkeypatch.setenv("ERGONAUT_RUNTIME", "local")
+    request = RequestFactory().get(
+        "/", HTTP_HOST="localhost", REMOTE_ADDR="127.0.0.1", **{"HTTP_" + header.upper().replace("-", "_"): "external"}
+    )
+    request.user = AnonymousUser()
+    assert not LocalAutoLoginMiddleware(lambda req: req.user)(request).is_authenticated
+
+
+@pytest.mark.asyncio
+@override_settings(ALLOWED_HOSTS=["localhost"])
+async def test_asgi_startup_requires_established_bind(monkeypatch):
+    from ergonaut import asgi
+
+    monkeypatch.setenv("ERGONAUT_LOCAL_AUTO_LOGIN", "true")
+    monkeypatch.setenv("ERGONAUT_RUNTIME", "local")
+    for key in ("ERGONAUT_BIND_HOST", "ERGONAUT_HOST", "UVICORN_HOST", "HOST"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(sys, "argv", ["uvicorn"])
+    with pytest.raises(ValueError, match="established"):
+        await asgi._on_startup()
+
+
+def test_asgi_local_runtime_skips_legacy_puller(monkeypatch):
+    import importlib
+
+    from ergonaut import asgi
+    from ergonaut.apps.bots import reloading
+
+    calls = []
+    monkeypatch.setenv("ERGONAUT_RUNTIME", "local")
+    monkeypatch.setenv("ERGONAUT_BOTS_PULL_SECONDS", "1")
+    monkeypatch.setattr(reloading, "start_pulling", lambda: calls.append(True))
+    importlib.reload(asgi)
+    assert calls == []
+    monkeypatch.setenv("ERGONAUT_RUNTIME", "celery")
+    importlib.reload(asgi)
+    assert calls == [True]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_local_save_notification_waits_for_commit(monkeypatch):
+    monkeypatch.setenv("ERGONAUT_RUNTIME", "local")
+    runner = local_runner.LocalRunner(enable_boot_recovery=False, enable_scheduler=False)
+    monkeypatch.setattr(local_runner, "_runner", runner)
+
+    async def scenario():
+        user = await get_user_model().objects.acreate(username="commit_notification")
+        session = await ConversationSession.objects.acreate(user=user, bot_name="kitchen", engine_type="claude")
+        subscriber = runner.notifier.subscribe(session.pk)
+        saved = threading.Event()
+        commit = threading.Event()
+
+        def save():
+            try:
+                with transaction.atomic():
+                    row = ConversationSession.objects.get(pk=session.pk)
+                    row.user_title = "committed change"
+                    row.save(update_fields=["user_title"])
+                    saved.set()
+                    assert commit.wait(timeout=2)
+            finally:
+                connections.close_all()
+
+        thread = threading.Thread(target=save)
+        thread.start()
+        try:
+            assert await asyncio.to_thread(saved.wait, 1)
+            await asyncio.sleep(0.02)
+            assert not subscriber.wake.is_set()
+            start = time.monotonic()
+            commit.set()
+            await asyncio.wait_for(subscriber.wake.wait(), timeout=0.05)
+            assert time.monotonic() - start < 0.05
+            row = await ConversationSession.objects.aget(pk=session.pk)
+            assert row.user_title == "committed change"
+        finally:
+            commit.set()
+            await asyncio.to_thread(thread.join, 2)
+            runner.notifier.unsubscribe(session.pk, subscriber)
+            await sync_to_async(connections.close_all)()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"ALLOWED_HOSTS": ["*"]},
+        {"ALLOWED_HOSTS": ["localhost", "evil.example"]},
+        {"USE_X_FORWARDED_HOST": True},
+        {"SECURE_PROXY_SSL_HEADER": ("HTTP_X_FORWARDED_PROTO", "https")},
+    ],
+)
+def test_auto_login_middleware_refuses_unsafe_effective_settings(monkeypatch, overrides):
+    from django.contrib.auth.models import AnonymousUser
+
+    monkeypatch.setenv("ERGONAUT_LOCAL_AUTO_LOGIN", "true")
+    monkeypatch.setenv("ERGONAUT_RUNTIME", "local")
+    request = RequestFactory().get("/", HTTP_HOST="localhost", REMOTE_ADDR="127.0.0.1")
+    request.user = AnonymousUser()
+    with override_settings(**{"ALLOWED_HOSTS": ["localhost"], **overrides}):
+        assert not LocalAutoLoginMiddleware(lambda req: req.user)(request).is_authenticated
+
+
+def test_executor_failure_resolves_result(isolated_runner, monkeypatch):
+    def fail_before_execution(_work):
+        raise SystemExit("executor failed before running task")
+
+    monkeypatch.setattr(isolated_runner.dispatcher, "_execute", fail_before_execution)
+    result = isolated_runner.dispatcher.dispatch(lambda: None, defer_on_commit=False)
+    with pytest.raises(SystemExit, match="executor failed"):
+        result.get(timeout=1)
+    assert result.ready()

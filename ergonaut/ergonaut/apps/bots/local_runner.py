@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,11 @@ logger = logging.getLogger(__name__)
 TURN_TASK_NAMES = frozenset(
     {
         "ergonaut.run_turn",
+        "ergonaut.run_service_request",
+        # Worker/schedule callbacks may also synchronously wait for ctx.tasks.
+        "ergonaut.run_worker",
+        "ergonaut.run_schedule",
+        "ergonaut.name_thread",
         "ergonaut.revalidate_pending",
         "ergonaut.deliver_thread_message",
         "ergonaut.recover_delegate_approval",
@@ -128,28 +134,43 @@ def is_loopback_remote_addr(remote_addr: str | None) -> bool:
     return _strip_brackets(remote_addr.strip().lower()) in _LOOPBACK_REMOTE_ADDRS
 
 
-def _argv_bind_host(argv: list[str] | None = None) -> str | None:
+def _bind_host(value: str) -> str:
+    if value.startswith("[") and "]" in value:
+        return value[1 : value.index("]")]
+    if value.count(":") == 1:
+        return value.rsplit(":", 1)[0]
+    return value
+
+
+def _argv_bind_hosts(argv: list[str] | None = None) -> list[str]:
     args = list(sys.argv[1:] if argv is None else argv)
+    hosts = []
     for idx, token in enumerate(args):
-        if token == "--host" and idx + 1 < len(args):
-            return args[idx + 1]
-        if token.startswith("--host="):
-            return token.split("=", 1)[1]
+        if token in {"--host", "-b", "--bind"}:
+            hosts.append(_bind_host(args[idx + 1]) if idx + 1 < len(args) else "")
+        elif token.startswith(("--host=", "--bind=")):
+            hosts.append(_bind_host(token.split("=", 1)[1]))
+        elif token.startswith("-b") and len(token) > 2:
+            hosts.append(_bind_host(token[2:]))
     if "runserver" in args:
         pos = args.index("runserver")
         for token in args[pos + 1 :]:
-            if token.startswith("-"):
-                continue
-            if ":" in token and not token.startswith("["):
-                return token.rsplit(":", 1)[0]
-            if token.startswith("["):
-                return token.split("]", 1)[0] + "]"
-            return token
-    return None
+            if not token.startswith("-"):
+                hosts.append("127.0.0.1" if token.isdigit() else _bind_host(token))
+                break
+    return hosts
 
 
-def validate_local_auto_login(bind_host: str | None = None, env: dict[str, str] | None = None) -> None:
-    """Fail fast if ERGONAUT_LOCAL_AUTO_LOGIN is enabled outside a loopback local host."""
+def validate_local_auto_login(
+    bind_host: str | None = None,
+    env: dict[str, str] | None = None,
+    *,
+    argv: list[str] | None = None,
+    allowed_hosts: list[str] | None = None,
+    require_bind_host: bool = False,
+    proxy_settings: Any = None,
+) -> None:
+    """Validate every bind source and effective host/proxy settings before auto-login."""
     source = os.environ if env is None else env
     if not local_auto_login_enabled(source):
         return
@@ -163,25 +184,38 @@ def validate_local_auto_login(bind_host: str | None = None, env: dict[str, str] 
     if runtime != "local" and source.get("CELERY_BROKER_URL", "").strip():
         raise ValueError("ERGONAUT_LOCAL_AUTO_LOGIN cannot be enabled when CELERY_BROKER_URL is set")
 
-    allowed_raw = source.get("ERGONAUT_ALLOWED_HOSTS", "").strip()
-    if allowed_raw:
-        hosts = [h.strip() for h in allowed_raw.split(",") if h.strip()]
-        bad = [h for h in hosts if not is_loopback_host(h)]
-        if bad:
-            raise ValueError(f"ERGONAUT_LOCAL_AUTO_LOGIN requires loopback ERGONAUT_ALLOWED_HOSTS, rejected: {bad!r}")
+    from django.conf import settings
 
-    candidate = (
-        bind_host
-        or source.get("ERGONAUT_BIND_HOST")
-        or source.get("UVICORN_HOST")
-        or source.get("ERGONAUT_HOST")
-        or _argv_bind_host()
-    )
-    if candidate is not None and not is_loopback_host(candidate):
-        raise ValueError(
-            f"ERGONAUT_LOCAL_AUTO_LOGIN refuses non-loopback bind host {candidate!r}; "
-            "only 127.0.0.1, localhost, or ::1 is allowed"
+    effective_settings = proxy_settings if proxy_settings is not None else (settings if settings.configured else None)
+    if allowed_hosts is None:
+        allowed_hosts = (
+            effective_settings.ALLOWED_HOSTS
+            if effective_settings is not None
+            else source.get("ERGONAUT_ALLOWED_HOSTS", "127.0.0.1,localhost,::1").split(",")
         )
+    host_sets = [allowed_hosts]
+    if "ERGONAUT_ALLOWED_HOSTS" in source:
+        host_sets.append(source["ERGONAUT_ALLOWED_HOSTS"].split(","))
+    for hosts in host_sets:
+        if not hosts or any(not is_loopback_host(host) for host in hosts):
+            raise ValueError("ERGONAUT_LOCAL_AUTO_LOGIN requires exclusively loopback ALLOWED_HOSTS")
+
+    if source.get("ERGONAUT_BEHIND_TLS_PROXY", "").strip().lower() in _TRUTHY or any(
+        getattr(effective_settings, key, False)
+        for key in ("SECURE_PROXY_SSL_HEADER", "USE_X_FORWARDED_HOST", "USE_X_FORWARDED_PORT")
+    ):
+        raise ValueError("ERGONAUT_LOCAL_AUTO_LOGIN refuses proxy trust settings")
+
+    candidates = _argv_bind_hosts(argv)
+    if bind_host is not None:
+        candidates.append(bind_host)
+    candidates.extend(
+        source[key] for key in ("ERGONAUT_BIND_HOST", "UVICORN_HOST", "ERGONAUT_HOST", "HOST") if key in source
+    )
+    if any(not is_loopback_host(host) for host in candidates):
+        raise ValueError(f"ERGONAUT_LOCAL_AUTO_LOGIN refuses non-loopback bind host in {candidates!r}")
+    if require_bind_host and not candidates:
+        raise ValueError("ERGONAUT_LOCAL_AUTO_LOGIN requires an established loopback bind host")
 
 
 @dataclass(eq=False)
@@ -388,9 +422,10 @@ class LocalDispatcher:
         self.task_workers = (
             max(1, task_workers) if task_workers is not None else _positive_int_env("ERGONAUT_LOCAL_TASK_WORKERS", 4)
         )
-        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._started = False
         self._stopping = False
+        self._draining = False
         self.turn_pool: ThreadPoolExecutor | None = None
         self.bot_task_pool: ThreadPoolExecutor | None = None
 
@@ -398,12 +433,14 @@ class LocalDispatcher:
         self._timer_heap: list[tuple[float, int, _ScheduledWork]] = []
         self._timer_seq = itertools.count()
         self._timer_thread: threading.Thread | None = None
-        self._inflight_futures: set[Future] = set()
+        self._inflight_futures: dict[Future, _ScheduledWork] = {}
         self._futures_lock = threading.Lock()
 
     def start(self) -> None:
         with self._lifecycle_lock:
-            if self._started and not self._stopping:
+            if self._draining:
+                raise RuntimeError("Local dispatcher is shutting down")
+            if self._started:
                 return
             self._stopping = False
             self.turn_pool = ThreadPoolExecutor(
@@ -426,10 +463,9 @@ class LocalDispatcher:
         with self._lifecycle_lock:
             if self._stopping:
                 return False
-            if self._started:
-                return True
-        self.start()
-        return True
+            if not self._started:
+                self.start()
+            return True
 
     def pool_for(self, task: Any, queue: str | None = None) -> str:
         name = _task_name(task)
@@ -466,6 +502,10 @@ class LocalDispatcher:
     ) -> LocalTaskResult:
         kw = dict(kwargs or {})
         res = result or LocalTaskResult(task_id=task_id)
+        with self._lifecycle_lock:
+            if self._stopping:
+                res.cancel()
+                return res
         pool_name = self.pool_for(task, queue=queue)
         delay = _resolve_delay(countdown=countdown, eta=eta)
         work = _ScheduledWork(
@@ -536,12 +576,16 @@ class LocalDispatcher:
                 work.result.cancel()
                 return
             with self._futures_lock:
-                self._inflight_futures.add(future)
-            future.add_done_callback(self._discard_future)
+                self._inflight_futures[future] = work
+            future.add_done_callback(lambda completed: self._discard_future(completed, work))
 
-    def _discard_future(self, future: Future) -> None:
+    def _discard_future(self, future: Future, work: _ScheduledWork) -> None:
+        if future.cancelled():
+            work.result.cancel()
+        elif (exc := future.exception()) is not None:
+            work.result.set_exception(exc)
         with self._futures_lock:
-            self._inflight_futures.discard(future)
+            self._inflight_futures.pop(future, None)
 
     def _execute(self, work: _ScheduledWork) -> None:
         from celery.exceptions import Retry
@@ -598,33 +642,53 @@ class LocalDispatcher:
         with self._timer_cond:
             return len(self._timer_heap)
 
-    def shutdown(self, *, wait: bool = True, timeout: float = 10.0) -> None:
+    def begin_shutdown(self) -> None:
         with self._lifecycle_lock:
-            if not self._started and not self._stopping:
-                return
             self._stopping = True
-            turn_pool = self.turn_pool
-            bot_task_pool = self.bot_task_pool
+            self._draining = True
+
+    def shutdown(self, *, wait: bool = True, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
+        self.begin_shutdown()
+        with self._lifecycle_lock:
+            pools = (self.turn_pool, self.bot_task_pool)
             timer_thread = self._timer_thread
-
         with self._timer_cond:
-            while self._timer_heap:
-                _, _, item = heapq.heappop(self._timer_heap)
-                item.result.cancel()
+            pending_timers = [item for _, _, item in self._timer_heap]
+            self._timer_heap.clear()
             self._timer_cond.notify_all()
+        for item in pending_timers:
+            item.result.cancel()
+        # Cooperative stop uses the same process-local flags checked by live turns.
+        from django_ergo.bots import messaging
 
-        if timer_thread is not None and timer_thread.is_alive():
-            timer_thread.join(timeout=min(timeout, 5.0))
+        from ergonaut.apps.bots import tasks
 
-        for pool in (turn_pool, bot_task_pool):
+        session_ids = [key for key, lock in list(messaging._session_locks.items()) if lock.locked()]
+        for session_id in session_ids:
+            tasks.set_stop(session_id)
+        for pool in pools:
             if pool is not None:
-                pool.shutdown(wait=wait, cancel_futures=True)
-
+                pool.shutdown(wait=False, cancel_futures=True)
+        if wait:
+            if timer_thread is not None and timer_thread.is_alive():
+                timer_thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            with self._futures_lock:
+                active = set(self._inflight_futures)
+            if active:
+                _, stuck = wait_futures(active, timeout=max(0.0, deadline - time.monotonic()))
+                if stuck:
+                    with self._futures_lock:
+                        names = [
+                            _task_name(self._inflight_futures[f].task) for f in stuck if f in self._inflight_futures
+                        ]
+                    logger.warning("Local shutdown grace period exceeded; stuck tasks: %s", names)
         with self._lifecycle_lock:
             self.turn_pool = None
             self.bot_task_pool = None
             self._timer_thread = None
             self._started = False
+            self._draining = False
 
 
 class LocalScheduler:
@@ -772,6 +836,7 @@ class LocalRunner:
         self.enable_boot_recovery = enable_boot_recovery
         self._lock = threading.Lock()
         self._started = False
+        self._shutting_down = False
 
     @property
     def started(self) -> bool:
@@ -780,6 +845,8 @@ class LocalRunner:
 
     def start(self) -> LocalRunner:
         with self._lock:
+            if self._shutting_down:
+                raise RuntimeError("Local runner is shutting down")
             if self._started:
                 return self
             self.notifier.reopen()
@@ -814,11 +881,18 @@ class LocalRunner:
         )
 
     def shutdown(self, *, wait: bool = True, timeout: float = 10.0) -> None:
+        deadline = time.monotonic() + max(0.0, timeout)
         with self._lock:
+            self._shutting_down = True
             self._started = False
-        self.scheduler.stop(timeout=min(timeout, 5.0))
-        self.notifier.close_all()
-        self.dispatcher.shutdown(wait=wait, timeout=timeout)
+            self.dispatcher.begin_shutdown()
+        try:
+            self.scheduler.stop(timeout=max(0.0, deadline - time.monotonic()) if wait else 0.0)
+            self.notifier.close_all()
+            self.dispatcher.shutdown(wait=wait, timeout=max(0.0, deadline - time.monotonic()))
+        finally:
+            with self._lock:
+                self._shutting_down = False
         logger.info("Stopped LocalRunner")
 
 
@@ -831,10 +905,11 @@ def get_local_runner() -> LocalRunner:
 
 
 def shutdown_local_runner(*, wait: bool = True, timeout: float = 10.0) -> None:
-    global _runner
+    # Retain the stopped singleton until an explicit start; dispatch cannot revive it.
     with _runner_lock:
         runner = _runner
-        _runner = None
+        if runner is not None:
+            runner.dispatcher.begin_shutdown()
     if runner is not None:
         runner.shutdown(wait=wait, timeout=timeout)
 
