@@ -237,7 +237,7 @@ RUN uv pip install --no-cache-dir "/ergo[legacy,bots,browser,images,observabilit
     && uv pip install --python /app/.voice-venv/bin/python --no-cache-dir --no-deps /ergo \
     && rm -rf /ergo
 
-COPY ergonaut/pyproject.toml ergonaut/README.md ergonaut/manage.py /app/
+COPY ergonaut/pyproject.toml ergonaut/README.md ergonaut/manage.py ergonaut/build_frontend.py ergonaut/build_backend.py /app/
 COPY ergonaut/infra/ /app/infra
 COPY ergonaut/ergonaut/ /app/ergonaut
 # The pods run as uid 1000 with HOME=/home/dev; name that user so ssh, git and

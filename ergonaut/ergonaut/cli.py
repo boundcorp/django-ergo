@@ -1,5 +1,6 @@
 """The ``ergonaut`` command.
 
+ergonaut init     # initialize a private local owner, bot and API credentials
 ergonaut up       # everything in one process tree; see ergonaut/up.py
 ergonaut up --local  # single-process local runtime (no Redis/Celery/Garage)
 ergonaut web      # migrate, then serve the web app, API, admin and webhooks
@@ -52,12 +53,20 @@ def remote(argv: list[str]) -> int:
     return module.main(argv)
 
 
+def remote_main() -> int:
+    return remote(sys.argv[1:])
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv or argv[0] in {"-h", "--help", "help"}:
         print(USAGE)
         return 0
     command, rest = argv[0], argv[1:]
+    if command == "init":
+        from ergonaut.init import initialize
+
+        return initialize(rest)
     if command == "remote":
         return remote(rest)
     if command != "up":

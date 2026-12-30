@@ -204,8 +204,17 @@ INSTALLED_APPS = [
     "ergonaut.apps.vault",
 ]
 
+
 # The built web app (npm run build in frontend/), served for unknown paths.
-FRONTEND_DIST = os.environ.get("FRONTEND_DIST", os.path.join(os.path.dirname(__file__), "../../frontend/dist"))
+def frontend_dist():
+    override = os.environ.get("FRONTEND_DIST")
+    if override:
+        return override
+    editable = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    return str(editable if editable.is_dir() else Path(__file__).resolve().parents[1] / "frontend_dist")
+
+
+FRONTEND_DIST = frontend_dist()
 
 # Ergo. Bots' webhooks are served at /hooks/; ERGONAUT_PUBLIC_URL is this
 # server's public address, e.g. https://ergonaut.example.com.
@@ -567,7 +576,14 @@ CELERY_TASK_ROUTES = {
 # A worker reserves one task per free slot, not four: a task behind a long turn in one
 # slot's buffer would wait for that turn even with other slots free.
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
-from celery.schedules import crontab  # noqa: E402
+try:
+    from celery.schedules import crontab
+except ModuleNotFoundError as exc:
+    if exc.name != "celery" or os.environ.get("ERGONAUT_RUNTIME") != "local":
+        raise
+
+    from ergonaut.task_adapter import local_crontab as crontab
+
 
 CELERY_BEAT_SCHEDULE = {
     # Bot threads idle past their bot's sessions.archive_after_days.

@@ -29,7 +29,15 @@ from django_ergo.bots import archival, messaging, recurring_wakes, webhooks
 from django_ergo.bots.pages import text_page, view_kind
 from django_ergo.bots.registry import may_use
 from django_ergo.bots.runtime import Bot
-from django_ergo.bots.tags import TagError, TagHints, active_tag_entries, filter_sessions, set_tags, tag_hints_for
+from django_ergo.bots.tags import (
+    TagError,
+    TagHints,
+    active_tag_entries,
+    filter_sessions,
+    set_tags,
+    slugify_tag_value,
+    tag_hints_for,
+)
 from django_ergo.bots.todos import get_todos
 from django_ergo.bots.wakes import pending_wakes
 from django_ergo.conversation import roles
@@ -1075,6 +1083,115 @@ async def get_session(request, session_id) -> ConversationSession:
 
 
 # -- endpoints ---------------------------------------------------------------
+
+
+class SpokeReportIn(Schema):
+    repo: str
+    summary: str
+    tags: list[str] = []
+    branch: str = ""
+    default_branch: str = ""
+    repo_root: str = ""
+    bot: str = ""
+    title: str = ""
+    session_id: uuid.UUID | None = None
+    status: Literal["active", "completed"] = "active"
+    pr_url: str = ""
+    source: str = "antigravity-desktop"
+
+    @field_validator("summary")
+    @classmethod
+    def nonempty_summary(cls, value):
+        if not value.strip():
+            raise ValueError("summary must not be empty")
+        return value.strip()
+
+
+@router.post("/bots/spoke/report-work", auth=user_auth)
+def report_work(request, data: SpokeReportIn):
+    from ergonaut.api.spoke import project_identity, sync_dev_project
+
+    try:
+        project = project_identity(
+            data.repo, repo_root=data.repo_root, branch=data.branch, default_branch=data.default_branch
+        )
+    except ValueError as exc:
+        raise HttpError(400, str(exc)) from None
+    allowed = [bot for bot in registry() if may_use(bot, request.auth)]
+    target = data.bot or next((bot.name for bot in allowed if bot.name == "devbox"), allowed[0].name if allowed else "")
+    found = get_bot(target, request.auth)
+    title = data.title.strip()[:200]
+    with transaction.atomic():
+        if data.session_id:
+            # Even a superuser cannot write a different owner's spoke session.
+            session = (
+                ConversationSession.objects.select_for_update()
+                .filter(pk=data.session_id, user=request.auth, bot_name=target, metadata__spoke__isnull=False)
+                .first()
+            )
+            if session is None:
+                raise HttpError(404, "No owned spoke session")
+        else:
+            session = ConversationSession.objects.create(
+                user=request.auth,
+                bot_name=target,
+                engine_type=found.definition.engine_type,
+                transport_type="api",
+                status=data.status,
+                metadata={"bot_role": "thread"},
+            )
+        title = title or session.user_title or project["name"][:200]
+        session.user_title = title
+        session.status = data.status
+        session.metadata = {
+            **session.metadata,
+            "spoke": {
+                "summary": data.summary,
+                "source": data.source,
+                "pr_url": data.pr_url,
+                "project": project,
+            },
+        }
+        session.save(update_fields=["user_title", "status", "metadata", "updated_at"])
+        try:
+            set_tags(
+                session,
+                add=[
+                    "spoke",
+                    "antigravity" if data.source == "antigravity-desktop" else slugify_tag_value(data.source),
+                    *(tag.strip().lower() for tag in data.tags),
+                ],
+                source="user",
+                actor=request.auth.get_username(),
+            )
+        except TagError as exc:
+            raise HttpError(400, str(exc)) from None
+        worker, _ = Worker.objects.update_or_create(
+            bot_name=target,
+            function="spoke:antigravity",
+            session=session,
+            defaults={
+                "title": title,
+                "status": "completed" if data.status == "completed" else "running",
+                "progress": data.summary,
+                "notify": False,
+                "state": {"project": project},
+                "completed_at": timezone.now() if data.status == "completed" else None,
+            },
+        )
+    synced = False
+    try:
+        synced = sync_dev_project(found, session)
+    except Exception:
+        logger.exception("Spoke project sync failed for bot %s", target)
+    return {
+        "session_id": str(session.id),
+        "worker_id": str(worker.id),
+        "bot": target,
+        "status": session.status,
+        "project": project,
+        "dev_project_synced": synced,
+    }
 
 
 @router.get("/bots", response=list[BotOut])

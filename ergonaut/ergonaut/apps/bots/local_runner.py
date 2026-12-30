@@ -588,8 +588,9 @@ class LocalDispatcher:
             self._inflight_futures.pop(future, None)
 
     def _execute(self, work: _ScheduledWork) -> None:
-        from celery.exceptions import Retry
         from django.db import close_old_connections, connections
+
+        from ergonaut.task_adapter import Retry
 
         task = work.task
         task_name = _task_name(task)
@@ -742,7 +743,13 @@ class LocalScheduler:
             return {}
 
     def resolve_task(self, task_name: str):
-        from ergonaut.celery import app
+        from ergonaut import celery_app as app
+
+        if app is None:
+            from ergonaut.apps.bots import tasks  # noqa: F401 - register local tasks
+            from ergonaut.task_adapter import local_tasks
+
+            return local_tasks.get(task_name)
 
         if not self._tasks_imported:
             with contextlib.suppress(Exception):

@@ -80,3 +80,43 @@ workers and coding agents, wakes, schedules and async messages. See
 "Metrics" in `../docs/ergonaut.md`. Grafana dashboards are in
 `docs/dashboards/`; `.github/workflows/sync-grafana-dashboards.yml` installs
 them.
+
+## Local single-owner install
+
+```bash
+uv tool install 'ergonaut[local]'
+ergonaut init
+ergonaut up --local
+# Another terminal:
+ergonaut remote status --ensure-up
+ergonaut remote report-work --cwd . --summary "Implemented the upload fix" --tags fix
+```
+
+The local runtime uses embedded PostgreSQL and in-process workers. Celery and
+Redis are optional: distributed hosts install `ergonaut[distributed]`; `make
+venv` and CI request that extra, while Docker retains its frozen requirements.
+Initialization creates a private data directory (0700), a starter `dev` bot,
+a local owner and API credentials in `~/.config/ergonaut/remote.json` (0600).
+It prints only a key hint. Set provider credentials for the starter bot's model
+before sending a turn. Add `--orca` at initialization for optional Orca workers.
+
+Use `ergonaut init --dir PATH --remote-config FILE --port 8822` to customize
+locations; export the same `DATA_DIR` / `ERGONAUT_REMOTE_CONFIG` for subsequent
+commands. Reinitialization preserves the bot and other saved servers;
+`--force` replaces the starter and `--no-default` preserves the default server.
+`status --ensure-up` starts only loopback servers and writes
+`$DATA_DIR/ergonaut-local.log`; authentication failures do not start a server.
+
+The bundled `ergonaut-local` and `ergo-client` agent skills document safe
+approval snapshots and `report-work` updates. Reuse the returned session UUID
+with `report-work --session UUID` when updating a desktop spoke.
+
+## Building packages
+
+`make frontend_bundle` installs/builds the shared chat UI and Vite frontend.
+`uv build` bundles the SPA under `ergonaut/frontend_dist`; it builds missing
+assets with npm when building from the checkout. The sdist already contains
+the assets, so installing it requires no Node. Editable installs use
+`frontend/dist`; packaged installs use the bundle, and `FRONTEND_DIST` overrides
+both. Docker continues to build and serve `/app/frontend/dist` independently.
+When using `poetry build` directly, run `make frontend_bundle` first.
