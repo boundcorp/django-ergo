@@ -30,6 +30,7 @@ __all__ = [
     "Assistant",
     "AttemptKind",
     "AttemptTelemetry",
+    "BotReplyAssistant",
     "FunctionToolkit",
     "MediaPart",
     "SpendCheckResult",
@@ -41,7 +42,21 @@ __all__ = [
     "ToolDef",
     "UncertainTransportError",
     "is_zero_cash_mode",
+    "make_async_assistant_mixin",
     "resolve_engine_spec",
     "tool",
     "zero_cash_mode",
 ]
+
+
+def __getattr__(name: str):
+    if name == "BotReplyAssistant":
+        from django_ergo.assistants.bot_reply import BotReplyAssistant
+
+        return BotReplyAssistant
+    if name == "make_async_assistant_mixin":
+        from django_ergo.assistants.async_task import make_async_assistant_mixin
+
+        return make_async_assistant_mixin
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

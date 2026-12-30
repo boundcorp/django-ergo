@@ -57,6 +57,7 @@ __all__ = [
     "ExecutionLease",
     "advisory_lock_id",
     "get_registered_async_tasks",
+    "make_async_assistant_mixin",
     "make_async_task_admin_mixin",
     "make_async_task_mixin",
     "reap_all_stale_tasks",
@@ -76,6 +77,10 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name == "make_async_assistant_mixin":
+        from django_ergo.assistants.async_task import make_async_assistant_mixin
+
+        return make_async_assistant_mixin
     if name in (
         "run_model_async_task",
         "run_model_async_task_acks_late",
