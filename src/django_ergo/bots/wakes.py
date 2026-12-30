@@ -40,11 +40,15 @@ from __future__ import annotations
 
 import logging
 import uuid
+from contextlib import suppress
+from dataclasses import dataclass
+from dataclasses import field
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import TYPE_CHECKING
 from typing import Any
+from typing import Literal
 
 from django.db import IntegrityError
 from django.db import transaction
@@ -59,6 +63,8 @@ from django_ergo.conversation.models import Wake
 from django_ergo.conversation.models import WakeStatus
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Mapping
     from datetime import tzinfo
 
     from django_ergo.bots.registry import BotRegistry
@@ -77,6 +83,73 @@ HUMAN_KINDS = ("django_user", "telegram_user")
 SOURCE = "wake"
 SOURCE_LABEL = "Self-wake"
 FIRE_BATCH = 100
+GATE_CLAIM_LEASE_SECONDS = 90
+DEFAULT_GATE_EXTENSION_SECONDS = 5 * 60
+_GATE_METADATA_KEY = "_wake_gate"
+
+
+@dataclass(frozen=True)
+class PreWakeGateContext:
+    """Inputs supplied to a registered pre-wake gate."""
+
+    wake: Wake
+    now: datetime
+    registry: BotRegistry | None
+    extension_count: int
+    watch_started_at: datetime
+    fingerprints: Mapping[str, str]
+
+
+@dataclass(frozen=True)
+class PreWakeGateDecision:
+    """Outcome of a pre-wake gate evaluation."""
+
+    action: Literal["skip", "extend", "fire"]
+    reason: str = ""
+    diagnosis: str = ""
+    fingerprints: Mapping[str, str] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _RegisteredPreWakeGate:
+    name: str
+    evaluate: Callable[[PreWakeGateContext], PreWakeGateDecision]
+    applies: Callable[[Wake, BotRegistry | None], bool] | None = None
+    recheck: (
+        Callable[[PreWakeGateContext, PreWakeGateDecision], PreWakeGateDecision | None]
+        | None
+    ) = None
+
+
+_PRE_WAKE_GATES: dict[str, _RegisteredPreWakeGate] = {}
+
+
+def register_pre_wake_gate(
+    name: str,
+    gate: Callable[[PreWakeGateContext], PreWakeGateDecision],
+    *,
+    applies: Callable[[Wake, BotRegistry | None], bool] | None = None,
+    recheck: Callable[
+        [PreWakeGateContext, PreWakeGateDecision], PreWakeGateDecision | None
+    ]
+    | None = None,
+) -> None:
+    """Register a pluggable pre-wake gate evaluated before firing a due wake."""
+    _PRE_WAKE_GATES[name] = _RegisteredPreWakeGate(
+        name=name, evaluate=gate, applies=applies, recheck=recheck
+    )
+
+
+def unregister_pre_wake_gate(name: str) -> None:
+    """Remove a registered pre-wake gate by name."""
+    _PRE_WAKE_GATES.pop(name, None)
+
+
+def clear_pre_wake_gates() -> None:
+    """Remove all registered pre-wake gates (primarily for test isolation)."""
+    _PRE_WAKE_GATES.clear()
+
 
 LATER_DESCRIPTION = f"""\
 Schedule one automated turn of your own in this chat, delay_minutes from now
@@ -272,7 +345,7 @@ def _already_pending(wake: Wake | None) -> str:
 
 def _cancel_queued_fired(
     session: ConversationSession, *, wake_id: uuid.UUID | None = None
-) -> int:
+) -> list[uuid.UUID]:
     qs = Wake.objects.filter(
         session=session,
         status=WakeStatus.FIRED,
@@ -280,7 +353,7 @@ def _cancel_queued_fired(
     )
     if wake_id is not None:
         qs = qs.filter(id=wake_id)
-    cancelled = 0
+    cancelled_ids: list[uuid.UUID] = []
     for wake in qs:
         if ThreadMessage.objects.filter(
             id=wake.thread_message_id, status=ThreadMessageStatus.QUEUED
@@ -288,8 +361,8 @@ def _cancel_queued_fired(
             Wake.objects.filter(id=wake.id, status=WakeStatus.FIRED).update(
                 status=WakeStatus.CANCELLED, updated_at=timezone.now()
             )
-            cancelled += 1
-    return cancelled
+            cancelled_ids.append(wake.id)
+    return cancelled_ids
 
 
 def _wake_mismatch_message(session: ConversationSession, target_id: str) -> str:
@@ -317,32 +390,215 @@ def cancel(session: ConversationSession, wake_id: str | None = None) -> int:
         except (ValueError, AttributeError):
             raise ValueError(_wake_mismatch_message(session, target_id)) from None
 
+        pending_ids = list(
+            Wake.objects.filter(
+                session=session, id=target_uuid, status=WakeStatus.PENDING
+            ).values_list("id", flat=True)
+        )
         cancelled = Wake.objects.filter(
             session=session, id=target_uuid, status=WakeStatus.PENDING
         ).update(status=WakeStatus.CANCELLED, updated_at=timezone.now())
-        cancelled += _cancel_queued_fired(session, wake_id=target_uuid)
+        queued_ids = _cancel_queued_fired(session, wake_id=target_uuid)
+        cancelled += len(queued_ids)
         if not cancelled:
             raise ValueError(_wake_mismatch_message(session, target_id))
+        _clear_gate_state(session.pk, [*pending_ids, *queued_ids])
         _notify(session)
         return cancelled
 
+    pending_ids = list(
+        Wake.objects.filter(session=session, status=WakeStatus.PENDING).values_list(
+            "id", flat=True
+        )
+    )
     cancelled = Wake.objects.filter(session=session, status=WakeStatus.PENDING).update(
         status=WakeStatus.CANCELLED, updated_at=timezone.now()
     )
-    cancelled += _cancel_queued_fired(session)
+    queued_ids = _cancel_queued_fired(session)
+    cancelled += len(queued_ids)
     if cancelled:
+        _clear_gate_state(session.pk, [*pending_ids, *queued_ids])
         _notify(session)
     return cancelled
 
 
-# -- firing ------------------------------------------------------------------
+# -- gate state & firing -----------------------------------------------------
+
+
+def _aligned_datetime(dt: datetime, ref: datetime) -> datetime:
+    if timezone.is_aware(ref) and timezone.is_naive(dt):
+        return dt.replace(tzinfo=UTC)
+    if timezone.is_naive(ref) and timezone.is_aware(dt):
+        return timezone.make_naive(dt)
+    return dt
+
+
+def _read_gate_state(
+    session: ConversationSession, wake_id: uuid.UUID
+) -> dict[str, Any]:
+    meta = session.metadata if isinstance(session.metadata, dict) else {}
+    gates = meta.get(_GATE_METADATA_KEY)
+    if not isinstance(gates, dict):
+        return {}
+    entry = gates.get(str(wake_id))
+    return dict(entry) if isinstance(entry, dict) else {}
+
+
+def _write_gate_state(
+    session_id: uuid.UUID, wake_id: uuid.UUID, state: dict[str, Any]
+) -> None:
+    with transaction.atomic():
+        locked = ConversationSession.objects.select_for_update().get(pk=session_id)
+        meta = dict(locked.metadata or {})
+        gates = dict(meta.get(_GATE_METADATA_KEY) or {})
+        gates[str(wake_id)] = state
+        meta[_GATE_METADATA_KEY] = gates
+        locked.metadata = meta
+        locked.save(update_fields=["metadata", "updated_at"])
+
+
+def _clear_gate_state(session_id: uuid.UUID, wake_ids: list[uuid.UUID]) -> None:
+    if not wake_ids:
+        return
+    keys = [str(wid) for wid in wake_ids]
+    with transaction.atomic():
+        locked = (
+            ConversationSession.objects.select_for_update()
+            .filter(pk=session_id)
+            .first()
+        )
+        if locked is None or not isinstance(locked.metadata, dict):
+            return
+        gates = locked.metadata.get(_GATE_METADATA_KEY)
+        if not isinstance(gates, dict) or not any(k in gates for k in keys):
+            return
+        meta = dict(locked.metadata)
+        updated_gates = dict(gates)
+        for key in keys:
+            updated_gates.pop(key, None)
+        if updated_gates:
+            meta[_GATE_METADATA_KEY] = updated_gates
+        else:
+            meta.pop(_GATE_METADATA_KEY, None)
+        locked.metadata = meta
+        locked.save(update_fields=["metadata", "updated_at"])
+
+
+def _resolve_extension_delay_seconds(
+    original_due_at: datetime,
+    created_at: datetime,
+    gate_state: dict[str, Any],
+) -> float:
+    from django_ergo.settings import api_settings
+
+    raw = gate_state.get("delay_seconds")
+    if isinstance(raw, int | float) and not isinstance(raw, bool) and raw > 0:
+        seconds = float(raw)
+    else:
+        aligned_created = _aligned_datetime(created_at, original_due_at)
+        seconds = (original_due_at - aligned_created).total_seconds()
+        if seconds <= 0:
+            default_seconds = getattr(
+                api_settings,
+                "WAKE_LIVENESS_DEFAULT_EXTENSION_SECONDS",
+                DEFAULT_GATE_EXTENSION_SECONDS,
+            )
+            seconds = float(default_seconds or DEFAULT_GATE_EXTENSION_SECONDS)
+    min_s = MIN_DELAY.total_seconds()
+    max_s = MAX_DELAY.total_seconds()
+    return min(max(seconds, min_s), max_s)
+
+
+def _gate_applies(
+    entry: _RegisteredPreWakeGate, wake: Wake, registry: BotRegistry | None
+) -> bool:
+    if entry.applies is None:
+        return True
+    try:
+        return bool(entry.applies(wake, registry))
+    except Exception:  # noqa: BLE001 — fail-open to normal wake
+        logger.warning(
+            "Pre-wake gate %s applies() failed for wake %s; failing open",
+            entry.name,
+            wake.id,
+            exc_info=True,
+        )
+        return False
+
+
+def _evaluate_gates(
+    gates: list[_RegisteredPreWakeGate],
+    ctx: PreWakeGateContext,
+    extended: list[tuple[_RegisteredPreWakeGate, PreWakeGateDecision]],
+) -> PreWakeGateDecision:
+    decisions: list[PreWakeGateDecision] = []
+    for entry in gates:
+        try:
+            result = entry.evaluate(ctx)
+            decisions.append(result)
+            if result.action == "extend":
+                extended.append((entry, result))
+        except Exception as exc:  # noqa: BLE001 — fail-open to immediate wake
+            logger.warning(
+                "Pre-wake gate %s failed for wake %s; failing open",
+                entry.name,
+                ctx.wake.id,
+                exc_info=True,
+            )
+            decisions.append(
+                PreWakeGateDecision(
+                    action="fire",
+                    reason="gate_error",
+                    diagnosis=(
+                        f"Pre-wake gate {entry.name!r} failed ({type(exc).__name__}); "
+                        "failing open to coordinator wake."
+                    ),
+                )
+            )
+
+    fires = [d for d in decisions if d.action == "fire"]
+    if fires:
+        diagnoses = [d.diagnosis for d in fires if d.diagnosis]
+        return PreWakeGateDecision(
+            action="fire",
+            reason=fires[0].reason,
+            diagnosis="\n".join(diagnoses),
+        )
+    extends = [d for d in decisions if d.action == "extend"]
+    if extends:
+        merged_fps: dict[str, str] = {}
+        merged_metadata: dict[str, Any] = {}
+        for d in extends:
+            merged_fps.update(d.fingerprints)
+            merged_metadata.update(d.metadata)
+        return PreWakeGateDecision(
+            action="extend",
+            reason=extends[0].reason,
+            fingerprints=merged_fps,
+            metadata=merged_metadata,
+        )
+    return PreWakeGateDecision(action="skip")
+
+
+def _prime_registry(registry, *, failed=None):
+    from django_ergo.bots import webhooks
+
+    try:
+        reg = registry if registry is not None else webhooks.get_registry()
+        current = getattr(reg, "current", None)
+        return current() if callable(current) else reg
+    except Exception:  # noqa: BLE001
+        if failed is not None:
+            failed.append(True)
+        logger.warning("Failed to initialize bot registry before wake", exc_info=True)
+        return None
 
 
 def fire_due(
     now: datetime | None = None, registry: BotRegistry | None = None
 ) -> list[str]:
     """Fire every pending wake that is due. Returns the ids of those fired here
-    (a wake another process fired first is skipped)."""
+    (a wake another process fired first or silently extended is skipped)."""
     now = now or timezone.now()
     due = Wake.objects.filter(status=WakeStatus.PENDING, due_at__lte=now).order_by(
         "due_at"
@@ -354,37 +610,224 @@ def fire_due(
     ]
 
 
-def fire(
-    wake_id, *, now: datetime | None = None, registry: BotRegistry | None = None
-) -> Wake | None:
-    """Send one due wake's message to its chat, once. None when it isn't pending
-    and due (already fired, cancelled, or not yet due)."""
-    now = now or timezone.now()
-    with transaction.atomic():
-        # The claim: a concurrent firer waits on this row's lock, then matches nothing.
-        if not Wake.objects.filter(
-            id=wake_id, status=WakeStatus.PENDING, due_at__lte=now
-        ).update(status=WakeStatus.FIRED, fired_at=now, updated_at=now):
-            return None
-        wake = Wake.objects.select_related("session__user").get(id=wake_id)
-        try:
-            with transaction.atomic():
-                wake.thread_message = _send(wake, now, registry)
-        except Exception as exc:
-            logger.exception("Sending wake %s failed", wake_id)
-            wake.status = WakeStatus.FAILED
-            wake.error = str(exc) or type(exc).__name__
-        wake.save(update_fields=["status", "thread_message", "error", "updated_at"])
-    _notify(wake.session)
+def _commit_fire(
+    wake: Wake,
+    now: datetime,
+    registry: BotRegistry | None,
+    *,
+    diagnosis: str = "",
+) -> Wake:
+    wake.status = WakeStatus.FIRED
+    wake.fired_at = now
+    wake.updated_at = now
+    try:
+        with transaction.atomic():
+            wake.thread_message = _send(wake, now, registry, diagnosis=diagnosis)
+    except Exception as exc:
+        logger.exception("Sending wake %s failed", wake.id)
+        wake.status = WakeStatus.FAILED
+        wake.error = str(exc) or type(exc).__name__
+    wake.save(
+        update_fields=[
+            "status",
+            "fired_at",
+            "due_at",
+            "thread_message",
+            "error",
+            "updated_at",
+        ]
+    )
     return wake
 
 
-def _send(wake: Wake, now: datetime, registry: BotRegistry | None) -> ThreadMessage:
+def _fire(  # noqa: C901, PLR0912, PLR0915
+    wake_id, *, now: datetime | None = None, registry: BotRegistry | None = None
+) -> tuple[Wake, bool] | None:
+    """Process a due wake and return it with whether it fired, if changed."""
+    registry_failed = []
+    registry = _prime_registry(registry, failed=registry_failed)
+    now = now or timezone.now()
+    gates = list(_PRE_WAKE_GATES.values())
+    wake_snapshot: Wake | None = None
+    applicable: list[_RegisteredPreWakeGate] = []
+    original_due_at: datetime | None = None
+    lease_due_at: datetime | None = None
+    gate_state: dict[str, Any] = {}
+
+    with transaction.atomic():
+        # Claim under row lock; skip_locked prevents concurrent beat ticks from
+        # duplicating either pre-wake classification or firing.
+        wake = (
+            Wake.objects.select_for_update(skip_locked=True, of=("self",))
+            .select_related("session__user")
+            .filter(id=wake_id, status=WakeStatus.PENDING, due_at__lte=now)
+            .first()
+        )
+        if wake is None:
+            return None
+
+        gate_state = _read_gate_state(wake.session, wake.id)
+        if gate_state.get("claim_active"):
+            with suppress(KeyError, TypeError, ValueError):
+                wake.due_at = datetime.fromisoformat(
+                    gate_state["claim_original_due_at"]
+                )
+            _clear_gate_state(wake.session_id, [wake.id])
+            return (
+                _commit_fire(
+                    wake,
+                    now,
+                    registry,
+                    diagnosis="Previous pre-wake gate evaluation timed out; failing open.",
+                ),
+                True,
+            )
+
+        if (
+            not registry_failed
+            and gates
+            and not human_wrote_since(wake.session, wake.created_at)
+        ):
+            applicable = [g for g in gates if _gate_applies(g, wake, registry)]
+
+        if not applicable:
+            if _GATE_METADATA_KEY in (wake.session.metadata or {}):
+                _clear_gate_state(wake.session_id, [wake.id])
+            return (_commit_fire(wake, now, registry), True)
+
+        # Hold a short lease on due_at so external classifier/Orca reads run
+        # outside transaction.atomic() (required by Decisions spend accounting).
+        original_due_at = wake.due_at
+        lease_due_at = now + timedelta(seconds=GATE_CLAIM_LEASE_SECONDS)
+        wake.due_at = lease_due_at
+        wake.updated_at = now
+        wake.save(update_fields=["due_at", "updated_at"])
+        wake_snapshot = wake
+        _write_gate_state(
+            wake.session_id,
+            wake.id,
+            {
+                **gate_state,
+                "claim_active": True,
+                "claim_original_due_at": original_due_at.isoformat(),
+                "claim_started_at": now.isoformat(),
+            },
+        )
+
+    assert wake_snapshot is not None
+    assert original_due_at is not None
+    assert lease_due_at is not None
+
+    watch_started_raw = gate_state.get("watch_started_at")
+    watch_started_at = wake_snapshot.created_at
+    if isinstance(watch_started_raw, str) and watch_started_raw:
+        try:
+            watch_started_at = datetime.fromisoformat(watch_started_raw)
+        except ValueError:
+            watch_started_at = wake_snapshot.created_at
+
+    gate_ctx = PreWakeGateContext(
+        wake=wake_snapshot,
+        now=now,
+        registry=registry,
+        extension_count=int(gate_state.get("extensions") or 0),
+        watch_started_at=watch_started_at,
+        fingerprints=dict(gate_state.get("fingerprints") or {}),
+    )
+    extended = []
+    decision = _evaluate_gates(applicable, gate_ctx, extended)
+
+    with transaction.atomic():
+        wake = (
+            Wake.objects.select_for_update(of=("self",))
+            .select_related("session__user")
+            .filter(id=wake_id, status=WakeStatus.PENDING)
+            .first()
+        )
+        if wake is None or wake.due_at != lease_due_at:
+            return None
+
+        if decision.action == "extend" and human_wrote_since(
+            wake.session, wake.created_at
+        ):
+            decision = PreWakeGateDecision(
+                action="fire",
+                reason="human_wrote_since",
+                diagnosis=(
+                    "Human message arrived in chat since wake was scheduled; "
+                    "waking coordinator."
+                ),
+            )
+
+        if decision.action == "extend":
+            for entry, individual_decision in extended:
+                if entry.recheck is None:
+                    continue
+                try:
+                    checked = entry.recheck(gate_ctx, individual_decision)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "Pre-wake recheck failed; failing open", exc_info=True
+                    )
+                    checked = PreWakeGateDecision(
+                        action="fire",
+                        reason="recheck_error",
+                        diagnosis="Pre-wake recheck failed; failing open.",
+                    )
+                if checked is not None and checked.action == "fire":
+                    decision = checked
+                    break
+
+        if decision.action == "extend":
+            delay_seconds = _resolve_extension_delay_seconds(
+                original_due_at, wake.created_at, gate_state
+            )
+            wake.due_at = now + timedelta(seconds=delay_seconds)
+            wake.updated_at = now
+            wake.save(update_fields=["due_at", "updated_at"])
+            new_state = {
+                "extensions": int(gate_state.get("extensions") or 0) + 1,
+                "delay_seconds": delay_seconds,
+                "watch_started_at": _aligned_datetime(
+                    watch_started_at, now
+                ).isoformat(),
+                "fingerprints": {
+                    **dict(gate_state.get("fingerprints") or {}),
+                    **dict(decision.fingerprints),
+                },
+            }
+            _write_gate_state(wake.session_id, wake.id, new_state)
+            return (wake, False)
+
+        wake.due_at = original_due_at
+        _clear_gate_state(wake.session_id, [wake.id])
+        return (_commit_fire(wake, now, registry, diagnosis=decision.diagnosis), True)
+
+
+def fire(
+    wake_id, *, now: datetime | None = None, registry: BotRegistry | None = None
+) -> Wake | None:
+    """Fire or extend a due wake and notify after its transaction commits."""
+    result = _fire(wake_id, now=now, registry=registry)
+    if result is None:
+        return None
+    wake, fired = result
+    _notify(wake.session)
+    return wake if fired else None
+
+
+def _send(
+    wake: Wake,
+    now: datetime,
+    registry: BotRegistry | None,
+    *,
+    diagnosis: str = "",
+) -> ThreadMessage:
     from django_ergo.bots import messaging
 
     return messaging.send_event(
         wake.session,
-        wake_text(wake, now),
+        wake_text(wake, now, diagnosis=diagnosis),
         source=SOURCE,
         source_label=SOURCE_LABEL,
         registry=registry,
@@ -393,7 +836,7 @@ def _send(wake: Wake, now: datetime, registry: BotRegistry | None) -> ThreadMess
     )
 
 
-def wake_text(wake: Wake, now: datetime) -> str:
+def wake_text(wake: Wake, now: datetime, *, diagnosis: str = "") -> str:
     """The message a fired wake sends: the bot's note and what changed since."""
     tz = _user_timezone(wake.session)
     scheduled = _local(wake.created_at, tz)
@@ -412,13 +855,16 @@ def wake_text(wake: Wake, now: datetime) -> str:
         )
     else:
         more = f"This is wake {wake.chain} in a row (at most {MAX_CHAIN})."
-    return (
+    text = (
         f"[Self-wake: you scheduled this turn with ergo_wake_later at "
         f"{scheduled:%Y-%m-%d %H:%M %Z} ({minutes} min ago). It is not a message "
         "from the user.]\n"
         f"{meanwhile} {more}\n\n"
         f"Your note:\n{wake.note}"
     )
+    if diagnosis.strip():
+        text += f"\n\nPre-wake worker liveness check:\n{diagnosis.strip()}"
+    return text
 
 
 def _user_timezone(session: ConversationSession) -> tzinfo:
