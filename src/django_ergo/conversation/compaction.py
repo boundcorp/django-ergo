@@ -162,7 +162,9 @@ def apply_native_window(session, messages: list[dict]) -> list[dict]:
 
     if not isinstance(session, ConversationSession):
         return messages
-    if (session.compaction_config or {}).get("native_history") != "turn":
+    if (session.compaction_config or {}).get(
+        "native_history"
+    ) != "turn" and not getattr(session, "active_tag_scope", None):
         return messages
     system = [m for m in messages if m.get("role") == "system"]
     start = native_turn_start(messages) or 0

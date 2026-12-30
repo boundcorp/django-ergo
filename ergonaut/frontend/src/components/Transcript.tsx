@@ -8,6 +8,7 @@ import type {
   Compaction,
   Message,
   MessageIdentity,
+  MessageTagDef,
   RealtimeVoiceSession,
   SentCard,
   Worker,
@@ -1299,6 +1300,136 @@ function WorkTimeline({
 
 const EMPTY_ARRAY: never[] = []
 
+function findEchoMessage(messages: Message[], replyMessage: Message, replies: string[]): Message | undefined {
+  const replyTexts = replyMessage.blocks
+    .filter(isReplyUse)
+    .map(b => String((b.input as Reply).text ?? ''))
+    .filter(Boolean)
+  if (!replyTexts.length) return undefined
+  return messages.find(
+    m =>
+      m.line > replyMessage.line &&
+      m.role === 'assistant' &&
+      m.blocks.some(b => b.type === 'text' && echoesReply(b.text, replyTexts)),
+  )
+}
+
+function isFinalAssistantReplyMessage(msg: Message, partIndices: number[], replies: string[]): boolean {
+  if (msg.role !== 'assistant') return false
+  return partIndices.some(bi => {
+    const b = msg.blocks[bi]
+    if (!b) return false
+    if (isReplyUse(b)) return true
+    return b.type === 'text' && !echoesReply(b.text, replies)
+  })
+}
+
+function MessageTagFooter({
+  tags,
+  catalog,
+  targetLine,
+  alignRight,
+  onAdd,
+  onRemove,
+}: {
+  tags: string[]
+  catalog: MessageTagDef[]
+  targetLine: number
+  alignRight: boolean
+  onAdd?: (line: number, slug: string) => Promise<void> | void
+  onRemove?: (line: number, slug: string) => Promise<void> | void
+}) {
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const bySlug = useMemo(() => new Map(catalog.map(item => [item.slug, item])), [catalog])
+  const remaining = useMemo(() => catalog.filter(item => !tags.includes(item.slug)), [catalog, tags])
+  if (!tags.length && (!onAdd || !remaining.length)) return null
+
+  return (
+    <div
+      data-message-tags={targetLine}
+      className={`mt-1 flex flex-wrap items-center gap-1 ${alignRight ? 'justify-end' : 'justify-start'}`}
+    >
+      {tags.map(slug => {
+        const meta = bySlug.get(slug)
+        return (
+          <span
+            key={slug}
+            title={meta?.description || slug}
+            className="inline-flex items-center gap-1 rounded-full border border-stroke/60 bg-surface/60 px-2 py-0.5 text-[11px] leading-4 text-muted"
+          >
+            {meta?.icon && <span aria-hidden="true">{meta.icon}</span>}
+            <span>{meta?.label || slug}</span>
+            {onRemove && (
+              <button
+                type="button"
+                disabled={busy}
+                aria-label={`Remove tag ${meta?.label || slug}`}
+                onClick={async () => {
+                  setBusy(true)
+                  try {
+                    await onRemove(targetLine, slug)
+                  } finally {
+                    setBusy(false)
+                  }
+                }}
+                className="ml-0.5 rounded-full px-0.5 text-muted opacity-0 transition-opacity hover:text-danger focus-visible:opacity-100 group-hover/msg:opacity-100 disabled:opacity-40"
+              >
+                ×
+              </button>
+            )}
+          </span>
+        )
+      })}
+      {onAdd && remaining.length > 0 && (
+        <span className="relative inline-flex items-center">
+          <button
+            type="button"
+            disabled={busy}
+            aria-label="Add tag to message"
+            aria-expanded={pickerOpen}
+            onClick={() => setPickerOpen(open => !open)}
+            className="inline-flex h-5 items-center rounded-full border border-dashed border-stroke/70 px-1.5 text-[11px] leading-none text-muted opacity-0 transition-opacity hover:border-accent hover:text-ink focus-visible:opacity-100 group-hover/msg:opacity-100"
+          >
+            +
+          </button>
+          {pickerOpen && (
+            <div
+              role="menu"
+              aria-label="Select message tag"
+              className={`absolute bottom-full z-20 mb-1 flex min-w-40 flex-col rounded-card border border-stroke bg-surface p-1 shadow-lg ${
+                alignRight ? 'right-0' : 'left-0'
+              }`}
+            >
+              {remaining.map(item => (
+                <button
+                  key={item.slug}
+                  type="button"
+                  role="menuitem"
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true)
+                    try {
+                      await onAdd(targetLine, item.slug)
+                      setPickerOpen(false)
+                    } finally {
+                      setBusy(false)
+                    }
+                  }}
+                  className="flex items-center gap-1.5 rounded-control px-2 py-1 text-left text-xs text-ink hover:bg-raised disabled:opacity-50"
+                >
+                  {item.icon && <span aria-hidden="true">{item.icon}</span>}
+                  <span className="truncate">{item.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </span>
+      )}
+    </div>
+  )
+}
+
 export function Transcript({
   messages: rawMessages,
   calls,
@@ -1312,6 +1443,9 @@ export function Transcript({
   voiceSessions = EMPTY_ARRAY,
   calm = true,
   now,
+  messageTags = EMPTY_ARRAY,
+  onAddMessageTag,
+  onRemoveMessageTag,
 }: {
   messages: Message[]
   calls: Call[]
@@ -1325,6 +1459,9 @@ export function Transcript({
   highlight?: number | null // the line a link points at (#m-<line>)
   calm?: boolean // default true: collapse internal turn work into a single quiet disclosure row
   now?: number
+  messageTags?: MessageTagDef[]
+  onAddMessageTag?: (line: number, slug: string) => Promise<void> | void
+  onRemoveMessageTag?: (line: number, slug: string) => Promise<void> | void
 }) {
   const { sessions } = useContext(DirectoryContext)
   const location = useLocation()
@@ -1488,15 +1625,47 @@ export function Transcript({
                 </div>
               ) : null
             const isHuman = slot.turnIndex != null && isHumanTurnMessage(msg)
+            const isFinalAssistant =
+              slot.renderMode === 'parts' && isFinalAssistantReplyMessage(msg, slot.partIndices, replies)
+            const isConversational = isHuman || isFinalAssistant
+            const echoMsg =
+              isFinalAssistant && slot.partIndices.some(bi => isReplyUse(msg.blocks[bi]))
+                ? findEchoMessage(messages, msg, replies)
+                : undefined
+            const combinedTags = isConversational
+              ? Array.from(new Set([...(msg.tags ?? []), ...(echoMsg?.tags ?? [])]))
+              : []
+            const tagTargetLine = echoMsg?.line ?? msg.line
+            const handleRemoveTag =
+              isConversational && onRemoveMessageTag
+                ? async (_line: number, slug: string) => {
+                    const sourceLine = echoMsg?.tags?.includes(slug)
+                      ? echoMsg.line
+                      : msg.tags?.includes(slug)
+                        ? msg.line
+                        : tagTargetLine
+                    await onRemoveMessageTag(sourceLine, slug)
+                  }
+                : undefined
             return (
               <div
                 key={slot.key}
                 id={slot.showAnchor ? messageAnchor(msg.line) : undefined}
                 data-turn-index={isHuman ? slot.turnIndex! : undefined}
                 data-message-role={msg.role}
-                className={`empty:hidden ${slotIdx > 0 ? 'mt-2' : toolsOnly(msg) ? 'mt-2' : 'mt-6'} ${slot.showAnchor && effectiveHighlight === msg.line ? 'message-target' : ''}`}
+                className={`group/msg empty:hidden ${slotIdx > 0 ? 'mt-2' : toolsOnly(msg) ? 'mt-2' : 'mt-6'} ${slot.showAnchor && effectiveHighlight === msg.line ? 'message-target' : ''}`}
               >
                 {body}
+                {isConversational && (
+                  <MessageTagFooter
+                    tags={combinedTags}
+                    catalog={messageTags}
+                    targetLine={tagTargetLine}
+                    alignRight={msg.role === 'user'}
+                    onAdd={onAddMessageTag}
+                    onRemove={handleRemoveTag}
+                  />
+                )}
                 {slot.showSentFrom && sentFrom.has(msg.line) && (
                   <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
                     ↪ Sent to
@@ -1534,10 +1703,25 @@ export function Transcript({
         <div
           id={messageAnchor(message.line)}
           data-message-role={message.role}
-          className={`empty:hidden ${toolsOnly(message) && !starts.has(message.line) ? 'mt-1.5' : 'mt-6'} ${effectiveHighlight === message.line ? 'message-target' : ''}`}
+          className={`group/msg empty:hidden ${toolsOnly(message) && !starts.has(message.line) ? 'mt-1.5' : 'mt-6'} ${effectiveHighlight === message.line ? 'message-target' : ''}`}
         >
           {starts.has(message.line) && <CallHeader call={starts.get(message.line)!} />}
           {body}
+          {(isHumanTurnMessage(message) ||
+            isFinalAssistantReplyMessage(
+              message,
+              message.blocks.map((_, i) => i),
+              replies,
+            )) && (
+            <MessageTagFooter
+              tags={message.tags ?? []}
+              catalog={messageTags}
+              targetLine={message.line}
+              alignRight={message.role === 'user'}
+              onAdd={onAddMessageTag}
+              onRemove={onRemoveMessageTag}
+            />
+          )}
           {sentFrom.has(message.line) && (
             <div className="mt-1 flex flex-wrap items-center justify-end gap-1.5 text-xs text-muted">
               ↪ Sent to

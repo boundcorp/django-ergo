@@ -316,6 +316,7 @@ def push_message(
     authenticated_user_id=None,
     author_user_id=None,
     api_key_user_id=None,
+    active_tag_scope: list[str] | None = None,
 ) -> str:
     """Queue a message for the session's turn. Returns its id (to unsend it)."""
     item_id = uuid.uuid4().hex
@@ -327,6 +328,7 @@ def push_message(
             "authenticated_user_id": authenticated_user_id,
             "author_user_id": author_user_id,
             "api_key_user_id": api_key_user_id,
+            "active_tag_scope": list(active_tag_scope or []),
             "queued_at": time.time(),
         }
     )
@@ -966,12 +968,18 @@ def answer_inbox(session) -> None:
             try:
                 bot = loaded_bot(session)
                 attachments, uploads = take_uploads(session, attachment_ids)
+                scope: list[str] = []
+                for item in items:
+                    for tag in item.get("active_tag_scope") or []:
+                        if tag and tag not in scope:
+                            scope.append(tag)
                 async_to_sync(bot.ask)(
                     session,
                     message,
                     attachments=attachments or None,
                     author=authenticated_author(items, session),
                     control=control,
+                    active_tag_scope=scope or None,
                 )
             except Exception as exc:
                 logger.exception("Turn for session %s failed", session_id)
@@ -1114,6 +1122,7 @@ def queue_message(
     authenticated_user_id=None,
     author_user_id=None,
     api_key_user_id=None,
+    active_tag_scope: list[str] | None = None,
 ) -> bool:
     """Send a message: it steers the running turn, or starts one. ``interrupt`` stops the
     running turn first, so the message starts the next one. Returns as queue_turn does."""
@@ -1126,6 +1135,7 @@ def queue_message(
         authenticated_user_id=authenticated_user_id,
         author_user_id=author_user_id,
         api_key_user_id=api_key_user_id,
+        active_tag_scope=active_tag_scope,
     )
     return queue_turn(session_id)
 

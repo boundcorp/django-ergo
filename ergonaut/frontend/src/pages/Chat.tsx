@@ -1,5 +1,5 @@
 import { TurnStepper } from '../components/TurnStepper'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 import type {
   AttachmentFile,
@@ -7,12 +7,14 @@ import type {
   DelegatedRequest,
   IllustrationResult,
   Message,
+  MessageTagDef,
   Pin,
   PrLink,
   RecurringWake,
   RealtimeVoiceSession,
   SentCard,
   SessionDetail,
+  SessionMessageTagInventory,
   TagHints,
   Todo,
   Turn,
@@ -49,6 +51,7 @@ import { PoolPicker, PoolRefusalBanner } from '../components/Pools'
 import { PageViewer, Pins } from '../components/Pins'
 import { AttachmentView, isAudio, replySuggestions, Transcript } from '../components/Transcript'
 import { ModelLink, MobileSessionBar, SessionTitle, SuggestionChips, ThreadOptions } from '../components/ChatChrome'
+import { DirectoryContext } from '../components/BotIcon'
 import { InlineTagEditor } from '../components/ThreadTags'
 import { TodoButton, TodoList } from '../components/TodoList'
 import { WakeNotice } from '../components/WakeNotice'
@@ -198,15 +201,48 @@ export function Chat({ onChange }: { onChange: () => void }) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [poolsChanged, setPoolsChanged] = useState(0)
   const [tagHints, setTagHints] = useState<TagHints | null>(null)
+  const [messageTags, setMessageTags] = useState<MessageTagDef[]>([])
+  const [tagInventory, setTagInventory] = useState<SessionMessageTagInventory[]>([])
+  const [search, setSearch] = useSearchParams()
+  const activeTags = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          search
+            .getAll('tag')
+            .flatMap(raw => raw.split(','))
+            .map(s => s.trim())
+            .filter(Boolean),
+        ),
+      ),
+    [search],
+  )
+  const activeTagsKey = activeTags.join(',')
+  const { bots } = useContext(DirectoryContext)
   const models = useBotModels(detail?.session.bot ?? '', id, poolsChanged)
   const usage = useSessionUsage(id, detail?.messages.length)
   const botName = detail?.session.bot ?? ''
 
+  const setTagLens = useCallback(
+    (nextTags: string[]) => {
+      const next = new URLSearchParams(search)
+      next.delete('tag')
+      for (const slug of nextTags) {
+        if (slug) next.append('tag', slug)
+      }
+      setSearch(next, { replace: true })
+    },
+    [search, setSearch],
+  )
+
   useEffect(() => {
     if (!botName) {
       setTagHints(null)
+      setMessageTags([])
       return
     }
+    const dirBot = bots.find(b => b.name === botName)
+    if (dirBot?.message_tags) setMessageTags(dirBot.message_tags)
     let cancelled = false
     api
       .botTags(botName)
@@ -216,10 +252,29 @@ export function Chat({ onChange }: { onChange: () => void }) {
       .catch(() => {
         if (!cancelled) setTagHints(null)
       })
+    api
+      .botMessageTags?.(botName)
+      ?.then(res => {
+        if (!cancelled) setMessageTags(res.message_tags ?? [])
+      })
+      .catch(() => {
+        if (!cancelled && !dirBot?.message_tags) setMessageTags([])
+      })
     return () => {
       cancelled = true
     }
-  }, [botName])
+  }, [botName, bots])
+
+  const refreshTagInventory = useCallback(() => {
+    if (!id || !messageTags.length) {
+      setTagInventory([])
+      return
+    }
+    api
+      .sessionMessageTags?.(id)
+      ?.then(rows => setTagInventory(rows))
+      .catch(() => undefined)
+  }, [id, messageTags.length])
   function openOptions() {
     if (window.matchMedia('(max-width: 640px)').matches) setSheetOpen(true)
     else setMenuOpen(true)
@@ -243,6 +298,36 @@ export function Chat({ onChange }: { onChange: () => void }) {
     setDetail(d => (d && d.session.id === id ? { ...d, session: { ...d.session, tags: updated.tags } } : d))
     onChange()
   }
+  async function toggleAutoTag() {
+    const nextEnabled = !(detail?.session.message_tagging_enabled ?? true)
+    const updated = await api.setMessageTagging(id, nextEnabled)
+    setDetail(d => (d && d.session.id === id ? { ...d, session: updated } : d))
+    onChange()
+  }
+  async function addMessageTag(line: number, slug: string) {
+    const updated = await api.patchMessageTags(id, line, { add: [slug] })
+    setDetail(d =>
+      d && d.session.id === id
+        ? {
+            ...d,
+            messages: d.messages.map(m => (m.line === line ? { ...m, tags: updated.tags } : m)),
+          }
+        : d,
+    )
+    refreshTagInventory()
+  }
+  async function removeMessageTag(line: number, slug: string) {
+    const updated = await api.removeMessageTag(id, line, slug)
+    setDetail(d =>
+      d && d.session.id === id
+        ? {
+            ...d,
+            messages: d.messages.map(m => (m.line === line ? { ...m, tags: updated.tags } : m)),
+          }
+        : d,
+    )
+    refreshTagInventory()
+  }
   const composer = useRef<HTMLTextAreaElement>(null)
   const { setText, displayText, onComposerChange, submit, voiceActive, voice, dictation } = useComposerVoice({
     draftKey: id,
@@ -257,7 +342,8 @@ export function Chat({ onChange }: { onChange: () => void }) {
 
   // Reloads fetch the newest page; older pages already loaded (See more) stay.
   const load = useCallback(async () => {
-    const fresh = await api.session(id)
+    const tagFilter = activeTagsKey ? activeTagsKey.split(',') : undefined
+    const fresh = await api.session(id, undefined, undefined, tagFilter)
     setDetail(d => {
       const from = fresh.first_line
       if (!d || d.session.id !== fresh.session.id || d.first_line == null || from == null || d.first_line >= from)
@@ -265,7 +351,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
       const older = { ...fresh, messages: d.messages.filter(m => m.line < from), calls: d.calls }
       return { ...merge(older, fresh.messages, fresh.calls), first_line: d.first_line, has_more: d.has_more }
     })
-  }, [id])
+  }, [id, activeTagsKey])
 
   // Older messages of a long chat, a page at a time. The view stays on the message that was in
   // frame; See more loads itself when that button scrolls into the transcript, and stays clickable.
@@ -353,7 +439,8 @@ export function Chat({ onChange }: { onChange: () => void }) {
     setLoadingOlder(true)
     const el = transcript.current
     try {
-      const page = await api.session(sessionId, before)
+      const tagFilter = activeTagsKey ? activeTagsKey.split(',') : undefined
+      const page = await api.session(sessionId, before, undefined, tagFilter)
       if (ticket !== flight.current || latest.current?.session.id !== sessionId) return
       if (latest.current.first_line !== before) return
       if (page.has_more && (page.first_line == null || page.first_line >= before)) {
@@ -464,13 +551,19 @@ export function Chat({ onChange }: { onChange: () => void }) {
 
   // ?pin=<url>&name=<name> (from the sidebar) opens that pin. Declared after the effect above,
   // which resets the viewer when the chat changes, so it runs second.
-  const [search, setSearch] = useSearchParams()
   useEffect(() => {
     const url = search.get('pin')
     if (!url) return
     setOpenPin({ kind: 'file', name: search.get('name') || 'Pinned', url })
-    setSearch({}, { replace: true })
+    const next = new URLSearchParams(search)
+    next.delete('pin')
+    next.delete('name')
+    setSearch(next, { replace: true })
   }, [search, setSearch])
+
+  useEffect(() => {
+    refreshTagInventory()
+  }, [refreshTagInventory, detail?.messages.length])
 
   // Follow the session live, whichever process runs its turns.
   const loaded = detail !== null
@@ -710,7 +803,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
     if (mode === 'interrupt') setStopping(true)
     toBottom()
     return run(
-      () => api.send(id, plan.message, plan.attachmentIds, mode),
+      () => api.send(id, plan.message, plan.attachmentIds, mode, activeTags),
       plan.message || plan.sentFiles.map(f => f.filename).join(', '),
       plan.composer === 'clear'
         ? () => {
@@ -1026,6 +1119,75 @@ export function Chat({ onChange }: { onChange: () => void }) {
             onOpen={setOpenPin}
             onCount={onPinCount}
           />
+          {(messageTags.length > 0 || activeTags.length > 0) && (
+            <div
+              data-testid="tag-lens-bar"
+              className="flex flex-wrap items-center gap-2 border-t border-stroke/60 bg-surface/60 px-4 py-2 text-xs sm:px-6"
+            >
+              {activeTags.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1.5" aria-label="Active Tag Lens">
+                  <span className="text-muted">Viewing:</span>
+                  {activeTags.map(slug => {
+                    const meta = messageTags.find(t => t.slug === slug)
+                    return (
+                      <span
+                        key={slug}
+                        className="inline-flex items-center gap-1 rounded-full border border-accent/50 bg-indigo-tint px-2.5 py-0.5 font-medium text-ink"
+                      >
+                        {meta?.icon && <span aria-hidden="true">{meta.icon}</span>}
+                        <span>{meta?.label || slug}</span>
+                        <button
+                          type="button"
+                          aria-label={`Exit Tag Lens ${meta?.label || slug}`}
+                          onClick={() => setTagLens(activeTags.filter(t => t !== slug))}
+                          className="ml-0.5 rounded-full px-0.5 text-muted hover:text-danger"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    )
+                  })}
+                </div>
+              )}
+              {messageTags.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Topic filters">
+                  {messageTags.map(tag => {
+                    const active = activeTags.includes(tag.slug)
+                    const inv = tagInventory.find(item => item.slug === tag.slug)
+                    const count = inv ? inv.count : undefined
+                    return (
+                      <button
+                        key={tag.slug}
+                        type="button"
+                        aria-pressed={active}
+                        title={tag.description}
+                        onClick={() => setTagLens(active ? activeTags.filter(t => t !== tag.slug) : [tag.slug])}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 transition-colors ${
+                          active
+                            ? 'border-accent/50 bg-indigo-tint font-medium text-ink'
+                            : 'border-stroke/70 bg-surface text-muted hover:bg-raised hover:text-ink'
+                        }`}
+                      >
+                        {tag.icon && <span aria-hidden="true">{tag.icon}</span>}
+                        <span>{tag.label}</span>
+                        {count !== undefined && count > 0 && (
+                          <span className="tabular-nums text-[10px] opacity-75">({count})</span>
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+              <button
+                type="button"
+                aria-pressed={detail.session.message_tagging_enabled ?? true}
+                onClick={() => void toggleAutoTag()}
+                className="ml-auto rounded-full border border-stroke/70 bg-surface px-2.5 py-0.5 text-[11px] font-medium text-muted hover:bg-raised hover:text-ink"
+              >
+                Auto-tag: {(detail.session.message_tagging_enabled ?? true) ? 'ON' : 'OFF'}
+              </button>
+            </div>
+          )}
         </div>
         <MobileSessionBar
           bot={detail.session.bot}
@@ -1117,7 +1279,11 @@ export function Chat({ onChange }: { onChange: () => void }) {
               </div>
             )}
             <Transcript
-              messages={detail.messages}
+              messages={
+                activeTags.length > 0
+                  ? detail.messages.filter(m => m.tags?.some(t => activeTags.includes(t)))
+                  : detail.messages
+              }
               calls={detail.calls}
               compactions={detail.compactions}
               sessionId={detail.session.id}
@@ -1127,6 +1293,9 @@ export function Chat({ onChange }: { onChange: () => void }) {
               workers={detail.workers}
               highlight={target}
               voiceSessions={voiceSessions}
+              messageTags={messageTags}
+              onAddMessageTag={addMessageTag}
+              onRemoveMessageTag={removeMessageTag}
             />
             {(detail.inbox ?? []).map(item => (
               <div key={item.id} className="mt-3 flex flex-col items-end">
@@ -1179,7 +1348,15 @@ export function Chat({ onChange }: { onChange: () => void }) {
               </div>
             )}
           </div>
-          <TurnStepper messages={detail.messages} transcriptRef={transcript} />
+          <TurnStepper
+            messages={
+              activeTags.length > 0
+                ? detail.messages.filter(m => m.tags?.some(t => activeTags.includes(t)))
+                : detail.messages
+            }
+            transcriptRef={transcript}
+            activeTagScope={activeTags}
+          />
         </div>
         <ApprovalPanel
           waiting={waiting}

@@ -404,6 +404,8 @@ def test_tool_schemas():
         "ergo_chat_history_open_link",
         "ergo_chat_history_by_date",
         "ergo_chat_history_search",
+        "ergo_chat_history_tags",
+        "ergo_chat_history_by_tag",
     ]
     around = schemas[3]["input_schema"]
     assert around["required"] == ["line"]

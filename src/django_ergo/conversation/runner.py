@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING
 from asgiref.sync import sync_to_async
 
 from django_ergo.conversation.compaction import maybe_compact
+from django_ergo.conversation.message_tags import notify_message_created
+from django_ergo.conversation.message_tags import set_message_tags
+from django_ergo.conversation.messages import anext_sequence
 from django_ergo.conversation.tool_dispatch import collect_toolkit_schemas
 from django_ergo.conversation.tool_dispatch import dispatch_tool
 from django_ergo.conversation.tool_dispatch import record_kb_usage
@@ -15,6 +18,7 @@ from django_ergo.conversation.tool_dispatch import requires_approval
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from collections.abc import Sequence
     from typing import Any
 
     from django_ergo.conversation.context import ContextBuilder
@@ -59,6 +63,7 @@ async def run_conversation_turn(  # noqa: PLR0913
     max_rounds: int = MAX_TOOL_ROUNDS,
     attachments: list | None = None,
     context_builder: ContextBuilder | None = None,
+    active_tag_scope: Sequence[str] = (),
 ) -> AsyncIterator[EngineResponse | PendingApproval]:
     """Send a message and handle multi-round tool calls until the LLM is done.
 
@@ -75,9 +80,13 @@ async def run_conversation_turn(  # noqa: PLR0913
         await record_kb_usage(session, toolkits)
     await maybe_compact(session, engine)
 
+    scope = list(active_tag_scope or getattr(context_builder, "active_tag_scope", ()))
+    tag_catalog = getattr(context_builder, "tag_catalog", None)
+    pre_seq = await anext_sequence(session)
     if context_builder is not None:
         built = await sync_to_async(context_builder.build, thread_sensitive=True)()
         engine.ephemeral_context = built.text
+    saw_pending = False
     try:
         async for event in _run_rounds(
             engine,
@@ -88,8 +97,29 @@ async def run_conversation_turn(  # noqa: PLR0913
             additional_tool_schemas,
             max_rounds,
             attachments,
+            active_tag_scope=scope,
+            tag_catalog=tag_catalog,
+            pre_seq=pre_seq,
         ):
+            if isinstance(event, PendingApproval):
+                saw_pending = True
             yield event
+        if not saw_pending:
+            reply_msg = (
+                await session.messages.filter(role="assistant", sequence__gte=pre_seq)
+                .prefetch_related("content_blocks")
+                .order_by("-sequence")
+                .afirst()
+            )
+            if (
+                reply_msg is not None
+                and not await reply_msg.content_blocks.filter(
+                    block_type="tool_use"
+                ).aexists()
+            ):
+                await sync_to_async(notify_message_created, thread_sensitive=True)(
+                    reply_msg
+                )
     finally:
         if context_builder is not None:
             engine.ephemeral_context = ""
@@ -104,6 +134,10 @@ async def _run_rounds(  # noqa: PLR0913
     additional_tool_schemas: list[dict] | None,
     max_rounds: int,
     attachments: list | None,
+    *,
+    active_tag_scope: Sequence[str] = (),
+    tag_catalog: Any = None,
+    pre_seq: int = 0,
 ) -> AsyncIterator[EngineResponse | PendingApproval]:
     send_kwargs = {"additional_tools": additional_tool_schemas}
     if attachments:
@@ -116,6 +150,9 @@ async def _run_rounds(  # noqa: PLR0913
         adapter,
         additional_tool_schemas,
         max_rounds,
+        active_tag_scope=active_tag_scope,
+        tag_catalog=tag_catalog,
+        pre_seq=pre_seq,
     ):
         yield event
 
@@ -128,6 +165,10 @@ async def _drive(  # noqa: C901, PLR0913
     adapter,
     additional_tool_schemas: list[dict] | None,
     max_rounds: int,
+    *,
+    active_tag_scope: Sequence[str] = (),
+    tag_catalog: Any = None,
+    pre_seq: int = 0,
 ) -> AsyncIterator[EngineResponse | PendingApproval]:
     """Run tool rounds until the model stops calling tools or approval is needed.
 
@@ -136,6 +177,20 @@ async def _drive(  # noqa: C901, PLR0913
     turn ends there. (Bots resume approvals through ``structured``.)
     """
     other_events, tool_events = await _split_events(first_response)
+    if active_tag_scope:
+        user_msg = (
+            await session.messages.filter(role="user", sequence__gte=pre_seq)
+            .order_by("sequence")
+            .afirst()
+        )
+        if user_msg is not None:
+            await sync_to_async(set_message_tags, thread_sensitive=True)(
+                user_msg,
+                add=list(active_tag_scope),
+                source="lens",
+                catalog=tag_catalog,
+                ignore_unknown=tag_catalog is None,
+            )
     for event in other_events:
         yield event
 

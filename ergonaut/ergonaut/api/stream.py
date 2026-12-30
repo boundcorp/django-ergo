@@ -48,9 +48,18 @@ def _snapshot(session_id, after: int, seen: dict):
         session.messages.count(),
         MessageBlock.objects.filter(message__session=session).count(),
     )
+    tag_map = dict(session.messages.values_list("sequence", "tags"))
+    prev_tag_map = seen.get("tag_map")
+    changed_tag_lines = [
+        seq for seq, tags in tag_map.items() if prev_tag_map is not None and prev_tag_map.get(seq) != tags
+    ]
+    seen["tag_map"] = tag_map
     messages = []
-    if count != seen.get("count"):
+    if count != seen.get("count") or changed_tag_lines:
         seen["count"] = count
+        first_line = max(after, 0)
+        if changed_tag_lines:
+            first_line = min(first_line, min(changed_tag_lines)) if after >= 0 else min(changed_tag_lines)
         messages = [
             {
                 "line": m.line,
@@ -59,8 +68,9 @@ def _snapshot(session_id, after: int, seen: dict):
                 "timestamp": m.timestamp,
                 "author": m.author,
                 "provenance": m.provenance,
+                "tags": m.tags,
             }
-            for m in SessionSource(session, first_line=max(after, 0), include_attribution=False).messages()
+            for m in SessionSource(session, first_line=first_line, include_attribution=False).messages()
         ]
     requests = requests_out(session)
     key = [

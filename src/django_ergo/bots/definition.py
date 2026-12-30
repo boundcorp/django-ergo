@@ -116,6 +116,8 @@ from django_ergo.bots.tags import parse_tag_hints
 from django_ergo.conversation.history import Granularity
 from django_ergo.conversation.models import CompactionMode
 from django_ergo.conversation.models import normalize_compaction_mode
+from django_ergo.conversation.tag_syntax import MessageTagCatalog
+from django_ergo.conversation.tag_syntax import parse_message_tags
 
 CONFIG_FILE = "bot.yaml"
 # Named colors for ``color:`` (Tailwind's palette names; apps map them to a shade).
@@ -284,6 +286,8 @@ class BotDefinition:
     skill_excludes: list[str] = field(default_factory=list)
     use_default_skills: bool = True
     tags: TagHints = field(default_factory=TagHints)
+    message_tags: MessageTagCatalog = field(default_factory=MessageTagCatalog)
+    message_tagging_enabled: bool = True
     # A delegate agent that runs whole turns (docs/agy-delegate-engine.md),
     # parsed by ``_delegate``; {} = none.
     delegate: dict = field(default_factory=dict)
@@ -395,6 +399,10 @@ class BotDefinition:
             tool_results_tokens=_optional_int(data, "tool_results_tokens"),
             delegate=_delegate(data),
             tags=_tags(data.get("tags")),
+            message_tags=_message_tags(data.get("message_tags")),
+            message_tagging_enabled=_message_tagging_enabled(
+                data.get("message_tagging_enabled")
+            ),
             raw=data,
         )
 
@@ -502,6 +510,22 @@ def _tags(value) -> TagHints:
         return parse_tag_hints(value)
     except TagError as exc:
         raise BotDefinitionError(str(exc)) from exc
+
+
+def _message_tags(value) -> MessageTagCatalog:
+    try:
+        return parse_message_tags(value)
+    except TagError as exc:
+        raise BotDefinitionError(str(exc)) from exc
+
+
+def _message_tagging_enabled(value) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, bool):
+        msg = "message_tagging_enabled must be true or false"
+        raise BotDefinitionError(msg)
+    return value
 
 
 def _optional_int(data: dict, key: str) -> int | None:
