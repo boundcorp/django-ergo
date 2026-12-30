@@ -172,7 +172,7 @@ def attention_toolkit(ctx: ToolContext) -> FunctionToolkit:
         },
         required=["title"],
     )
-    def ask_human(  # noqa: PLR0913, PLR0917
+    def ask_human(  # noqa: PLR0913
         title: str,
         summary: str = "",
         kind: str = "decision",
@@ -227,7 +227,7 @@ def attention_toolkit(ctx: ToolContext) -> FunctionToolkit:
         if notifier is not None:
             try:
                 notifier(str(session.pk))
-            except Exception:
+            except Exception:  # noqa: BLE001
                 logger.debug("Could not notify session %s", session.pk, exc_info=True)
         return item.to_dict()
 

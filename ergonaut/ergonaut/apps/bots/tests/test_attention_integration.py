@@ -14,7 +14,13 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 from django_ergo.attention import AttentionInbox, AttentionItem, compute_payload_hash
 from django_ergo.bots import webhooks
-from django_ergo.conversation.models import ConversationSession, MessageBlock, SessionMessage, StructuredCall
+from django_ergo.conversation.models import (
+    AdmissionDrain,
+    ConversationSession,
+    MessageBlock,
+    SessionMessage,
+    StructuredCall,
+)
 
 from ergonaut.apps.bots import tasks
 from ergonaut.apps.bots.loading import load_registry
@@ -24,6 +30,14 @@ from ergonaut.apps.bots.tests.test_dead_turns import Exists
 from ergonaut.apps.users.models import ApiKey
 
 SCRIPT = django_ergo.bots.__path__[0] + "/skill_library/ergo-client/scripts/ergonaut_remote.py"
+
+
+@pytest.fixture(autouse=True)
+def _ensure_admission_drain_singleton(request):
+    marker = request.node.get_closest_marker("django_db")
+    if marker is not None:
+        request.getfixturevalue("transactional_db" if marker.kwargs.get("transaction") else "db")
+        AdmissionDrain.objects.get_or_create(pk=1)
 
 
 @pytest.fixture

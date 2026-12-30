@@ -557,7 +557,7 @@ async def _run_pre_seeds(pre_seeds: list[PreSeedCall]) -> list[SeededToolCall]:
             result = await sync_to_async(seed.handler, thread_sensitive=True)(
                 seed.tool_input
             )
-        except Exception:
+        except Exception:  # noqa: BLE001
             log.warning("pre-seed %r raised; skipping", seed.tool_name, exc_info=True)
             continue
         calls.append(
