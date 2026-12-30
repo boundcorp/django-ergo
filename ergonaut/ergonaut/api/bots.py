@@ -992,45 +992,89 @@ MAX_TOKENS_RESUME_NOTE = (
 )
 
 
-def context_out(call: StructuredCall) -> dict | None:
-    context = (call.metadata or {}).get("context")
-    if context is None:
+def _non_bool_int(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _normalize_context_sections(raw_sections: Any, *, include_text: bool) -> list[dict[str, Any]]:
+    """Validate and normalize stored context section entries."""
+    if not isinstance(raw_sections, list | tuple):
+        return []
+    normalized: list[dict[str, Any]] = []
+    for section in raw_sections:
+        if not isinstance(section, dict):
+            continue
+        raw_title = section.get("title")
+        raw_complete = section.get("complete")
+        tokens = _non_bool_int(section.get("tokens"))
+        entry: dict[str, Any] = {
+            "title": raw_title if isinstance(raw_title, str) else "",
+            "tokens": tokens if tokens is not None else 0,
+            "complete": True if raw_complete is None else bool(raw_complete),
+        }
+        if include_text and isinstance(section.get("text"), str):
+            entry["text"] = section["text"]
+        normalized.append(entry)
+    return normalized
+
+
+def _build_context_out(call: StructuredCall, raw_context: Any, *, include_text: bool) -> dict[str, Any] | None:
+    """Normalize a call's stored context snapshot for API responses."""
+    if not isinstance(raw_context, dict):
         return None
-    raw_sections = list(context.get("sections") or [])
-    raw_section_tokens = context.get("section_tokens")
-    section_tokens = (
-        sum(
-            section.get("tokens", 0)
-            for section in raw_sections
-            if isinstance(section, dict)
-            and isinstance(section.get("tokens"), int)
-            and not isinstance(section.get("tokens"), bool)
-        )
-        if raw_sections
-        else (
-            sum(
-                tokens
-                for tokens in raw_section_tokens.values()
-                if isinstance(tokens, int) and not isinstance(tokens, bool)
-            )
-            if isinstance(raw_section_tokens, dict)
-            else 0
-        )
+    sections = _normalize_context_sections(raw_context.get("sections"), include_text=include_text)
+    raw_section_tokens = raw_context.get("section_tokens")
+    section_tokens_by_title = (
+        {
+            title: tokens
+            for title, raw_tokens in raw_section_tokens.items()
+            if isinstance(title, str) and (tokens := _non_bool_int(raw_tokens)) is not None
+        }
+        if isinstance(raw_section_tokens, dict)
+        else None
     )
-    return {
-        **{key: value for key, value in context.items() if key != "sections"},
-        **({"section_tokens_by_title": raw_section_tokens} if isinstance(raw_section_tokens, dict) else {}),
-        "sections": [
-            {key: value for key, value in section.items() if key != "text"}
-            for section in raw_sections
-            if isinstance(section, dict)
-        ],
-        "section_tokens": section_tokens,
-        # The turn's total over all its requests; request_tokens is the largest single one.
-        "prompt_tokens": call.input_tokens + call.cache_creation_input_tokens + call.cache_read_input_tokens,
-        "request_tokens": context.get("largest_request_tokens"),
-        "requests": context.get("requests"),
+    section_tokens = (
+        sum(section["tokens"] for section in sections)
+        if sections
+        else (sum(section_tokens_by_title.values()) if section_tokens_by_title else 0)
+    )
+    out: dict[str, Any] = {
+        key: value
+        for key, value in raw_context.items()
+        if key
+        not in {
+            "sections",
+            "section_tokens",
+            "section_tokens_by_title",
+            "active_skills",
+            "prompt_chars",
+            "tool_count",
+            "compaction",
+        }
     }
+    if section_tokens_by_title is not None:
+        out["section_tokens_by_title"] = section_tokens_by_title
+    if "active_skills" in raw_context and isinstance(raw_context["active_skills"], list | tuple):
+        out["active_skills"] = [skill for skill in raw_context["active_skills"] if isinstance(skill, str)]
+    if (prompt_chars := _non_bool_int(raw_context.get("prompt_chars"))) is not None:
+        out["prompt_chars"] = prompt_chars
+    if (tool_count := _non_bool_int(raw_context.get("tool_count"))) is not None:
+        out["tool_count"] = tool_count
+    if "compaction" in raw_context:
+        compaction = raw_context["compaction"]
+        out["compaction"] = compaction if isinstance(compaction, dict) else None
+    out["sections"] = sections
+    out["section_tokens"] = section_tokens
+    # The turn's total over all its requests; request_tokens is the largest single one.
+    out["prompt_tokens"] = call.input_tokens + call.cache_creation_input_tokens + call.cache_read_input_tokens
+    out["request_tokens"] = _non_bool_int(raw_context.get("largest_request_tokens"))
+    out["requests"] = _non_bool_int(raw_context.get("requests"))
+    return out
+
+
+def context_out(call: StructuredCall) -> dict | None:
+    raw_context = call.metadata.get("context") if isinstance(call.metadata, dict) else None
+    return _build_context_out(call, raw_context, include_text=False)
 
 
 def call_out(call: StructuredCall, detail: bool = False) -> dict:
@@ -1505,8 +1549,7 @@ def worker_log(request, session_id: str, worker_id: str):
     return {"id": str(worker.pk), "title": worker.title, **workers.log(get_bot(worker.bot_name, request.auth), worker)}
 
 
-@router.get("/calls/{call_id}", response=CallDetailOut)
-def call_detail(request, call_id: str):
+def _authorized_call(request, call_id: str) -> StructuredCall:
     call = StructuredCall.objects.select_related("session").filter(id=uuid_or_404(call_id, "call")).first()
     allowed = call is not None and (
         request.auth.is_superuser
@@ -1515,35 +1558,32 @@ def call_detail(request, call_id: str):
     )
     if not allowed:
         raise HttpError(404, "No such call")
-    return call_out(call, detail=True)
+    return call
+
+
+@router.get("/calls/{call_id}", response=CallDetailOut)
+def call_detail(request, call_id: str):
+    return call_out(_authorized_call(request, call_id), detail=True)
 
 
 @router.get("/calls/{call_id}/context")
 def call_context(request, call_id: str):
-    detail = call_detail(request, call_id)
-    context = (detail["metadata"] or {}).get("context")
+    call = _authorized_call(request, call_id)
+    raw_context = call.metadata.get("context") if isinstance(call.metadata, dict) else None
+    context = _build_context_out(call, raw_context, include_text=True)
     if context is None:
         return None
-    summary = detail["context"] or {}
-    raw_section_tokens = context.get("section_tokens")
-    sections = list(context.get("sections") or [])
-    context = {
-        **context,
-        **({"section_tokens_by_title": raw_section_tokens} if isinstance(raw_section_tokens, dict) else {}),
-        "sections": sections,
-        "section_tokens": summary.get("section_tokens", 0),
-        "prompt_tokens": summary.get("prompt_tokens", 0),
-        "request_tokens": summary.get("request_tokens"),
-        "requests": summary.get("requests"),
-    }
     active = context.get("compaction")
-    if active:
-        call = StructuredCall.objects.get(pk=call_id)
-        compaction = (
-            call.session.compactions.filter(pk=uuid_or_404(active["id"], "compaction")).first()
-            if call.session
-            else None
-        )
+    if isinstance(active, dict):
+        compaction = None
+        compaction_id = active.get("id")
+        if compaction_id is not None and call.session is not None:
+            try:
+                parsed_id = str(uuid.UUID(str(compaction_id)))
+            except ValueError:
+                parsed_id = None
+            if parsed_id is not None:
+                compaction = call.session.compactions.filter(pk=parsed_id).first()
         context["compaction"] = {**active, "summary": compaction.summary if compaction else ""}
     return context
 

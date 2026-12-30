@@ -26,77 +26,104 @@ export function ContextPanel({ call }: { call: Call }) {
       {open && (
         <div className="mt-2 rounded-card border border-stroke bg-surface p-3 text-ink">
           {error ||
-            (!context ? (
-              'Loading…'
-            ) : (
-              <>
-                {context.request_tokens ? (
-                  <>
-                    <p>
-                      {context.request_tokens.toLocaleString()} prompt tokens (largest request)
-                      {context.context_window != null && <> / {context.context_window.toLocaleString()} window</>}
-                    </p>
-                    <p className="mt-1 text-muted">
-                      Turn total: {(context.prompt_tokens ?? 0).toLocaleString()}
-                      {context.requests != null && (
+            (!context
+              ? 'Loading…'
+              : (() => {
+                  const sections = Array.isArray(context.sections) ? context.sections : []
+                  const activeSkills = Array.isArray(context.active_skills)
+                    ? context.active_skills.filter((s): s is string => typeof s === 'string')
+                    : null
+                  const promptTokens = typeof context.prompt_tokens === 'number' ? context.prompt_tokens : 0
+                  return (
+                    <>
+                      {typeof context.request_tokens === 'number' && context.request_tokens > 0 ? (
                         <>
-                          {' '}
-                          over {context.requests} {context.requests === 1 ? 'request' : 'requests'}
+                          <p>
+                            {context.request_tokens.toLocaleString()} prompt tokens (largest request)
+                            {typeof context.context_window === 'number' && (
+                              <> / {context.context_window.toLocaleString()} window</>
+                            )}
+                          </p>
+                          <p className="mt-1 text-muted">
+                            Turn total: {promptTokens.toLocaleString()}
+                            {typeof context.requests === 'number' && (
+                              <>
+                                {' '}
+                                over {context.requests} {context.requests === 1 ? 'request' : 'requests'}
+                              </>
+                            )}
+                          </p>
                         </>
+                      ) : (
+                        <p>{promptTokens.toLocaleString()} prompt tokens (turn total)</p>
                       )}
-                    </p>
-                  </>
-                ) : (
-                  <p>{(context.prompt_tokens ?? 0).toLocaleString()} prompt tokens (turn total)</p>
-                )}
-                {context.estimated_tokens != null && (
-                  <p className="mt-1 text-muted">
-                    Estimated: {context.estimated_tokens.toLocaleString()} · Compact at:{' '}
-                    {context.compact_at_tokens?.toLocaleString() ?? 'off'}
-                  </p>
-                )}
-                {context.native_messages != null && (
-                  <p className="mt-1">
-                    {context.native_messages.count} native messages (oldest #
-                    {context.native_messages.first_sequence ?? '—'})
-                    {context.stubbed_results != null && <> · {context.stubbed_results} tool results stubbed</>}
-                  </p>
-                )}
-                {(context.tool_count != null || context.prompt_chars != null || context.active_skills != null) && (
-                  <p className="mt-1 text-muted">
-                    {[
-                      context.tool_count != null ? `${context.tool_count} tools` : null,
-                      context.prompt_chars != null ? `${context.prompt_chars.toLocaleString()} prompt chars` : null,
-                      context.active_skills != null
-                        ? `Skills: ${context.active_skills.length > 0 ? context.active_skills.join(', ') : 'none'}`
-                        : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </p>
-                )}
-                {(context.sections ?? []).map((section, i) => (
-                  <details key={i} className="mt-2">
-                    <summary className="cursor-pointer">
-                      {section.title} · {section.tokens.toLocaleString()} tokens{section.complete ? '' : ' · truncated'}
-                    </summary>
-                    {section.text ? <pre className="mt-1 whitespace-pre-wrap break-words">{section.text}</pre> : null}
-                  </details>
-                ))}
-                {context.compaction && (
-                  <details className="mt-2">
-                    <summary className="cursor-pointer">
-                      Compaction through #{context.compaction.upto_sequence} · {context.compaction.message_count}{' '}
-                      messages
-                    </summary>
-                    <p className="my-1 text-muted">
-                      {context.compaction.reason} · {context.compaction.created_at}
-                    </p>
-                    <Markdown text={context.compaction.summary ?? ''} />
-                  </details>
-                )}
-              </>
-            ))}
+                      {typeof context.estimated_tokens === 'number' && (
+                        <p className="mt-1 text-muted">
+                          Estimated: {context.estimated_tokens.toLocaleString()} · Compact at:{' '}
+                          {typeof context.compact_at_tokens === 'number'
+                            ? context.compact_at_tokens.toLocaleString()
+                            : 'off'}
+                        </p>
+                      )}
+                      {context.native_messages != null && typeof context.native_messages === 'object' && (
+                        <p className="mt-1">
+                          {context.native_messages.count} native messages (oldest #
+                          {context.native_messages.first_sequence ?? '—'})
+                          {typeof context.stubbed_results === 'number' && (
+                            <> · {context.stubbed_results} tool results stubbed</>
+                          )}
+                        </p>
+                      )}
+                      {(typeof context.tool_count === 'number' ||
+                        typeof context.prompt_chars === 'number' ||
+                        activeSkills != null) && (
+                        <p className="mt-1 text-muted">
+                          {[
+                            typeof context.tool_count === 'number' ? `${context.tool_count} tools` : null,
+                            typeof context.prompt_chars === 'number'
+                              ? `${context.prompt_chars.toLocaleString()} prompt chars`
+                              : null,
+                            activeSkills != null
+                              ? `Skills: ${activeSkills.length > 0 ? activeSkills.join(', ') : 'none'}`
+                              : null,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </p>
+                      )}
+                      {sections.map((section, i) => {
+                        if (!section || typeof section !== 'object') return null
+                        const title = typeof section.title === 'string' ? section.title : (section.title ?? '')
+                        const tokens = typeof section.tokens === 'number' ? section.tokens.toLocaleString() : '0'
+                        const complete = section.complete ?? true
+                        return (
+                          <details key={i} className="mt-2">
+                            <summary className="cursor-pointer">
+                              {title} · {tokens} tokens{complete ? '' : ' · truncated'}
+                            </summary>
+                            {typeof section.text === 'string' && section.text ? (
+                              <pre className="mt-1 whitespace-pre-wrap break-words">{section.text}</pre>
+                            ) : null}
+                          </details>
+                        )
+                      })}
+                      {context.compaction && typeof context.compaction === 'object' && (
+                        <details className="mt-2">
+                          <summary className="cursor-pointer">
+                            Compaction through #{context.compaction.upto_sequence} · {context.compaction.message_count}{' '}
+                            messages
+                          </summary>
+                          <p className="my-1 text-muted">
+                            {context.compaction.reason} · {context.compaction.created_at}
+                          </p>
+                          <Markdown
+                            text={typeof context.compaction.summary === 'string' ? context.compaction.summary : ''}
+                          />
+                        </details>
+                      )}
+                    </>
+                  )
+                })())}
         </div>
       )}
     </div>

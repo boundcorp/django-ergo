@@ -493,7 +493,7 @@ export type Compaction = {
 }
 
 export type TurnContext = {
-  sections?: { title: string; tokens: number; complete: boolean; text?: string }[]
+  sections?: { title?: string; tokens?: number; complete?: boolean; text?: string }[]
   compaction?: Compaction | null
   native_messages?: { count: number; first_sequence: number | null } | null
   stubbed_results?: number

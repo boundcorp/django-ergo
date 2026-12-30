@@ -2453,6 +2453,116 @@ def test_delegated_context_endpoints_and_context_out(client, cook, use_bots):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_malformed_context_metadata_is_normalized_in_context_endpoints(client, cook, use_bots):
+    from django_ergo.conversation.models import ConversationSession, StructuredCall
+
+    from ergonaut.api.bots import context_out
+
+    use_bots(say("hi"))
+    session_id = post(client, "/api/bots/kitchen/root").json()["id"]
+    session = ConversationSession.objects.get(pk=session_id)
+
+    non_dict_ctx = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        metadata={"context": "bad-string"},
+    )
+    assert context_out(non_dict_ctx) is None
+    resp = client.get(f"/api/calls/{non_dict_ctx.pk}/context")
+    assert resp.status_code == 200
+    assert resp.json() is None
+
+    bad_sections_int = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        metadata={"context": {"sections": 42, "section_tokens": {"Skills": 7, "Bool": True, "Str": "5"}}},
+    )
+    out_int = context_out(bad_sections_int)
+    assert out_int["sections"] == []
+    assert out_int["section_tokens"] == 7
+    assert out_int["section_tokens_by_title"] == {"Skills": 7}
+    resp_int = client.get(f"/api/calls/{bad_sections_int.pk}/context")
+    assert resp_int.status_code == 200
+    assert resp_int.json()["sections"] == []
+    assert resp_int.json()["section_tokens"] == 7
+
+    bad_sections_str = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        metadata={
+            "context": {
+                "sections": "oops",
+                "compaction": "not-a-dict",
+                "active_skills": "not-a-list",
+            }
+        },
+    )
+    out_str = context_out(bad_sections_str)
+    assert out_str["sections"] == []
+    assert out_str["section_tokens"] == 0
+    assert out_str["compaction"] is None
+    assert "active_skills" not in out_str
+    resp_str = client.get(f"/api/calls/{bad_sections_str.pk}/context")
+    assert resp_str.status_code == 200
+    assert resp_str.json()["sections"] == []
+    assert resp_str.json()["compaction"] is None
+
+    mixed_sections = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        input_tokens=10,
+        metadata={
+            "context": {
+                "sections": [
+                    "non-dict-entry",
+                    42,
+                    {"title": "Valid", "tokens": 11, "complete": False, "text": "body-text"},
+                    {"title": 999, "tokens": None, "text": 123},
+                    {"tokens": True},
+                    {"title": "BadTokens", "tokens": "99", "complete": None},
+                ],
+                "active_skills": ["history", 123, None, "pantry"],
+                "compaction": {"id": "not-a-uuid", "upto_sequence": 3},
+                "prompt_chars": True,
+            }
+        },
+    )
+    out_mixed = context_out(mixed_sections)
+    assert out_mixed["sections"] == [
+        {"title": "Valid", "tokens": 11, "complete": False},
+        {"title": "", "tokens": 0, "complete": True},
+        {"title": "", "tokens": 0, "complete": True},
+        {"title": "BadTokens", "tokens": 0, "complete": True},
+    ]
+    assert out_mixed["section_tokens"] == 11
+    assert out_mixed["active_skills"] == ["history", "pantry"]
+    assert "prompt_chars" not in out_mixed
+
+    session_payload = client.get(f"/api/sessions/{session_id}").json()
+    for call_id in (non_dict_ctx.pk, bad_sections_int.pk, bad_sections_str.pk, mixed_sections.pk):
+        assert any(c["id"] == str(call_id) for c in session_payload["calls"])
+    mixed_session_call = next(c for c in session_payload["calls"] if c["id"] == str(mixed_sections.pk))
+    assert mixed_session_call["context"]["sections"] == out_mixed["sections"]
+
+    resp_mixed = client.get(f"/api/calls/{mixed_sections.pk}/context")
+    assert resp_mixed.status_code == 200
+    mixed_json = resp_mixed.json()
+    assert mixed_json["sections"] == [
+        {"title": "Valid", "tokens": 11, "complete": False, "text": "body-text"},
+        {"title": "", "tokens": 0, "complete": True},
+        {"title": "", "tokens": 0, "complete": True},
+        {"title": "BadTokens", "tokens": 0, "complete": True},
+    ]
+    assert mixed_json["section_tokens"] == 11
+    assert mixed_json["active_skills"] == ["history", "pantry"]
+    assert mixed_json["compaction"] == {"id": "not-a-uuid", "upto_sequence": 3, "summary": ""}
+
+
+@pytest.mark.django_db(transaction=True)
 def test_routing_page_shows_tiers_and_admins_set_the_priorities(client, cook, use_bots, monkeypatch):
     from django_ergo.bots.providers import Providers
     from django_ergo.conversation.models import RoutingText

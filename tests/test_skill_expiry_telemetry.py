@@ -218,6 +218,132 @@ def test_compaction_retained_tool_calls_and_incoming_message():
     assert set(kit.loaded) == {"keep", "incoming", "newline_tool_skill", "tab_skill"}
 
 
+def test_compaction_pruning_ignores_multimodal_metadata_and_keeps_text_and_tool_names():
+    from django_ergo.conversation.structured import _prune_compacted_skills
+    from django_ergo.conversation.structured_types import MediaPart
+
+    skills = [
+        SkillDef("alpha_skill", ""),
+        SkillDef("beta_skill", ""),
+        SkillDef("gamma_skill", ""),
+        SkillDef("delta_skill", ""),
+        SkillDef(
+            "tool_skill",
+            "",
+            toolkits=lambda ctx: [
+                FunctionToolkit([BotTool("tool_skill_run", "", lambda: 1, {}, [])])
+            ],
+        ),
+        SkillDef("text_keep_skill", ""),
+        SkillDef("result_keep_skill", ""),
+    ]
+    kit = SkillSet(
+        None,
+        skills,
+        turn=10,
+        state={
+            "alpha_skill": 6,
+            "beta_skill": 6,
+            "gamma_skill": 6,
+            "delta_skill": 6,
+            "tool_skill": 6,
+            "text_keep_skill": 6,
+            "result_keep_skill": 6,
+        },
+        unload_after_turns=8,
+    )
+    engine = SimpleNamespace(
+        history_rows=lambda session, sequence: [
+            (
+                None,
+                {
+                    "role": "alpha_skill",
+                    "type": "message",
+                    "content": [
+                        {"type": "text", "text": "Please preserve text_keep_skill"},
+                        {
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "image/beta_skill",
+                                "data": "gamma_skill_base64_payload",
+                            },
+                        },
+                        {
+                            "type": "image_ref",
+                            "name": "delta_skill.png",
+                            "media_type": "image/png",
+                            "text": "[image: delta_skill.png]",
+                            "url": "https://example.com/beta_skill.png",
+                        },
+                        {
+                            "type": "media_part",
+                            "mime_type": "application/gamma_skill",
+                            "data": "alpha_skill_bytes",
+                            "uri": "gs://bucket/delta_skill",
+                        },
+                        {
+                            "type": "document",
+                            "source": {
+                                "type": "url",
+                                "url": "https://example.com/alpha_skill.pdf",
+                            },
+                        },
+                    ],
+                },
+            ),
+            (
+                None,
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_alpha_skill",
+                            "type": "function",
+                            "function": {
+                                "name": "tool_skill_run",
+                                "arguments": '{"ignored": "beta_skill"}',
+                            },
+                        }
+                    ],
+                },
+            ),
+            (
+                None,
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "tool_use_id": "tu_gamma_skill",
+                            "content": [
+                                {"type": "text", "text": "Checked result_keep_skill"},
+                                {
+                                    "type": "image",
+                                    "source": {
+                                        "type": "base64",
+                                        "media_type": "image/png",
+                                        "data": "delta_skill",
+                                    },
+                                },
+                            ],
+                        }
+                    ],
+                },
+            ),
+        ]
+    )
+    incoming = [
+        MediaPart.from_bytes(
+            b"alpha_skill", "image/beta_skill", filename="gamma_skill.png"
+        ),
+        {"type": "text", "text": "unrelated incoming text"},
+    ]
+    _prune_compacted_skills([kit], SimpleNamespace(pk=1), engine, 10, incoming)
+    assert set(kit.loaded) == {"tool_skill", "text_keep_skill", "result_keep_skill"}
+
+
 @pytest.mark.django_db(transaction=True)
 async def test_bot_compaction_prunes_idle_skill_and_its_context_sources(monkeypatch):
     user = await User.objects.acreate(username="prune-user", email="prune@example.com")

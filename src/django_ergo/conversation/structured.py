@@ -1921,16 +1921,86 @@ async def _session_engine(
     return engine
 
 
+_NON_TEXT_BLOCK_TYPES = frozenset(
+    {
+        "image",
+        "image_url",
+        "image_ref",
+        "media_part",
+        "document",
+        "file",
+        "input_audio",
+        "audio",
+        "video",
+        "binary",
+        "thinking",
+        "redacted_thinking",
+    }
+)
+_TOOL_CALL_BLOCK_TYPES = frozenset(
+    {"tool_use", "tool_call", "function_call", "function"}
+)
+_TEXT_BLOCK_TYPES = frozenset({None, "message", "text", "input_text", "output_text"})
+
+
+def _append_nonempty_str(value: Any, parts: list[str]) -> None:
+    if isinstance(value, str) and value:
+        parts.append(value)
+
+
+def _collect_tool_call_names(call: dict[str, Any], parts: list[str]) -> None:
+    _append_nonempty_str(call.get("tool_name"), parts)
+    _append_nonempty_str(call.get("name"), parts)
+    fn = call.get("function")
+    if isinstance(fn, dict):
+        _append_nonempty_str(fn.get("tool_name"), parts)
+        _append_nonempty_str(fn.get("name"), parts)
+
+
+def _collect_nested_text_fields(
+    block: dict[str, Any], keys: tuple[str, ...], parts: list[str]
+) -> None:
+    for key in keys:
+        nested = block.get(key)
+        if isinstance(nested, str | list | tuple):
+            _collect_text_values(nested, parts)
+
+
+def _collect_dict_text_values(block: dict[str, Any], parts: list[str]) -> None:
+    block_type = block.get("type")
+    if block_type in _NON_TEXT_BLOCK_TYPES:
+        return
+    if block_type in _TOOL_CALL_BLOCK_TYPES or isinstance(block.get("function"), dict):
+        _collect_tool_call_names(block, parts)
+        return
+    if block_type == "tool_result" or block.get("role") == "tool":
+        _append_nonempty_str(block.get("tool_name"), parts)
+        _append_nonempty_str(block.get("name"), parts)
+        _append_nonempty_str(block.get("text"), parts)
+        _collect_nested_text_fields(block, ("content",), parts)
+        return
+    if block_type not in _TEXT_BLOCK_TYPES:
+        return
+
+    _append_nonempty_str(block.get("text"), parts)
+    _append_nonempty_str(block.get("tool_name"), parts)
+    _collect_nested_text_fields(block, ("content", "parts"), parts)
+    tool_calls = block.get("tool_calls")
+    if isinstance(tool_calls, list | tuple):
+        for tool_call in tool_calls:
+            if isinstance(tool_call, dict):
+                _collect_tool_call_names(tool_call, parts)
+
+
 def _collect_text_values(value: Any, parts: list[str]) -> None:
+    """Extract only conversational text and tool names for skill-pruning checks."""
     if isinstance(value, str):
-        if value:
-            parts.append(value)
-    elif isinstance(value, dict):
-        for item in value.values():
-            _collect_text_values(item, parts)
-    elif isinstance(value, list | tuple | set):
+        _append_nonempty_str(value, parts)
+    elif isinstance(value, list | tuple):
         for item in value:
             _collect_text_values(item, parts)
+    elif isinstance(value, dict):
+        _collect_dict_text_values(value, parts)
 
 
 def _prune_compacted_skills(toolkits, session, engine, upto_sequence, message):
