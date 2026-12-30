@@ -292,7 +292,7 @@ probabilities (`auto_threshold=0.78`, `suggest_threshold=0.45`):
 | --- | --- | --- | --- |
 | `p >= 0.78` (High) | Auto-loads up to `max_auto_skills_per_turn=2` (capped at `max_active_tools=28`) at the **END** of the tool list with `idle_turns=5` sticky TTL; runs strictly `read_only=True` RAG retrievers (capped at `max_preseed_tokens=2500`) and injects synthetic `PreSeedCall` results in the dynamic tail. | Emits lightweight dynamic-tail pointers (`<= 120` tokens) without mutating tool schemas or running retrievers. | No-op (0 calls). |
 | `0.45 <= p < 0.78` (Medium) | Emits compact 1-line hints (`Available skills if needed: ...` / `Matching references: ...`, strictly `<= 120` tokens) in the dynamic tail; zero schema mutation and zero retriever I/O. | Same lightweight dynamic-tail hints. | No-op. |
-| `p < 0.45` (Low) | 0 tokens, 0 retriever I/O; skips Hindsight prefetch when `gate_hindsight=true`. | Skips Hindsight prefetch when `gate_hindsight=true`; 0 tokens. | No-op. |
+| `p < 0.45` (Low) | 0 tokens, 0 retriever I/O. | 0 tokens. | No-op. |
 
 ### `DecisionToolkitSelector` and `DecisionRAGRouter`
 
@@ -337,9 +337,12 @@ preturn_router:
   gate_hindsight: true
 ```
 
-When `gate_hindsight: true` and Stage 1 scores `hindsight < suggest_threshold`
-(for example, `"ok"` or `"merge it"`), `HindsightMemoryPlugin` skips prefetch
-with zero Hindsight I/O (`hindsight_skipped: true`). On router timeout, error,
+In `auto` mode with `gate_hindsight: true`, Hindsight prefetch is skipped only
+when Stage 1 affirms a greeting or acknowledgement with probability at least
+`max(0.78, auto_threshold)` and the text matches the strict acknowledgement
+allowlist (such as `"hi"`, `"thanks!"`, or `"got it"`). Multimodal inputs and
+questions do not qualify. A skip performs zero Hindsight I/O
+(`hindsight_skipped: true`); `suggest` mode never skips Hindsight. On router timeout, error,
 missing Decisions credentials, `mode: off`, or `zero_cash_mode()` cache miss,
 the router fails open cleanly to base tools, manual `ergo_skill_load`, and
 normal Hindsight prefetch. Per-turn telemetry is persisted on

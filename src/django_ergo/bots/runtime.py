@@ -27,6 +27,7 @@ import copy
 import inspect
 import logging
 import os
+import time
 from dataclasses import dataclass
 from dataclasses import field
 from typing import TYPE_CHECKING
@@ -2386,16 +2387,27 @@ class Bot:
         client = (turn or {}).get(
             "preturn_router_client"
         ) or self._preturn_router_client
-        ref = f"gemini/{DEFAULT_DECISIONS_MODEL}"
+        provider = next(
+            (
+                name
+                for name, item in self.providers.providers.items()
+                if item.type == "google"
+            ),
+            "gemini",
+        )
+        ref = f"{provider}/{DEFAULT_DECISIONS_MODEL}"
         privacy = pools.privacy_for(self, session)
-        if not privacy.permits(ref) or (self.private_pool and not privacy.restricted):
+        if self.private_pool or not privacy.permits(ref):
             return None
         guard = None
         if not isinstance(client, FakeDecisionClient):
             if not self.providers.pools.legacy:
-                decision = pools.select_route(
-                    self, session, ref=ref, consumer=pools.BACKGROUND
-                )
+                try:
+                    decision = pools.select_route(
+                        self, session, ref=ref, consumer=pools.BACKGROUND, record=False
+                    )
+                except pools.PoolRefusal:
+                    return None
                 if decision is None or decision.route != ref:
                     return None
                 guard = decision.guard(self, session, purpose="preturn_router")
@@ -2589,15 +2601,25 @@ class Bot:
                     result,
                     {"incoming": incoming, "turn": turn},
                 )
-            with transaction.atomic():
-                return self._apply_preturn_result(
-                    session,
-                    message,
-                    skillset,
-                    result,
-                    {"incoming": incoming, "turn": turn},
-                )
+            original_metadata = copy.deepcopy(session.metadata)
+            try:
+                with transaction.atomic():
+                    return self._apply_preturn_result(
+                        session,
+                        message,
+                        skillset,
+                        result,
+                        {"incoming": incoming, "turn": turn},
+                    )
+            except Exception:
+                session.metadata = original_metadata
+                raise
 
+        from django_ergo.decisions.router import _ROUTE_DEADLINE
+
+        deadline_token = _ROUTE_DEADLINE.set(
+            time.monotonic() + self.definition.preturn_router.timeout_seconds
+        )
         try:
             router_result = await asyncio.wait_for(
                 route_optional(), self.definition.preturn_router.timeout_seconds
@@ -2616,6 +2638,8 @@ class Bot:
             return await sync_to_async(
                 self._apply_preturn_result, thread_sensitive=True
             )(session, message, skillset, None, {"incoming": incoming, "turn": turn})
+        finally:
+            _ROUTE_DEADLINE.reset(deadline_token)
 
     def _refresh_instructions(self, session: ConversationSession) -> None:
         """Keep a chat's instructions current with agents.md and bot.yaml."""

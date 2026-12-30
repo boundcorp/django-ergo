@@ -82,6 +82,7 @@ def _offline_decisions_client(request, monkeypatch):
 
     from django_ergo.assistants import is_zero_cash_mode
     from django_ergo.assistants import zero_cash_mode
+    from django_ergo.decisions import assistant as decisions_assistant
     from django_ergo.decisions.client import GeminiDecision2Client
 
     if (
@@ -111,5 +112,19 @@ def _offline_decisions_client(request, monkeypatch):
         with zero_cash_mode(is_zero_cash_mode() or not explicit_transport(self)):
             return await adecide(self, *args, **kwargs)
 
+    run_chunk = decisions_assistant._run_chunk
+
+    async def offline_chunk(spec, input_data, *, user, client, metadata, sync_dispatch):  # noqa: PLR0913
+        with zero_cash_mode(is_zero_cash_mode() or not explicit_transport(client)):
+            return await run_chunk(
+                spec,
+                input_data,
+                user=user,
+                client=client,
+                metadata=metadata,
+                sync_dispatch=sync_dispatch,
+            )
+
+    monkeypatch.setattr(decisions_assistant, "_run_chunk", offline_chunk)
     monkeypatch.setattr(GeminiDecision2Client, "decide", offline)
     monkeypatch.setattr(GeminiDecision2Client, "adecide", aoffline)

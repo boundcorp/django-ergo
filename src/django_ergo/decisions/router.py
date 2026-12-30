@@ -281,7 +281,14 @@ def _toolkit_tool_info(toolkit: Any) -> tuple[int, tuple[str, ...]]:
 
 
 def _safe_acknowledgement(input_data: DecisionInput) -> bool:
-    text = re.sub(r"[^a-z ]", "", _message_text(input_data).lower()).strip()
+    if not isinstance(input_data, str) and any(
+        not isinstance(block, DecisionTextInput) for block in input_data
+    ):
+        return False
+    raw = _message_text(input_data).strip()
+    if not re.fullmatch(r"[A-Za-z]+(?:\s+[A-Za-z]+)?[.!]*", raw):
+        return False
+    text = " ".join(re.sub(r"[.!]+$", "", raw).lower().split())
     return text in {
         "hi",
         "hello",
@@ -1220,7 +1227,7 @@ class DecisionRAGRouter:
 
         return questions, store_key_map, entry_key_map
 
-    def _collect_stage1_decisions(
+    def _collect_stage1_decisions(  # noqa: C901
         self,
         answers: Mapping[str, Any],
         store_key_map: Mapping[str, str],
@@ -1239,6 +1246,8 @@ class DecisionRAGRouter:
             if prob is None:
                 continue
             store_scores[store_key] = prob
+            if store_key == "hindsight":
+                continue
             if prob >= cfg.auto_threshold and cfg.mode == "auto":
                 auto_stores.append(store_key)
             elif prob >= cfg.suggest_threshold and (

@@ -1411,6 +1411,9 @@ async def test_ambient_credentials_never_dispatch_offline_bot_turns(
     result = await bot.ask(session, "which CLI for workers?")
     assert result.call.status == StructuredCallStatus.COMPLETED
     assert calls == []
+    from django_ergo.conversation.models import InferenceRequest
+
+    assert await InferenceRequest.objects.acount() == 0
 
 
 @pytest.mark.django_db(transaction=True)
@@ -1834,6 +1837,7 @@ async def test_application_failure_restores_base_tools_and_memory(
     )
     result = await bot.ask(session, "query")
     assert result.call.status == StructuredCallStatus.COMPLETED
+    assert "optional" not in session.metadata.get(STATE_KEY, {})
     await session.arefresh_from_db()
     assert "optional" not in session.metadata.get(STATE_KEY, {})
 
@@ -1870,3 +1874,152 @@ def test_dependency_accounting_does_not_reload_active_or_unauthorized_skills():
     assert result.auto_loaded == ("root",)
     denied = selector.interpret_answers(answers, keys, allowed_skills=("root",))
     assert denied.auto_loaded == ()
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("ok?", False),
+        ("hi?", False),
+        ("got it?", False),
+        ("ok #541", False),
+        ("thanks 2026", False),
+        ("hi", True),
+        ("thanks!", True),
+        ("ok.", True),
+        ("got it", True),
+    ],
+)
+async def test_hindsight_strict_acknowledgements(message, expected):
+    from django_ergo.decisions.router import _safe_acknowledgement
+
+    assert _safe_acknowledgement(message) is expected
+    router = DecisionRAGRouter(
+        [RAGRetriever("hindsight", "Memory", read_only=True, gate_only=True)]
+    )
+    result = await router.aroute(
+        message,
+        mode="auto",
+        client=FakeDecisionClient(answers={"rag__hindsight": BinaryAnswer(0.95)}),
+    )
+    assert result.hindsight_skipped is expected
+
+
+async def test_hindsight_multimodal_acknowledgement_does_not_skip():
+    from django_ergo.decisions.router import _safe_acknowledgement
+    from django_ergo.decisions.types import DecisionTextInput
+    from django_ergo.decisions.types import DecisionURIInput
+
+    message = [
+        DecisionURIInput("https://example.com/a.png", "image/png"),
+        DecisionTextInput("thanks"),
+    ]
+    assert not _safe_acknowledgement(message)
+    router = DecisionRAGRouter(
+        [RAGRetriever("hindsight", "Memory", read_only=True, gate_only=True)]
+    )
+    result = await router.aroute(
+        message,
+        mode="auto",
+        client=FakeDecisionClient(answers={"rag__hindsight": BinaryAnswer(0.95)}),
+    )
+    assert not result.hindsight_skipped
+
+
+@pytest.mark.parametrize(("mode", "score"), [("suggest", 0.95), ("auto", 0.6)])
+async def test_hindsight_never_emits_positive_reference_hints(mode, score):
+    router = DecisionRAGRouter(
+        [RAGRetriever("hindsight", "Memory", read_only=True, gate_only=True)]
+    )
+    result = await router.aroute(
+        "query",
+        mode=mode,
+        client=FakeDecisionClient(answers={"rag__hindsight": BinaryAnswer(score)}),
+    )
+    assert "hindsight" not in result.hints
+    assert "Matching references: hindsight" not in result.hint_text
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_private_pool_overrides_permissive_privacy(tmp_path, monkeypatch):
+    from django_ergo.bots import pools
+
+    bot, _ = _regression_bot(tmp_path, monkeypatch, client=FakeDecisionClient())
+    monkeypatch.setattr(Bot, "private_pool", property(lambda self: object()))
+    privacy = pools.Privacy(
+        policies=(
+            pools.PrivacyPolicy(
+                name="allowed", allow=frozenset({"personal", "gemini"})
+            ),
+        )
+    )
+    monkeypatch.setattr(pools, "privacy_for", lambda *a, **k: privacy)
+    monkeypatch.setattr(
+        bot,
+        "_build_preturn_retrievers",
+        lambda *a, **k: pytest.fail("gathered retrievers"),
+    )
+    assert bot._build_preturn_router(None, None, None, "hello") is None
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_google_provider_refusal_is_unrecorded(tmp_path, monkeypatch):
+    from django_ergo.bots import pools
+    from django_ergo.bots.providers import Provider
+    from django_ergo.conversation.models import RouteDecision
+
+    bot, _ = _regression_bot(tmp_path, monkeypatch)
+    providers = bot.providers
+    providers.providers.clear()
+    providers.providers["google"] = Provider(name="google", type="google")
+    providers.pools.pools = [SimpleNamespace(legacy=False)]
+    bot.registry = SimpleNamespace(providers=providers, bots={})
+    seen = []
+
+    def refuse(*args, **kwargs):
+        seen.append(kwargs)
+        message = "denied"
+        raise pools.PoolRefusal(message, message)
+
+    monkeypatch.setattr(pools, "select_route", refuse)
+    user = await User.objects.acreate(username="google-refusal")
+    session = await bot.main_session(user)
+    assert bot._build_preturn_router(None, session, None, "hello") is None
+    assert seen[0]["ref"] == "google/gemini-decision-2"
+    assert seen[0]["record"] is False
+    assert await RouteDecision.objects.acount() == 0
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_prepare_propagates_deadline_and_timeout_telemetry(tmp_path, monkeypatch):
+    import time
+
+    from django_ergo.decisions.router import _ROUTE_DEADLINE
+    from django_ergo.decisions.router import PreTurnRouterResult
+
+    bot, _ = _regression_bot(tmp_path, monkeypatch)
+    bot.definition.preturn_router = PreTurnRouterConfig(timeout_seconds=0.2)
+    user = await User.objects.acreate(username="deadline-propagation")
+    session = await bot.main_session(user)
+    observed = []
+    original_apply = bot._apply_preturn_result
+
+    def build(*args, **kwargs):
+        time.sleep(0.05)
+
+        async def route(*args, **kwargs):
+            observed.append(_ROUTE_DEADLINE.get() - time.monotonic())
+            return PreTurnRouterResult(used_fallback=True, fallback_reason="timeout")
+
+        return SimpleNamespace(aroute=route)
+
+    def apply(session, message, skillset, result, turn):
+        observed.append(result.fallback_reason)
+        return original_apply(session, message, skillset, result, turn)
+
+    monkeypatch.setattr(bot, "_build_preturn_router", build)
+    monkeypatch.setattr(bot, "_apply_preturn_result", apply)
+    await bot._prepare(session, "query")
+    assert 0 < observed[0] < 0.18
+    assert observed[1] == "timeout"
+    assert _ROUTE_DEADLINE.get() is None
