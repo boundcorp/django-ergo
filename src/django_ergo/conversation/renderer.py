@@ -77,9 +77,14 @@ class ConversationRenderer:
             session.metadata["rendered_cache"][cache_key] = result
             from asgiref.sync import sync_to_async
 
-            from django_ergo.conversation.metadata import save_other_metadata
+            from django_ergo.conversation.metadata import update_metadata
 
-            await sync_to_async(save_other_metadata)(session)
+            def _store_cache(meta: dict) -> None:
+                cache = dict(meta.get("rendered_cache") or {})
+                cache[cache_key] = result
+                meta["rendered_cache"] = cache
+
+            await sync_to_async(update_metadata)(session, mutate=_store_cache)
         return result
 
     def _get_messages_from_session(self, session: ConversationSession) -> list[dict]:
