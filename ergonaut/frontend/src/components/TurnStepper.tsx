@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import type { Message } from '../api'
+import type { Call, Message } from '../api'
 import { isHumanTurnMessage, objectValue, textValue } from '../calmTranscript'
 
 export type Turn = {
@@ -10,6 +10,7 @@ export type Turn = {
   userSnippet: string
   botSnippet: string | null
   timestamp: string | null
+  tags: string[]
 }
 function snippet(value: string): string {
   const plain = value
@@ -20,12 +21,17 @@ function snippet(value: string): string {
     .trim()
   return plain.length > 120 ? `${plain.slice(0, 117).trimEnd()}…` : plain
 }
-export function extractTurns(messages: Message[]): Turn[] {
+export function extractTurns(messages: Message[], activeTagScope?: string[], calls: Call[] = []): Turn[] {
   const results = new Map(
     messages.flatMap(m => m.blocks.flatMap(b => (b.type === 'tool_result' ? [[b.tool_use_id, b] as const] : []))),
   )
   const turns: Turn[] = []
   const replyTexts = new Set<string>()
+  const addTags = (turn: Turn, tags?: string[]) => {
+    for (const tag of tags ?? []) {
+      if (tag && !turn.tags.includes(tag)) turn.tags.push(tag)
+    }
+  }
   for (const message of messages) {
     if (isHumanTurnMessage(message)) {
       const text = message.blocks
@@ -42,17 +48,35 @@ export function extractTurns(messages: Message[]): Turn[] {
           snippet(text) || (attachment?.type === 'attachment' ? attachment.label || 'Attachment' : 'Message'),
         botSnippet: null,
         timestamp: date && !Number.isNaN(date.getTime()) ? date.toLocaleString() : null,
+        tags: [...(message.tags ?? [])],
       })
       continue
     }
-    const turn = turns[turns.length - 1]
-    if (
-      !turn ||
-      message.role !== 'assistant' ||
-      message.author?.kind === 'system' ||
-      message.provenance?.kind === 'event'
-    )
+    if (message.role !== 'assistant' || message.author?.kind === 'system' || message.provenance?.kind === 'event')
       continue
+    let turn = turns[turns.length - 1]
+    const call = calls.find(
+      c =>
+        c.kind === 'chat_reply' &&
+        c.first_sequence != null &&
+        c.first_sequence <= message.line &&
+        (c.last_sequence == null || c.last_sequence >= message.line),
+    )
+    // A lens can match only the assistant side of a turn. Keep a navigable
+    // anchor even when the human row was excluded by the tag filter.
+    if (activeTagScope?.length && (!turn || (call?.first_sequence != null && turn.line < call.first_sequence))) {
+      turns.push({
+        index: turns.length + 1,
+        total: 0,
+        line: message.line,
+        userSnippet: 'Assistant reply',
+        botSnippet: null,
+        timestamp: message.timestamp,
+        tags: [],
+      })
+      turn = turns[turns.length - 1]
+    }
+    if (!turn) continue
     for (const block of message.blocks) {
       if (block.type === 'tool_use' && block.name === 'send_reply') {
         const result = results.get(block.id)
@@ -63,26 +87,38 @@ export function extractTurns(messages: Message[]): Turn[] {
         if (text) {
           turn.botSnippet = text
           replyTexts.add(raw)
+          addTags(turn, message.tags)
         }
       } else if (block.type === 'text') {
         const echo = [...replyTexts].some(
           reply => block.text === reply || block.text.startsWith(`${reply}\n\nSuggested replies:`),
         )
         const text = snippet(block.text)
-        if (text && !echo) turn.botSnippet = text
+        if (echo) {
+          addTags(turn, message.tags)
+        } else if (text) {
+          turn.botSnippet = text
+          addTags(turn, message.tags)
+        }
       }
     }
   }
-  return turns.map(turn => ({ ...turn, total: turns.length }))
+  const wanted = activeTagScope?.filter(Boolean) ?? []
+  const filtered = wanted.length ? turns.filter(turn => turn.tags.some(t => wanted.includes(t))) : turns
+  return filtered.map((turn, idx) => ({ ...turn, index: idx + 1, total: filtered.length }))
 }
 export function TurnStepper({
   messages,
   transcriptRef,
+  activeTagScope,
+  calls = [],
 }: {
   messages: Message[]
+  calls?: Call[]
   transcriptRef: RefObject<HTMLDivElement | null>
+  activeTagScope?: string[]
 }) {
-  const turns = useMemo(() => extractTurns(messages), [messages])
+  const turns = useMemo(() => extractTurns(messages, activeTagScope, calls), [messages, activeTagScope, calls])
   const [active, setActive] = useState<number | null>(null)
   const [shown, setShown] = useState<number | null>(null)
   const [popoverTop, setPopoverTop] = useState(0)

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from django_ergo.conversation.context import AutoRecallContextSource
 from django_ergo.conversation.context import ContextBuilder
 from django_ergo.conversation.context import MessageContextSource
 from django_ergo.conversation.history import Granularity
@@ -37,6 +38,8 @@ from django_ergo.conversation.runtime import get_default_engine_spec
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
+    from collections.abc import Sequence
+    from typing import Any
 
     from django_ergo.conversation.attachments import Attachment
     from django_ergo.conversation.context import ContextSource
@@ -46,6 +49,7 @@ if TYPE_CHECKING:
     from django_ergo.conversation.models import ConversationSession
     from django_ergo.conversation.runner import PendingApproval
     from django_ergo.conversation.runtime import EngineSpec
+    from django_ergo.conversation.tag_syntax import MessageTagCatalog
     from django_ergo.conversation.toolkit import Toolkit
 
 DEFAULT_RECENT = 15
@@ -65,6 +69,9 @@ class WindowChat:
         context_sources: list[ContextSource] | None = None,
         history_sources: list[MessageSource] | None = None,
         toolkits: list[Toolkit] | None = None,
+        tag_catalog: MessageTagCatalog | None = None,
+        message_tagging_enabled: bool = True,
+        decision_client: Any = None,
     ):
         self.session = session
         self.engine = engine
@@ -74,6 +81,9 @@ class WindowChat:
         self.context_sources = list(context_sources or [])
         self.history_sources = list(history_sources or [])
         self.toolkits = list(toolkits or [])
+        self.tag_catalog = tag_catalog
+        self.message_tagging_enabled = message_tagging_enabled
+        self.decision_client = decision_client
         self.own_source = SessionSource(session)
 
     @classmethod
@@ -115,40 +125,87 @@ class WindowChat:
         active_engine = engine or await SessionManager().get_engine(session)
         return cls(session, active_engine, **options)
 
-    def context_builder(self) -> ContextBuilder:
-        builder = ContextBuilder(budget_tokens=self.budget_tokens)
-        builder.add(
-            MessageContextSource(
-                self.own_source,
-                weight=3,
-                title="Recent messages in this conversation",
-                min_messages=self.recent,
-                max_messages=self.recent,
-                max_granularity=self.granularity,
-                # The new message and its turn go natively, not here too.
-                skip_native_turn=True,
-            )
+    def context_builder(
+        self,
+        *,
+        active_tag_scope: Sequence[str] = (),
+        incoming_message: str = "",
+    ) -> ContextBuilder:
+        normalized_scope = (
+            self.tag_catalog.normalize_many(active_tag_scope)
+            if active_tag_scope and self.tag_catalog
+            else list(active_tag_scope or ())
         )
+        builder = ContextBuilder(
+            budget_tokens=self.budget_tokens,
+            tag_catalog=self.tag_catalog,
+            active_tag_scope=normalized_scope,
+        )
+        window_source = MessageContextSource(
+            self.own_source,
+            weight=3,
+            title="Recent messages in this conversation",
+            min_messages=self.recent,
+            max_messages=self.recent,
+            max_granularity=self.granularity,
+            # The new message and its turn go natively, not here too.
+            skip_native_turn=True,
+            tags=normalized_scope,
+            tag_catalog=self.tag_catalog,
+        )
+        builder.add(window_source)
         for source in self.context_sources:
             builder.add(source)
+        if (
+            not normalized_scope
+            and self.tag_catalog
+            and self.message_tagging_enabled
+            and getattr(self.session, "message_tagging_enabled", True)
+            and incoming_message.strip()
+        ):
+            builder.add(
+                AutoRecallContextSource(
+                    self.own_source,
+                    incoming_message=incoming_message,
+                    catalog=self.tag_catalog,
+                    window_source=window_source,
+                    skip_native_turn=True,
+                    incoming=True,
+                    decision_client=self.decision_client,
+                    user=getattr(self.session, "user", None),
+                )
+            )
         return builder
 
     def history_toolkit(self) -> MessageHistoryToolkit:
-        return MessageHistoryToolkit([self.own_source, *self.history_sources])
+        return MessageHistoryToolkit(
+            [self.own_source, *self.history_sources],
+            tag_catalog=self.tag_catalog,
+        )
 
     async def send(
         self,
         message: str,
         *,
         attachments: list[Attachment] | None = None,
+        active_tag_scope: Sequence[str] = (),
     ) -> AsyncIterator[EngineResponse | PendingApproval]:
         self.own_source.refresh()
+        normalized_scope = (
+            self.tag_catalog.normalize_many(active_tag_scope)
+            if active_tag_scope and self.tag_catalog
+            else list(active_tag_scope or ())
+        )
         async for event in run_conversation_turn(
             self.engine,
             self.session,
             message,
             extra_tools=[self.history_toolkit(), *self.toolkits],
             attachments=attachments,
-            context_builder=self.context_builder(),
+            context_builder=self.context_builder(
+                active_tag_scope=normalized_scope,
+                incoming_message=message,
+            ),
+            active_tag_scope=normalized_scope,
         ):
             yield event

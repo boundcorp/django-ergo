@@ -27,6 +27,7 @@ from django_ergo.bots.definition import CONFIG_FILE
 from django_ergo.bots.providers import Providers
 from django_ergo.bots.runtime import Bot
 from django_ergo.bots.tags import TagHints
+from django_ergo.conversation.tag_syntax import MessageTagCatalog
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -177,6 +178,8 @@ class BotRegistry:
         self.providers = Providers()
         # Deployment-wide optional tag autocomplete hints (ergonaut.yaml).
         self.tag_hints = TagHints()
+        self.message_tags = MessageTagCatalog()
+        self.message_tagging_enabled: bool | None = None
         # The registry that replaced this one when the bot files were reloaded.
         self.successor: BotRegistry | None = None
 

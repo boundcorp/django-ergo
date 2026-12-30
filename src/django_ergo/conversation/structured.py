@@ -1901,6 +1901,19 @@ async def _accept(run: _Run) -> BaseModel:
     response_text = _response_text(parsed, call.response)
     if response_text:
         await run.transcript.append_response_text(response_text)
+        if isinstance(run.transcript, _SessionTranscript):
+            from django_ergo.conversation.message_tags import notify_message_created
+
+            reply_msg = (
+                await run.transcript.session.messages.filter(role="assistant")
+                .prefetch_related("content_blocks")
+                .order_by("-sequence")
+                .afirst()
+            )
+            if reply_msg is not None:
+                await sync_to_async(notify_message_created, thread_sensitive=True)(
+                    reply_msg
+                )
     return parsed
 
 
@@ -2257,6 +2270,7 @@ async def run_structured_call(  # noqa: C901, PLR0913
             media=normalized_media,
             seed=seed,
             pre_seeds=pre_seeds,
+            tag_catalog=getattr(context_builder, "tag_catalog", None),
         )
 
     if getattr(active, "delegates_turn", False):
@@ -2282,6 +2296,7 @@ async def _seed_initial_call(  # noqa: PLR0913
     media: list[MediaPart] | None = None,
     seed: bool,
     pre_seeds: list,
+    tag_catalog=None,
 ) -> None:
     if session is not None:
         if (
@@ -2299,6 +2314,25 @@ async def _seed_initial_call(  # noqa: PLR0913
                 update_fields.append("metadata")
             await call.asave(update_fields=update_fields)
         await transcript.append_initial_user(message, attachments, media=media)
+        active_tag_scope = (call.metadata or {}).get("active_tag_scope") or ()
+        if active_tag_scope:
+            from django_ergo.conversation.message_tags import set_message_tags
+
+            user_msg = (
+                await session.messages.filter(
+                    sequence__gte=call.first_sequence, role="user"
+                )
+                .order_by("sequence")
+                .afirst()
+            )
+            if user_msg is not None:
+                await sync_to_async(set_message_tags, thread_sensitive=True)(
+                    user_msg,
+                    add=list(active_tag_scope),
+                    source="lens",
+                    catalog=tag_catalog,
+                    ignore_unknown=tag_catalog is None,
+                )
         if (call.metadata or {}).get("thread_message"):
             await sync_to_async(_lifecycle_thread_turn, thread_sensitive=True)(
                 call, "started"

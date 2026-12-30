@@ -316,6 +316,7 @@ def push_message(
     authenticated_user_id=None,
     author_user_id=None,
     api_key_user_id=None,
+    active_tag_scope: list[str] | None = None,
 ) -> str:
     """Queue a message for the session's turn. Returns its id (to unsend it)."""
     item_id = uuid.uuid4().hex
@@ -327,6 +328,7 @@ def push_message(
             "authenticated_user_id": authenticated_user_id,
             "author_user_id": author_user_id,
             "api_key_user_id": api_key_user_id,
+            "active_tag_scope": list(active_tag_scope or []),
             "queued_at": time.time(),
         }
     )
@@ -376,17 +378,47 @@ def unsend(session_id, item_id: str) -> dict | None:
     return None
 
 
-def drain_inbox(session_id) -> list[dict]:
-    """Take every message waiting in the session's inbox, oldest first."""
+# Atomically take one contiguous batch so different Tag Lenses never share a turn.
+_DRAIN_SCOPE_BATCH = """
+local rows = redis.call('LRANGE', KEYS[1], 0, -1)
+local wanted = ARGV[1]
+local batch = {}
+for _, raw in ipairs(rows) do
+    local item = cjson.decode(raw)
+    local scope = item.active_tag_scope or {}
+    table.sort(scope)
+    local signature = table.concat(scope, ',')
+    if wanted == '__first__' then wanted = signature end
+    if signature ~= wanted then break end
+    table.insert(batch, raw)
+end
+if #batch > 0 then redis.call('LTRIM', KEYS[1], #batch, -1) end
+return batch
+"""
+
+
+def drain_inbox(session_id, *, active_tag_scope: list[str] | tuple[str, ...] | None = None) -> list[dict]:
+    """Take the oldest contiguous batch with one Tag Lens, optionally only the active one."""
     client = redis_client()
+    wanted = None if active_tag_scope is None else sorted(set(active_tag_scope))
     if client is None:
         with _local_guard:
-            raw = _local_inboxes.pop(str(session_id), [])
+            waiting = _local_inboxes.get(str(session_id), [])
+            raw = []
+            for item in waiting:
+                scope = sorted(set(json.loads(item).get("active_tag_scope") or []))
+                if wanted is None:
+                    wanted = scope
+                if scope != wanted:
+                    break
+                raw.append(item)
+            if len(raw) == len(waiting):
+                _local_inboxes.pop(str(session_id), None)
+            else:
+                _local_inboxes[str(session_id)] = waiting[len(raw) :]
     else:
-        with client.pipeline() as pipe:
-            pipe.lrange(_inbox_key(session_id), 0, -1)
-            pipe.delete(_inbox_key(session_id))
-            raw = pipe.execute()[0]
+        signature = "__first__" if wanted is None else ",".join(wanted)
+        raw = client.eval(_DRAIN_SCOPE_BATCH, 1, _inbox_key(session_id), signature)
     return [json.loads(item) for item in raw]
 
 
@@ -437,9 +469,10 @@ class InboxControl:
         if stop_requested(session_id):
             # Leave the inbox alone: an interrupt's message starts the next turn.
             return TurnSignal(stop=True)
-        items = drain_inbox(session_id)
+        items = drain_inbox(session_id, active_tag_scope=getattr(self.session, "active_tag_scope", ()))
         if not items:
-            return TurnSignal()
+            # A different lens needs its own context builder and native history.
+            return TurnSignal(stop=inbox_waiting(session_id))
         text, attachment_ids = combine(items)
         attachments, uploads = take_uploads(self.session, attachment_ids)
         self.uploads.extend(uploads)
@@ -966,12 +999,18 @@ def answer_inbox(session) -> None:
             try:
                 bot = loaded_bot(session)
                 attachments, uploads = take_uploads(session, attachment_ids)
+                scope: list[str] = []
+                for item in items:
+                    for tag in item.get("active_tag_scope") or []:
+                        if tag and tag not in scope:
+                            scope.append(tag)
                 async_to_sync(bot.ask)(
                     session,
                     message,
                     attachments=attachments or None,
                     author=authenticated_author(items, session),
                     control=control,
+                    active_tag_scope=scope or None,
                 )
             except Exception as exc:
                 logger.exception("Turn for session %s failed", session_id)
@@ -1114,6 +1153,7 @@ def queue_message(
     authenticated_user_id=None,
     author_user_id=None,
     api_key_user_id=None,
+    active_tag_scope: list[str] | None = None,
 ) -> bool:
     """Send a message: it steers the running turn, or starts one. ``interrupt`` stops the
     running turn first, so the message starts the next one. Returns as queue_turn does."""
@@ -1126,6 +1166,7 @@ def queue_message(
         authenticated_user_id=authenticated_user_id,
         author_user_id=author_user_id,
         api_key_user_id=api_key_user_id,
+        active_tag_scope=active_tag_scope,
     )
     return queue_turn(session_id)
 

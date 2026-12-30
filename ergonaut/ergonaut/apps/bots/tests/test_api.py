@@ -100,6 +100,8 @@ def test_chat_with_the_root_session_and_drill_into_tools(client, cook, use_bots)
             "parent": "",
             "root_session_id": None,
             "chats": [{"name": "main", "description": "", "session_id": None}],
+            "message_tags": [],
+            "message_tagging_enabled": True,
         }
     ]
     root = post(client, "/api/bots/kitchen/root").json()

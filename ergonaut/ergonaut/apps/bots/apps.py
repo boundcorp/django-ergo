@@ -90,3 +90,8 @@ class BotsConfig(AppConfig):
         from ergonaut.apps.bots.attention import register_attention_integration
 
         register_attention_integration()
+
+        # Post-commit Tier-1 message auto-tagging hook.
+        from django_ergo.bots.message_tags import install_auto_tag_hook
+
+        install_auto_tag_hook()
