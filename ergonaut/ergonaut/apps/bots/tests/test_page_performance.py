@@ -77,7 +77,8 @@ def test_sidebar_queries_do_not_grow_with_session_count(cook, use_bots):  # noqa
         rows = list_sessions(request)
     assert len(rows) == 50
     assert {row["username"] for row in rows} == {cook.get_username()}
-    assert len(many) == len(first) == 2
+    # Sessions and counts, PR attachments, and open attention items are batch queries.
+    assert len(many) == len(first) == 3
 
 
 @pytest.mark.django_db
