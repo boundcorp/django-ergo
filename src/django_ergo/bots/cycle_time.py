@@ -516,6 +516,47 @@ def _resolve_bounds(  # noqa: PLR0913
     return default_p50, default_p80
 
 
+def _aggregate_provenance(
+    active_components: list[tuple[str, str, str, str, int]],
+) -> tuple[str, bool, int]:
+    """Summarize distinct calibration histories contributing to the estimate."""
+    active_tiers = [component[3] for component in active_components]
+    if not active_tiers:
+        source = "caller_supplied"
+        is_empirical = False
+    elif all(tier == "prior" for tier in active_tiers):
+        source = "fallback_prior"
+        is_empirical = False
+    elif "prior" in active_tiers:
+        source = "hybrid_empirical_plus_prior"
+        is_empirical = True
+    elif all(tier == "kind" for tier in active_tiers):
+        source = "empirical_repo_kind"
+        is_empirical = True
+    else:
+        source = "empirical_repo"
+        is_empirical = True
+
+    grouped: dict[tuple[str, str], list[tuple[str, str, int]]] = {}
+    for component_repo, phase, component_kind, tier, count in active_components:
+        if tier != "prior":
+            grouped.setdefault((component_repo, phase), []).append(
+                (component_kind, tier, count)
+            )
+    sample_count = 0
+    for components in grouped.values():
+        repo_counts = [count for _, tier, count in components if tier == "repo"]
+        if repo_counts:
+            sample_count += max(repo_counts)
+        else:
+            kind_counts = {
+                component_kind: count for component_kind, _, count in components
+            }
+            sample_count += sum(kind_counts.values())
+
+    return source, is_empirical, sample_count
+
+
 def estimate(  # noqa: C901, PLR0913, PLR0915
     repo: str,
     kind: str = "feature",
@@ -549,6 +590,20 @@ def estimate(  # noqa: C901, PLR0913, PLR0915
         resolved_explicit_prs = [
             _resolve_open_pr_entry(entry, repo, kind) for entry in open_prs
         ]
+
+    execution_supplied = any(
+        value is not None
+        for value in (
+            execution_only_minutes,
+            execution_only_p50_min,
+            execution_only_p80_min,
+        )
+    )
+    downstream_supplied = (
+        (downstream_minutes is not None and downstream_minutes != 0)
+        or downstream_p50_min is not None
+        or downstream_p80_min is not None
+    )
 
     # Validate numeric bounds early.
     _resolve_bounds(
@@ -592,21 +647,11 @@ def estimate(  # noqa: C901, PLR0913, PLR0915
     }
     priors = _baseline_priors(repo, kind)
     phases: dict[str, dict[str, Any]] = {}
-    tiers: list[str] = []
+    tiers: dict[str, str] = {}
     for phase, entries in samples.items():
         tier, summary = _summarize_phase(entries, kind, priors[phase])
-        tiers.append(tier)
+        tiers[phase] = tier
         phases[phase] = summary
-
-    source = (
-        "fallback_prior"
-        if all(x == "prior" for x in tiers)
-        else "hybrid_empirical_plus_prior"
-        if "prior" in tiers
-        else "empirical_repo_kind"
-        if all(x == "kind" for x in tiers)
-        else "empirical_repo"
-    )
 
     exec_p50, exec_p80 = _resolve_bounds(
         execution_only_minutes,
@@ -623,21 +668,58 @@ def estimate(  # noqa: C901, PLR0913, PLR0915
 
     def _pr_cycle_phases(
         pr_repo: str, pr_kind: str
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+    ) -> tuple[str, dict[str, Any], str, dict[str, Any]]:
         if pr_repo.lower() == repo.lower() and pr_kind == kind:
-            return phases["pr_to_merge"], phases["merge_to_live"]
+            return (
+                tiers["pr_to_merge"],
+                phases["pr_to_merge"],
+                tiers["merge_to_live"],
+                phases["merge_to_live"],
+            )
         p2m_samples, m2l_samples = _get_pr_samples(pr_repo)
         pr_priors = _baseline_priors(pr_repo, pr_kind)
-        _, p2m = _summarize_phase(p2m_samples, pr_kind, pr_priors["pr_to_merge"])
-        _, m2l = _summarize_phase(m2l_samples, pr_kind, pr_priors["merge_to_live"])
-        return p2m, m2l
+        p2m_tier, p2m = _summarize_phase(p2m_samples, pr_kind, pr_priors["pr_to_merge"])
+        m2l_tier, m2l = _summarize_phase(
+            m2l_samples, pr_kind, pr_priors["merge_to_live"]
+        )
+        return p2m_tier, p2m, m2l_tier, m2l
+
+    active_components: list[tuple[str, str, str, str, int]] = []
+    if not execution_supplied:
+        active_components.append(
+            (
+                repo.lower(),
+                "coding",
+                kind,
+                tiers["coding"],
+                phases["coding"]["sample_count"],
+            )
+        )
 
     pr_cycle_breakdown: list[dict[str, Any]] = []
     if open_prs is not None:
         result_open_prs: list[dict[str, Any]] | None = [dict(x) for x in open_prs]
         assert resolved_explicit_prs is not None
         for pr_repo, pr_kind, pr_number, pr_url in resolved_explicit_prs:
-            p2m, m2l = _pr_cycle_phases(pr_repo, pr_kind)
+            p2m_tier, p2m, m2l_tier, m2l = _pr_cycle_phases(pr_repo, pr_kind)
+            active_components.extend(
+                [
+                    (
+                        pr_repo.lower(),
+                        "pr_to_merge",
+                        pr_kind,
+                        p2m_tier,
+                        p2m["sample_count"],
+                    ),
+                    (
+                        pr_repo.lower(),
+                        "merge_to_live",
+                        pr_kind,
+                        m2l_tier,
+                        m2l["sample_count"],
+                    ),
+                ]
+            )
             pr_cycle_breakdown.append(
                 {
                     "repo": pr_repo,
@@ -657,7 +739,25 @@ def estimate(  # noqa: C901, PLR0913, PLR0915
             pr_repo, pr_kind, pr_number, pr_url = _resolve_open_pr_entry(
                 entry, repo, kind
             )
-            p2m, m2l = _pr_cycle_phases(pr_repo, pr_kind)
+            p2m_tier, p2m, m2l_tier, m2l = _pr_cycle_phases(pr_repo, pr_kind)
+            active_components.extend(
+                [
+                    (
+                        pr_repo.lower(),
+                        "pr_to_merge",
+                        pr_kind,
+                        p2m_tier,
+                        p2m["sample_count"],
+                    ),
+                    (
+                        pr_repo.lower(),
+                        "merge_to_live",
+                        pr_kind,
+                        m2l_tier,
+                        m2l["sample_count"],
+                    ),
+                ]
+            )
             pr_cycle_breakdown.append(
                 {
                     "repo": pr_repo,
@@ -675,6 +775,24 @@ def estimate(  # noqa: C901, PLR0913, PLR0915
         result_open_prs = discovered_open_prs
         p2m = phases["pr_to_merge"]
         m2l = phases["merge_to_live"]
+        active_components.extend(
+            [
+                (
+                    repo.lower(),
+                    "pr_to_merge",
+                    kind,
+                    tiers["pr_to_merge"],
+                    p2m["sample_count"],
+                ),
+                (
+                    repo.lower(),
+                    "merge_to_live",
+                    kind,
+                    tiers["merge_to_live"],
+                    m2l["sample_count"],
+                ),
+            ]
+        )
         pr_cycle_breakdown.append(
             {
                 "repo": repo,
@@ -690,6 +808,8 @@ def estimate(  # noqa: C901, PLR0913, PLR0915
         )
         pr_cycles_count = 1
 
+    source, is_empirical, sample_count = _aggregate_provenance(active_components)
+
     pr_p50 = sum(c["p50_minutes"] for c in pr_cycle_breakdown)
     pr_p80 = sum(c["p80_minutes"] for c in pr_cycle_breakdown)
     p50 = exec_p50 + pr_p50 + down_p50
@@ -697,12 +817,18 @@ def estimate(  # noqa: C901, PLR0913, PLR0915
 
     return {
         "execution_only_eta": {
+            "source": "caller_supplied"
+            if execution_supplied
+            else phases["coding"]["source"],
             "minutes": exec_p50,
             "p50_minutes": exec_p50,
             "p80_minutes": exec_p80,
             "range": f"{exec_p50:.0f}-{exec_p80:.0f} minutes",
         },
         "downstream_eta": {
+            "source": "caller_supplied"
+            if downstream_supplied or down_p50 > 0 or down_p80 > 0
+            else "none",
             "minutes": down_p50,
             "p50_minutes": down_p50,
             "p80_minutes": down_p80,
@@ -716,10 +842,10 @@ def estimate(  # noqa: C901, PLR0913, PLR0915
         },
         "p50_minutes": p50,
         "p80_minutes": p80,
-        "sample_count": sum(x["sample_count"] for x in phases.values()),
+        "sample_count": sample_count,
         "window_size": WINDOW_SIZE,
         "calibration_source": source,
-        "is_empirical": source != "fallback_prior",
+        "is_empirical": is_empirical,
         "phase_breakdown": phases,
         "pr_cycles_count": pr_cycles_count,
         "pr_cycle_breakdown": pr_cycle_breakdown,

@@ -679,3 +679,98 @@ def test_workspace_observation_prioritized_and_avoids_prefix_collision():
     result = estimate("owner/target", pr_fetcher=lambda repo: [])
     assert result["phase_breakdown"]["coding"]["sample_count"] == 1
     assert result["phase_breakdown"]["coding"]["p50_minutes"] == 35
+
+
+@pytest.mark.parametrize("labels", [42, True, {"name": "hotfix"}])
+def test_classify_pr_ignores_non_sequence_labels(labels):
+    assert classify_pr({"labels": labels, "title": "feature"}) == "feature"
+
+
+@pytest.mark.parametrize(
+    ("main_history", "execution", "prs", "source", "empirical", "count"),
+    [
+        (True, 10, [{"repo": "other/unseen"}], "fallback_prior", False, 0),
+        (
+            True,
+            None,
+            [{"repo": "other/unseen"}],
+            "hybrid_empirical_plus_prior",
+            True,
+            3,
+        ),
+        (False, 10, [{"repo": "other/empirical"}], "empirical_repo_kind", True, 6),
+        (
+            False,
+            None,
+            [{"repo": "other/empirical"}],
+            "hybrid_empirical_plus_prior",
+            True,
+            6,
+        ),
+        (
+            False,
+            10,
+            [{"repo": "other/empirical"}, {"repo": "OTHER/EMPIRICAL"}],
+            "empirical_repo_kind",
+            True,
+            6,
+        ),
+        (False, 10, [], "caller_supplied", False, 0),
+    ],
+)
+def test_aggregate_provenance_uses_only_active_components(  # noqa: PLR0913
+    monkeypatch, main_history, execution, prs, source, empirical, count
+):
+    samples = [(timezone.now(), "feature", 10.0)] * 3
+    monkeypatch.setattr(
+        cycle_time,
+        "_collect_coding_samples",
+        lambda repo: samples if main_history else [],
+    )
+    monkeypatch.setattr(
+        cycle_time,
+        "_collect_pr_samples",
+        lambda repo, **kwargs: (samples, samples)
+        if repo.lower() == "other/empirical"
+        or (repo.lower() == "main/repo" and main_history)
+        else ([], []),
+    )
+    result = cycle_time.estimate(
+        "main/repo", execution_only_minutes=execution, open_prs=prs
+    )
+    assert (
+        result["calibration_source"],
+        result["is_empirical"],
+        result["sample_count"],
+    ) == (source, empirical, count)
+    assert result["execution_only_eta"]["source"] == (
+        "caller_supplied"
+        if execution is not None
+        else ("empirical" if main_history else "assumed_prior")
+    )
+    assert result["downstream_eta"]["source"] == "none"
+
+
+def test_aggregate_provenance_deduplicates_kind_and_repo_windows(monkeypatch):
+    now = timezone.now()
+    samples = [(now, "feature", 10.0)] * 3 + [(now, "hotfix", 20.0)] * 3
+    monkeypatch.setattr(cycle_time, "_collect_coding_samples", lambda repo: [])
+    monkeypatch.setattr(
+        cycle_time, "_collect_pr_samples", lambda repo, **kwargs: (samples, samples)
+    )
+    prs = [
+        {"repo": "a/b", "kind": "feature"},
+        {"repo": "a/b", "kind": "hotfix"},
+        {"repo": "A/B", "kind": "feature"},
+    ]
+    result = cycle_time.estimate(
+        "main/repo", execution_only_minutes=10, open_prs=prs, downstream_p50_min=0
+    )
+    assert result["sample_count"] == 12
+    assert result["calibration_source"] == "empirical_repo_kind"
+    assert result["downstream_eta"]["source"] == "caller_supplied"
+    # With fewer hotfix samples, its repo-wide window subsumes feature history.
+    samples.pop()
+    result = cycle_time.estimate("main/repo", execution_only_minutes=10, open_prs=prs)
+    assert result["sample_count"] == 10
+    assert result["calibration_source"] == "empirical_repo"

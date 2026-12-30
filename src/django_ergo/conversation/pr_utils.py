@@ -27,9 +27,11 @@ def classify_pr(pr: dict) -> str:
     """Classify PRs from their labels, title and branch."""
     if not isinstance(pr, dict):
         return "feature"
-    raw_labels = pr.get("labels") or []
+    raw_labels = pr.get("labels")
     if isinstance(raw_labels, str | bytes):
         raw_labels = [raw_labels]
+    elif not isinstance(raw_labels, list | tuple | set):
+        raw_labels = []
     label_parts: list[str] = []
     for item in raw_labels:
         if isinstance(item, dict):
