@@ -1,5 +1,15 @@
 # Ergo documentation
 
+## Client implementation guides
+
+- [Client best practices](client-best-practices.md): golden path and agency spectrum
+- [Tiered thinking](tiered-thinking.md): confidence bands and model escalation
+- [Async assistants](async-assistants.md): commit-before-I/O and paid-call safety
+- [Batching for cost](batching-for-cost.md): packing, concurrent and provider batches
+- [RAG and memory](rag-and-memory.md): storage boundaries and retrieval
+- [Toolkits and bots](toolkits-and-bots.md): embeddable tools and progressive bot architecture
+- [Assistants](assistants.md), [decisions](decisions.md), [attention](attention.md), and [embedding django-ergo](embedding-django-ergo.md): API and integration references
+
 ## Building bots
 
 | Guide                                   | Covers                                                                                              |

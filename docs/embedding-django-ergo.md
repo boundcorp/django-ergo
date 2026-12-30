@@ -13,7 +13,7 @@
 | `django_ergo.decisions` | `DecisionAssistant`, `DecisionSpec`, ranking, offline `FakeDecisionClient` / `StubDecisionClient`, `GeminiDecision2Client` | `decisions` (`httpx`, `idna`) only for live `GeminiDecision2Client` | `DecisionCall` model is registered on `django_ergo` and lazy-loaded via `__getattr__`. |
 | `django_ergo.async_tasks` | Model async task mixin (`make_async_task_mixin`), reaper, registry | `async-tasks` (`celery>=5.3`) for broker dispatch | Falls back cleanly when Celery is not installed. |
 | `django_ergo.costs` | Append-only cost ledger (`CostOperation`, `CostObservation`), passive adapters | None (uses `django_ergo` models when persisted) | Passive accounting only; never authorizes spend. |
-| `django_ergo.attention` | *(Not yet present)* | `attention` (reserved, dependency-free) | The package arrives via parallel attention work; no attention app or models are included in Phase 1. |
+| `django_ergo.attention` | Opt-in attention inbox and escalation ladder | `attention` (dependency-free) | Add `django_ergo.attention` to `INSTALLED_APPS` and migrate to persist inbox items; see [attention](attention.md). |
 
 ### Opt-in factory & heavy plugins
 
@@ -31,7 +31,7 @@ Bot plugins live under `django_ergo.plugins.*` and are resolved lazily by `djang
 ### Composable `pyproject.toml` extras
 
 - **Base dependencies (`django-ergo`)**: `django>=5.0`, `django-environ`, `pydantic>=2.0`.
-- **Core extras**: `core`, `attention` (reserved and dependency-free), `decisions` (`httpx`, `idna`), `async-tasks` / `celery`, `openai`, `claude`, `google`, `filesystem`, `legacy` (`psycopg[binary]`, `pgvector`, `openai<3`, `httpx`).
+- **Core extras**: `core`, `attention` (dependency-free), `decisions` (`httpx`, `idna`), `async-tasks` / `celery`, `openai`, `claude`, `google`, `filesystem`, `legacy` (`psycopg[binary]`, `pgvector`, `openai<3`, `httpx`).
 - **Factory extras**: `bots`, `epub`, `orca`, `kubectl`, `runpod`, `browser`, `images`, `observability`, `telegram`, `analysis-controller`, and `factory` (composes the Ergonaut host runtime extras). `analysis-runner` (pandas, DuckDB, PyArrow, openpyxl) and `telemetry` remain separate isolated extras.
 
 ---
@@ -221,3 +221,7 @@ Mandatory prerequisites include complete equivalent state for every moved model;
    - Snapshot-test upgrading an existing `django_migrations` database seeded at `0077_decisioncall`.
 3. **Deploy and run `migrate`**: Deploy only after the mixed-version and rollback design has been verified against production-like data.
 4. **Keep re-export shims**: Re-export moved model symbols from `django_ergo.models` / `django_ergo.conversation.models` for at least one release cycle before removing deprecated import paths.
+
+## Client guides
+
+Start with [client best practices](client-best-practices.md), then see [tiered thinking](tiered-thinking.md), [async assistants](async-assistants.md), [batching for cost](batching-for-cost.md), [RAG and memory](rag-and-memory.md), and [toolkits and bots](toolkits-and-bots.md). The [documentation index](README.md) also links the [assistants](assistants.md) and [decisions](decisions.md) references.
