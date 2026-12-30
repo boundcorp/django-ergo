@@ -480,9 +480,9 @@ def _stale_job(job: IllustrationJob) -> IllustrationJob:
 
 
 def _queue_job(job: IllustrationJob) -> None:
-    from ergonaut.apps.bots.tasks import generate_illustration
+    from ergonaut.apps.bots.tasks import _dispatch, generate_illustration
 
-    result = generate_illustration.delay(str(job.id), str(job.run_token))
+    result = _dispatch(generate_illustration, str(job.id), str(job.run_token), defer_on_commit=False)
     job.task_id = result.id
     job.save(update_fields=["task_id", "updated_at"])
 
@@ -503,7 +503,11 @@ def generate(request, session_id: str, data: GenerateIn):
     if not selected and not custom:
         raise HttpError(400, "Choose an illustration suggestion or describe something else")
 
-    if not settings.CELERY_BROKER_URL or getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
+    from ergonaut.apps.bots.local_runner import is_local_runtime
+
+    if not is_local_runtime() and (
+        not settings.CELERY_BROKER_URL or getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False)
+    ):
         raise HttpError(503, "Illustration generation requires a Celery worker and CELERY_BROKER_URL")
 
     request_key = _request_key(snapshot, selected, custom)

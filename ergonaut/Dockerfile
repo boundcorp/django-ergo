@@ -248,7 +248,7 @@ RUN useradd --uid 1000 --user-group --home-dir /home/dev --no-create-home --shel
 RUN uv pip install --no-cache-dir --no-deps -e . \
     && uv pip install --python /app/.voice-venv/bin/python --no-cache-dir --no-deps -e . \
     && DATABASE_URL=postgres://build@localhost/build python manage.py collectstatic --noinput \
-    && DATABASE_URL=postgres://build@localhost/build DJANGO_SETTINGS_MODULE=ergonaut.settings.project /app/.voice-venv/bin/python -c "import django; django.setup(); import ergonaut.realtime_voice_bridge"
+    && DATABASE_URL=postgres://build@localhost/build DJANGO_SETTINGS_MODULE=ergonaut.settings.project /app/.voice-venv/bin/python -c "import django, httpx, openai, redis.asyncio; from livekit import api, rtc; from livekit.plugins import elevenlabs, silero; django.setup(); import ergonaut.realtime_voice_bridge, ergonaut.runtime_report; from django_ergo.conversation.attachments import openai_transcription"
 
 # The django-ergo commit this image was built from; `ergonaut upgrade` compares
 # it with the newest release. CI passes the pushed commit.

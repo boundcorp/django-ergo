@@ -50,6 +50,9 @@ import logging
 import os
 import re
 import sys
+from collections.abc import Iterator
+from collections.abc import Mapping
+from collections.abc import MutableMapping
 from dataclasses import dataclass
 from dataclasses import field
 from typing import TYPE_CHECKING
@@ -85,9 +88,32 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+_CORE_CONTEXT_KEYS = (
+    "bot",
+    "session",
+    "user",
+    "page",
+    "turn",
+    "run",
+    "result",
+    "chat",
+    "request",
+    "params",
+    "steps",
+)
+_CORE_CONTEXT_KEY_SET = frozenset(_CORE_CONTEXT_KEYS)
+
+
 @dataclass
-class ToolContext:
-    """What a tool knows about the call: which bot, session and user."""
+class BotContext(MutableMapping[str, Any]):
+    """Unified context for bot tools, page actions, and schedule workflow steps.
+
+    Supports both attribute access (``ctx.bot``, ``ctx.user``, ``ctx.session``,
+    ``ctx.table(...)``, ``ctx.result``, ``ctx.vars``, ``ctx.run``, ``ctx.page``,
+    ``ctx.chat``, ``ctx.request``, ``ctx.params``, ``ctx.steps``) and mapping
+    access (``ctx['bot']``, ``ctx['user']``, ``ctx.get(...)``, ``'key' in ctx``,
+    ``ctx['foo'] = bar``).
+    """
 
     bot: Bot | None = None
     session: ConversationSession | None = None
@@ -97,6 +123,76 @@ class ToolContext:
     # The metadata of the turn this context is built for (``message_author``,
     # ``message_provenance``, ``recurring_wake`` ...). Empty outside a turn.
     turn: dict = field(default_factory=dict)
+    # Schedule workflow / run state (populated in schedule python/run steps).
+    run: Any = None
+    result: Any = None
+    vars: dict[str, Any] = field(default_factory=dict)
+    # Optional contextual metadata shared across tools, pages, and workflows.
+    chat: str | None = None
+    request: Any = None
+    params: dict[str, Any] = field(default_factory=dict)
+    steps: list[dict[str, Any]] = field(default_factory=list)
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self.vars:
+            return self.vars[key]
+        if key in _CORE_CONTEXT_KEY_SET:
+            return getattr(self, key)
+        raise KeyError(key)
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        if key in self.vars:
+            self.vars[key] = value
+        elif key in _CORE_CONTEXT_KEY_SET:
+            setattr(self, key, value)
+        else:
+            self.vars[key] = value
+
+    def __delitem__(self, key: str) -> None:
+        if key in self.vars:
+            del self.vars[key]
+            return
+        raise KeyError(key)
+
+    def __iter__(self) -> Iterator[str]:
+        yield from _CORE_CONTEXT_KEYS
+        for key in self.vars:
+            if key not in _CORE_CONTEXT_KEY_SET:
+                yield key
+
+    def __len__(self) -> int:
+        return len(_CORE_CONTEXT_KEYS) + sum(
+            1 for key in self.vars if key not in _CORE_CONTEXT_KEY_SET
+        )
+
+    def __contains__(self, key: object) -> bool:
+        return key in _CORE_CONTEXT_KEY_SET or key in self.vars
+
+    def copy(self) -> dict[str, Any]:
+        return dict(self)
+
+    @classmethod
+    def from_mapping(
+        cls, data: Mapping[str, Any], *, bot: Bot | None = None
+    ) -> BotContext:
+        """Build a ``BotContext`` from a plain mapping (or return it if already one)."""
+        if isinstance(data, cls):
+            if bot is not None and data.bot is None:
+                data.bot = bot
+            return data
+        kwargs: dict[str, Any] = {}
+        extra: dict[str, Any] = {}
+        for key, value in data.items():
+            if key in _CORE_CONTEXT_KEY_SET:
+                kwargs[key] = value
+            elif key == "vars" and isinstance(value, Mapping):
+                extra.update(value)
+            else:
+                extra[key] = value
+        if bot is not None and kwargs.get("bot") is None:
+            kwargs["bot"] = bot
+        kwargs["vars"] = extra
+        return cls(**kwargs)
 
     @property
     def owner_turn(self) -> bool:
@@ -200,6 +296,9 @@ class ToolContext:
         (``.update()``, ``bulk_create``, a queryset's ``.delete()``, raw SQL) call
         ``ctx.table("AdStat").touch()``.
         """
+        if self.bot is None:
+            msg = "No bot in context"
+            raise LookupError(msg)
         return self.bot.table(name)
 
     @property
@@ -250,6 +349,10 @@ class ToolContext:
         from datetime import datetime
 
         return datetime.now(self.timezone)
+
+
+# Backward-compatible alias for existing imports (``from django_ergo.bots import ToolContext``).
+ToolContext = BotContext
 
 
 @dataclass
@@ -420,12 +523,12 @@ def bot_task(
 
 
 @dataclass
-class BotContext:
+class BotContextSource:
     title: str
     function: Callable
     weight: float = 1.0
 
-    def render(self, ctx: ToolContext, message: str) -> str:
+    def render(self, ctx: BotContext, message: str) -> str:
         """The function's text; a failure is logged and gives no text."""
         try:
             return self.function(ctx, message) or ""
@@ -441,7 +544,7 @@ def bot_context(
 
     def decorate(fn: Callable) -> Callable:
         heading = title or fn.__name__.replace("_", " ").capitalize()
-        fn.__bot_context__ = BotContext(heading, fn, weight)
+        fn.__bot_context__ = BotContextSource(heading, fn, weight)
         return fn
 
     return decorate(func) if func is not None else decorate
@@ -480,7 +583,7 @@ class ToolModule:
     path: Path
     tools: list[BotTool]
     toolkit_factory: Callable | None = None
-    contexts: list[BotContext] = field(default_factory=list)
+    contexts: list[BotContextSource] = field(default_factory=list)
     tasks: dict[str, Callable] = field(default_factory=dict)
     page_actions: dict[str, PageAction] = field(default_factory=dict)
     module: Any = None  # the imported module (its docstring describes the skill)

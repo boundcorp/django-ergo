@@ -13,7 +13,6 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-import yaml
 from django.conf import settings
 
 from django_ergo.bots.plugins import BotPlugin
@@ -25,6 +24,11 @@ _TIERS = ("small", "medium", "large", "xlarge")
 
 
 def _definitions(bot=None):  # noqa: C901, PLR0912
+    try:
+        import yaml
+    except ImportError as exc:
+        msg = "The 'dev' plugin requires PyYAML; install 'django-ergo[bots]' or 'django-ergo[filesystem]'."
+        raise ImportError(msg) from exc
     directories = [_LIBRARY]
     config = getattr(settings, "DJANGO_ERGO", {}) if settings.configured else {}
     directories.extend(Path(p) for p in config.get("REVIEW_DIRS", []))

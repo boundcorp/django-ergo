@@ -1,15 +1,70 @@
 from datetime import datetime
 
-from django.contrib.auth import aauthenticate, alogin, alogout
+from django.contrib.auth import aauthenticate, alogin, alogout, get_user_model
+from django.contrib.auth import login as sync_login
 from django.middleware.csrf import get_token
 from ninja import Router, Schema
 from ninja.errors import HttpError
 from ninja.security import HttpBearer, django_auth
 from ninja_jwt.authentication import JWTAuth
 
+from ergonaut.apps.bots.local_runner import (
+    is_local_runtime,
+    is_loopback_http_host,
+    is_loopback_remote_addr,
+    local_auto_login_enabled,
+    validate_local_auto_login,
+)
 from ergonaut.utils.throttle import login_blocked, login_failed, login_succeeded
 
 router = Router(tags=["auth"])
+
+
+def _resolve_local_user():
+    User = get_user_model()
+    user = User.objects.filter(is_active=True, is_superuser=True).order_by("id").first()
+    if user is None:
+        user = User.objects.filter(is_active=True, is_staff=True).order_by("id").first()
+    if user is None:
+        user, _ = User.objects.get_or_create(
+            username="local",
+            defaults={"is_staff": True, "is_superuser": True, "is_active": True},
+        )
+    return user
+
+
+class LocalAutoLoginMiddleware:
+    """Authenticate loopback requests in local runtime when ERGONAUT_LOCAL_AUTO_LOGIN is enabled."""
+
+    sync_capable = True
+    async_capable = False
+
+    def __init__(self, get_response):
+        self.get_response = get_response
+
+    def __call__(self, request):
+        safe_configuration = False
+        if local_auto_login_enabled():
+            try:
+                validate_local_auto_login()
+            except ValueError:
+                pass
+            else:
+                safe_configuration = not any(
+                    name.lower() == "forwarded" or name.lower().startswith(("x-forwarded-", "x-real-ip"))
+                    for name in request.headers
+                )
+        if (
+            safe_configuration
+            and is_local_runtime()
+            and not request.path.startswith("/api/auth/logout")
+            and not request.user.is_authenticated
+            and is_loopback_remote_addr(request.META.get("REMOTE_ADDR"))
+            and is_loopback_http_host(request.headers.get("host"))
+        ):
+            user = _resolve_local_user()
+            sync_login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+        return self.get_response(request)
 
 
 class ApiKeyAuth(HttpBearer):

@@ -96,5 +96,6 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/ergo-minimal"
           "$RUNNER_TEMP/ergo-minimal/bin/python" -m pip install dist/*.whl
-          ERGO_TEST_INSTALLED=1 "$RUNNER_TEMP/ergo-minimal/bin/python" -c 'from tests.test_knowledge_boundary import test_lightweight_app_and_virtual_command_do_not_import_legacy_dependencies; test_lightweight_app_and_virtual_command_do_not_import_legacy_dependencies()'
+          "$RUNNER_TEMP/ergo-minimal/bin/python" -m pip install pytest pytest-django packaging
+          ERGO_TEST_INSTALLED=1 "$RUNNER_TEMP/ergo-minimal/bin/python" -m pytest tests/test_knowledge_boundary.py tests/test_embeddable_core_boundary.py -o addopts= --ds=tests.knowledge_settings
           "$RUNNER_TEMP/ergo-minimal/bin/python" -m pip list
