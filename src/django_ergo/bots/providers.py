@@ -47,7 +47,7 @@ needs it, and the built-in telemetry table is never spend authority::
         key_env: GEMINI_API_KEY
         config: {reasoning_effort: medium}
         models:
-          - name: gemini-2.5-flash
+          - name: gemini-3.5-flash-lite
             price: {input: 0.30, cached: 0.03, output: 2.50}
         # Prices checked 2026-11-25 at https://aistudio.google.com/docs/pricing
         # (see docs/bots.md for the full table and long-context tiers).

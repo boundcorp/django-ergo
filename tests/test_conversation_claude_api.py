@@ -102,7 +102,7 @@ class TestClaudeAPIEngineInit:
 
     def test_default_config(self):
         e = ClaudeAPIEngine(config={})
-        assert e.model == "claude-3-5-sonnet-20241022"
+        assert e.model == "claude-sonnet-5-5"
         assert e.max_tokens == 32000
         assert e.api_key is None
 
