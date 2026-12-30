@@ -84,16 +84,36 @@ from django_ergo.conversation.attachments import read_text
 from django_ergo.conversation.attachments import replace_session_file
 from django_ergo.conversation.attachments import save_session_file
 from django_ergo.conversation.context import TextContextSource
-from django_ergo.conversation.epub import DEFAULT_EPUB_LIMITS
-from django_ergo.conversation.epub import EPUB_MEDIA_TYPE
-from django_ergo.conversation.epub import is_epub
-from django_ergo.conversation.epub import read_bounded_bytes
-from django_ergo.conversation.epub import render_epub_bytes
 from django_ergo.conversation.text_window import DEFAULT_MAX_CHARS
 from django_ergo.conversation.text_window import read_chunk
 from django_ergo.conversation.text_window import read_window
 from django_ergo.conversation.video import is_video
+from django_ergo.epub.detect import EPUB_MEDIA_TYPE
+from django_ergo.epub.detect import is_epub
 from django_ergo.plugins._common import fetch_file
+
+_LAZY_EPUB_EXPORTS = frozenset(
+    {"DEFAULT_EPUB_LIMITS", "read_bounded_bytes", "render_epub_bytes"}
+)
+
+
+def __getattr__(name: str):
+    if name in _LAZY_EPUB_EXPORTS:
+        from django_ergo.epub import parser
+
+        return getattr(parser, name)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)
+
+
+def _epub_render_fn():
+    fn = globals().get("render_epub_bytes")
+    if fn is not None:
+        return fn
+    from django_ergo.epub.parser import render_epub_bytes as parser_render
+
+    return parser_render
+
 
 if TYPE_CHECKING:
     from django_ergo.bots.tools import ToolContext
@@ -200,7 +220,7 @@ def _artifact_media_type(filename: str, data: bytes) -> str:
             raise ValueError(msg)
         return "application/pdf"
     if suffix == ".epub":
-        render_epub_bytes(data)
+        _epub_render_fn()(data)
         return EPUB_MEDIA_TYPE
     return "application/octet-stream"
 
@@ -387,6 +407,9 @@ class AttachmentsPlugin(BotPlugin):
         expected_version,
     ) -> str:
         """Safely parse and window an EPUB archive without disk extraction."""
+        from django_ergo.epub.parser import DEFAULT_EPUB_LIMITS
+        from django_ergo.epub.parser import read_bounded_bytes
+
         version = int((row.metadata or {}).get("version", 1))
         with row.file.open("rb") as handle:
             raw, actual_sha = read_bounded_bytes(
@@ -395,7 +418,7 @@ class AttachmentsPlugin(BotPlugin):
         check_version(
             row.filename, actual_sha, version, expected_sha256, expected_version
         )
-        rendered = render_epub_bytes(raw, limits=DEFAULT_EPUB_LIMITS)
+        rendered = _epub_render_fn()(raw, limits=DEFAULT_EPUB_LIMITS)
         return read_window(
             rendered.encode("utf-8"),
             row.filename,

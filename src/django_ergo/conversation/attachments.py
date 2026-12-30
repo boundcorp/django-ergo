@@ -46,13 +46,12 @@ from django.core.files.base import ContentFile
 from django.core.files.base import File
 from django.utils.crypto import salted_hmac
 
-from django_ergo.conversation.epub import EPUB_MEDIA_TYPE
-from django_ergo.conversation.epub import is_epub
-from django_ergo.conversation.epub import read_epub_from_file
 from django_ergo.conversation.inference_policy import assert_public_endpoint
 from django_ergo.conversation.inference_policy import effective_openai_base_url
 from django_ergo.conversation.inference_policy import is_local_endpoint
 from django_ergo.conversation.text_window import split_lines
+from django_ergo.epub.detect import EPUB_MEDIA_TYPE
+from django_ergo.epub.detect import is_epub
 from django_ergo.settings import api_settings
 
 if TYPE_CHECKING:
@@ -953,6 +952,8 @@ def _store(row: ConversationAttachment, data: bytes | File) -> None:
 def read_text(row: ConversationAttachment, limit: int = 50_000) -> str:
     """A text file's contents, extracted EPUB text, or a short description for other files."""
     if is_epub(row.media_type, row.filename) and row.file:
+        from django_ergo.epub.parser import read_epub_from_file
+
         with row.file.open("rb") as handle:
             rendered, _ = read_epub_from_file(handle)
         if len(rendered) > limit:

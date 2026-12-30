@@ -16,9 +16,17 @@ from typing import Any
 from urllib.parse import quote
 from urllib.parse import urlsplit
 
-import httpx
-import idna
 from asgiref.sync import sync_to_async
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional decisions HTTP transport
+    httpx = None  # type: ignore[assignment]
+
+try:
+    import idna
+except ImportError:  # pragma: no cover - optional decisions HTTP transport
+    idna = None  # type: ignore[assignment]
 
 from django_ergo.conversation.inference_policy import assert_public_endpoint
 from django_ergo.decisions.constants import DECISIONS_ALLOWED_HOST
@@ -81,7 +89,20 @@ _FLAT_MODALITY_KEYS = {
 }
 
 
-class _NonClosingTransport(httpx.BaseTransport):
+_SyncBaseTransport = httpx.BaseTransport if httpx is not None else object
+_AsyncBaseTransport = httpx.AsyncBaseTransport if httpx is not None else object
+
+
+def _require_decisions_http() -> None:
+    if httpx is None or idna is None:
+        msg = (
+            "GeminiDecision2Client requires optional dependencies 'httpx' and 'idna'; "
+            "install 'django-ergo[decisions]'."
+        )
+        raise ImportError(msg)
+
+
+class _NonClosingTransport(_SyncBaseTransport):
     """Wraps a caller-supplied sync transport so ``httpx.Client.close()`` keeps it open."""
 
     def __init__(self, inner: httpx.BaseTransport):
@@ -94,7 +115,7 @@ class _NonClosingTransport(httpx.BaseTransport):
         return None
 
 
-class _NonClosingAsyncTransport(httpx.AsyncBaseTransport):
+class _NonClosingAsyncTransport(_AsyncBaseTransport):
     """Wraps a caller-supplied async transport so ``AsyncClient.aclose()`` keeps it open."""
 
     def __init__(self, inner: httpx.AsyncBaseTransport):
@@ -129,10 +150,11 @@ def _validate_default_endpoint(parsed, port: int | None) -> None:
         raise ValueError(msg)
 
 
-def validate_decisions_endpoint(  # noqa: C901, PLR0912 -- ordered fail-closed URL checks
+def validate_decisions_endpoint(  # noqa: C901, PLR0912, PLR0915 -- ordered fail-closed URL checks
     endpoint: str, *, allow_custom_endpoint: bool = False
 ) -> str:
     """Validate the Decisions API endpoint URL (fail closed)."""
+    _require_decisions_http()
     if not isinstance(endpoint, str) or not endpoint:
         msg = "Decisions API endpoint must be a non-empty URL string"
         raise ValueError(msg)
@@ -783,6 +805,7 @@ class GeminiDecision2Client:
         transport: httpx.BaseTransport | None = None,
         async_transport: httpx.AsyncBaseTransport | None = None,
     ):
+        _require_decisions_http()
         _assert_no_transport_retries(
             transport, async_transport, http_client, async_http_client
         )
