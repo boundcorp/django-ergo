@@ -264,9 +264,21 @@ class ContextBuilder:
     def __init__(self, budget_tokens: int = 8000):
         self.budget_tokens = budget_tokens
         self.sources: list[ContextSource] = []
+        self._dynamic_sources: list[Callable[[], list[ContextSource]]] = []
+        self._excluded_types: tuple[type[ContextSource], ...] = ()
 
     def add(self, source: ContextSource) -> ContextBuilder:
         self.sources.append(source)
+        return self
+
+    def add_dynamic(self, loader: Callable[[], list[ContextSource]]) -> ContextBuilder:
+        """Register a source loader evaluated at ``build()`` time."""
+        self._dynamic_sources.append(loader)
+        return self
+
+    def exclude_type(self, source_type: type[ContextSource]) -> ContextBuilder:
+        """Exclude instances of ``source_type`` when ``build()`` runs."""
+        self._excluded_types = (*self._excluded_types, source_type)
         return self
 
     def _shares(self, sources: list[ContextSource], budget: int) -> list[int]:
@@ -274,10 +286,14 @@ class ContextBuilder:
         return [int(budget * max(s.weight, 0) / total) for s in sources]
 
     def build(self) -> BuiltContext:
-        shares = self._shares(self.sources, self.budget_tokens)
+        sources = list(self.sources)
+        for loader in self._dynamic_sources:
+            sources.extend(loader() or [])
+        if self._excluded_types:
+            sources = [s for s in sources if not isinstance(s, self._excluded_types)]
+        shares = self._shares(sources, self.budget_tokens)
         sections: list[ContextSection | None] = [
-            source.render(share)
-            for source, share in zip(self.sources, shares, strict=True)
+            source.render(share) for source, share in zip(sources, shares, strict=True)
         ]
         # Hand budget left over by small sources to those that ran out of room.
         spare = self.budget_tokens - sum(s.tokens for s in sections if s)
@@ -285,14 +301,14 @@ class ContextBuilder:
             i for i, section in enumerate(sections) if section and not section.complete
         ]
         if spare > 0 and hungry:
-            extra = self._shares([self.sources[i] for i in hungry], spare)
+            extra = self._shares([sources[i] for i in hungry], spare)
             for index, bonus in zip(hungry, extra, strict=True):
                 if bonus <= 0:
                     continue
                 current = sections[index]
                 assert current is not None
                 base = min(shares[index], current.tokens)
-                sections[index] = self.sources[index].render(base + bonus) or current
+                sections[index] = sources[index].render(base + bonus) or current
         return BuiltContext(
             sections=[s for s in sections if s], budget_tokens=self.budget_tokens
         )

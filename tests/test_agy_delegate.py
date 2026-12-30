@@ -365,6 +365,14 @@ async def test_agy_runs_the_turn_and_calls_the_bots_tools_over_mcp(tmp_path, agy
     assert call.engine_type == "antigravity"
     assert call.metadata["subscription"] is True
     assert call.input_tokens == 120
+    await call.arefresh_from_db()
+    context = call.metadata["context"]
+    assert context["tool_count"] > 0
+    assert isinstance(context["active_skills"], list)
+    assert isinstance(context["section_tokens"], dict)
+    assert context["prompt_chars"] > 0
+    assert "How many eggs?" not in json.dumps(context)
+    assert "largest_request_tokens" not in context
     delegate = call.metadata["delegate"]
     assert [t["tool"] for t in delegate["tool_calls"]] == ["pantry_count", "send_reply"]
     assert {"event": "step_update", "tool": "pantry_count", "status": "running"} in (
