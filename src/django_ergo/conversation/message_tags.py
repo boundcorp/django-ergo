@@ -65,6 +65,29 @@ def notify_session_tags(session: ConversationSession) -> None:
         logger.debug("Could not notify live views of %s", session.pk, exc_info=True)
 
 
+def is_conversational_message(message: SessionMessage) -> bool:
+    """True only for human turns and final assistant replies (never tool/plumbing)."""
+    author = getattr(message, "author", None) or {}
+    provenance = getattr(message, "provenance", None) or {}
+    is_non_chat = (
+        message.role not in ("user", "assistant")
+        or author.get("kind") == "system"
+        or provenance.get("kind") == "event"
+        or provenance.get("delivery_mode") == "record"
+    )
+    if is_non_chat:
+        return False
+    blocks = list(message.content_blocks.order_by("sequence"))
+    if not blocks or any(b.block_type in ("tool_use", "tool_result") for b in blocks):
+        return False
+    text = " ".join(
+        b.text.strip()
+        for b in blocks
+        if b.block_type == "text" and b.text and b.text.strip()
+    )
+    return bool(text) and not (message.role == "user" and text.startswith("[Resume] "))
+
+
 def _normalize_slugs(
     raw_tags: Sequence[str],
     catalog: MessageTagCatalog | None,
@@ -126,18 +149,17 @@ def _maybe_upgrade_row(
         row.save(update_fields=update_fields)
 
 
-def _user_removed_keys(locked: SessionMessage) -> set[str]:
-    """Slugs explicitly removed by a user tombstone (never re-added by decision)."""
+def _removed_keys(locked: SessionMessage, source: str) -> set[str]:
+    """Honor higher-precedence removals independently of actor usernames."""
     from django_ergo.conversation.models import MessageTag
 
     rows = MessageTag.objects.filter(
-        message=locked,
-        removed_at__isnull=False,
+        message=locked, removed_at__isnull=False
     ).values_list("key", "removed_by")
     return {
         key
         for key, removed_by in rows
-        if removed_by and not str(removed_by).startswith("decision")
+        if SOURCE_RANK.get(removed_by.partition(":")[0], 0) > SOURCE_RANK[source]
     }
 
 
@@ -149,15 +171,7 @@ def _remove_tags_locked(
     actor: str,
 ) -> None:
     now = timezone.now()
-    removed_by_value = (
-        actor
-        if actor
-        else (
-            "decision"
-            if source == "decision"
-            else ("user" if source == "user" else source)
-        )
-    )
+    removed_by_value = f"{source}:{actor}"[:120]
     for slug in to_remove:
         row = live[slug]
         if SOURCE_RANK[row.source] > SOURCE_RANK[source]:
@@ -199,14 +213,28 @@ def _apply_message_tag_changes_locked(  # noqa: PLR0913
     if to_remove:
         _remove_tags_locked(live, to_remove, source=source, actor=actor)
 
-    blocked_by_user = _user_removed_keys(locked) if source == "decision" else set()
+    # A removal of a not-yet-tagged topic still records the user's intent,
+    # including when an asynchronous prediction is currently in flight.
+    if source == "user":
+        for slug in remove_slugs:
+            if slug not in live and slug not in to_remove:
+                MessageTag.objects.create(
+                    message=locked,
+                    session_id=locked.session_id,
+                    key=slug,
+                    source=source,
+                    removed_at=timezone.now(),
+                    removed_by=f"{source}:{actor}"[:120],
+                )
+
+    blocked_keys = _removed_keys(locked, source)
     for slug in add_slugs:
         conf = confidences.get(slug) if confidences is not None else None
         existing = live.get(slug)
         if existing is not None:
             _maybe_upgrade_row(existing, source, actor, reason, conf)
             continue
-        if slug in blocked_by_user:
+        if slug in blocked_keys:
             continue
         if source == "decision" and len(live) >= MAX_TAGS_PER_MESSAGE:
             break
@@ -255,6 +283,8 @@ def set_message_tags(  # noqa: PLR0913 - canonical transactional writer for mess
 
     add_slugs = _normalize_slugs(add, catalog, ignore_unknown=ignore_unknown)
     remove_slugs = _normalize_slugs(remove, catalog, ignore_unknown=ignore_unknown)
+    if replace and source == "user" and catalog:
+        remove_slugs = [slug for slug in catalog.slugs() if slug not in add_slugs]
 
     from django_ergo.conversation.models import SessionMessage
 
@@ -263,6 +293,9 @@ def set_message_tags(  # noqa: PLR0913 - canonical transactional writer for mess
 
     with transaction.atomic():
         locked = SessionMessage.objects.select_for_update().get(pk=message.pk)
+        if not is_conversational_message(locked):
+            msg = "Only conversational messages can carry message tags"
+            raise TagError(msg)
         tags = _apply_message_tag_changes_locked(
             locked,
             add_slugs=add_slugs,

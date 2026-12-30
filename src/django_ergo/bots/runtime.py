@@ -2398,7 +2398,9 @@ class Bot:
             compaction_factory = self._public_compaction_engine_factory(session)
             allow_public_compaction_factory = True
         prev_scope = getattr(session, "active_tag_scope", None)
+        prev_catalog = getattr(session, "active_tag_catalog", None)
         session.active_tag_scope = tuple(metadata.get("active_tag_scope") or ())
+        session.active_tag_catalog = self.definition.message_tags
         try:
             outcome = await run_structured_call(
                 spec,
@@ -2414,6 +2416,10 @@ class Bot:
                 metadata=metadata,
             )
         finally:
+            if prev_catalog is None:
+                session.__dict__.pop("active_tag_catalog", None)
+            else:
+                session.active_tag_catalog = prev_catalog
             if prev_scope is None:
                 session.__dict__.pop("active_tag_scope", None)
             else:

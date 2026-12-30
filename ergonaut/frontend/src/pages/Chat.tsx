@@ -561,9 +561,10 @@ export function Chat({ onChange }: { onChange: () => void }) {
     setSearch(next, { replace: true })
   }, [search, setSearch])
 
+  const messageTagRevision = (detail?.messages ?? []).map(m => `${m.line}:${(m.tags ?? []).join(',')}`).join(';')
   useEffect(() => {
     refreshTagInventory()
-  }, [refreshTagInventory, detail?.messages.length])
+  }, [refreshTagInventory, messageTagRevision])
 
   // Follow the session live, whichever process runs its turns.
   const loaded = detail !== null
@@ -573,9 +574,19 @@ export function Chat({ onChange }: { onChange: () => void }) {
     const after = messages.length ? messages[messages.length - 1].line : -1
     const events = new EventSource(`/api/sessions/${id}/events?after=${after}`)
     events.onmessage = e => {
-      const { messages, calls, requests, title, workers, sent, prs, todos, wakes, recurring_wakes } = JSON.parse(
-        e.data,
-      ) as {
+      const {
+        messages,
+        calls,
+        requests,
+        title,
+        workers,
+        sent,
+        prs,
+        todos,
+        wakes,
+        recurring_wakes,
+        message_tagging_enabled,
+      } = JSON.parse(e.data) as {
         messages: Message[]
         calls: Call[]
         requests?: DelegatedRequest[]
@@ -586,6 +597,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
         todos?: Todo[]
         wakes?: Wake[]
         recurring_wakes?: RecurringWake[]
+        message_tagging_enabled?: boolean
       }
       setDetail(d =>
         d
@@ -598,7 +610,11 @@ export function Chat({ onChange }: { onChange: () => void }) {
                   : d.message_count +
                     new Set(messages.map(m => m.line).filter(line => !d.messages.some(m => m.line === line))).size,
               ...(requests ? { requests } : {}),
-              ...(title ? { session: { ...d.session, title } } : {}),
+              session: {
+                ...d.session,
+                ...(title ? { title } : {}),
+                ...(message_tagging_enabled !== undefined ? { message_tagging_enabled } : {}),
+              },
               ...(workers ? { workers } : {}),
               ...(sent ? { sent } : {}),
               ...(prs ? { prs } : {}),
@@ -1349,6 +1365,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
             )}
           </div>
           <TurnStepper
+            calls={detail.calls}
             messages={
               activeTags.length > 0
                 ? detail.messages.filter(m => m.tags?.some(t => activeTags.includes(t)))

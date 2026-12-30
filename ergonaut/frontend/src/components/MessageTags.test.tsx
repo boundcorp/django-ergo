@@ -79,6 +79,10 @@ const original = {
 }
 
 class FakeEventSource {
+  static instances: FakeEventSource[] = []
+  constructor(_url: string) {
+    FakeEventSource.instances.push(this)
+  }
   onmessage: ((event: { data: string }) => void) | null = null
   close() {}
 }
@@ -143,6 +147,7 @@ function makeToolResultMsg(line: number, id: string): Message {
 }
 
 beforeEach(async () => {
+  FakeEventSource.instances = []
   window = new Window({ url: 'http://localhost' })
   Object.assign(globalThis, {
     window,
@@ -353,6 +358,17 @@ describe('Calm message tagging UX', () => {
     expect(dots[1].getAttribute('aria-label')).toBe('Turn 2 of 2')
   })
 
+  test('Tag Lens stepper keeps assistant-only matches in separate turns', () => {
+    const messages = [
+      { ...makeHuman(0, 'Audio question', ['audiographic']) },
+      { ...makeAssistantReply(3, 'Audio answer to a different question', ['audiographic']) },
+      { ...makeAssistantReply(5, 'Another audio answer', ['audiographic']) },
+    ]
+    const calls = [makeCall('c1', 0, 1, 'First'), makeCall('c2', 2, 3, 'Second'), makeCall('c3', 4, 5, 'Third')]
+    expect(extractTurns(messages, ['audiographic'], calls).map(t => t.line)).toEqual([0, 3, 5])
+    expect(extractTurns(messages.slice(1), ['audiographic'], calls).map(t => t.line)).toEqual([3, 5])
+  })
+
   test('Chat Tag Lens bar syncs ?tag=, toggles auto-tagging, and passes active_tag_scope on send', async () => {
     const sessionCalls: Array<string[] | undefined> = []
     const sendCalls: Array<{ text: string; activeTagScope?: string[] }> = []
@@ -462,5 +478,50 @@ describe('Calm message tagging UX', () => {
       await Promise.resolve()
     })
     expect(router.state.location.search).toBe('')
+  })
+
+  test('Chat refreshes topic counts and auto-tag state when existing messages change over SSE', async () => {
+    const human = makeHuman(0, 'Waveform')
+    api.session = async () => ({ session: MAIN_SESSION, messages: [human], calls: [], debug_shortcut: false })
+    let count = 0
+    api.sessionMessageTags = async () => [{ ...CATALOG[0], count, last_used: null }]
+    const router = createMemoryRouter(
+      [
+        {
+          path: '/s/:id',
+          element: (
+            <ComposerVoiceProvider>
+              <Chat onChange={() => undefined} />
+            </ComposerVoiceProvider>
+          ),
+        },
+      ],
+      { initialEntries: ['/s/studio-main'] },
+    )
+    await act(async () => {
+      root.render(
+        <DirectoryContext.Provider value={{ bots: [BOT], sessions: [MAIN_SESSION] }}>
+          <RouterProvider router={router} />
+        </DirectoryContext.Provider>,
+      )
+      await Promise.resolve()
+    })
+    const bar = () => container.querySelector('[data-testid="tag-lens-bar"]')!
+    expect(bar().textContent).toContain('Auto-tag: ON')
+    expect(bar().textContent).not.toContain('(1)')
+    count = 1
+    await act(async () => {
+      FakeEventSource.instances.at(-1)!.onmessage!({
+        data: JSON.stringify({
+          messages: [{ ...human, tags: ['audiographic'] }],
+          calls: [],
+          message_tagging_enabled: false,
+        }),
+      })
+      await Promise.resolve()
+    })
+    expect(bar().textContent).toContain('(1)')
+    expect(bar().textContent).toContain('Auto-tag: OFF')
+    expect(container.querySelector('[data-message-tags="0"]')?.textContent).toContain('AudioGraphic')
   })
 })

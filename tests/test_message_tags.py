@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from importlib import import_module
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 from asgiref.sync import async_to_sync
 from django.contrib.auth import get_user_model
 from django.contrib.postgres.indexes import GinIndex
+from django.contrib.postgres.operations import AddIndexConcurrently
 from django.db import IntegrityError
+from django.db import connection
 from django.db import transaction
+from django.db.migrations.executor import MigrationExecutor
 from django.test import override_settings
 
 from django_ergo.bots import message_tags as msg_tags_mod
@@ -37,6 +44,7 @@ from django_ergo.conversation.models import ConversationSession
 from django_ergo.conversation.models import MessageBlock
 from django_ergo.conversation.models import MessageTag
 from django_ergo.conversation.models import SessionMessage
+from django_ergo.conversation.spend_guard import is_zero_cash_mode
 from django_ergo.conversation.spend_guard import zero_cash_mode
 from django_ergo.conversation.structured import StructuredCallSpec
 from django_ergo.conversation.structured import run_structured_call
@@ -50,12 +58,20 @@ from tests.test_bots import write_bot
 from tests.test_conversation_structured import VALID_PLAN
 from tests.test_conversation_structured import Plan
 from tests.test_conversation_structured import claude_engine
+from tests.test_conversation_structured import claude_text
 from tests.test_conversation_structured import claude_tool
 
 pytestmark = pytest.mark.django_db(transaction=True)
 User = get_user_model()
 
 T0 = datetime(2026, 10, 1, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_decisions_credentials(monkeypatch):
+    # Live credentials must not schedule background workers in offline tests.
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_API_KEY", "")
 
 
 def _sample_catalog_raw():
@@ -415,7 +431,7 @@ message_tags:
     monkeypatch.setattr(
         msg_tags_mod._message_tag_pool,
         "submit",
-        lambda fn, pk, *_args: scheduled_pks.append(pk),
+        lambda fn, task, pk, *_args: scheduled_pks.append(pk),
     )
 
     with override_settings(DJANGO_ERGO={"DECISIONS_API_KEY": "offline-test-key"}):
@@ -684,3 +700,169 @@ def test_unfiltered_auto_recall(tmp_path):
             )
         )
         assert builder.build().sections == []
+
+
+def test_message_tag_migration_supports_old_workers_and_concurrent_index():
+    migration = import_module("django_ergo.migrations.0078_message_tags").Migration
+    assert migration.atomic is False
+    assert any(isinstance(op, AddIndexConcurrently) for op in migration.operations)
+    user = User.objects.create_user(username="migration-user")
+    session = _make_session(user)
+    original = _add_conv_msg(session, "user", "Old worker insert")
+    # Copy a real row while omitting the new column, as a pre-rollout worker does.
+    quote = connection.ops.quote_name
+    columns = [
+        f.column for f in SessionMessage._meta.concrete_fields if f.name != "tags"
+    ]
+    selected = ["%s" if col == "id" else quote(col) for col in columns]
+    table = quote(SessionMessage._meta.db_table)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            f"INSERT INTO {table} ({', '.join(map(quote, columns))}) "
+            f"SELECT {', '.join(selected)} FROM {table} WHERE id = %s RETURNING tags",
+            [uuid4(), original.pk],
+        )
+        assert cursor.fetchone()[0] == []
+        cursor.execute(
+            "SELECT indisvalid FROM pg_index JOIN pg_class ON pg_class.oid = indexrelid "
+            "WHERE relname = %s",
+            ["message_tags_gin"],
+        )
+        assert cursor.fetchone() == (True,)
+
+
+def test_message_tag_migration_reverses_and_backfills_existing_rows():
+    user = User.objects.create_user(username="migration-reverse")
+    session = _make_session(user)
+    message = _add_conv_msg(session, "user", "Predates tagging")
+    old = [("django_ergo", "0077_decisioncall")]
+    new = [("django_ergo", "0078_message_tags")]
+    try:
+        MigrationExecutor(connection).migrate(old)
+        with connection.cursor() as cursor:
+            columns = connection.introspection.get_table_description(
+                cursor, SessionMessage._meta.db_table
+            )
+        assert "tags" not in {column.name for column in columns}
+    finally:
+        MigrationExecutor(connection).migrate(new)
+    message.refresh_from_db()
+    session.refresh_from_db()
+    assert message.tags == []
+    assert session.message_tagging_enabled is True
+
+
+@pytest.mark.parametrize("actor", ["alice", "decision-maker", "decisions:admin"])
+@pytest.mark.parametrize("removal", ["existing", "absent", "replace"])
+def test_manual_removal_wins_over_inflight_predictions(actor, removal):
+    catalog = parse_message_tags(_sample_catalog_raw())
+    user = User.objects.create_user(username="race-user")
+    message = _add_conv_msg(_make_session(user), "user", "Waveform")
+    if removal == "existing":
+        set_message_tags(message, add=["waveform"], source="decision", catalog=catalog)
+    set_message_tags(
+        message,
+        remove=[] if removal == "replace" else ["waveform"],
+        replace=removal == "replace",
+        source="user",
+        actor=actor,
+        catalog=catalog,
+    )
+    for source in ("decision", "agent", "lens"):
+        assert (
+            set_message_tags(message, add=["waveform"], source=source, catalog=catalog)
+            == []
+        )
+    assert MessageTag.objects.filter(message=message, removed_at__isnull=False).exists()
+    assert set_message_tags(
+        message, add=["waveform"], source="user", catalog=catalog
+    ) == ["audiographic"]
+
+
+def test_background_tagger_preserves_zero_cash_context_after_commit(monkeypatch):
+    catalog = parse_message_tags(_sample_catalog_raw())
+    user = User.objects.create_user(username="zero-cash-worker")
+    message = _add_conv_msg(_make_session(user), "user", "Waveform")
+    bot = SimpleNamespace(
+        name="helper", definition=SimpleNamespace(message_tags=catalog)
+    )
+    observed = []
+    futures = []
+    monkeypatch.setattr(
+        msg_tags_mod,
+        "_run_message_tag_background",
+        lambda *_: observed.append(is_zero_cash_mode()),
+    )
+    monkeypatch.setattr(
+        "django_ergo.decisions.client.resolve_decisions_api_key", lambda: "test-key"
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def submit(*args):
+            future = pool.submit(*args)
+            futures.append(future)
+            return future
+
+        monkeypatch.setattr(msg_tags_mod._message_tag_pool, "submit", submit)
+        with transaction.atomic():
+            with zero_cash_mode():
+                assert schedule_auto_tag_message(message, bot=bot)
+            assert observed == []
+        for future in futures:
+            future.result(timeout=5)
+    assert observed == [True]
+
+
+def test_writer_rejects_internal_tool_messages():
+    user = User.objects.create_user(username="internal-message")
+    session = _make_session(user)
+    message = SessionMessage.objects.create(
+        session=session, role="assistant", sequence=0
+    )
+    MessageBlock.objects.create(
+        message=message,
+        sequence=0,
+        block_type="tool_use",
+        tool_name="lookup",
+        tool_use_id="t1",
+    )
+    with pytest.raises(TagError, match="Only conversational"):
+        set_message_tags(
+            message,
+            add=["waveform"],
+            source="user",
+            catalog=parse_message_tags(_sample_catalog_raw()),
+        )
+    assert not MessageTag.objects.filter(message=message).exists()
+
+
+def test_window_lens_stamps_before_provider_and_excludes_unrelated_native_history():
+    catalog = parse_message_tags(_sample_catalog_raw())
+    user = User.objects.create_user(username="window-native-lens")
+    session = _make_session(user)
+    unrelated = _add_conv_msg(session, "user", "UNRELATED PRIVATE TOPIC")
+    related = _add_conv_msg(session, "user", "Relevant waveform")
+    set_message_tags(related, add=["waveform"], source="user", catalog=catalog)
+    engine = claude_engine(claude_text("Done"))
+    original_create = engine._client.messages.create
+    tags_at_dispatch = []
+
+    async def create(**kwargs):
+        latest = await session.messages.order_by("-sequence").afirst()
+        tags_at_dispatch.append(latest.tags)
+        assert "UNRELATED PRIVATE TOPIC" not in str(kwargs["messages"])
+        return await original_create(**kwargs)
+
+    engine._client.messages.create = create
+    chat = WindowChat(session, engine, tag_catalog=catalog)
+
+    async def send():
+        return [
+            event
+            async for event in chat.send("More waveform", active_tag_scope=["waveform"])
+        ]
+
+    async_to_sync(send)()
+    assert tags_at_dispatch == [["audiographic"]]
+    assert "active_tag_scope" not in session.__dict__
+    assert session.messages.get(pk=unrelated.pk).tags == []

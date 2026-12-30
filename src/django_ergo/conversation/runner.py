@@ -9,8 +9,8 @@ from asgiref.sync import sync_to_async
 
 from django_ergo.conversation.compaction import maybe_compact
 from django_ergo.conversation.message_tags import notify_message_created
-from django_ergo.conversation.message_tags import set_message_tags
 from django_ergo.conversation.messages import anext_sequence
+from django_ergo.conversation.tag_syntax import TagError
 from django_ergo.conversation.tool_dispatch import collect_toolkit_schemas
 from django_ergo.conversation.tool_dispatch import dispatch_tool
 from django_ergo.conversation.tool_dispatch import record_kb_usage
@@ -55,6 +55,28 @@ async def _split_events(
     return other_events, tool_events
 
 
+async def _notify_final_reply(session: ConversationSession, pre_seq: int) -> None:
+    reply_msg = (
+        await session.messages.filter(role="assistant", sequence__gte=pre_seq)
+        .prefetch_related("content_blocks")
+        .order_by("-sequence")
+        .afirst()
+    )
+    if (
+        reply_msg is not None
+        and not await reply_msg.content_blocks.filter(block_type="tool_use").aexists()
+    ):
+        await sync_to_async(notify_message_created, thread_sensitive=True)(reply_msg)
+
+
+def _restore_tag_scope(session: ConversationSession, previous: dict) -> None:
+    for name, value in previous.items():
+        if value is None:
+            session.__dict__.pop(name, None)
+        else:
+            setattr(session, name, value)
+
+
 async def run_conversation_turn(  # noqa: PLR0913
     engine: Engine,
     session: ConversationSession,
@@ -78,16 +100,26 @@ async def run_conversation_turn(  # noqa: PLR0913
     )
     if toolkits:
         await record_kb_usage(session, toolkits)
-    await maybe_compact(session, engine)
-
     scope = list(active_tag_scope or getattr(context_builder, "active_tag_scope", ()))
     tag_catalog = getattr(context_builder, "tag_catalog", None)
-    pre_seq = await anext_sequence(session)
-    if context_builder is not None:
-        built = await sync_to_async(context_builder.build, thread_sensitive=True)()
-        engine.ephemeral_context = built.text
-    saw_pending = False
+    if scope:
+        if not tag_catalog:
+            msg = "Tag Lens requires a configured message_tags catalog"
+            raise TagError(msg)
+        scope = tag_catalog.normalize_many(scope)
+    previous = {
+        name: getattr(session, name, None)
+        for name in ("active_tag_scope", "active_tag_catalog")
+    }
+    session.active_tag_scope = tuple(scope)
+    session.active_tag_catalog = tag_catalog
     try:
+        await maybe_compact(session, engine)
+        pre_seq = await anext_sequence(session)
+        if context_builder is not None:
+            built = await sync_to_async(context_builder.build, thread_sensitive=True)()
+            engine.ephemeral_context = built.text
+        saw_pending = False
         async for event in _run_rounds(
             engine,
             session,
@@ -97,30 +129,14 @@ async def run_conversation_turn(  # noqa: PLR0913
             additional_tool_schemas,
             max_rounds,
             attachments,
-            active_tag_scope=scope,
-            tag_catalog=tag_catalog,
-            pre_seq=pre_seq,
         ):
             if isinstance(event, PendingApproval):
                 saw_pending = True
             yield event
         if not saw_pending:
-            reply_msg = (
-                await session.messages.filter(role="assistant", sequence__gte=pre_seq)
-                .prefetch_related("content_blocks")
-                .order_by("-sequence")
-                .afirst()
-            )
-            if (
-                reply_msg is not None
-                and not await reply_msg.content_blocks.filter(
-                    block_type="tool_use"
-                ).aexists()
-            ):
-                await sync_to_async(notify_message_created, thread_sensitive=True)(
-                    reply_msg
-                )
+            await _notify_final_reply(session, pre_seq)
     finally:
+        _restore_tag_scope(session, previous)
         if context_builder is not None:
             engine.ephemeral_context = ""
 
@@ -134,10 +150,6 @@ async def _run_rounds(  # noqa: PLR0913
     additional_tool_schemas: list[dict] | None,
     max_rounds: int,
     attachments: list | None,
-    *,
-    active_tag_scope: Sequence[str] = (),
-    tag_catalog: Any = None,
-    pre_seq: int = 0,
 ) -> AsyncIterator[EngineResponse | PendingApproval]:
     send_kwargs = {"additional_tools": additional_tool_schemas}
     if attachments:
@@ -150,9 +162,6 @@ async def _run_rounds(  # noqa: PLR0913
         adapter,
         additional_tool_schemas,
         max_rounds,
-        active_tag_scope=active_tag_scope,
-        tag_catalog=tag_catalog,
-        pre_seq=pre_seq,
     ):
         yield event
 
@@ -165,10 +174,6 @@ async def _drive(  # noqa: C901, PLR0913
     adapter,
     additional_tool_schemas: list[dict] | None,
     max_rounds: int,
-    *,
-    active_tag_scope: Sequence[str] = (),
-    tag_catalog: Any = None,
-    pre_seq: int = 0,
 ) -> AsyncIterator[EngineResponse | PendingApproval]:
     """Run tool rounds until the model stops calling tools or approval is needed.
 
@@ -177,20 +182,6 @@ async def _drive(  # noqa: C901, PLR0913
     turn ends there. (Bots resume approvals through ``structured``.)
     """
     other_events, tool_events = await _split_events(first_response)
-    if active_tag_scope:
-        user_msg = (
-            await session.messages.filter(role="user", sequence__gte=pre_seq)
-            .order_by("sequence")
-            .afirst()
-        )
-        if user_msg is not None:
-            await sync_to_async(set_message_tags, thread_sensitive=True)(
-                user_msg,
-                add=list(active_tag_scope),
-                source="lens",
-                catalog=tag_catalog,
-                ignore_unknown=tag_catalog is None,
-            )
     for event in other_events:
         yield event
 

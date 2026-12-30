@@ -293,7 +293,9 @@ class SessionMessage(TimeStampedMixin):
     provenance = models.JSONField(default=dict, blank=True)
     # Active message-level tag slugs, denormalized from MessageTag.
     # Written only by bots.message_tags / conversation.message_tags.
-    tags = ArrayField(models.CharField(max_length=200), default=list, blank=True)
+    tags = ArrayField(
+        models.CharField(max_length=200), default=list, db_default=[], blank=True
+    )
 
     class Meta:
         ordering = ["sequence"]

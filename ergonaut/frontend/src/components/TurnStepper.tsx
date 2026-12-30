@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import type { Message } from '../api'
+import type { Call, Message } from '../api'
 import { isHumanTurnMessage, objectValue, textValue } from '../calmTranscript'
 
 export type Turn = {
@@ -21,7 +21,7 @@ function snippet(value: string): string {
     .trim()
   return plain.length > 120 ? `${plain.slice(0, 117).trimEnd()}…` : plain
 }
-export function extractTurns(messages: Message[], activeTagScope?: string[]): Turn[] {
+export function extractTurns(messages: Message[], activeTagScope?: string[], calls: Call[] = []): Turn[] {
   const results = new Map(
     messages.flatMap(m => m.blocks.flatMap(b => (b.type === 'tool_result' ? [[b.tool_use_id, b] as const] : []))),
   )
@@ -52,14 +52,31 @@ export function extractTurns(messages: Message[], activeTagScope?: string[]): Tu
       })
       continue
     }
-    const turn = turns[turns.length - 1]
-    if (
-      !turn ||
-      message.role !== 'assistant' ||
-      message.author?.kind === 'system' ||
-      message.provenance?.kind === 'event'
-    )
+    if (message.role !== 'assistant' || message.author?.kind === 'system' || message.provenance?.kind === 'event')
       continue
+    let turn = turns[turns.length - 1]
+    const call = calls.find(
+      c =>
+        c.kind === 'chat_reply' &&
+        c.first_sequence != null &&
+        c.first_sequence <= message.line &&
+        (c.last_sequence == null || c.last_sequence >= message.line),
+    )
+    // A lens can match only the assistant side of a turn. Keep a navigable
+    // anchor even when the human row was excluded by the tag filter.
+    if (activeTagScope?.length && (!turn || (call?.first_sequence != null && turn.line < call.first_sequence))) {
+      turns.push({
+        index: turns.length + 1,
+        total: 0,
+        line: message.line,
+        userSnippet: 'Assistant reply',
+        botSnippet: null,
+        timestamp: message.timestamp,
+        tags: [],
+      })
+      turn = turns[turns.length - 1]
+    }
+    if (!turn) continue
     for (const block of message.blocks) {
       if (block.type === 'tool_use' && block.name === 'send_reply') {
         const result = results.get(block.id)
@@ -94,12 +111,14 @@ export function TurnStepper({
   messages,
   transcriptRef,
   activeTagScope,
+  calls = [],
 }: {
   messages: Message[]
+  calls?: Call[]
   transcriptRef: RefObject<HTMLDivElement | null>
   activeTagScope?: string[]
 }) {
-  const turns = useMemo(() => extractTurns(messages, activeTagScope), [messages, activeTagScope])
+  const turns = useMemo(() => extractTurns(messages, activeTagScope, calls), [messages, activeTagScope, calls])
   const [active, setActive] = useState<number | null>(null)
   const [shown, setShown] = useState<number | null>(null)
   const [popoverTop, setPopoverTop] = useState(0)

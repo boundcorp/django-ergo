@@ -3,11 +3,15 @@
 import django.contrib.postgres.fields
 import django.contrib.postgres.indexes
 import django.db.models.deletion
+from django.contrib.postgres.operations import AddIndexConcurrently
 from django.db import migrations
 from django.db import models
 
 
 class Migration(migrations.Migration):
+    # Release the short additive DDL locks before building the live-table index.
+    atomic = False
+
     dependencies = [
         ("django_ergo", "0077_decisioncall"),
     ]
@@ -25,9 +29,10 @@ class Migration(migrations.Migration):
                 base_field=models.CharField(max_length=200),
                 blank=True,
                 default=list,
+                db_default=[],
             ),
         ),
-        migrations.AddIndex(
+        AddIndexConcurrently(
             model_name="sessionmessage",
             index=django.contrib.postgres.indexes.GinIndex(
                 fields=["tags"],

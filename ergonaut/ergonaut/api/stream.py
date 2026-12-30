@@ -117,6 +117,9 @@ def _snapshot(session_id, after: int, seen: dict):
         seen["title"] = title
     # Thread cards, pull requests and the todo list: sent when anything in them changed.
     extra = {}
+    if seen.get("message_tagging_enabled") != session.message_tagging_enabled:
+        seen["message_tagging_enabled"] = session.message_tagging_enabled
+        extra["message_tagging_enabled"] = session.message_tagging_enabled
     for name, value in (
         ("sent", sent_out(session)),
         ("prs", session_prs(session)),

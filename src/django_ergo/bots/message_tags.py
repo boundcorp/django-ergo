@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -14,6 +15,7 @@ from django_ergo.conversation.message_tags import MAX_TAGS_PER_MESSAGE
 from django_ergo.conversation.message_tags import SOURCE_RANK
 from django_ergo.conversation.message_tags import SOURCES
 from django_ergo.conversation.message_tags import active_message_tag_entries
+from django_ergo.conversation.message_tags import is_conversational_message
 from django_ergo.conversation.message_tags import notify_session_tags
 from django_ergo.conversation.message_tags import register_message_auto_tag_hook
 from django_ergo.conversation.message_tags import set_message_tags
@@ -103,29 +105,6 @@ def _message_text(message: SessionMessage) -> str:
         if block.block_type == "text" and block.text and block.text.strip()
     ]
     return "\n".join(chunks)
-
-
-def is_conversational_message(message: SessionMessage) -> bool:
-    """True only for human turns and final assistant replies (never tool/plumbing)."""
-    author = getattr(message, "author", None) or {}
-    provenance = getattr(message, "provenance", None) or {}
-    is_non_chat = (
-        message.role not in ("user", "assistant")
-        or author.get("kind") == "system"
-        or provenance.get("kind") == "event"
-        or provenance.get("delivery_mode") == "record"
-    )
-    if is_non_chat:
-        return False
-    blocks = list(message.content_blocks.order_by("sequence"))
-    if not blocks or any(b.block_type in ("tool_use", "tool_result") for b in blocks):
-        return False
-    text = " ".join(
-        b.text.strip()
-        for b in blocks
-        if b.block_type == "text" and b.text and b.text.strip()
-    )
-    return bool(text) and not (message.role == "user" and text.startswith("[Resume] "))
 
 
 def recent_conversational_turns(
@@ -272,13 +251,15 @@ def schedule_auto_tag_message(
     if not resolve_decisions_api_key():
         return False
 
+    context = copy_context()
+
     def _enqueue() -> None:
         if sync:
-            _run_message_tag_background(message.pk, resolved_bot)
+            context.run(_run_message_tag_background, message.pk, resolved_bot)
             return
         try:
             _message_tag_pool.submit(
-                _run_message_tag_background, message.pk, resolved_bot
+                context.run, _run_message_tag_background, message.pk, resolved_bot
             )
         except Exception:  # noqa: BLE001 - thread pool failure never breaks turns
             logger.debug(

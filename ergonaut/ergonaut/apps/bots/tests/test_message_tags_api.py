@@ -36,6 +36,12 @@ message_tags:
 """
 
 
+@pytest.fixture(autouse=True)
+def isolated_decisions_credentials(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "")
+    monkeypatch.setenv("GOOGLE_API_KEY", "")
+
+
 @pytest.fixture
 def studio_folder(tmp_path):
     folder = tmp_path / "studio"
@@ -256,3 +262,87 @@ def test_stream_snapshot_includes_tags(client, creator, use_studio):
     )
     messages, *_ = _snapshot(root["id"], 0, {})
     assert any("storyboard" in (m.get("tags") or []) for m in messages)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_message_tag_endpoints_enforce_session_owner_and_conversational_rows(client, creator, use_studio):
+    use_studio(say("Done."))
+    root = _post(client, "/api/bots/studio/root").json()
+    assert _post(client, f"/api/sessions/{root['id']}/messages", {"text": "Hello"}).status_code == 200
+    session = ConversationSession.objects.get(pk=root["id"])
+    human = session.messages.filter(role="user").first()
+    tool = SessionMessage.objects.create(session=session, role="assistant", sequence=100)
+    from django_ergo.conversation.models import MessageBlock
+
+    MessageBlock.objects.create(message=tool, sequence=0, block_type="tool_use", tool_use_id="t1", tool_name="lookup")
+    rejected = _patch(client, f"/api/sessions/{root['id']}/messages/100/tags", {"add": ["audiographic"]})
+    assert rejected.status_code == 400
+    assert not MessageTag.objects.filter(message=tool).exists()
+
+    other = get_user_model().objects.create_user("other-owner", "other@example.com", "pw")
+    client.force_login(other)
+    url = f"/api/sessions/{root['id']}"
+    for suffix in ("", "/messages?tag=audiographic", "/message-tags"):
+        assert client.get(url + suffix).status_code == 404
+    assert _post(client, url + "/message-tagging", {"enabled": False}).status_code == 404
+    endpoint = url + f"/messages/{human.sequence}/tags"
+    assert _post(client, endpoint, {"tags": ["audiographic"]}).status_code == 404
+    assert _patch(client, endpoint, {"add": ["audiographic"]}).status_code == 404
+    assert client.delete(endpoint + "/audiographic").status_code == 404
+    assert not MessageTag.objects.filter(message=human).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_stream_snapshot_propagates_message_tagging_toggle(client, creator, use_studio):
+    from ergonaut.api.stream import _snapshot
+
+    use_studio()
+    root = _post(client, "/api/bots/studio/root").json()
+    seen = {}
+    assert _snapshot(root["id"], -1, seen)[5]["message_tagging_enabled"] is True
+    ConversationSession.objects.filter(pk=root["id"]).update(message_tagging_enabled=False)
+    assert _snapshot(root["id"], -1, seen)[5]["message_tagging_enabled"] is False
+    assert "message_tagging_enabled" not in _snapshot(root["id"], -1, seen)[5]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_inbox_keeps_lenses_in_separate_batches_and_defers_scope_changes(client, creator, use_studio):
+    from ergonaut.apps.bots import tasks
+
+    use_studio()
+    root = _post(client, "/api/bots/studio/root").json()
+    session = ConversationSession.objects.get(pk=root["id"])
+    tasks.push_message(session.id, "Audio one", active_tag_scope=["audiographic"])
+    tasks.push_message(session.id, "Audio two", active_tag_scope=["audiographic"])
+    tasks.push_message(session.id, "Shots", active_tag_scope=["storyboard"])
+    tasks.push_message(session.id, "Unfiltered")
+    assert [item["text"] for item in tasks.drain_inbox(session.id)] == ["Audio one", "Audio two"]
+    session.active_tag_scope = ("audiographic",)
+    assert tasks.InboxControl(session)._check().stop is True
+    assert [item["text"] for item in tasks.peek_inbox(session.id)] == ["Shots", "Unfiltered"]
+    assert [item["text"] for item in tasks.drain_inbox(session.id)] == ["Shots"]
+    assert [item["text"] for item in tasks.drain_inbox(session.id)] == ["Unfiltered"]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_scoped_midturn_message_keeps_lens_stamp(client, creator, use_studio):
+    from ergonaut.apps.bots import tasks
+    from ergonaut.apps.bots.tests.fakes import tool_call
+    from ergonaut.apps.bots.tests.test_turn_control import during_first_call
+
+    fake = use_studio(tool_call("lookup", {}), say("Waveform ready"))
+    root = _post(client, "/api/bots/studio/root").json()
+    during_first_call(fake, lambda: tasks.push_message(root["id"], "More audio", active_tag_scope=["audiographic"]))
+    response = _post(
+        client, f"/api/sessions/{root['id']}/messages", {"text": "Audio", "active_tag_scope": ["audiographic"]}
+    )
+    assert response.status_code == 200
+    session = ConversationSession.objects.get(pk=root["id"])
+    human = [
+        m
+        for m in session.messages.filter(role="user")
+        if m.content_blocks.filter(block_type="text", text="More audio").exists()
+    ]
+    assert len(human) == 1
+    assert human[0].tags == ["audiographic"]
+    assert MessageTag.objects.get(message=human[0], removed_at__isnull=True).source == "lens"
