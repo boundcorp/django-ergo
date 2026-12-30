@@ -11,9 +11,9 @@
 | `django_ergo.knowledge` | Backend-neutral corpus (`MemoryCorpus`, `DatabaseCorpus`, `GitCorpus`), paths, ingestion, usage tracking | None (`core` / base deps) | Standalone Django app (`django_ergo.knowledge`). SQLite-safe, zero `pgvector`/`psycopg` import. |
 | `django_ergo.assistants` | Declarative `Assistant` / `StructuredAssistant` over `StructuredCallSpec` with `SpendHook` | Provider extra (`openai`, `claude`, or `google`) for live calls | Lazy-loads conversation models/engines only when called. |
 | `django_ergo.decisions` | `DecisionAssistant`, `DecisionSpec`, ranking, offline `FakeDecisionClient` / `StubDecisionClient`, `GeminiDecision2Client` | `decisions` (`httpx`, `idna`) only for live `GeminiDecision2Client` | `DecisionCall` model is registered on `django_ergo` and lazy-loaded via `__getattr__`. |
-| `django_ergo.async_tasks` | Model async task mixin (`AsyncTaskMixin`), reaper, registry | `async-tasks` (`celery>=5.3`) for broker dispatch | Falls back cleanly when Celery is not installed. |
+| `django_ergo.async_tasks` | Model async task mixin (`make_async_task_mixin`), reaper, registry | `async-tasks` (`celery>=5.3`) for broker dispatch | Falls back cleanly when Celery is not installed. |
 | `django_ergo.costs` | Append-only cost ledger (`CostOperation`, `CostObservation`), passive adapters | None (uses `django_ergo` models when persisted) | Passive accounting only; never authorizes spend. |
-| `django_ergo.attention` | *(Not yet present)* | — | Verified absent as a standalone module/package on `main` (only prose mentions and RunPod's `--attention-backend` flag exist). |
+| `django_ergo.attention` | *(Not yet present)* | `attention` (reserved, dependency-free) | The package arrives via parallel attention work; no attention app or models are included in Phase 1. |
 
 ### Opt-in factory & heavy plugins
 
@@ -31,8 +31,8 @@ Bot plugins live under `django_ergo.plugins.*` and are resolved lazily by `djang
 ### Composable `pyproject.toml` extras
 
 - **Base dependencies (`django-ergo`)**: `django>=5.0`, `django-environ`, `pydantic>=2.0`.
-- **Core extras**: `core`, `decisions` (`httpx`, `idna`), `async-tasks` / `celery`, `openai`, `claude`, `google`, `filesystem`, `legacy` (`psycopg[binary]`, `pgvector`, `openai<3`, `httpx`).
-- **Factory extras**: `bots`, `epub`, `orca`, `kubectl`, `runpod`, `browser`, `images`, `observability`, `telegram`, `analysis-runner`, `analysis-controller`, `telemetry`, and `factory` (composes the full Ergonaut/bot-factory runtime dependencies).
+- **Core extras**: `core`, `attention` (reserved and dependency-free), `decisions` (`httpx`, `idna`), `async-tasks` / `celery`, `openai`, `claude`, `google`, `filesystem`, `legacy` (`psycopg[binary]`, `pgvector`, `openai<3`, `httpx`).
+- **Factory extras**: `bots`, `epub`, `orca`, `kubectl`, `runpod`, `browser`, `images`, `observability`, `telegram`, `analysis-controller`, and `factory` (composes the Ergonaut host runtime extras). `analysis-runner` (pandas, DuckDB, PyArrow, openpyxl) and `telemetry` remain separate isolated extras.
 
 ---
 
@@ -68,8 +68,7 @@ Yodel embeds core AI capabilities (`assistants`, `decisions`, `async_tasks`, `co
 
 ```toml
 dependencies = [
-    "django-ergo[core,decisions,async-tasks,openai,claude,google]",
-    "psycopg[binary]",  # if using PostgreSQL
+    "django-ergo[core,decisions,async-tasks,legacy,openai,claude,google]",
 ]
 ```
 
@@ -81,7 +80,9 @@ INSTALLED_APPS = [
 ]
 ```
 
-**Option B — Model-free / standalone `knowledge` + offline or stateless `assistants` / `decisions`:**
+In Phase 1, the `django_ergo` app requires `django-ergo[legacy]` and PostgreSQL with the `vector` extension (pgvector) to persist these models.
+
+**Option B — Standalone knowledge, cost value types, and stateless decisions:**
 
 ```toml
 dependencies = [
@@ -96,9 +97,24 @@ INSTALLED_APPS = [
 ]
 ```
 
+Standalone `django_ergo.knowledge` and pure value types from `django_ergo.costs.types` need neither PostgreSQL nor pgvector. Offline Decisions must explicitly use `persist=False`; live paid calls require the legacy app for spend accounting. After Django setup, an offline example is:
+
+```python
+from django_ergo.decisions import BinaryAnswer, BinaryQuestion, DecisionAssistant, FakeDecisionClient
+
+assistant = DecisionAssistant(
+    kind="safety", questions={"safe": BinaryQuestion("Is this safe?")},
+    persist=False, client=FakeDecisionClient(answers={"safe": BinaryAnswer(0.9)}),
+)
+result = assistant.run("A harmless example")
+assert result.ok
+```
+
+`StubDecisionClient` is also available for offline use. For `Assistant`, persisted `DecisionCall`, or `CostOperation`/`CostObservation` ledgers, use Option A with `legacy` in Phase 1.
+
 ### 3. PDS
 
-PDS embeds the lightweight backend-neutral knowledge corpus (`django_ergo.knowledge`) and/or `assistants`/`decisions`/`costs` without `pgvector`, `psycopg`, or any factory plugins:
+PDS can use the standalone knowledge corpus, `django_ergo.costs.types` value types, and stateless Decisions with `persist=False`, as in Option B, without PostgreSQL or pgvector. Use Option A for `Assistant` or persisted decision and cost models. For standalone use:
 
 ```toml
 dependencies = [
@@ -147,12 +163,12 @@ Phase 1 intentionally performs **zero migration changes** so live `django_migrat
 
 - **Never move `Knowledgebase` or `Article` out of `django_ergo`** without a coordinated downstream migration: Storytime and other embedders assert `remote_field.model._meta.label == "django_ergo.Knowledgebase"`.
 - For every model moved out of `django_ergo` into a new sub-app (say `ergo_analysis` or `ergo_telegram`):
-  - Set `Meta.db_table = "django_ergo_<model>"` explicitly on the moved model so its PostgreSQL table name does not change.
-  - Keep `app_label` stable on the new `AppConfig` and keep every existing `ForeignKey` / `Index` / `UniqueConstraint` name intact.
+  - Preserve explicit table, column, through-table, index, and constraint names.
+  - `AppConfig.label` identifies an installed app; `Model._meta.app_label` identifies a model in Django state. Moving a model to a different app changes its model label unless a deliberate compatibility design preserves it; merely setting an `AppConfig.label` does not independently preserve both identities.
 
 ### 2. Dual-app `SeparateDatabaseAndState` migration (zero DDL)
 
-Use `migrations.SeparateDatabaseAndState` in **both** apps so Django updates only its internal migration state while executing **zero** `CREATE TABLE`, `ALTER TABLE`, or `DROP TABLE` SQL on live databases:
+The following is an illustrative sketch, not copy-paste production-ready code. State-only migrations require a complete migration design and validation before deployment:
 
 ```python
 # In the new sub-app, e.g. django_ergo/analysis/migrations/0001_initial.py
@@ -194,6 +210,8 @@ class Migration(migrations.Migration):
     ]
 ```
 
+Mandatory prerequisites include complete equivalent state for every moved model; retargeting every incoming and outgoing FK, M2M, and through relation in migration state before deleting source state; and preserving explicit table, column, through-table, and constraint names. The design must reversibly preserve `django_content_type` and `auth_permission` identities and existing grants, support a mixed-version rolling deployment and rollback window, and validate both upgrade and rollback on a seeded database as well as a fresh install.
+
 ### 3. Safe phased rollout order
 
 1. **Add new sub-app to `INSTALLED_APPS` in Ergonaut first** (while keeping compatibility re-exports at the old import paths).
@@ -201,5 +219,5 @@ class Migration(migrations.Migration):
    - `python -m django makemigrations --check --dry-run` produces 0 changes across all apps.
    - `python -m django migrate --plan` shows the state-only migrations with no destructive DDL.
    - Snapshot-test upgrading an existing `django_migrations` database seeded at `0077_decisioncall`.
-3. **Deploy and run `migrate`**: Existing tables and rows in PostgreSQL remain live and uninterrupted during rolling deploys.
+3. **Deploy and run `migrate`**: Deploy only after the mixed-version and rollback design has been verified against production-like data.
 4. **Keep re-export shims**: Re-export moved model symbols from `django_ergo.models` / `django_ergo.conversation.models` for at least one release cycle before removing deprecated import paths.

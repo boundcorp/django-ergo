@@ -96,6 +96,6 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/ergo-minimal"
           "$RUNNER_TEMP/ergo-minimal/bin/python" -m pip install dist/*.whl
-          ERGO_TEST_INSTALLED=1 "$RUNNER_TEMP/ergo-minimal/bin/python" -c 'from tests.test_knowledge_boundary import test_lightweight_app_and_virtual_command_do_not_import_legacy_dependencies; test_lightweight_app_and_virtual_command_do_not_import_legacy_dependencies()'
-          ERGO_TEST_INSTALLED=1 "$RUNNER_TEMP/ergo-minimal/bin/python" -c 'from tests.test_embeddable_core_boundary import test_embeddable_core_imports_do_not_load_factory_modules, test_plugins_attachments_does_not_eagerly_import_epub_parser, test_conversation_epub_shim_preserves_backward_compatibility, test_optional_plugin_discovery_and_missing_extras; test_embeddable_core_imports_do_not_load_factory_modules(); test_plugins_attachments_does_not_eagerly_import_epub_parser(); test_conversation_epub_shim_preserves_backward_compatibility(); test_optional_plugin_discovery_and_missing_extras()'
+          "$RUNNER_TEMP/ergo-minimal/bin/python" -m pip install pytest pytest-django packaging
+          ERGO_TEST_INSTALLED=1 "$RUNNER_TEMP/ergo-minimal/bin/python" -m pytest tests/test_knowledge_boundary.py tests/test_embeddable_core_boundary.py -o addopts= --ds=tests.knowledge_settings
           "$RUNNER_TEMP/ergo-minimal/bin/python" -m pip list

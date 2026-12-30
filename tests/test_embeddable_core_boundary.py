@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
 import tempfile
 import tomllib
 from pathlib import Path
+
+import pytest
 
 FORBIDDEN_FACTORY_MODULES = (
     "django_ergo.plugins.orca",
@@ -59,14 +62,18 @@ def _run_isolated(script: str) -> subprocess.CompletedProcess[str]:
     }
     if os.environ.get("ERGO_TEST_INSTALLED") == "1":
         environment.pop("PYTHONPATH", None)
-    return subprocess.run(
-        [sys.executable, "-c", script],
-        env=environment,
-        cwd=tempfile.gettempdir(),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        return subprocess.run(
+            [sys.executable, "-c", script],
+            env=environment,
+            cwd=tempfile.gettempdir(),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"Isolated boundary script timed out after 60s:\n{script}\n{exc}")
 
 
 def test_embeddable_core_imports_do_not_load_factory_modules():
@@ -111,6 +118,106 @@ assert not loaded_forbidden, f'Loaded forbidden modules for {target}: {{loaded_f
         assert result.returncode == 0, (
             f"Boundary check failed for {target}:\n{result.stderr}"
         )
+
+
+MINIMAL_LEAVES = (
+    "django_ergo.costs.types",
+    "django_ergo.async_tasks.admin",
+    "django_ergo.async_tasks.mixin",
+    "django_ergo.async_tasks.reaper",
+    "django_ergo.async_tasks.registry",
+    "django_ergo.async_tasks.types",
+    "django_ergo.async_tasks.tasks",
+    "django_ergo.decisions.assistant",
+    "django_ergo.decisions.client",
+    "django_ergo.decisions.constants",
+    "django_ergo.decisions.ranking",
+    "django_ergo.decisions.requests",
+    "django_ergo.decisions.types",
+    "django_ergo.assistants.spend",
+    "django_ergo.knowledge.apps",
+    "django_ergo.knowledge.models",
+    "django_ergo.knowledge.articles",
+    "django_ergo.knowledge.backends",
+    "django_ergo.knowledge.changes",
+    "django_ergo.knowledge.database",
+    "django_ergo.knowledge.git",
+    "django_ergo.knowledge.hierarchy",
+    "django_ergo.knowledge.ingestion",
+    "django_ergo.knowledge.paths",
+    "django_ergo.knowledge.retrieval",
+    "django_ergo.knowledge.schema",
+    "django_ergo.knowledge.service",
+    "django_ergo.knowledge.toolkit",
+    "django_ergo.knowledge.usage",
+    "django_ergo.knowledge.usage_files",
+    "django_ergo.knowledge.management.commands.ergo_corpus",
+)
+
+
+def _check_leaf_imports(*, persisted: bool):
+    modules = MINIMAL_LEAVES + (
+        (
+            "django_ergo.costs.models",
+            "django_ergo.costs.ledger",
+            "django_ergo.costs.adapters",
+            "django_ergo.costs.coverage",
+            "django_ergo.decisions.models",
+            "django_ergo.decisions.accounting",
+            "django_ergo.assistants",
+            "django_ergo.assistants.assistant",
+        )
+        if persisted
+        else ()
+    )
+    script = f"""
+import importlib
+import importlib.abc
+import sys
+FORBIDDEN = {FORBIDDEN_FACTORY_MODULES!r}
+class BlockFactoryImports(importlib.abc.MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if any(fullname == n or fullname.startswith(n + '.') for n in FORBIDDEN):
+            raise AssertionError('Forbidden module: ' + fullname)
+sys.meta_path.insert(0, BlockFactoryImports())
+from django.conf import settings
+settings.configure(INSTALLED_APPS=['django.contrib.contenttypes', 'django.contrib.auth'] +
+    (['django_ergo'] if {persisted!r} else []) + ['django_ergo.knowledge'],
+    DATABASES={{'default': {{'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}}},
+    SECRET_KEY='boundary-test-only')
+import django
+django.setup()
+for module in {modules!r}:
+    importlib.import_module(module)
+from django_ergo.async_tasks import make_async_task_mixin
+from django_ergo.decisions import DecisionSpec, FakeDecisionClient, StubDecisionClient
+assert callable(make_async_task_mixin) and DecisionSpec and FakeDecisionClient and StubDecisionClient
+if not {persisted!r}:
+    from django_ergo.decisions import BinaryAnswer, BinaryQuestion, DecisionAssistant
+    runner = DecisionAssistant(kind='safety', questions={{'safe': BinaryQuestion('Is this safe?')}},
+        persist=False, client=FakeDecisionClient(answers={{'safe': BinaryAnswer(0.9)}}))
+    assert runner.run('A harmless example').ok
+if {persisted!r}:
+    from django_ergo.decisions import DecisionCall
+    assert DecisionCall
+loaded = [m for m in sys.modules if any(m == n or m.startswith(n + '.') for n in FORBIDDEN)]
+assert not loaded, loaded
+"""
+    result = _run_isolated(script)
+    assert result.returncode == 0, result.stderr
+
+
+def test_minimal_leaf_imports_do_not_load_factory_modules():
+    _check_leaf_imports(persisted=False)
+
+
+def test_persisted_leaf_imports_do_not_load_factory_modules():
+    if os.environ.get("ERGO_TEST_INSTALLED") == "1" and (
+        importlib.util.find_spec("pgvector") is None
+        or importlib.util.find_spec("psycopg") is None
+    ):
+        pytest.skip("Minimal wheel has no legacy database dependencies")
+    _check_leaf_imports(persisted=True)
 
 
 def test_plugins_attachments_does_not_eagerly_import_epub_parser():
@@ -220,6 +327,42 @@ assert callable(_parse_xml_bytes)
 assert callable(_precheck_eocd_entries)
 assert callable(format_epub_document)
 assert callable(read_bounded_bytes)
+"""
+    result = _run_isolated(script)
+    assert result.returncode == 0, result.stderr
+
+
+def test_epub_alias_monkeypatch_is_transparent(monkeypatch):
+    from django_ergo.conversation import epub
+    from django_ergo.epub import parser
+
+    assert epub is parser
+    original_parse = parser.parse_epub_bytes
+    original_format = parser.format_epub_document
+    with monkeypatch.context() as patch:
+        patch.setattr(epub, "parse_epub_bytes", lambda data, **kwargs: "parsed")
+        patch.setattr(
+            epub,
+            "format_epub_document",
+            lambda document, **kwargs: f"formatted {document}",
+        )
+        assert epub.render_epub_bytes(b"data") == "formatted parsed"
+    assert parser.parse_epub_bytes is original_parse
+    assert parser.format_epub_document is original_format
+
+
+def test_custom_plugin_override_ignores_official_requirements():
+    script = """
+from django.conf import settings
+settings.configure(INSTALLED_APPS=['django.contrib.contenttypes', 'django.contrib.auth'],
+    DATABASES={'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}},
+    SECRET_KEY='test', DJANGO_ERGO={'BOT_PLUGINS': {'analysis': 'django_ergo.plugins.dev:DevPlugin'}})
+import django
+django.setup()
+from django_ergo.bots.plugins import check_plugin_available, resolve_plugin_class
+from django_ergo.plugins.dev import DevPlugin
+assert check_plugin_available('analysis') == (True, '')
+assert resolve_plugin_class('analysis') is DevPlugin
 """
     result = _run_isolated(script)
     assert result.returncode == 0, result.stderr
@@ -370,6 +513,7 @@ def test_pyproject_defines_composable_core_and_factory_extras():
     extras = project["optional-dependencies"]
     expected_extras = {
         "core",
+        "attention",
         "decisions",
         "epub",
         "orca",

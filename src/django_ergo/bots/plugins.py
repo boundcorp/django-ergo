@@ -101,12 +101,20 @@ def available_plugins() -> dict[str, str]:
     return {**OFFICIAL_PLUGINS, **custom}
 
 
+def _official_requirement(name: str, path: str) -> PluginRequirement | None:
+    official = OFFICIAL_PLUGINS.get(name)
+    if official and path.replace(":", ".") == official.replace(":", "."):
+        return OFFICIAL_PLUGIN_REQUIREMENTS.get(name)
+    return None
+
+
 def check_plugin_available(name: str) -> tuple[bool, str]:
     """Check whether ``name``'s declared extra/app prerequisites are satisfied
     without importing the plugin module."""
-    if name not in available_plugins():
+    plugins = available_plugins()
+    if name not in plugins:
         return False, f"Unknown bot plugin {name!r}"
-    req = OFFICIAL_PLUGIN_REQUIREMENTS.get(name)
+    req = _official_requirement(name, plugins[name])
     if req is None:
         return True, ""
     if (
@@ -277,7 +285,7 @@ def resolve_plugin_class(name: str) -> type[BotPlugin]:
     custom = getattr(api_settings, "BOT_PLUGINS", None) or {}
     is_known = name in custom or name in OFFICIAL_PLUGINS
     path = (custom.get(name) or OFFICIAL_PLUGINS.get(name) or name).replace(":", ".")
-    req = OFFICIAL_PLUGIN_REQUIREMENTS.get(name)
+    req = _official_requirement(name, path)
     if (
         req
         and req.installed_app
