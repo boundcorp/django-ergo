@@ -130,9 +130,10 @@ def start(request):
         if active:
             return HttpResponseRedirect(reverse("relogin-session", args=[active.pk]))
         return HttpResponseRedirect(back)  # another session holds the store or its port
+    from ergonaut.apps.bots.tasks import _dispatch
     from ergonaut.apps.relogin.tasks import run_relogin
 
-    transaction.on_commit(lambda: run_relogin.delay(session.pk))
+    transaction.on_commit(lambda: _dispatch(run_relogin, session.pk))
     logger.info("relogin %s started for %s/%s", session.pk, store.bot_name, store.key)
     return HttpResponseRedirect(reverse("relogin-session", args=[session.pk]))
 
