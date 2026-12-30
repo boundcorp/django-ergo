@@ -61,6 +61,8 @@ MAX_POLLS = 10_000
 # (the process running it died). Steps are meant to be short polls.
 STEP_LEASE_SECONDS = 30 * 60
 MAX_RESULT_CHARS = 6000
+DEFAULT_WORKER_LIST_LIMIT = 20
+MAX_WORKER_LIST_LIMIT = 50
 # Output files named in the "finished" event a worker's chat gets. Agent jobs
 # report every file they touched, with a sha256 each; the event stays in the
 # chat's history and is re-sent on later turns, so it names the first few by
@@ -409,13 +411,27 @@ class WorkerStarter:
             state=state,
         )
 
-    def list(self, *, active_only: bool = False) -> list[Worker]:
+    def list(
+        self,
+        *,
+        active_only: bool = False,
+        limit: int = MAX_WORKER_LIST_LIMIT,
+        worker_id: str | None = None,
+    ) -> list[Worker]:
         if self.session is None:
             return []
         qs = self.session.workers.all()
         if active_only:
             qs = qs.filter(status__in=["queued", "running"])
-        return list(qs[:50])
+        if worker_id is not None:
+            raw_id = str(worker_id).strip()
+            try:
+                parsed = uuid.UUID(raw_id)
+            except (ValueError, AttributeError):
+                return []
+            return list(qs.filter(pk=parsed)[:1])
+        clamped = _clamp_worker_limit(limit, default=MAX_WORKER_LIST_LIMIT)
+        return list(qs[:clamped])
 
 
 def resolve(bot: Bot, function: str):
@@ -1063,6 +1079,65 @@ def log(bot: Bot, worker: Worker) -> dict:
     }
 
 
+def _clamp_worker_limit(value: Any, *, default: int = DEFAULT_WORKER_LIST_LIMIT) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(parsed, MAX_WORKER_LIST_LIMIT))
+
+
+def _clip_worker_text(text: Any, limit: int) -> str:
+    cleaned = " ".join(str(text or "").split())
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 1].rstrip() + "…"
+
+
+def _worker_summary_fields(result: Any) -> tuple[str | None, str | None]:
+    if result is None:
+        return None, None
+    if isinstance(result, dict):
+        subject = _clip_worker_text(result.get("subject"), 120) or None
+        raw_summary = result.get("summary") or result.get("report") or ""
+        if not raw_summary:
+            compact = {
+                k: v for k, v in result.items() if k not in ("dispatch", "outputs")
+            }
+            raw_summary = (
+                json.dumps(compact, ensure_ascii=False, default=str) if compact else ""
+            )
+        summary = _clip_worker_text(raw_summary, 180) or None
+        return subject, summary
+    return None, _clip_worker_text(result, 180) or None
+
+
+def summarize(worker: Worker) -> dict:
+    """Compact summary row for ``ergo_worker_list`` without dumping full results."""
+    info = agent_info(worker)
+    subject, summary = _worker_summary_fields(worker.result)
+    row = {
+        "id": str(worker.pk),
+        "title": _clip_worker_text(worker.title, 120),
+        "function": worker.function,
+        "status": worker.status,
+        "agent": info["agent"] if info and info["agent"] else None,
+        "progress": _clip_worker_text(worker.progress, 120),
+        "subject": subject,
+        "summary": summary,
+        "has_result": worker.result is not None,
+        "error": _clip_worker_text(worker.error, 200) if worker.error else "",
+        "step_claims": worker.polls,
+        "created_at": worker.created_at.isoformat(timespec="seconds"),
+        "completed_at": worker.completed_at.isoformat(timespec="seconds")
+        if worker.completed_at
+        else None,
+    }
+    if isinstance(worker.result, dict) and "work_disposition" in worker.result:
+        row["work_disposition"] = worker.result["work_disposition"]
+    return row
+
+
 def describe(worker: Worker) -> dict:
     return {
         "id": str(worker.pk),
@@ -1081,6 +1156,89 @@ def describe(worker: Worker) -> dict:
     }
 
 
+def _paged_worker_describe(worker: Worker, *, result_offset: int = 0) -> dict:
+    from django_ergo.conversation.toolkit import DEFAULT_MAX_OUTPUT_BYTES
+    from django_ergo.conversation.toolkit import _json_dumps
+
+    offset = 0 if isinstance(result_offset, bool) else max(0, int(result_offset or 0))
+    full = describe(worker)
+    if offset == 0 and (
+        len(_json_dumps([full]).encode("utf-8")) <= DEFAULT_MAX_OUTPUT_BYTES
+    ):
+        return full
+
+    raw_result = worker.result
+    if raw_result is None:
+        serialized_result = ""
+    elif isinstance(raw_result, str):
+        serialized_result = raw_result
+    else:
+        serialized_result = _json_dumps(raw_result)
+
+    total_chars = len(serialized_result)
+    start = min(offset, total_chars)
+    entry: dict[str, Any] = {
+        **full,
+        "result": "",
+        "result_truncated": True,
+        "result_offset": start,
+        "next_result_offset": None,
+        "result_total_chars": total_chars,
+    }
+    budget_reserve = 4096
+    if (
+        len(_json_dumps([entry]).encode("utf-8"))
+        > DEFAULT_MAX_OUTPUT_BYTES - budget_reserve
+    ):
+        entry["dispatch_receipt"] = None
+    if (
+        len(_json_dumps([entry]).encode("utf-8"))
+        > DEFAULT_MAX_OUTPUT_BYTES - budget_reserve
+    ):
+        entry["title"] = _clip_worker_text(entry.get("title"), 200)
+        entry["progress"] = _clip_worker_text(entry.get("progress"), 200)
+        entry["error"] = _clip_worker_text(entry.get("error"), 400)
+
+    lo, hi, best = start, total_chars, start
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = {
+            **entry,
+            "result": serialized_result[start:mid],
+            "next_result_offset": mid if mid < total_chars else None,
+        }
+        if len(_json_dumps([candidate]).encode("utf-8")) <= DEFAULT_MAX_OUTPUT_BYTES:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return {
+        **entry,
+        "result": serialized_result[start:best],
+        "next_result_offset": best if best < total_chars else None,
+    }
+
+
+def _list_workers_for_tool(  # noqa: PLR0913
+    starter: WorkerStarter,
+    *,
+    active_only: bool = False,
+    limit: int = DEFAULT_WORKER_LIST_LIMIT,
+    include_results: bool = False,
+    worker_id: str | None = None,
+    result_offset: int = 0,
+) -> list[dict]:
+    target_id = (worker_id or "").strip() if worker_id else None
+    if target_id:
+        workers = starter.list(active_only=active_only, worker_id=target_id)
+        return [_paged_worker_describe(w, result_offset=result_offset) for w in workers]
+    clamped = _clamp_worker_limit(limit, default=DEFAULT_WORKER_LIST_LIMIT)
+    workers = starter.list(active_only=active_only, limit=clamped)
+    if include_results:
+        return [describe(w) for w in workers]
+    return [summarize(w) for w in workers]
+
+
 def worker_toolkit(bot: Bot, ctx):
     """The ``workers`` skill: list, start (the bot's @bot_task functions) and cancel."""
     from django_ergo.bots.policy_review import is_restricted_actor
@@ -1096,10 +1254,32 @@ def worker_toolkit(bot: Bot, ctx):
             raise ToolError(msg)
 
     @bot_tool(name="ergo_worker_list")
-    def list_workers(active_only: bool = False) -> list[dict]:
-        """List the workers this chat started (long-running background work) and their status."""
+    def list_workers(
+        active_only: bool = False,
+        limit: int = DEFAULT_WORKER_LIST_LIMIT,
+        include_results: bool = False,
+        worker_id: str | None = None,
+        result_offset: int = 0,
+    ) -> list[dict]:
+        """List workers started by this chat (compact summary rows by default).
+
+        By default returns at most ``limit`` (default 20, clamped to 1..50)
+        compact summary rows without full ``result`` or ``dispatch_receipt``
+        payloads. Pass ``worker_id`` to inspect a single worker (returns its full
+        details and ``result`` by default, automatically paging oversized results
+        via ``result_offset`` and ``next_result_offset``), or pass
+        ``include_results=True`` to include full ``result`` payloads across listed
+        rows. Set ``active_only=True`` to return only queued/running workers.
+        """
         _require_unrestricted()
-        return [describe(w) for w in starter.list(active_only=active_only)]
+        return _list_workers_for_tool(
+            starter,
+            active_only=active_only,
+            limit=limit,
+            include_results=include_results,
+            worker_id=worker_id,
+            result_offset=result_offset,
+        )
 
     @bot_tool(name="ergo_worker_cancel")
     def cancel_worker(worker_id: str) -> str:

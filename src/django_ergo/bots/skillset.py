@@ -472,7 +472,6 @@ class SkillSet(Toolkit):
         if not self._policy_review_required(tool_name):
             return await toolkit.auto_approve(tool_name, arguments, tool_id)
         from django_ergo.bots.policy_review import policy_auto_approve
-        from django_ergo.bots.policy_review import review_tool_call
 
         # Deterministic native security gates (e.g. attachments.import) cannot
         # be weakened by the policy reviewer, and bespoke auto_approve=True
@@ -498,6 +497,21 @@ class SkillSet(Toolkit):
                 if native.decision != "allow":
                     return native
             elif native is not True:
+                return False
+        return await self._review_policy_call(tool, tool_name, arguments, tool_id)
+
+    async def _review_policy_call(
+        self, tool, tool_name: str, arguments: dict, tool_id: str
+    ) -> bool | AutoApproveDecision:
+        from django_ergo.bots.policy_review import review_tool_call
+
+        if tool is not None and getattr(tool, "aliases", None):
+            from django_ergo.conversation.tool_dispatch import ToolError
+            from django_ergo.conversation.toolkit import normalize_arguments
+
+            try:
+                arguments = normalize_arguments(tool, arguments or {})
+            except ToolError:
                 return False
         return await review_tool_call(self.ctx, tool_name, arguments, tool_id)
 

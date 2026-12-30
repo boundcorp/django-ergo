@@ -39,10 +39,12 @@ Each wake is a ``Wake`` row, and nothing about it can loop:
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
 from typing import TYPE_CHECKING
+from typing import Any
 
 from django.db import IntegrityError
 from django.db import transaction
@@ -268,17 +270,18 @@ def _already_pending(wake: Wake | None) -> str:
     )
 
 
-def cancel(session: ConversationSession) -> int:
-    """Cancel the chat's pending wake, and a fired one whose message is still
-    queued behind a busy turn. Returns how many were cancelled."""
-    cancelled = Wake.objects.filter(session=session, status=WakeStatus.PENDING).update(
-        status=WakeStatus.CANCELLED, updated_at=timezone.now()
-    )
-    for wake in Wake.objects.filter(
+def _cancel_queued_fired(
+    session: ConversationSession, *, wake_id: uuid.UUID | None = None
+) -> int:
+    qs = Wake.objects.filter(
         session=session,
         status=WakeStatus.FIRED,
         thread_message__status=ThreadMessageStatus.QUEUED,
-    ):
+    )
+    if wake_id is not None:
+        qs = qs.filter(id=wake_id)
+    cancelled = 0
+    for wake in qs:
         if ThreadMessage.objects.filter(
             id=wake.thread_message_id, status=ThreadMessageStatus.QUEUED
         ).update(status=ThreadMessageStatus.FAILED, error="cancelled by the bot"):
@@ -286,6 +289,47 @@ def cancel(session: ConversationSession) -> int:
                 status=WakeStatus.CANCELLED, updated_at=timezone.now()
             )
             cancelled += 1
+    return cancelled
+
+
+def _wake_mismatch_message(session: ConversationSession, target_id: str) -> str:
+    active = pending_wake(session)
+    if active is not None:
+        return (
+            f"Wake {target_id} does not match this chat's active pending wake "
+            f"({active.id}); nothing was cancelled."
+        )
+    return f"No pending wake matching wake_id {target_id} in this chat."
+
+
+def cancel(session: ConversationSession, wake_id: str | None = None) -> int:
+    """Cancel the chat's pending wake, and a fired one whose message is still
+    queued behind a busy turn. Returns how many were cancelled.
+
+    When ``wake_id`` is provided, only a matching pending (or fired-but-queued)
+    wake in ``session`` is cancelled; mismatches or missing IDs raise
+    ``ValueError`` without touching any other wake.
+    """
+    target_id = str(wake_id).strip() if wake_id is not None else ""
+    if target_id:
+        try:
+            target_uuid = uuid.UUID(target_id)
+        except (ValueError, AttributeError):
+            raise ValueError(_wake_mismatch_message(session, target_id)) from None
+
+        cancelled = Wake.objects.filter(
+            session=session, id=target_uuid, status=WakeStatus.PENDING
+        ).update(status=WakeStatus.CANCELLED, updated_at=timezone.now())
+        cancelled += _cancel_queued_fired(session, wake_id=target_uuid)
+        if not cancelled:
+            raise ValueError(_wake_mismatch_message(session, target_id))
+        _notify(session)
+        return cancelled
+
+    cancelled = Wake.objects.filter(session=session, status=WakeStatus.PENDING).update(
+        status=WakeStatus.CANCELLED, updated_at=timezone.now()
+    )
+    cancelled += _cancel_queued_fired(session)
     if cancelled:
         _notify(session)
     return cancelled
@@ -436,6 +480,7 @@ def wake_toolkit(ctx: ToolContext) -> FunctionToolkit:  # noqa: C901 - tool regi
             },
         },
         required=["note"],
+        aliases={"minutes": "delay_minutes", "reason": "note"},
     )
     def later(note: str, delay_minutes: float | None = None, at: str = "") -> dict:
         tz = ctx.timezone
@@ -454,13 +499,31 @@ def wake_toolkit(ctx: ToolContext) -> FunctionToolkit:  # noqa: C901 - tool regi
             ),
         }
 
-    @bot_tool(name="ergo_wake_cancel", description=CANCEL_DESCRIPTION, parameters={})
-    def cancel_wake() -> dict:
-        count = cancel(ctx.session)
-        return {
+    @bot_tool(
+        name="ergo_wake_cancel",
+        description=CANCEL_DESCRIPTION,
+        parameters={
+            "wake_id": {
+                "type": "string",
+                "description": (
+                    "Optional wake_id from ergo_wake_later; omit to cancel this "
+                    "chat's active pending wake."
+                ),
+            },
+        },
+        required=[],
+        aliases={"id": "wake_id"},
+    )
+    def cancel_wake(wake_id: str | None = None) -> dict:
+        target_id = str(wake_id).strip() if wake_id is not None else ""
+        count = cancel(ctx.session, wake_id=target_id or None)
+        out: dict[str, Any] = {
             "cancelled": count,
             "note": "Cancelled." if count else "This chat had no pending wake.",
         }
+        if target_id and count:
+            out["wake_id"] = target_id
+        return out
 
     from django_ergo.bots import recurring_wakes
 

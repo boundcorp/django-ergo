@@ -858,6 +858,11 @@ def infer_parameters(
     return properties, required, defs, param_types
 
 
+DEFAULT_MAX_OUTPUT_BYTES = 32_768
+_STR_SHRINK_THRESHOLD_BYTES = 64
+_STR_MIN_CLIP_BYTES = 32
+
+
 @dataclass
 class ToolDef:
     """Metadata and schema for a Python callable exposed as a tool."""
@@ -876,6 +881,8 @@ class ToolDef:
     revalidate_pending: bool = False
     repeat_safe: bool = False
     param_types: dict[str, Any] = field(default_factory=dict)
+    max_output_bytes: int | None = None
+    aliases: dict[str, str] = field(default_factory=dict)
 
     def json_schema(self) -> dict[str, Any]:
         schema: dict[str, Any] = {
@@ -921,6 +928,57 @@ def _unknown_arguments(tool_def: ToolDef, arguments: dict) -> list[str]:
     return sorted(name for name in arguments if name not in accepted)
 
 
+def _values_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, bool) is not isinstance(right, bool):
+        return False
+    return left == right
+
+
+def normalize_arguments(tool_def: ToolDef, arguments: dict) -> dict:
+    """Resolve declared parameter aliases onto canonical names.
+
+    Raises ``ToolError`` when a canonical parameter and an alias (or multiple
+    aliases for the same canonical parameter) supply conflicting values.
+    """
+    if not isinstance(arguments, dict) or not tool_def.aliases:
+        return arguments
+    from django_ergo.conversation.tool_dispatch import ToolError
+
+    aliases = tool_def.aliases
+    targets = set(aliases.values())
+    grouped: dict[str, list[tuple[str, Any]]] = {}
+    passthrough: dict[str, Any] = {}
+    for key, value in arguments.items():
+        if key in aliases:
+            canon = aliases[key]
+            grouped.setdefault(canon, []).append((key, value))
+        elif key in targets:
+            grouped.setdefault(key, []).append((key, value))
+        else:
+            passthrough[key] = value
+
+    normalized = dict(passthrough)
+    for canon, entries in grouped.items():
+        first_src, first_val = entries[0]
+        for other_src, other_val in entries[1:]:
+            if not _values_equal(first_val, other_val):
+                msg = (
+                    f"conflicting values for '{canon}': received both "
+                    f"'{first_src}' and '{other_src}' with different values"
+                )
+                raise ToolError(
+                    msg,
+                    tool=tool_def.name,
+                    category="invalid_arguments",
+                    retryable=True,
+                    state_changed="no",
+                    conflicting=[first_src, other_src],
+                    canonical=canon,
+                )
+        normalized[canon] = first_val
+    return normalized
+
+
 def check_arguments(tool_def: ToolDef, arguments: dict) -> None:
     """Refuse a call that can't bind, before the function runs."""
     from django_ergo.conversation.tool_dispatch import ToolError
@@ -934,6 +992,7 @@ def check_arguments(tool_def: ToolDef, arguments: dict) -> None:
             retryable=True,
             state_changed="no",
         )
+    arguments = normalize_arguments(tool_def, arguments)
     defaulted = _defaulted_names(tool_def)
     missing = [
         name
@@ -1051,16 +1110,555 @@ def _coerce_arguments(tool_def: ToolDef, arguments: dict) -> dict:
     }
 
 
-def _format_tool_output(raw: Any) -> str | ToolResult:
+def _validate_max_output_bytes(value: int | None) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        msg = "max_output_bytes must be a positive integer or None"
+        raise ValueError(msg)
+    return value
+
+
+_UNSET = object()
+_MIN_CONTAINER_BYTES = 2
+
+
+def _json_dumps(value: Any, *, compact: bool = False) -> str:
+    kwargs: dict[str, Any] = {"default": str, "ensure_ascii": False, "allow_nan": False}
+    if compact:
+        kwargs["separators"] = (",", ":")
+    try:
+        return json.dumps(value, **kwargs)
+    except ValueError:
+        # Python 3.11+ raises ValueError when int > sys.get_int_max_str_digits() (4300).
+        import pydantic_core
+
+        return pydantic_core.to_json(value, fallback=str, inf_nan_mode="null").decode(
+            "utf-8"
+        )
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    """Truncate ``text`` cleanly on a UTF-8 character boundary within ``max_bytes``."""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _truncate_text_output(text: str, *, orig_bytes: int, max_bytes: int) -> str:
+    pointer = (
+        f"\n\n[Output truncated: {orig_bytes} bytes exceeded "
+        f"max_output_bytes={max_bytes}. Request a narrower slice, filter, "
+        "or specific item.]"
+    )
+    pointer_bytes = len(pointer.encode("utf-8"))
+    if pointer_bytes < max_bytes:
+        return _truncate_utf8(text, max_bytes - pointer_bytes) + pointer
+    if pointer_bytes == max_bytes:
+        return pointer
+    short = f"[truncated: {orig_bytes}>{max_bytes}B; narrow query]"
+    short_bytes = len(short.encode("utf-8"))
+    if short_bytes <= max_bytes:
+        head_budget = max_bytes - short_bytes
+        if head_budget > 1:
+            return _truncate_utf8(text, head_budget - 1) + "\n" + short
+        return short
+    tiny = f"[truncated:{orig_bytes}>{max_bytes}B]"
+    if len(tiny.encode("utf-8")) <= max_bytes:
+        return tiny
+    return _truncate_utf8(tiny, max_bytes)
+
+
+def _minimal_json_fallback(
+    meta: dict[str, Any],
+    *,
+    orig_bytes: int,
+    max_bytes: int,
+    as_list: bool = False,
+) -> str:
+    def _wrap(obj: dict[str, Any]) -> Any:
+        return [obj] if as_list else obj
+
+    encoded = _json_dumps(_wrap(meta))
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    note = str(meta.get("note") or "")
+    if note:
+        empty_note = {**meta, "note": ""}
+        base_len = len(_json_dumps(_wrap(empty_note)).encode("utf-8"))
+        if base_len < max_bytes:
+            trimmed = {**meta, "note": _truncate_utf8(note, max_bytes - base_len)}
+            encoded = _json_dumps(_wrap(trimmed))
+            if len(encoded.encode("utf-8")) <= max_bytes:
+                return encoded
+    compact_meta = {
+        "truncated": True,
+        "original_bytes": orig_bytes,
+        "max_output_bytes": max_bytes,
+    }
+    encoded = _json_dumps(_wrap(compact_meta), compact=True)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    encoded = _json_dumps(_wrap({"truncated": True}), compact=True)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    empty = "[]" if as_list else "{}"
+    if max_bytes >= len(empty):
+        return empty
+    return "0"
+
+
+def _truncate_json_string(
+    value: str,
+    *,
+    orig_bytes: int,
+    max_bytes: int,
+    meta: dict[str, Any],
+    allow_fallback: bool = True,
+) -> str | None:
+    suffixes = (
+        f"… [Output truncated: {orig_bytes} bytes exceeded "
+        f"max_output_bytes={max_bytes}. Request a narrower slice, filter, "
+        "or specific item.]",
+        f"… [Output truncated: {orig_bytes} bytes exceeded max_output_bytes={max_bytes}]",
+        f"… [truncated: {orig_bytes}>{max_bytes}B]",
+    )
+    for suffix in suffixes:
+        if len(_json_dumps(suffix).encode("utf-8")) > max_bytes:
+            continue
+        lo, hi, best = 0, min(len(value), max_bytes), 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = _json_dumps(value[:mid] + suffix)
+            if len(candidate.encode("utf-8")) <= max_bytes:
+                best = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return _json_dumps(value[:best] + suffix)
+    if allow_fallback:
+        return _minimal_json_fallback(
+            meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=False
+        )
+    return None
+
+
+def _shrink_single_item_json(
+    item: Any, meta: dict[str, Any] | None, *, orig_bytes: int, max_bytes: int
+) -> str | None:
+    if max_bytes < _MIN_CONTAINER_BYTES:
+        return None
+    if isinstance(item, dict):
+        return _truncate_json_dict(item, meta, max_bytes=max_bytes)
+    if isinstance(item, str):
+        return _truncate_json_string(
+            item,
+            orig_bytes=orig_bytes,
+            max_bytes=max_bytes,
+            meta=meta or {},
+            allow_fallback=False,
+        )
+    if isinstance(item, list):
+        inner_meta = meta or {
+            "truncated": True,
+            "original_bytes": orig_bytes,
+            "max_output_bytes": max_bytes,
+        }
+        shrunk = _truncate_json_list(
+            item, inner_meta, orig_bytes=orig_bytes, max_bytes=max_bytes
+        )
+        return shrunk if shrunk != "0" else None
+    return None
+
+
+def _pick_list_sentinel_meta(
+    value: list, meta: dict[str, Any], *, orig_bytes: int, max_bytes: int
+) -> dict[str, Any] | None:
+    compact_meta = {
+        "truncated": True,
+        "original_bytes": orig_bytes,
+        "max_output_bytes": max_bytes,
+    }
+    for candidate_meta in (meta, compact_meta):
+        probe = _json_dumps(
+            [
+                {
+                    "_truncation": {
+                        **candidate_meta,
+                        "total_items": len(value),
+                        "returned_items": 0,
+                    }
+                }
+            ]
+        )
+        if len(probe.encode("utf-8")) <= max_bytes:
+            return candidate_meta
+    return None
+
+
+def _shrink_first_list_item(
+    value: list,
+    sentinel_meta: dict[str, Any],
+    sentinel_json: str,
+    *,
+    orig_bytes: int,
+    max_bytes: int,
+) -> str | None:
+    first_budget = max_bytes - (4 + len(sentinel_json.encode("utf-8")))
+    shrunk_first = _shrink_single_item_json(
+        value[0], None, orig_bytes=orig_bytes, max_bytes=first_budget
+    )
+    if shrunk_first is not None:
+        candidate = f"[{shrunk_first}, {sentinel_json}]"
+        if len(candidate.encode("utf-8")) <= max_bytes:
+            return candidate
+    if isinstance(value[0], dict):
+        dict_meta = {**sentinel_meta, "total_items": len(value), "returned_items": 1}
+        shrunk_dict = _truncate_json_dict(
+            value[0], dict_meta, max_bytes=max_bytes - _MIN_CONTAINER_BYTES
+        )
+        if shrunk_dict is not None:
+            candidate = f"[{shrunk_dict}]"
+            if len(candidate.encode("utf-8")) <= max_bytes:
+                return candidate
+    return None
+
+
+def _truncate_multi_item_list(
+    value: list, meta: dict[str, Any], *, orig_bytes: int, max_bytes: int
+) -> str:
+    sentinel_meta = _pick_list_sentinel_meta(
+        value, meta, orig_bytes=orig_bytes, max_bytes=max_bytes
+    )
+    if sentinel_meta is None:
+        return _minimal_json_fallback(
+            meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=True
+        )
+
+    def _sentinel(returned: int) -> dict[str, Any]:
+        return {
+            "_truncation": {
+                **sentinel_meta,
+                "total_items": len(value),
+                "returned_items": returned,
+            }
+        }
+
+    lo, hi, best = 0, len(value), 0
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        candidate = [*value[:mid], _sentinel(mid)]
+        if len(_json_dumps(candidate).encode("utf-8")) <= max_bytes:
+            best = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    if best > 0:
+        return _json_dumps([*value[:best], _sentinel(best)])
+
+    sentinel_json = _json_dumps(_sentinel(1))
+    shrunk = _shrink_first_list_item(
+        value,
+        sentinel_meta,
+        sentinel_json,
+        orig_bytes=orig_bytes,
+        max_bytes=max_bytes,
+    )
+    return shrunk if shrunk is not None else _json_dumps([_sentinel(0)])
+
+
+def _truncate_json_list(
+    value: list, meta: dict[str, Any], *, orig_bytes: int, max_bytes: int
+) -> str:
+    # An empty array requires two bytes; 0 is the smallest valid JSON fallback.
+    if max_bytes < _MIN_CONTAINER_BYTES:
+        return "0"
+    if not value:
+        return "[]"
+    if len(value) == 1:
+        shrunk = _shrink_single_item_json(
+            value[0],
+            meta,
+            orig_bytes=orig_bytes,
+            max_bytes=max_bytes - _MIN_CONTAINER_BYTES,
+        )
+        if shrunk is not None:
+            candidate = f"[{shrunk}]"
+            if len(candidate.encode("utf-8")) <= max_bytes:
+                return candidate
+        return _minimal_json_fallback(
+            meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=True
+        )
+    return _truncate_multi_item_list(
+        value, meta, orig_bytes=orig_bytes, max_bytes=max_bytes
+    )
+
+
+def _shrink_list_action(target_list: list) -> Callable[[], bool]:
+    def _action() -> bool:
+        target_list[:] = target_list[: max(1, len(target_list) // 2)]
+        return True
+
+    return _action
+
+
+def _shrink_nested_dict_action(target: dict) -> Callable[[], bool]:
+    def _action() -> bool:
+        keys = [key for key in target if key != "_truncation"]
+        for key in keys[max(1, len(keys) // 2) :]:
+            del target[key]
+        return True
+
+    return _action
+
+
+def _shrink_str_action(
+    parent: dict | list, key_or_index: str | int, value: str, cur_bytes: int
+) -> Callable[[], bool]:
+    def _action() -> bool:
+        clipped = _truncate_utf8(value, max(_STR_MIN_CLIP_BYTES, cur_bytes // 2))
+        replacement = f"{clipped}…"
+        if len(replacement.encode("utf-8")) >= cur_bytes:
+            return False
+        parent[key_or_index] = replacement
+        return True
+
+    return _action
+
+
+def _iter_shrink_candidates(
+    node: dict[str, Any] | list[Any],
+) -> collections.abc.Iterator[tuple[int, Callable[[], bool]]]:
+    stack: list[dict[str, Any] | list[Any]] = [node]
+    while stack:
+        current = stack.pop()
+        items = (
+            ((k, v) for k, v in current.items() if k != "_truncation")
+            if isinstance(current, dict)
+            else enumerate(current)
+        )
+        for key_or_index, val in items:
+            if isinstance(val, list):
+                if len(val) > 1:
+                    yield (
+                        len(_json_dumps(val).encode("utf-8")),
+                        _shrink_list_action(val),
+                    )
+                stack.append(val)
+            elif isinstance(val, dict):
+                if sum(key != "_truncation" for key in val) > 1:
+                    yield (
+                        len(_json_dumps(val).encode("utf-8"))
+                        - max(
+                            len(_json_dumps(v).encode("utf-8")) for v in val.values()
+                        ),
+                        _shrink_nested_dict_action(val),
+                    )
+                stack.append(val)
+            elif isinstance(val, str):
+                cur_bytes = len(val.encode("utf-8"))
+                if cur_bytes > _STR_SHRINK_THRESHOLD_BYTES:
+                    yield (
+                        cur_bytes,
+                        _shrink_str_action(current, key_or_index, val, cur_bytes),
+                    )
+
+
+def _best_shrink_target(
+    node: dict[str, Any] | list[Any],
+) -> Callable[[], bool] | None:
+    best = max(_iter_shrink_candidates(node), key=lambda pair: pair[0], default=None)
+    return best[1] if best is not None else None
+
+
+def _shrink_dict_step(working: dict[str, Any]) -> bool:
+    keys = [k for k in working if k != "_truncation"]
+    if not keys:
+        return False
+    action = _best_shrink_target(working)
+    if action is not None and action():
+        return True
+    drop_key = max(keys, key=lambda k: len(_json_dumps(working[k]).encode("utf-8")))
+    del working[drop_key]
+    return True
+
+
+def _truncate_json_dict(
+    value: dict, meta: dict[str, Any] | None, *, max_bytes: int
+) -> str | None:
+    working = copy.deepcopy({k: v for k, v in value.items() if k != "_truncation"})
+    if meta is not None:
+        working["_truncation"] = dict(meta)
+    encoded = _json_dumps(working)
+    while len(encoded.encode("utf-8")) > max_bytes:
+        if not _shrink_dict_step(working):
+            break
+        encoded = _json_dumps(working)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+    return None
+
+
+def _truncate_json_output(value: Any, *, orig_bytes: int, max_bytes: int) -> str:
+    pointer = (
+        f"Output truncated: {orig_bytes} bytes exceeded "
+        f"max_output_bytes={max_bytes}. Request a narrower slice, filter, "
+        "or specific item."
+    )
+    meta = {
+        "truncated": True,
+        "original_bytes": orig_bytes,
+        "max_output_bytes": max_bytes,
+        "note": pointer,
+    }
+    if isinstance(value, list):
+        return _truncate_json_list(
+            value, meta, orig_bytes=orig_bytes, max_bytes=max_bytes
+        )
+    if isinstance(value, dict):
+        fitted = _truncate_json_dict(value, meta, max_bytes=max_bytes)
+        if fitted is not None:
+            return fitted
+    if isinstance(value, str):
+        return _truncate_json_string(
+            value,
+            orig_bytes=orig_bytes,
+            max_bytes=max_bytes,
+            meta=meta,
+            allow_fallback=True,
+        ) or _minimal_json_fallback(
+            meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=False
+        )
+    return _minimal_json_fallback(
+        meta, orig_bytes=orig_bytes, max_bytes=max_bytes, as_list=False
+    )
+
+
+def _reject_non_standard_json_constant(value: str) -> None:
+    msg = f"Non-standard JSON constant: {value}"
+    raise ValueError(msg)
+
+
+def _enforce_max_output_bytes(
+    text: str,
+    max_bytes: int,
+    *,
+    is_json: bool = False,
+    structured_value: Any = _UNSET,
+) -> str:
+    orig_bytes = len(text.encode("utf-8"))
+    if orig_bytes <= max_bytes:
+        return text
+    parsed = structured_value
+    if parsed is _UNSET:
+        try:
+            parsed = json.loads(text, parse_constant=_reject_non_standard_json_constant)
+        except (ValueError, TypeError):
+            stripped = text.strip()
+            if stripped.lstrip("-").isdigit() and len(stripped.lstrip("-")) > 0:
+                parsed = 0
+            elif is_json:
+                parsed = None
+            else:
+                return _truncate_text_output(
+                    text, orig_bytes=orig_bytes, max_bytes=max_bytes
+                )
+    return _truncate_json_output(parsed, orig_bytes=orig_bytes, max_bytes=max_bytes)
+
+
+def _format_tool_output(
+    raw: Any, *, max_output_bytes: int | None = None
+) -> str | ToolResult:
     from django_ergo.conversation.images import ToolResult
     from django_ergo.conversation.images import as_tool_result
 
     result = as_tool_result(raw)
-    if isinstance(result, str | ToolResult):
+    if isinstance(result, ToolResult):
+        if max_output_bytes is not None:
+            clipped = _enforce_max_output_bytes(result.text, max_output_bytes)
+            if clipped != result.text:
+                return ToolResult(text=clipped, images=result.images)
         return result
-    if _is_pydantic_model(type(result)):
-        return result.model_dump_json()
-    return json.dumps(result, default=str)
+    structured: Any = _UNSET
+    is_json = False
+    if isinstance(result, str):
+        serialized = result
+    elif _is_pydantic_model(type(result)):
+        serialized = result.model_dump_json()
+        is_json = True
+        if max_output_bytes is not None:
+            structured = result.model_dump(mode="json")
+    else:
+        serialized = _json_dumps(result)
+        is_json = True
+        if isinstance(result, dict | list | str | int | float | bool) or result is None:
+            structured = result
+    if max_output_bytes is not None:
+        return _enforce_max_output_bytes(
+            serialized,
+            max_output_bytes,
+            is_json=is_json,
+            structured_value=structured,
+        )
+    return serialized
+
+
+def _signature_parameter_info(
+    fn: Callable, *, takes_context: bool
+) -> tuple[set[str], bool]:
+    try:
+        params = list(inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return set(), True
+    if takes_context and params:
+        params = params[1:]
+    has_var_kw = any(p.kind is p.VAR_KEYWORD for p in params)
+    sig_names = {
+        p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+    }
+    return sig_names, has_var_kw
+
+
+def _validate_aliases(
+    fn: Callable,
+    props: dict[str, Any],
+    *,
+    takes_context: bool,
+    aliases: dict[str, str] | None,
+) -> dict[str, str]:
+    if aliases is None:
+        return {}
+    if not isinstance(aliases, collections.abc.Mapping):
+        msg = "aliases must be a mapping of alias_name -> canonical_name"
+        raise ValueError(msg)  # noqa: TRY004 — decoration validation contract uses ValueError
+    schema_names = set(props.keys())
+    sig_names, has_var_kw = _signature_parameter_info(fn, takes_context=takes_context)
+    canonical_names = schema_names | sig_names
+    validated: dict[str, str] = {}
+    for alias, target in aliases.items():
+        if not isinstance(alias, str) or not alias:
+            msg = f"alias name must be a non-empty string, got {alias!r}"
+            raise ValueError(msg)
+        if not isinstance(target, str) or not target:
+            msg = f"canonical target for alias {alias!r} must be a non-empty string"
+            raise ValueError(msg)
+        if alias == target:
+            msg = f"alias {alias!r} cannot map to itself"
+            raise ValueError(msg)
+        if alias in canonical_names:
+            msg = f"alias {alias!r} collides with canonical parameter {alias!r}"
+            raise ValueError(msg)
+        if target not in schema_names or (not has_var_kw and target not in sig_names):
+            msg = (
+                f"alias {alias!r} maps to unknown canonical parameter {target!r} "
+                f"(known: {', '.join(sorted(schema_names)) or 'none'})"
+            )
+            raise ValueError(msg)
+        validated[alias] = target
+    return validated
 
 
 def build_tool_def(  # noqa: PLR0913
@@ -1078,9 +1676,12 @@ def build_tool_def(  # noqa: PLR0913
     takes_context: bool = False,
     seed: bool = False,
     include_defaults: bool = True,
+    max_output_bytes: int | None = None,
+    aliases: dict[str, str] | None = None,
     tool_cls: type[ToolDef] = ToolDef,
 ) -> ToolDef:
     """Build a ``ToolDef`` (or subclass) for ``fn`` with inferred or explicit schema."""
+    validated_cap = _validate_max_output_bytes(max_output_bytes)
     if parameters is not None:
         props = parameters
         req = list(parameters.keys()) if required is None else list(required)
@@ -1090,6 +1691,9 @@ def build_tool_def(  # noqa: PLR0913
         props, req, defs, param_types = infer_parameters(
             fn, skip_first=takes_context, include_defaults=include_defaults
         )
+    validated_aliases = _validate_aliases(
+        fn, props, takes_context=takes_context, aliases=aliases
+    )
     fn_name = getattr(fn, "__name__", type(fn).__name__)
     if seed and req:
         msg = f"{fn_name}: a seeded tool can't have required parameters"
@@ -1109,6 +1713,8 @@ def build_tool_def(  # noqa: PLR0913
         takes_context=takes_context,
         seed=seed,
         param_types=param_types,
+        max_output_bytes=validated_cap,
+        aliases=validated_aliases,
     )
 
 
@@ -1290,7 +1896,8 @@ class FunctionToolkit(Toolkit):
         if t is None or not t.requires_approval or t.auto_approve is None:
             return False
         try:
-            reviewed = copy.deepcopy(arguments)
+            normalized = normalize_arguments(t, arguments or {})
+            reviewed = copy.deepcopy(normalized)
             if inspect.iscoroutinefunction(t.auto_approve):
                 verdict = await t.auto_approve(
                     self.context, tool_name, reviewed, tool_id
@@ -1301,7 +1908,7 @@ class FunctionToolkit(Toolkit):
                 )
                 if inspect.isawaitable(verdict):
                     verdict = await verdict
-            if reviewed != arguments:
+            if reviewed != normalized:
                 return False
             if isinstance(verdict, AutoApproveDecision):
                 return verdict
@@ -1316,8 +1923,9 @@ class FunctionToolkit(Toolkit):
         t = self.tools[tool_name]
         if t.approval_preview is None:
             return None
+        normalized = normalize_arguments(t, arguments or {})
         args = [self.context] if t.takes_context else []
-        preview = t.approval_preview(*args, **(arguments or {}))
+        preview = t.approval_preview(*args, **normalized)
         return (
             preview
             if isinstance(preview, ApprovalPreview)
@@ -1358,8 +1966,9 @@ class FunctionToolkit(Toolkit):
             msg = f"Unknown tool: {tool_name}"
             raise ValueError(msg)
         arguments = arguments or {}
-        check_arguments(t, arguments)
-        coerced = _coerce_arguments(t, arguments)
+        normalized = normalize_arguments(t, arguments)
+        check_arguments(t, normalized)
+        coerced = _coerce_arguments(t, normalized)
         args = [self.context] if t.takes_context else []
         return t, args, coerced
 
@@ -1371,7 +1980,7 @@ class FunctionToolkit(Toolkit):
             raw = t.function(*args, **coerced)
             if inspect.isawaitable(raw):
                 raw = async_to_sync(_await_value)(raw)
-        return _format_tool_output(raw)
+        return _format_tool_output(raw, max_output_bytes=t.max_output_bytes)
 
     async def aexecute_tool(self, tool_name: str, arguments: dict) -> str | ToolResult:
         """Async-native tool execution for sync and async tool callables."""
@@ -1384,7 +1993,7 @@ class FunctionToolkit(Toolkit):
             )
             if inspect.isawaitable(raw):
                 raw = await raw
-        return _format_tool_output(raw)
+        return _format_tool_output(raw, max_output_bytes=t.max_output_bytes)
 
     def render_overview(self) -> str:
         return ""

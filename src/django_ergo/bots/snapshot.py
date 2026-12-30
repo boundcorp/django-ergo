@@ -75,14 +75,18 @@ SOURCES = ("threads", "resolved", "workers", "pull_requests", "attachments")
 DEFAULT_LOOKBACK_HOURS = 72
 MAX_LOOKBACK_HOURS = 24 * 30
 LIMITS = {  # source: (default, maximum)
-    "threads": (30, 100),
-    "resolved": (10, 30),
-    "workers": (20, 50),
-    "pull_requests": (20, 50),
-    "attachments": (15, 40),
+    "threads": (15, 100),
+    "resolved": (5, 30),
+    "workers": (10, 50),
+    "pull_requests": (10, 50),
+    "attachments": (8, 40),
 }
 SUMMARY_CHARS = 300
 EVIDENCE_CHARS = 500
+COMPACT_SUMMARY_CHARS = 140
+COMPACT_EVIDENCE_CHARS = 180
+COMPACT_TITLE_CHARS = 100
+COMPACT_PROGRESS_CHARS = 120
 PR_CHATS = 3  # chats named per pull request
 PR_SCAN = 200  # stored PR rows read to build the (deduplicated) inventory
 OPEN = [
@@ -156,14 +160,16 @@ def chat_kind(session: ConversationSession) -> str:
     )
 
 
-def session_ref(session: ConversationSession) -> dict:
-    return {
+def session_ref(session: ConversationSession, *, include_link: bool = True) -> dict:
+    ref = {
         "session_id": str(session.id),
-        "bot": session.bot_name,
+        "bot": _clip(session.bot_name, 200),
         "kind": chat_kind(session),
-        "title": messaging.label(session),
-        "link": SESSION_LINK.format(id=session.id),
+        "title": _clip(messaging.label(session), 200),
     }
+    if include_link:
+        ref["link"] = SESSION_LINK.format(id=session.id)
+    return ref
 
 
 def _sessions(ctx: ToolContext, names: list[str]):
@@ -297,7 +303,9 @@ def _blocked_on(
     return {k: sorted(v) for k, v in found.items()}
 
 
-def _thread_row(session, current, signals: dict, blocked: dict) -> dict:
+def _thread_row(
+    session, current, signals: dict, blocked: dict, *, include_details: bool = False
+) -> dict:
     sid = session.id
     meta = session.metadata or {}
     if sid in signals["approval"]:
@@ -308,6 +316,10 @@ def _thread_row(session, current, signals: dict, blocked: dict) -> dict:
         state = "waiting_on_worker"
     else:
         state = "idle"
+    summary_limit = SUMMARY_CHARS if include_details else COMPACT_SUMMARY_CHARS
+    evidence_limit = EVIDENCE_CHARS if include_details else COMPACT_EVIDENCE_CHARS
+    summary = _clip(session.compaction, summary_limit) or None
+    tags = [_clip(tag, 100) for tag in (getattr(session, "tags", None) or [])[:20]]
     row = {
         **session_ref(session),
         "state": state,
@@ -318,15 +330,18 @@ def _thread_row(session, current, signals: dict, blocked: dict) -> dict:
             "workers_running": signals["workers"].get(sid, 0),
             "asks_user": session.reply_type == "question",
             "pending_approval": state == "waiting_for_approval",
-            "waiting_on_approval_of": blocked.get(sid, []),
+            "waiting_on_approval_of": [
+                _clip(label, 120)
+                for label in blocked.get(sid, [])[: 20 if include_details else 10]
+            ],
         },
-        "summary": _clip(session.compaction, SUMMARY_CHARS) or None,
+        "summary": summary,
         "summary_at": _iso(session.compaction_at),
-        "tags": list(getattr(session, "tags", None) or []),
+        "tags": tags,
         "latest_reply": (
             {
-                "type": session.reply_type or "message",
-                "text": _clip(session.reply_text, EVIDENCE_CHARS),
+                "type": _clip(session.reply_type, 100) or "message",
+                "text": _clip(session.reply_text, evidence_limit),
                 "at": _iso(session.reply_at),
             }
             if session.reply_text
@@ -334,13 +349,15 @@ def _thread_row(session, current, signals: dict, blocked: dict) -> dict:
         ),
     }
     if meta.get("started_by_label"):
-        row["started_by"] = str(meta["started_by_label"])
+        row["started_by"] = _clip(meta["started_by_label"], 200)
     if sid == current.id:
         row["you_are_here"] = True
     return row
 
 
-def _threads(ctx, names, *, limit, offset, tags=None, **_) -> tuple[list, dict]:
+def _threads(  # noqa: PLR0913
+    ctx, names, *, limit, offset, tags=None, include_details: bool = False, **_
+) -> tuple[list, dict]:
     from django_ergo.bots.tags import filter_sessions
 
     scoped = filter_sessions(_sessions(ctx, names), tags)
@@ -362,7 +379,10 @@ def _threads(ctx, names, *, limit, offset, tags=None, **_) -> tuple[list, dict]:
         if ids
         else {}
     )
-    rows = [_thread_row(s, ctx.session, signals, blocked) for s in page]
+    rows = [
+        _thread_row(s, ctx.session, signals, blocked, include_details=include_details)
+        for s in page
+    ]
     meta = {
         "total": total,
         "newest": max((r["last_activity"] for r in rows), default=None),
@@ -370,7 +390,9 @@ def _threads(ctx, names, *, limit, offset, tags=None, **_) -> tuple[list, dict]:
     return rows, {**meta, "offset": offset, "more": offset + len(rows) < total}
 
 
-def _resolved(ctx, names, *, limit, cutoff, tags=None, **_) -> tuple[list, dict]:
+def _resolved(  # noqa: PLR0913
+    ctx, names, *, limit, cutoff, tags=None, include_details: bool = False, **_
+) -> tuple[list, dict]:
     from django_ergo.bots.tags import filter_sessions
 
     qs = (
@@ -379,27 +401,32 @@ def _resolved(ctx, names, *, limit, cutoff, tags=None, **_) -> tuple[list, dict]
         .exclude(metadata__bot_role__in=list(roles.TOP))
     )
     total = qs.count()
+    summary_limit = SUMMARY_CHARS if include_details else COMPACT_SUMMARY_CHARS
+    evidence_limit = EVIDENCE_CHARS if include_details else COMPACT_EVIDENCE_CHARS
     rows = []
     for session in _annotated(qs).order_by("-updated_at", "id")[:limit]:
         meta = session.metadata or {}
-        rows.append(
-            {
-                **session_ref(session),
-                "tags": list(getattr(session, "tags", None) or []),
-                "resolved_at": meta.get("archived_at") or _iso(session.updated_at),
-                "resolved_by": meta.get("resolved_by"),
-                "resolved_summary": _clip(meta.get("resolved_summary"), SUMMARY_CHARS)
-                or None,
-                "latest_reply": (
-                    {
-                        "text": _clip(session.reply_text, EVIDENCE_CHARS),
-                        "at": _iso(session.reply_at),
-                    }
-                    if session.reply_text
-                    else None
-                ),
-            }
-        )
+        tags_list = [
+            _clip(tag, 100) for tag in (getattr(session, "tags", None) or [])[:20]
+        ]
+        row = {
+            **session_ref(session),
+            "resolved_at": _clip(meta.get("archived_at"), 100)
+            or _iso(session.updated_at),
+            "resolved_by": _clip(meta.get("resolved_by"), 200) or None,
+            "resolved_summary": _clip(meta.get("resolved_summary"), summary_limit)
+            or None,
+            "tags": tags_list,
+            "latest_reply": (
+                {
+                    "text": _clip(session.reply_text, evidence_limit),
+                    "at": _iso(session.reply_at),
+                }
+                if session.reply_text
+                else None
+            ),
+        }
+        rows.append(row)
     return rows, {
         "total": total,
         "newest": max((r["resolved_at"] for r in rows), default=None),
@@ -416,7 +443,9 @@ def _worker_activity(worker) -> datetime:
     return max(s for s in stamps if s)
 
 
-def _workers(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
+def _workers(
+    ctx, names, *, limit, cutoff, include_details: bool = False, **_
+) -> tuple[list, dict]:
     from django_ergo.bots.registry import unreadable
 
     qs = (
@@ -445,14 +474,16 @@ def _workers(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
         )
         .order_by("priority", "-updated_at", "id")[:limit]
     )
+    title_limit = 120 if include_details else COMPACT_TITLE_CHARS
+    progress_limit = 200 if include_details else COMPACT_PROGRESS_CHARS
     rows = [
         {
             "id": str(w.id),
             "owner": session_ref(w.session),
-            "title": _clip(w.title, 120),
-            "kind": w.function.partition(":")[0],
+            "title": _clip(w.title, title_limit),
+            "kind": _clip(w.function.partition(":")[0], 100),
             "status": w.status,
-            "progress": _clip(w.progress, 200) or None,
+            "progress": _clip(w.progress, progress_limit) or None,
             "has_error": bool(w.error),
             "started_at": _iso(w.started_at),
             "completed_at": _iso(w.completed_at),
@@ -490,7 +521,9 @@ def _visible_files(ctx: ToolContext, names: list[str]):
     return qs.filter(own | others)
 
 
-def _pull_requests(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
+def _pull_requests(
+    ctx, names, *, limit, cutoff, include_details: bool = False, **_
+) -> tuple[list, dict]:
     rows = (
         _visible_files(ctx, names)
         .filter(metadata__link=GITHUB_PR)
@@ -502,19 +535,20 @@ def _pull_requests(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
         .select_related("session")
         .order_by("-updated_at", "id")[:PR_SCAN]
     )
+    title_limit = 160 if include_details else COMPACT_TITLE_CHARS
     by_url: dict[str, dict] = {}
     for row in rows:
         meta = row.metadata or {}
         entry = by_url.get(row.url)
         if entry is None:
-            state = str(meta.get("state") or "")
-            checks = str(meta.get("checks") or "")
-            checked_at = meta.get("checked_at")
+            state = _clip(meta.get("state"), 100)
+            checks = _clip(meta.get("checks"), 200)
+            checked_at = _clip(meta.get("checked_at"), 100)
             entry = by_url[row.url] = {
-                "url": row.url,
-                "repo": meta.get("repo") or "",
+                "url": _clip(row.url, 2048),
+                "repo": _clip(meta.get("repo"), 255),
                 "number": meta.get("number"),
-                "title": _clip(meta.get("title"), 160) or None,
+                "title": _clip(meta.get("title"), title_limit) or None,
                 "state": state or "unknown",
                 "checks": checks or ("unknown" if checked_at else "not stored"),
                 "checks_stored_at": checked_at or "not stored",
@@ -542,7 +576,9 @@ def _pull_requests(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
     }
 
 
-def _attachments(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
+def _attachments(
+    ctx, names, *, limit, cutoff, include_details: bool = False, **_
+) -> tuple[list, dict]:
     qs = (
         _visible_files(ctx, names)
         .filter(Q(metadata__link__isnull=True) | ~Q(metadata__link=GITHUB_PR))
@@ -552,10 +588,10 @@ def _attachments(ctx, names, *, limit, cutoff, **_) -> tuple[list, dict]:
     rows = [
         {
             "id": str(a.id),
-            "filename": a.filename,
-            "media_type": a.media_type,
+            "filename": _clip(a.filename, 255),
+            "media_type": _clip(a.media_type, 255),
             "size": a.size,
-            "source": a.source,
+            "source": _clip(a.source, 255),
             "updated_at": _iso(a.updated_at),
             "chat": session_ref(a.session),
             "link": ATTACHMENT_LINK.format(id=a.id) if a.file else None,
@@ -588,10 +624,12 @@ def portfolio_status(  # noqa: PLR0913
     resolved_limit: int = 0,
     sources: list[str] | None = None,
     tags: str | list[str] | None = None,
+    include_details: bool = False,
 ) -> dict:
     """The stored snapshot (see the module docstring). ``bot`` narrows the scope,
     ``lookback_hours`` bounds resolved work, workers, files and closed PRs, and
-    ``limit``/``offset`` page the active threads. A failing source is reported in
+    ``limit``/``offset`` page the active threads. ``include_details`` expands
+    clipped summaries, replies, titles, and progress. A failing source is reported in
     ``errors`` and the rest still return."""
     from django_ergo.bots.tags import parse_tag_filters
 
@@ -609,6 +647,7 @@ def portfolio_status(  # noqa: PLR0913
         "cutoff": cutoff,
         "offset": max(int(offset or 0), 0),
         "tags": tags,
+        "include_details": bool(include_details),
     }
     result: dict = {
         "snapshot": {
@@ -618,6 +657,7 @@ def portfolio_status(  # noqa: PLR0913
             "note": LABEL_FRESHNESS,
             "lookback_hours": hours,
             "lookback_from": _iso(cutoff),
+            "include_details": bool(include_details),
         },
         "scope": {"bots": names, "bot_filter": bot or None, "sources": wanted},
     }
@@ -625,7 +665,11 @@ def portfolio_status(  # noqa: PLR0913
     for source in SOURCES:
         if source not in wanted:
             continue
-        asked = {"threads": limit, "resolved": resolved_limit}.get(source, 0)
+        asked = (
+            (resolved_limit or limit)
+            if source == "resolved"
+            else (limit if limit else 0)
+        )
         size = _limit(source, asked or LIMITS[source][0])
         try:
             with transaction.atomic():  # a failed source leaves the others usable
@@ -654,4 +698,74 @@ def portfolio_status(  # noqa: PLR0913
     result["coverage"] = coverage
     result["errors"] = errors
     result["partial"] = bool(errors)
+    return result
+
+
+def bound_portfolio_status(result: dict, max_bytes: int, offset: int) -> dict:
+    """Trim source pages before serialization so coverage describes delivered rows."""
+    from django_ergo.conversation.toolkit import _json_dumps
+
+    def size():
+        return len(_json_dumps(result).encode("utf-8"))
+
+    if size() <= max_bytes:
+        return result
+    result["_truncation"] = {
+        "truncated": True,
+        "max_output_bytes": max_bytes,
+        "note": "Use offset for more threads, compact details, or narrower limits and sources.",
+    }
+    coverage = result["coverage"]
+    compacted = set()
+    while size() > max_bytes:
+        candidates = [source for source in coverage if result.get(source)]
+        if not candidates:
+            break
+        multiple = [source for source in candidates if len(result[source]) > 1]
+        if multiple:
+            source = max(
+                multiple,
+                key=lambda name: len(_json_dumps(result[name]).encode("utf-8")),
+            )
+            result[source].pop()
+        else:
+            source = next(
+                (name for name in candidates if name != "threads"), candidates[0]
+            )
+            if source not in compacted:
+                row = result[source][0]
+                identity = (
+                    "id",
+                    "session_id",
+                    "bot",
+                    "kind",
+                    "title",
+                    "label",
+                    "link",
+                    "state",
+                    "last_activity",
+                    "you_are_here",
+                )
+                result[source][0] = {
+                    key: _clip(value, 200) if isinstance(value, str) else value
+                    for key, value in row.items()
+                    if key in identity
+                }
+                result[source][0]["detail_truncated"] = True
+                compacted.add(source)
+            else:
+                result[source].pop()
+        coverage[source]["returned"] = len(result[source])
+        coverage[source]["truncated"] = True
+        if source == "threads":
+            if result[source]:
+                coverage[source]["next_offset"] = max(int(offset or 0), 0) + len(
+                    result[source]
+                )
+            else:
+                coverage[source].pop("next_offset", None)
+                result.setdefault("errors", {})["threads"] = (
+                    f"Row at offset={offset} exceeds max_output_bytes={max_bytes}."
+                )
+                result["partial"] = True
     return result

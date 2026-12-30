@@ -4524,6 +4524,8 @@ class OrcaPlugin(BotPlugin):
         @bot_tool(
             name="orca_read",
             repeat_safe=True,
+            # Native MAX_OUTPUT_CHARS = 40,000 middle-preserving trim.
+            max_output_bytes=None,
             description=(
                 "Run a read-only Orca CLI command: status, worktree ps/list/show, "
                 "terminal list/read/show, repo list/show, orchestration "
@@ -4538,6 +4540,8 @@ class OrcaPlugin(BotPlugin):
 
         @bot_tool(
             name="orca_run",
+            # Native MAX_OUTPUT_CHARS = 40,000 middle-preserving trim.
+            max_output_bytes=None,
             description=(
                 "Run an Orca CLI command that changes state: create or remove "
                 "worktrees and terminals, send to a terminal, stop or release "
@@ -4718,6 +4722,7 @@ class OrcaPlugin(BotPlugin):
             },
             required=["spec", "worktree"],
             requires_approval=self.approve_changes,
+            aliases={"prompt": "spec"},
         )
         def start_worker(  # noqa: PLR0913
             ctx: ToolContext,

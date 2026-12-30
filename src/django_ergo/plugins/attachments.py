@@ -967,6 +967,8 @@ class AttachmentsPlugin(BotPlugin):
         @bot_tool(
             name="ergo_attachments_read",
             takes_context=True,
+            # Native 50,000-char text_window cap + start_byte/expected_sha256 footer.
+            max_output_bytes=None,
             description=(
                 "Read a file: its text (or metadata, TOC, spine text and image/diagram "
                 "inventory for .epub books), or a description of an image, audio clip or "
@@ -1229,6 +1231,7 @@ class AttachmentsPlugin(BotPlugin):
                 },
             },
             required=["attachment_id"],
+            aliases={"id": "attachment_id", "prompt": "question"},
         )
         def look(  # noqa: PLR0913
             ctx: ToolContext,

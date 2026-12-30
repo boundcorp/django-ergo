@@ -1093,6 +1093,8 @@ class BotManagementPlugin(BotPlugin):
 
         @bot_tool(
             name="ergo_config_repo_read",
+            # Native MAX_READ_CHARS = 50,000 cap + start_line continuation footer.
+            max_output_bytes=None,
             parameters={
                 "path": {"type": "string"},
                 "start_line": {"type": "integer"},
@@ -1126,6 +1128,7 @@ class BotManagementPlugin(BotPlugin):
         @bot_tool(
             name="ergo_config_repo_edit",
             requires_approval=self.mode == "merge_main" and self.approve_publish,
+            aliases={"old_string": "old_text", "new_string": "new_text"},
         )
         def edit(
             path: str, old_text: str, new_text: str, replace_all: bool = False

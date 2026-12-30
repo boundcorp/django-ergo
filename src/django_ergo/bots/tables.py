@@ -668,6 +668,7 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:  # noqa: C901
     ) -> Any:
         check_access(ctx)
         from django_ergo.bots.table_query import query as run_query
+        from django_ergo.conversation.toolkit import DEFAULT_MAX_OUTPUT_BYTES
 
         return run_query(
             lookup(table),
@@ -679,6 +680,7 @@ def table_tools(tables: list[type[BotTable]]) -> list[BotTool]:  # noqa: C901
             offset,
             exclude,
             predicate,
+            max_output_bytes=DEFAULT_MAX_OUTPUT_BYTES,
         )
 
     @bot_tool(

@@ -60,6 +60,7 @@ from django_ergo.conversation.images import as_tool_result  # noqa: F401
 from django_ergo.conversation.inference_policy import PolicyError
 from django_ergo.conversation.tool_dispatch import ToolError  # noqa: F401
 from django_ergo.conversation.toolkit import _JSON_TYPES  # noqa: F401
+from django_ergo.conversation.toolkit import DEFAULT_MAX_OUTPUT_BYTES
 from django_ergo.conversation.toolkit import ApprovalPreview  # noqa: F401
 from django_ergo.conversation.toolkit import AutoApproveDecision  # noqa: F401
 from django_ergo.conversation.toolkit import FunctionToolkit as BaseFunctionToolkit
@@ -302,6 +303,8 @@ def bot_tool(  # noqa: PLR0913
     approval_preview: Callable | None = None,
     takes_context: bool = False,
     seed: bool = False,
+    max_output_bytes: int | None = DEFAULT_MAX_OUTPUT_BYTES,
+    aliases: dict[str, str] | None = None,
 ):
     """Mark a function as a bot tool. Usable bare (@bot_tool) or with options.
 
@@ -318,6 +321,12 @@ def bot_tool(  # noqa: PLR0913
 
     ``repeat_safe=True`` opts a read-only tool into repeated identical calls
     in a delegated turn. Approval-gated tools can never opt out of replay guards.
+
+    ``max_output_bytes`` caps the UTF-8 serialized output (default 32 KB; pass
+    ``None`` to opt out or a positive integer to override).
+
+    ``aliases`` maps alternative incoming parameter names to canonical
+    parameter names without adding duplicate fields to the exported JSON schema.
     """
 
     def decorate(fn: Callable) -> Callable:
@@ -335,6 +344,8 @@ def bot_tool(  # noqa: PLR0913
             takes_context=takes_context,
             seed=seed,
             include_defaults=False,
+            max_output_bytes=max_output_bytes,
+            aliases=aliases,
             tool_cls=BotTool,
         )
         fn.__bot_tool__ = tool_def

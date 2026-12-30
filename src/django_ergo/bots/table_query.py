@@ -401,7 +401,7 @@ def _safe(value):
     return json.loads(json.dumps(value, cls=_Encoder, allow_nan=False))
 
 
-def query(  # noqa: PLR0913
+def query(  # noqa: C901, PLR0912, PLR0913, PLR0915
     model,
     filters=None,
     order_by=None,
@@ -411,6 +411,7 @@ def query(  # noqa: PLR0913
     offset=0,
     exclude=None,
     predicate=None,
+    max_output_bytes: int | None = None,
 ):
     """Return a count and a stable, bounded page of rows."""
     _model(model)
@@ -450,17 +451,52 @@ def query(  # noqa: PLR0913
         from django_ergo.bots.tables import _row
 
         rows = [_row(obj) for obj in qs[offset : offset + limit]]
-    has_more = offset + len(rows) < count
-    return _safe(
-        {
+
+    def page(size, *, truncated=False):
+        has_more = offset + size < count
+        next_offset = (
+            offset + size if has_more and offset + size <= MAX_OFFSET else None
+        )
+        result = {
             "count": count,
-            "rows": rows,
+            "rows": rows[:size],
             "has_more": has_more,
-            "next_offset": offset + len(rows)
-            if has_more and offset + len(rows) <= MAX_OFFSET
-            else None,
+            "next_offset": next_offset,
         }
-    )
+        if truncated:
+            result["_truncation"] = {
+                "truncated": True,
+                "original_rows": len(rows),
+                "returned_rows": size,
+                "max_output_bytes": max_output_bytes,
+                "note": (
+                    f"Continue with offset={next_offset}, or use narrower fields or a smaller limit."
+                    if next_offset is not None
+                    else "Use narrower filters, fields, or a smaller limit."
+                ),
+            }
+        return _safe(result)
+
+    result = page(len(rows))
+    if max_output_bytes is not None and rows:
+        from django_ergo.conversation.toolkit import _json_dumps
+
+        if len(_json_dumps(result).encode("utf-8")) > max_output_bytes:
+            lo, hi, best = 1, len(rows) - 1, 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if (
+                    len(_json_dumps(page(mid, truncated=True)).encode("utf-8"))
+                    <= max_output_bytes
+                ):
+                    best, lo = mid, mid + 1
+                else:
+                    hi = mid - 1
+            if best == 0:
+                msg = f"Row at offset={offset} exceeds max_output_bytes={max_output_bytes}; select narrower fields."
+                raise TableQueryError(msg)
+            result = page(best, truncated=True)
+    return result
 
 
 def _aggregate_ordering(

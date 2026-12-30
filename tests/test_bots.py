@@ -3123,6 +3123,13 @@ def test_introspection_reads_the_bot_folder_and_ergo_but_nothing_hidden(tmp_path
     assert "bot.yaml" in listing and "tools/pantry.py" in listing
     assert ".env" not in listing
     assert "kitchen" in tools["ergo_self_read"]("bot.yaml")
+    wide = "x" * 60000
+    (folder / "tools" / "wide.py").write_text(wide)
+    read = introspection_toolkit(bot, ToolContext(bot=bot)).execute_tool(
+        "ergo_self_read", {"path": "tools/wide.py"}
+    )
+    assert read.startswith("tools/wide.py lines 1-1 of 1")
+    assert wide in read
     piece = tools["ergo_self_read"]("tools/big.py", start_line=401)
     assert piece.startswith(
         "tools/big.py lines 401-800 of 1000 (read on with start_line=801)"
