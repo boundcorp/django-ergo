@@ -180,3 +180,7 @@ OpenAI/Anthropic credentials. This keeps background tagging provider-free during
 database teardown without changing application defaults or skipping its tests.
 Standalone assistants rollback/re-upgrade also retains its call rows and runs
 without DDL, using the same adoption primitive as the transferred apps.
+
+## Client guides
+
+Start with [client best practices](client-best-practices.md), then see [tiered thinking](tiered-thinking.md), [async assistants](async-assistants.md), [batching for cost](batching-for-cost.md), [RAG and memory](rag-and-memory.md), and [toolkits and bots](toolkits-and-bots.md). The [documentation index](README.md) also links the [assistants](assistants.md) and [decisions](decisions.md) references.

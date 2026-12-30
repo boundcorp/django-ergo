@@ -81,7 +81,8 @@ def test_compaction_prunes_recent_idle_skills_without_turn_mutation():
     assert set(kit.loaded) == {"dep", "keep", "drop"}
     kit.prune_compacted("Please use keep")
     assert set(kit.loaded) == {"keep", "dep"}
-    assert set(saved[-1]) == {"keep", "dep"}
+    assert set(saved[-1]) == {"keep", "dep", "_active_order"}
+    assert saved[-1]["_active_order"] == ["dep", "keep"]
     assert kit.is_loaded("core")
 
 
