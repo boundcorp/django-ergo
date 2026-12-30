@@ -46,6 +46,7 @@ import time
 import uuid
 
 from asgiref.sync import async_to_sync
+from django.apps import apps
 from django_ergo.daemon import start_daemon
 
 from ergonaut.task_adapter import shared_task
@@ -63,6 +64,7 @@ LOCK_TTL_SECONDS = 60
 LOCK_RENEW_SECONDS = 20
 # How long a @bot_task wait() blocks when the tool gives no timeout.
 DEFAULT_TASK_WAIT_SECONDS = 600
+ATTENTION_CONTINUATION_MAX_ATTEMPTS = 3
 # A stop nobody acted on (no turn reached a step) is forgotten after this long.
 STOP_TTL_SECONDS = 10 * 60
 # Messages left in an inbox nobody drained (no worker running) expire after this long.
@@ -269,6 +271,12 @@ def stop_paused_turn(session_id) -> bool:
     integrity_ok, _ = verify_call_service_envelope(None, pending)
     if not integrity_ok:
         return False
+    if (pending.metadata or {}).get("pending_attention"):
+        from django_ergo.bots.attention import close_session_attention
+
+        close_session_attention(pending.session, reason="stopped")
+        notify(session_id)
+        return True
     _dispatch(run_turn, str(session_id), None, False, [], None, True)
     notify(session_id)
     return True
@@ -580,6 +588,8 @@ def run_turn(  # noqa: PLR0913
     approval_ids: list[str] | None = None,
     stop: bool = False,
     authenticated_approval_id: str | None = None,
+    dead_turn_retry: dict | None = None,
+    attention_call_id: str | None = None,
 ) -> None:
     """Answer the session's inbox, or answer the approval the user saw (then the inbox).
 
@@ -591,6 +601,20 @@ def run_turn(  # noqa: PLR0913
     """
     from django_ergo.conversation.models import ConversationSession
 
+    if dead_turn_retry is not None or attention_call_id is not None:
+        eager = getattr(self.request, "is_eager", False)
+        with session_lock(session_id, wait=eager) as locked:
+            if not locked:
+                raise self.retry(countdown=3)
+            session = ConversationSession.objects.select_related("user").get(id=session_id)
+            if session.status == "completed":
+                return
+            if attention_call_id is not None:
+                answer_attention(session, attention_call_id)
+            else:
+                answer_dead_turn_retry(session, message, dead_turn_retry)
+        queue_waiting(session_id)
+        return
     if approve is None:
         _release_dispatch(session_id, "turn")  # anything sent from now on queues a new one
     if message is not None:
@@ -612,6 +636,162 @@ def run_turn(  # noqa: PLR0913
             )
             answer_inbox(session)
     queue_waiting(session_id)
+
+
+def continue_attention(call_id: str) -> bool:
+    """Reserve after commit, keeping broker failures and lost tasks recoverable."""
+    if not apps.is_installed("django_ergo.attention"):
+        return False
+
+    from django.db import transaction
+    from django.utils import timezone
+    from django.utils.dateparse import parse_datetime
+    from django_ergo.conversation.models import StructuredCall
+
+    with transaction.atomic():
+        call = StructuredCall.objects.select_for_update().filter(pk=call_id, status="awaiting_approval").first()
+        if call is None:
+            return False
+        journal = (call.metadata or {}).get("attention_continuation", {})
+        if journal.get("state") not in {"pending", "enqueued"}:
+            return False
+        dispatched_at = parse_datetime(journal.get("dispatched_at") or "")
+        if (
+            journal.get("state") == "enqueued"
+            and dispatched_at
+            and (timezone.now() - dispatched_at < timezone.timedelta(minutes=2))
+        ):
+            return False
+        stamp = timezone.now().isoformat()
+        call.metadata = {
+            **(call.metadata or {}),
+            "attention_continuation": {**journal, "state": "enqueued", "dispatched_at": stamp},
+        }
+        call.save(update_fields=["metadata", "updated_at"])
+    try:
+        _dispatch(run_turn, str(call.session_id), kwargs={"attention_call_id": str(call.pk)}, defer_on_commit=False)
+    except Exception:
+        logger.exception("Attention continuation dispatch failed for %s", call.pk)
+        with transaction.atomic():
+            call = StructuredCall.objects.select_for_update().get(pk=call_id)
+            if (call.metadata or {}).get("attention_continuation") == {
+                **journal,
+                "state": "enqueued",
+                "dispatched_at": stamp,
+            }:
+                call.metadata = {**call.metadata, "attention_continuation": {**journal, "state": "pending"}}
+                call.save(update_fields=["metadata", "updated_at"])
+    return True
+
+
+def answer_attention(session, call_id: str) -> None:
+    if not apps.is_installed("django_ergo.attention"):
+        return
+
+    from django_ergo.conversation.models import StructuredCall
+
+    call = StructuredCall.objects.filter(pk=call_id, session=session, status="awaiting_approval").first()
+    if call is None or (call.metadata or {}).get("pending_attention"):
+        return
+    meta = dict(call.metadata or {})
+    if meta.get("attention_continuation", {}).get("state") not in {"pending", "enqueued"}:
+        return
+    bot_loaded = False
+    try:
+        bot = loaded_bot(session)
+        bot_loaded = True
+        async_to_sync(bot.resume)(session, {}, call_id=call_id, control=InboxControl(session), raise_on_call_error=True)
+        from django.db import transaction
+
+        with transaction.atomic():
+            call = StructuredCall.objects.select_for_update().get(pk=call_id, session=session)
+            cont = dict((call.metadata or {}).get("attention_continuation") or {})
+            if (
+                call.status == "awaiting_approval"
+                and not (call.metadata or {}).get("pending_attention")
+                and cont.get("state") in {"pending", "enqueued"}
+            ):
+                attempts = int(cont.get("attempts") or 0) + 1
+                failed = attempts >= ATTENTION_CONTINUATION_MAX_ATTEMPTS
+                error = "Attention continuation returned without claiming the call"
+                cont.update(state="failed" if failed else "pending", attempts=attempts, error=error)
+                call.metadata = {**(call.metadata or {}), "attention_continuation": cont}
+                fields = ["metadata", "updated_at"]
+                if failed:
+                    call.status = "failed"
+                    call.error = error
+                    fields.extend(["status", "error"])
+                call.save(update_fields=fields)
+    except Exception as exc:
+        from django.db import transaction
+        from django_ergo.conversation.structured import StructuredCallError
+
+        error = f"{type(exc).__name__}: {exc}"[:1000]
+        with transaction.atomic():
+            call = StructuredCall.objects.select_for_update().get(pk=call_id, session=session)
+            cont = dict((call.metadata or {}).get("attention_continuation") or {})
+            if (
+                call.status != "awaiting_approval"
+                or cont.get("state") not in {"pending", "enqueued"}
+                or (call.metadata or {}).get("pending_attention")
+            ):
+                if isinstance(exc, StructuredCallError):
+                    return
+                raise
+            attempts = int(cont.get("attempts") or 0) + 1
+            failed = (
+                isinstance(exc, StructuredCallError)
+                or (not bot_loaded and isinstance(exc, LookupError | ValueError))
+                or attempts >= ATTENTION_CONTINUATION_MAX_ATTEMPTS
+            )
+            cont.update(state="failed" if failed else "pending", attempts=attempts, error=error)
+            call.metadata = {**(call.metadata or {}), "attention_continuation": cont}
+            fields = ["metadata", "updated_at"]
+            if failed:
+                call.status = "failed"
+                call.error = error
+                fields.extend(["status", "error"])
+            call.save(update_fields=fields)
+        logger.exception("Attention continuation %s %s", call_id, "failed" if failed else "will retry")
+    finally:
+        notify(session.pk)
+
+
+def answer_dead_turn_retry(session, message: str | None, lineage: dict) -> None:
+    """Broker redelivery and beat reconciliation converge under the turn lock."""
+    from django.db import transaction
+    from django_ergo.conversation.models import StructuredCall
+
+    parent_id = lineage.get("dead_turn_retry_parent_call_id")
+    origin_id = lineage.get("dead_turn_retry_origin_call_id")
+    with transaction.atomic():
+        parent = StructuredCall.objects.select_for_update().filter(pk=parent_id, session=session).first()
+        if parent is None:
+            return
+        outbox = dict((parent.metadata or {}).get("dead_turn_retry_outbox") or {})
+        expected = retry_lineage(outbox)
+        if lineage != expected or outbox.get("state") not in {"pending", "dispatching", "enqueued", "running"}:
+            return
+        if StructuredCall.objects.filter(
+            session=session,
+            metadata__dead_turn_retry_origin_call_id=origin_id,
+            metadata__dead_turn_retry_parent_call_id=str(parent.pk),
+        ).exists():
+            return
+        outbox["state"] = "running"
+        parent.metadata = {**(parent.metadata or {}), "dead_turn_retry_outbox": outbox}
+        parent.save(update_fields=["metadata", "updated_at"])
+    try:
+        if not session.user or not session.user.is_active:
+            raise PermissionError("Retry session owner is inactive")
+        async_to_sync(loaded_bot(session).ask)(
+            session, message or outbox["prompt"], control=InboxControl(session), turn_metadata=lineage
+        )
+    except Exception as exc:
+        logger.exception("Dead-turn retry for session %s failed", session.pk)
+        record_failure(session, message, exc, turn_metadata=lineage)
+    finally:
+        notify(session.pk)
 
 
 @shared_task(name="ergonaut.revalidate_pending", ignore_result=True, bind=True, max_retries=None)
@@ -746,6 +926,23 @@ def answer_approval(
         notify(session_id)
 
 
+def attention_waiting(session_id) -> bool:
+    if not apps.is_installed("django_ergo.attention"):
+        return False
+
+    from django.db.models import Q
+    from django_ergo.conversation.models import StructuredCall
+
+    return (
+        StructuredCall.objects.filter(session_id=session_id, status="awaiting_approval")
+        .filter(
+            Q(metadata__has_key="pending_attention")
+            | Q(metadata__attention_continuation__state__in=["pending", "enqueued"])
+        )
+        .exists()
+    )
+
+
 def answer_inbox(session) -> None:
     """Run turns, holding the lock, until the inbox is empty."""
     session_id = str(session.id)
@@ -756,6 +953,8 @@ def answer_inbox(session) -> None:
         # finish and take steering, but must not claim the next queued batch.
         with execution(scope=str(session_id)) as admitted:
             if not admitted:
+                return
+            if attention_waiting(session_id):
                 return
             clear_stop(session_id)  # a stop meant for an earlier turn
             items = drain_inbox(session_id)
@@ -847,6 +1046,8 @@ def queue_waiting(session_id) -> None:
 def queue_inbox_turn(session_id) -> bool:
     """Queue a run_turn to answer the session's inbox, unless one is already queued (it
     takes everything in the inbox when it runs). Returns whether a task was sent."""
+    if attention_waiting(session_id):
+        return False
     if not _claim_dispatch(session_id, "turn"):
         return False
     try:
@@ -857,13 +1058,18 @@ def queue_inbox_turn(session_id) -> bool:
     return True
 
 
-def record_failure(session, message: str | None, exc: Exception) -> None:
+def record_failure(session, message: str | None, exc: Exception, *, turn_metadata: dict | None = None) -> None:
     """Make a failure before the turn's call existed visible, so the chat stops waiting."""
     from django.utils import timezone
     from django_ergo.conversation.models import StructuredCall
 
     recent = timezone.now() - timezone.timedelta(minutes=1)
-    if session.structured_calls.filter(created_at__gte=recent, status="failed").exists():
+    failures = session.structured_calls.filter(created_at__gte=recent, status="failed")
+    if turn_metadata:
+        failures = failures.filter(
+            metadata__dead_turn_retry_parent_call_id=turn_metadata["dead_turn_retry_parent_call_id"]
+        )
+    if failures.exists():
         return  # the call itself recorded it
     StructuredCall.objects.create(
         kind="chat_reply",
@@ -872,6 +1078,7 @@ def record_failure(session, message: str | None, exc: Exception) -> None:
         request=message or "",
         status="failed",
         error=f"{type(exc).__name__}: {exc}"[:2000],
+        metadata=turn_metadata or {},
     )
 
 
@@ -1506,16 +1713,189 @@ def _scan_with_cursor(  # noqa: PLR0913
     return actions
 
 
-def fail_dead_calls(calls, *, cursor_key: str = "ergonaut:recover_dead_turns:dead_calls_cursor") -> int:
+def retry_lineage(outbox: dict) -> dict:
+    return {
+        "dead_turn_retry_origin_call_id": outbox.get("origin_call_id"),
+        "dead_turn_retry_parent_call_id": outbox.get("parent_call_id"),
+        "dead_turn_retry_attempt": outbox.get("attempt"),
+    }
+
+
+def _escalate_retry_outbox(call, outbox: dict, reason: str) -> None:
+    from django_ergo.attention.service import AttentionInbox
+
+    AttentionInbox.emit(
+        subject_type="conversation_session",
+        subject_id=str(call.session_id),
+        scope=f"bot:{call.session.bot_name}" if call.session.bot_name else "",
+        kind="exception",
+        stage="blocking",
+        urgency="high",
+        title="Dead turn retry needs human attention",
+        summary=reason,
+        context={"escalation_stage": "needs_human", "call_id": str(call.pk), **retry_lineage(outbox)},
+        idempotency_key=f"dead_turn:{call.pk}",
+    )
+    outbox["state"] = "escalated"
+    outbox["error"] = reason
+
+
+def dispatch_dead_turn_retry(call_id: str, *, reconcile: bool = False) -> bool:
+    """Reserve durably, publish without row locks, then settle the reservation.
+
+    A crash around broker acknowledgement can repeat a delivery. Persisted
+    lineage and the consumer's session lock allow at most one retry turn.
+    """
+    if not apps.is_installed("django_ergo.attention"):
+        return False
+
+    from django.db import transaction
+    from django.utils import timezone
+    from django.utils.dateparse import parse_datetime
+    from django_ergo.conversation.models import StructuredCall
+
+    publish = False
+    with transaction.atomic():
+        call = (
+            StructuredCall.objects.select_for_update(of=("self",)).select_related("session").filter(pk=call_id).first()
+        )
+        if call is None:
+            return False
+        outbox = dict((call.metadata or {}).get("dead_turn_retry_outbox") or {})
+        if outbox.get("state") not in {"pending", "dispatching", "enqueued", "running"}:
+            return False
+        child_exists = StructuredCall.objects.filter(
+            session_id=call.session_id,
+            metadata__dead_turn_retry_origin_call_id=outbox.get("origin_call_id"),
+            metadata__dead_turn_retry_parent_call_id=str(call.pk),
+        ).exists()
+        if child_exists:
+            outbox["state"] = "consumed"
+        elif call.session.status == "completed":
+            outbox["state"] = "cancelled"
+        elif turn_running(call.session_id):
+            return False
+        else:
+            dispatched_at = parse_datetime(outbox.get("dispatched_at") or "")
+            if (
+                outbox.get("state") in {"dispatching", "enqueued", "running"}
+                and dispatched_at
+                and (timezone.now() - dispatched_at < timezone.timedelta(minutes=2))
+            ):
+                return False
+            dispatches = int(outbox.get("dispatch_attempts") or 0)
+            if int(outbox.get("attempt") or 0) != 1 or dispatches >= 2:
+                _escalate_retry_outbox(
+                    call, outbox, "Dead-turn retry dispatch budget exhausted; reconcile before continuing."
+                )
+            else:
+                outbox["state"] = "dispatching"
+                outbox["dispatch_attempts"] = dispatches + 1
+                outbox["dispatched_at"] = timezone.now().isoformat()
+                publish = True
+        call.metadata = {**(call.metadata or {}), "dead_turn_retry_outbox": outbox}
+        call.save(update_fields=["metadata", "updated_at"])
+    if not publish:
+        return True
+
+    error = ""
+    try:
+        _dispatch(
+            run_turn,
+            outbox["session_id"],
+            outbox["prompt"],
+            kwargs={"dead_turn_retry": retry_lineage(outbox)},
+            defer_on_commit=False,
+        )
+    except Exception as exc:
+        logger.exception("Dead-turn retry dispatch failed for %s", call.pk)
+        error = f"{type(exc).__name__}: {exc}"[:1000]
+
+    with transaction.atomic():
+        call = StructuredCall.objects.select_for_update().get(pk=call_id)
+        current = dict((call.metadata or {}).get("dead_turn_retry_outbox") or {})
+        # An eager/fast consumer or another recovery may have advanced the row.
+        if current.get("state") != "dispatching" or current.get("dispatched_at") != outbox["dispatched_at"]:
+            return True
+        if error:
+            current["state"] = "pending"
+            current["error"] = error
+            if reconcile:
+                _escalate_retry_outbox(call, current, error)
+        else:
+            current["state"] = "enqueued"
+            current["dispatched_at"] = timezone.now().isoformat()
+            current.pop("error", None)
+        call.metadata = {**(call.metadata or {}), "dead_turn_retry_outbox": current}
+        call.save(update_fields=["metadata", "updated_at"])
+    return True
+
+
+def reconcile_attention_continuations() -> None:
+    if not apps.is_installed("django_ergo.attention"):
+        return None
+
+    from django.db import transaction
+    from django_ergo.conversation.models import StructuredCall
+
+    calls = StructuredCall.objects.filter(
+        status="awaiting_approval",
+        metadata__attention_continuation__state__in=["pending", "enqueued"],
+    ).exclude(session__status="completed")
+
+    seen = set()
+
+    def resume(call):
+        if call.pk in seen or turn_running(call.session_id):
+            return False
+        seen.add(call.pk)
+        transaction.on_commit(lambda call_id=str(call.pk): continue_attention(call_id))
+        return True
+
+    _scan_with_cursor(
+        calls,
+        cursor_key="ergonaut:recover_dead_turns:attention_cursor",
+        ts_field="updated_at",
+        handle_row=resume,
+    )
+
+
+def reconcile_dead_turn_retries() -> int:
+    if not apps.is_installed("django_ergo.attention"):
+        return 0
+
+    from django_ergo.conversation.models import StructuredCall
+
+    calls = StructuredCall.objects.filter(
+        status="failed", metadata__dead_turn_retry_outbox__state__in=["pending", "dispatching", "enqueued", "running"]
+    )
+    return _scan_with_cursor(
+        calls,
+        cursor_key="ergonaut:recover_dead_turns:retry_outbox_cursor",
+        ts_field="updated_at",
+        handle_row=lambda call: dispatch_dead_turn_retry(str(call.pk), reconcile=True),
+    )
+
+
+def fail_dead_calls(
+    calls,
+    *,
+    cursor_key: str = "ergonaut:recover_dead_turns:dead_calls_cursor",
+    allow_auto_retry: bool = True,
+) -> int:
     """Fail the given in-progress calls whose session holds no turn lock; needs Redis.
 
     Verifies call/envelope integrity under ``select_for_update`` inside a
     transaction before any write or enqueue so forged or tampered service
-    envelopes are never mutated, and fairly paginates past skipped/forged rows."""
+    envelopes are never mutated, and fairly paginates past skipped/forged rows.
+    When ``allow_auto_retry`` is True and ``django_ergo.attention`` is
+    installed, evaluates the 4-stage escalation policy for non-delegated user
+    turns (fail-closed Stage-1 auto-retry only when positively verified read-only)."""
+    from django.apps import apps
     from django.db import transaction
     from django.utils import timezone
     from django_ergo.bots.service_intake import verify_call_service_envelope
-    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import SessionMessage, StructuredCall
 
     from ergonaut.apps.bots.local_runner import is_local_runtime
 
@@ -1553,7 +1933,55 @@ def fail_dead_calls(calls, *, cursor_key: str = "ergonaut:recover_dead_turns:dea
                 locked.status = "failed"
                 locked.error = error
                 locked.updated_at = timezone.now()
-                locked.save(update_fields=["status", "error", "updated_at"])
+                update_fields = ["status", "error", "updated_at"]
+                meta = locked.metadata or {}
+                if (
+                    allow_auto_retry
+                    and apps.is_installed("django_ergo.attention")
+                    and not meta.get("thread_message")
+                    and not meta.get("service_actor")
+                    and not meta.get("recurring_wake")
+                ):
+                    from django_ergo.attention.escalation import EscalationStage
+
+                    from ergonaut.apps.bots.attention import evaluate_dead_turn_escalation
+
+                    escalation = evaluate_dead_turn_escalation(locked, error_text=error)
+                    if escalation.decision.stage == EscalationStage.AUTO_RETRY:
+                        locked.metadata = {
+                            **meta,
+                            "dismissed": True,
+                            "dead_turn_auto_retried": True,
+                            "dead_turn_retry_attempt": escalation.decision.next_attempt,
+                        }
+                        update_fields.append("metadata")
+                        user_msg_persisted = (
+                            locked.first_sequence is not None
+                            and SessionMessage.objects.filter(
+                                session_id=locked.session_id,
+                                sequence=locked.first_sequence,
+                                role="user",
+                            ).exists()
+                        )
+                        prompt = (
+                            "[Auto-retry] Your previous turn stopped unexpectedly before finishing "
+                            "(no side-effecting tools ran). Continue and complete the request without "
+                            "repeating completed steps."
+                            if user_msg_persisted
+                            else (locked.request or "[Auto-retry] Continue the previous turn.")
+                        )
+                        locked.metadata["dead_turn_retry_outbox"] = {
+                            "state": "pending",
+                            "session_id": str(locked.session_id),
+                            "prompt": prompt,
+                            "attempt": escalation.decision.next_attempt,
+                            "origin_call_id": meta.get("dead_turn_retry_origin_call_id") or str(locked.pk),
+                            "parent_call_id": str(locked.pk),
+                            "created_at": timezone.now().isoformat(),
+                            "dispatch_attempts": 0,
+                        }
+                        transaction.on_commit(lambda call_id=str(locked.pk): dispatch_dead_turn_retry(call_id))
+                locked.save(update_fields=update_fields)
                 failed = True
         if enqueue_recovery:
             _dispatch(recover_delegate_approval, str(call.session_id), str(call.pk))
@@ -1744,7 +2172,11 @@ def recover_dead_turns() -> int:
         from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
 
         old = timezone.now() - timezone.timedelta(minutes=DEAD_TURN_MINUTES)
-        recovered = fail_dead_calls(
+        can_reconcile = (redis_client() is not None or is_local_runtime()) and not is_draining()
+        if can_reconcile:
+            reconcile_attention_continuations()
+        recovered = reconcile_dead_turn_retries() if can_reconcile else 0
+        recovered += fail_dead_calls(
             StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session__isnull=False)
         )
         if (redis_client() is not None or is_local_runtime()) and not is_draining():
@@ -1890,6 +2322,7 @@ def recover_stopped_session(session_id) -> int:
     recovered = fail_dead_calls(
         StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session_id=session_id),
         cursor_key=f"ergonaut:recover_stopped:{session_id}",
+        allow_auto_retry=False,
     )
     recover_dead_deliveries(session_id)
     return recovered

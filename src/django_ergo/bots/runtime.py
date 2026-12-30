@@ -141,7 +141,15 @@ class TurnResult:
 
     @property
     def needs_approval(self) -> bool:
-        return bool(self.approvals)
+        metadata = (self.call.metadata or {}) if self.call is not None else {}
+        return (
+            bool(self.approvals)
+            or bool(metadata.get("pending_attention"))
+            or (
+                metadata.get("attention_continuation", {}).get("state")
+                in {"pending", "enqueued"}
+            )
+        )
 
     @property
     def error(self) -> str:
@@ -349,6 +357,9 @@ class Bot:
         from django_ergo.bots.live_watch import live_skills
 
         defs.extend(live_skills())
+        from django_ergo.bots.attention import attention_skills
+
+        defs.extend(attention_skills())
         from django_ergo.bots.agents import AGENTS_INSTRUCTIONS
         from django_ergo.bots.agents import agent_toolkit
         from django_ergo.bots.agents import managers
@@ -2255,6 +2266,7 @@ class Bot:
         revalidate_call_id: str = "",
         revalidate_digest: str = "",
         call_id: str = "",
+        raise_on_call_error: bool = False,
     ) -> TurnResult:
         """Continue a turn that stopped for approval.
 
@@ -2262,6 +2274,7 @@ class Bot:
         every pending tool call. ``control`` works as in ``ask``.
         When ``call_id`` is supplied, resumes that exact awaiting call (including
         non-blocking parked escalations) instead of only the latest blocking call.
+        ``raise_on_call_error`` propagates structured call rejections to the caller.
         """
         if call_id:
             from django_ergo.conversation.models import StructuredCallStatus
@@ -2473,6 +2486,8 @@ class Bot:
                     call.engine_type,
                     exc,
                 )
+                if raise_on_call_error:
+                    raise
                 return TurnResult(session=session)  # someone else answered it first
             result = TurnResult.from_call(session, outcome)
             for plugin in self.plugins:

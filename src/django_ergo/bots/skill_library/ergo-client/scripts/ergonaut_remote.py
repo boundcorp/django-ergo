@@ -905,6 +905,57 @@ def cmd_costs(client, args) -> int:
     return 0
 
 
+def cmd_inbox(client, args) -> int:
+    data = client.get(
+        "/attention/inbox",
+        scope=args.scope,
+        subject_type=args.subject_type,
+        stage=args.stage,
+        urgency=args.urgency,
+        limit=args.limit,
+    )
+    if args.json:
+        echo(json.dumps(data, indent=2))
+        return 0
+    echo(
+        f"Attention inbox: {data.get('blocking_count', 0)} blocking, "
+        f"{data.get('advisory_count', 0)} advisory"
+    )
+    for item in data.get("items") or []:
+        scope_part = f" [{item['scope']}]" if item.get("scope") else ""
+        echo(
+            f"  {item['id']}  {item['stage']}/{item['urgency']} {item['kind']}{scope_part}: {item['title']}"
+        )
+        if item.get("summary"):
+            echo(f"    {item['summary'][:200]}")
+        if item.get("choices"):
+            opts = ", ".join(f"{c.get('id')}:{c.get('label')}" for c in item["choices"])
+            echo(f"    choices: {opts}")
+    return 0
+
+
+def cmd_attention_resolve(client, args) -> int:
+    body: dict = {}
+    if args.choice:
+        body["choice_id"] = args.choice
+    if args.payload_hash:
+        body["payload_hash"] = args.payload_hash
+    if args.payload:
+        body["resolution_payload"] = json.loads(args.payload)
+    out = client.post(f"/attention/{args.item_id}/resolve", body)
+    echo(json.dumps(out, indent=2) if args.json else f"Resolved {out['id']}.")
+    return 0
+
+
+def cmd_attention_dismiss(client, args) -> int:
+    out = client.post(
+        f"/attention/{args.item_id}/dismiss",
+        {"reason": args.reason},
+    )
+    echo(json.dumps(out, indent=2) if args.json else f"Dismissed {out['id']}.")
+    return 0
+
+
 def cmd_status(client, args) -> int:
     parsed = urllib.parse.urlsplit(client.url)
     if args.ensure_up and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
@@ -1245,6 +1296,20 @@ def parser() -> argparse.ArgumentParser:
         default=None,
         help="max rows for usage.threads and agents.rows (server default 200)",
     )
+    c = add("inbox", cmd_inbox, "open attention items across scopes")
+    c.add_argument("--scope", default="")
+    c.add_argument("--subject-type", default="")
+    c.add_argument("--stage", default="", help="blocking or advisory")
+    c.add_argument("--urgency", default="", help="low, normal, high or critical")
+    c.add_argument("--limit", type=int, default=50)
+    c = add("attention-resolve", cmd_attention_resolve, "resolve an attention item")
+    c.add_argument("item_id")
+    c.add_argument("--choice", default="", help="choice id from the item's choices")
+    c.add_argument("--payload-hash", default="", help="expected payload SHA-256")
+    c.add_argument("--payload", default="", help="JSON resolution_payload object")
+    c = add("attention-dismiss", cmd_attention_dismiss, "dismiss an attention item")
+    c.add_argument("item_id")
+    c.add_argument("--reason", default="")
     c = add(
         "api",
         cmd_api,

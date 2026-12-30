@@ -125,6 +125,14 @@ def archive(  # noqa: PLR0913
         }
         locked.save(update_fields=["status", "metadata", "updated_at"])
         cancel_session(locked)
+        from django_ergo.bots.attention import close_session_attention
+
+        close_session_attention(
+            locked,
+            reason=reason or ("resolved" if resolved_by else "archived"),
+            status="resolved" if resolved_by else "dismissed",
+            resolved_by=resolved_by or "system",
+        )
         session.status = locked.status
         session.metadata = locked.metadata
         session.updated_at = locked.updated_at

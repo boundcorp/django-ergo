@@ -1411,6 +1411,24 @@ def _scoped_thinking(
             engine.thinking_budget = prev_budget
 
 
+def _blocking_attention_payload(name: str, result: Any, is_error: bool) -> dict | None:
+    """Recognize the human gate consistently for every tool execution path."""
+    if name != "ergo_ask_human" or is_error:
+        return None
+    if isinstance(result, str):
+        try:
+            result = json.loads(result)
+        except (TypeError, ValueError):
+            return None
+    if (
+        isinstance(result, dict)
+        and result.get("stage") == "blocking"
+        and result.get("id")
+    ):
+        return result
+    return None
+
+
 async def _loop(run: _Run) -> StructuredCallResult:
     """Run the call to its end; a crash marks it FAILED instead of leaving it in progress."""
     with (
@@ -1622,6 +1640,7 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
                     results.append((tool_id, _INVALID_TOOL_ARGUMENTS, True))
                     continue
                 needs_approval = run.needs_approval(name)
+                executed = False
                 if needs_approval and run.allow_approvals:
                     verdict = await run.autoapprove(name, args, tool_id)
                     if verdict.decision == "allow":
@@ -1633,10 +1652,10 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
                             automatically_approved=True,
                         )
                         if result is not _REVOKED:
-                            results.append((tool_id, result, is_error))
-                            continue
-                        # A message or stop arrived between the review and the start.
-                        run.review_signal = await run.control.check()
+                            executed = True
+                        else:
+                            # A message or stop arrived between review and execution.
+                            run.review_signal = await run.control.check()
                     elif verdict.decision == "deny":
                         detail = f": {verdict.reason}" if verdict.reason else ""
                         results.append(
@@ -1663,7 +1682,7 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
                         finished = True
                     interrupted = True
                     break
-                if needs_approval:
+                if needs_approval and not executed:
                     if run.allow_approvals:
                         preview = await run.approval_preview(name, args)
                         approvals.append(
@@ -1680,15 +1699,39 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
                         f"{name} requires approval, which this call cannot request",
                         True,
                     )
-                else:
+                elif not executed:
                     result, is_error = await run.run_tool(name, args, tool_id)
                 results.append((tool_id, result, is_error))
+                attention = _blocking_attention_payload(name, result, is_error)
+                if attention is not None:
+                    call.metadata = {
+                        **(call.metadata or {}),
+                        "pending_attention": {
+                            **attention,
+                            "item_id": str(attention["id"]),
+                            "tool_use_id": tool_id,
+                            "tool_name": name,
+                        },
+                    }
+                    # Close every announced call without executing tools after
+                    # the human gate (including earlier deferred approvals).
+                    results.extend((a.tool_use_id, _NOT_RUN, True) for a in approvals)
+                    approvals.clear()
+                    results.extend(
+                        (pending.tool_use["id"], _NOT_RUN, True)
+                        for pending in tool_events[index + 1 :]
+                    )
+                    call.status = StructuredCallStatus.AWAITING_APPROVAL
+                    finished = True
+                    break
             if interrupted:
                 if finished:
                     break
                 continue
             if results:
                 await transcript.append_tool_results(results)
+            if (call.metadata or {}).get("pending_attention"):
+                break
             if approvals:
                 call.status = StructuredCallStatus.AWAITING_APPROVAL
                 call.metadata = {
@@ -1826,7 +1869,14 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
         call.metadata = {**(call.metadata or {}), "budget": meter.summary(call)}
     await transcript.finish()
     call.error = call.error[:MAX_ERROR_CHARS]
-    await call.asave()
+    if (call.metadata or {}).get("pending_attention"):
+        # The optional bot bridge serializes persistence against item closure;
+        # structured calls never import the optional attention application.
+        from django_ergo.bots.attention import persist_attention_suspension
+
+        await sync_to_async(persist_attention_suspension, thread_sensitive=True)(call)
+    else:
+        await call.asave()
     if approvals:
         await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
             call, approvals, "blocker_created"
@@ -2975,6 +3025,9 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if call.status != StructuredCallStatus.AWAITING_APPROVAL:
         msg = f"Call {call.pk} is not waiting for approval"
         raise StructuredCallError(msg)
+    if (call.metadata or {}).get("pending_attention"):
+        msg = "Call is waiting for an attention decision"
+        raise StructuredCallError(msg)
     pending = (call.metadata or {}).get("pending_approvals", [])
     if revalidate_digest and (
         decisions
@@ -3131,6 +3184,14 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         msg = f"Call {call.pk} was already answered or superseded"
         raise StructuredCallError(msg)
     call.status = StructuredCallStatus.IN_PROGRESS
+    if (call.metadata or {}).get("attention_continuation", {}).get("state") in {
+        "pending",
+        "enqueued",
+    }:
+        call.metadata = {
+            **call.metadata,
+            "attention_continuation": {"state": "consumed"},
+        }
     call.updated_at = claimed_at
     batch = authenticated_approval_batch.get()
     if batch is not None:
@@ -3167,7 +3228,8 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         and bool(batch.get("actor_id"))
     )
     results = []
-    for item in pending:
+    blocking_attention = None
+    for index, item in enumerate(pending):
         if revalidate_digest:
 
             def fence(item=item):
@@ -3237,6 +3299,23 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         else:
             result, is_error = "The user declined this tool call.", True
         results.append((item["id"], result, is_error))
+        attention = (
+            _blocking_attention_payload(item["name"], result, is_error)
+            if not delegated
+            else None
+        )
+        if attention is not None:
+            blocking_attention = {
+                **attention,
+                "item_id": str(attention["id"]),
+                "tool_use_id": item["id"],
+                "tool_name": item["name"],
+            }
+            results.extend(
+                (rest["id"], _NOT_RUN, True) for rest in pending[index + 1 :]
+            )
+            break
+
     deferred_closed = bool((call.metadata or {}).get("deferred_tool_result_closed"))
     if delegated:
         item = pending[0]
@@ -3276,7 +3355,7 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         )(call):
             msg = "Delegated approval result was superseded"
             raise StructuredCallError(msg)
-    else:
+    if not delegated:
         call.metadata = {
             k: v
             for k, v in call.metadata.items()
@@ -3287,10 +3366,22 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 "deferred_tool_result_closed",
             )
         }
-        await call.asave(update_fields=fields)
+        if blocking_attention is not None:
+            call.metadata["pending_attention"] = blocking_attention
+            call.status = StructuredCallStatus.AWAITING_APPROVAL
+            fields.append("status")
+            from django_ergo.bots.attention import persist_attention_suspension
+
+            await sync_to_async(persist_attention_suspension, thread_sensitive=True)(
+                call, update_fields=fields
+            )
+        else:
+            await call.asave(update_fields=fields)
     await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
         call, pending, "resumed"
     )
+    if blocking_attention is not None:
+        return StructuredCallResult(call=call, parsed=None)
     await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
         call, pending, "blocker_resolved"
     )
@@ -3306,6 +3397,12 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 {"name": item["name"], "result": result, "is_error": error}
                 for item, (_, result, error) in zip(pending, results, strict=True)
             ],
+        )
+    resolution = (call.metadata or {}).get("attention_resolution")
+    if resolution:
+        await transcript.append_user(
+            "[Human attention decision]\n" + json.dumps(resolution, sort_keys=True),
+            system=True,
         )
     return await _loop(run)
 

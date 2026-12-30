@@ -183,6 +183,9 @@ class SessionOut(Schema):
     busy: bool = False  # a turn is running in it right now
     unread: bool = False  # a reply came after its owner last opened it
     attention: bool = False  # the latest turn waits on the user (approval, question, failure)
+    attention_items: list[dict] = []
+    attention_blocking_count: int = 0
+    attention_advisory_count: int = 0
     engine_type: str = ""  # openai, claude or google: the engine its latest turn ran on
     model: str = ""  # the provider/model picked for this chat ("" = the bot's default)
     effort: str = ""  # reasoning effort picked for this chat ("" = the default, medium)
@@ -414,7 +417,9 @@ def sent_out(session: ConversationSession, limit: int = 30) -> list[dict]:
         ThreadMessage.objects.filter(sender_session=session, in_reply_to__isnull=True).order_by("-created_at")[:limit]
     )
     ids = {row.recipient_session_id for row in rows}
-    threads = {s.id: s for s in with_open_counts(ConversationSession.objects.filter(id__in=ids))}
+    threads = {
+        s.id: s for s in attach_attention(list(with_open_counts(ConversationSession.objects.filter(id__in=ids))))
+    }
     prs: dict = {}
     for pr in ConversationAttachment.objects.filter(session_id__in=ids, metadata__link=GITHUB_PR).order_by(
         "created_at"
@@ -688,13 +693,68 @@ def uuid_or_404(value: str, what: str = "session") -> str:
         raise HttpError(404, f"No such {what}") from None
 
 
+def attach_attention(sessions: list[ConversationSession]) -> list[ConversationSession]:
+    """Attach open, non-expired AttentionItems to each session in one batch query."""
+    if not sessions:
+        return sessions
+    from django.apps import apps
+
+    if not apps.is_installed("django_ergo.attention"):
+        for session in sessions:
+            session.open_attention_items = []
+        return sessions
+    from django_ergo.attention.models import AttentionItem
+    from django_ergo.attention.types import STATUS_OPEN
+
+    now = timezone.now()
+    by_session: dict[str, list] = {}
+    for item in (
+        AttentionItem.objects.filter(
+            subject_type="conversation_session",
+            subject_id__in=[value for s in sessions for value in (str(s.id), s.id.hex)],
+            status=STATUS_OPEN,
+        )
+        .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+        .order_by("-created_at")
+    ):
+        try:
+            subject_id = str(uuid.UUID(item.subject_id))
+        except ValueError:
+            continue
+        by_session.setdefault(subject_id, []).append(item)
+    for session in sessions:
+        session.open_attention_items = [] if session.status == "completed" else by_session.get(str(session.id), [])
+    return sessions
+
+
+def _blocking_attention_items(session: ConversationSession) -> list:
+    if session.status == "completed":
+        return []
+    return [item for item in getattr(session, "open_attention_items", ()) if getattr(item, "stage", "") == "blocking"]
+
+
+def _attention_waiting_for(item) -> str:
+    kind = getattr(item, "kind", "")
+    if kind == "approval":
+        return "approval"
+    if kind == "exception":
+        return "failure"
+    return "question"
+
+
 def needs_attention(session: ConversationSession) -> bool:
     """The chat waits on the user: its latest turn waits for an approval, asks a question
     or failed, or a chat it asked for something waits for an approval (``blocked``)."""
+    if session.status == "completed":
+        return False
     return own_attention(session) or bool(getattr(session, "blocked", False))
 
 
 def own_attention(session: ConversationSession) -> bool:
+    if session.status == "completed":
+        return False
+    if _blocking_attention_items(session):
+        return True
     status = getattr(session, "latest_status", None)
     if status in RESUMABLE:
         return not getattr(session, "latest_dismissed", None)
@@ -713,6 +773,9 @@ def started_by(session: ConversationSession) -> dict:
 
 def session_out(session: ConversationSession) -> dict:
     meta = session.metadata or {}
+    open_items = [] if session.status == "completed" else list(getattr(session, "open_attention_items", ()))
+    blocking_count = sum(1 for item in open_items if getattr(item, "stage", "") == "blocking")
+    advisory_count = sum(1 for item in open_items if getattr(item, "stage", "") == "advisory")
     return {
         "id": str(session.id),
         "bot": session.bot_name,
@@ -731,6 +794,9 @@ def session_out(session: ConversationSession) -> dict:
         "busy": bool(getattr(session, "busy", False)),
         "unread": bool(getattr(session, "unread", False)),
         "attention": needs_attention(session),
+        "attention_items": [item.to_dict() for item in open_items],
+        "attention_blocking_count": blocking_count,
+        "attention_advisory_count": advisory_count,
         "engine_type": session.engine_type,
         "model": session.model,
         "effort": meta.get("effort") or "",
@@ -748,6 +814,11 @@ def session_out(session: ConversationSession) -> dict:
 def waiting_for(session: ConversationSession) -> str:
     """Why the chat waits on the user: an approval, a question, a failure, or an approval
     in a chat it waits on (``blocked``)."""
+    if session.status == "completed":
+        return ""
+    blocking_items = _blocking_attention_items(session)
+    if blocking_items:
+        return _attention_waiting_for(blocking_items[0])
     if not own_attention(session):
         return "blocked" if getattr(session, "blocked", False) else ""
     status = getattr(session, "latest_status", None)
@@ -1434,7 +1505,7 @@ def list_sessions(
             | (Q(user_title__isnull=True) & Q(metadata__title__icontains=q))
         ).distinct()
     with request_phase("sidebar"):
-        rows = attach_prs(list(with_open_counts(qs).order_by("-updated_at")[:200]))
+        rows = attach_attention(attach_prs(list(with_open_counts(qs).order_by("-updated_at")[:200])))
         return [session_out(s) for s in rows]
 
 
@@ -1619,6 +1690,8 @@ def session_detail(
         if session.user_id == request.auth.pk:
             ConversationSession.objects.filter(id=session.id).update(read_at=timezone.now())
         session = with_open_counts(visible_sessions(request.auth).filter(id=session.id)).first()
+        if session is not None:
+            attach_attention([session])
     with request_phase("sidebar"):
         return {
             "session": session_out(session),

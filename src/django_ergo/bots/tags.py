@@ -23,7 +23,7 @@ from functools import reduce
 from typing import TYPE_CHECKING
 from typing import Any
 
-from django.db import close_old_connections
+from django.db import connections
 from django.db import transaction
 from django.db.models import BooleanField
 from django.db.models import Exists
@@ -1127,7 +1127,7 @@ def _run_auto_tag_background(
     except Exception:  # noqa: BLE001 - background auto-tagging never breaks turns
         logger.debug("Background auto-tagging failed for %s", session_pk, exc_info=True)
     finally:
-        close_old_connections()
+        connections.close_all()
 
 
 def schedule_auto_tag_session(

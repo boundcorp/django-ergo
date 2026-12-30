@@ -504,6 +504,13 @@ def test_schedule_auto_tag_session_lifecycle_guards(monkeypatch):
     assert isinstance(ThreadAutoTaggerDecision(), ThreadAutoTaggerDecision)
 
 
+def test_auto_tag_background_closes_worker_connections_on_failure(monkeypatch):
+    closed = []
+    monkeypatch.setattr(tags_mod.connections, "close_all", lambda: closed.append(True))
+    tags_mod._run_auto_tag_background(None, None, "", "")
+    assert closed == [True]
+
+
 @pytest.mark.parametrize("mode", ["single", "backfill"])
 def test_worker_tag_created_during_classification_blocks_all_writes(mode):
     user = User.objects.create_user(username=f"race-{mode}")

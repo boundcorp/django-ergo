@@ -196,6 +196,7 @@ INSTALLED_APPS = [
     "ninja_jwt",
     "django.contrib.postgres",
     "django_ergo",
+    "django_ergo.attention",
     "django_ergo.knowledge",
     "django_ergo.plugins.runpod.apps.RunpodConfig",
     "ergonaut.apps.users",
