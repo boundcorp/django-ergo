@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import time
 
+from django.apps import apps
+from django.core.exceptions import ImproperlyConfigured
+
 from django_ergo.bots.plugins import BotPlugin
 from django_ergo.bots.tools import FunctionToolkit
 from django_ergo.bots.tools import bot_tool
-from django_ergo.bots.workers import cancel
 
-from . import native
-from . import native_h3
-from .experiment import Experiment
-from .models import RunpodJob
+
+def _require_runpod_app() -> None:
+    if not apps.is_installed("django_ergo.plugins.runpod"):
+        msg = (
+            "The 'runpod' plugin requires 'django_ergo.plugins.runpod.apps.RunpodConfig' "
+            "in INSTALLED_APPS."
+        )
+        raise ImproperlyConfigured(msg)
 
 
 class RunpodPlugin(BotPlugin):
@@ -33,6 +39,9 @@ class RunpodPlugin(BotPlugin):
         self.account = self.config.get("account", "")
         self.profiles = self.config.get("profiles", [])
         self.root_only = self.config.get("root_only", True)
+
+    def on_load(self) -> None:
+        _require_runpod_app()
 
     @property
     def skill_instructions(self):
@@ -57,6 +66,8 @@ class RunpodPlugin(BotPlugin):
     def toolkits(self, ctx):
         if not self._applies(ctx):
             return []
+        _require_runpod_app()
+        from . import native
 
         @bot_tool(name="ergo_runpod_profiles")
         def profiles():
@@ -86,6 +97,8 @@ class RunpodPlugin(BotPlugin):
         @bot_tool(name="ergo_runpod_terminate", takes_context=True)
         def terminate(ctx, job_id: str):
             """Persist monotonic stop before bounded cleanup; never wait for new spend approval."""
+            from django_ergo.bots.workers import cancel
+
             job = native.owned(ctx, self.account, job_id)
             native.stop(job)
             if job.worker_id:
@@ -100,6 +113,12 @@ class RunpodPlugin(BotPlugin):
         ]
 
     def watch(self, ctx, job_id):
+        _require_runpod_app()
+        from . import native
+        from . import native_h3
+        from .experiment import Experiment
+        from .models import RunpodJob
+
         job = RunpodJob.objects.select_related("session", "worker").get(pk=job_id)
         if (
             job.bot_name != self.bot.name

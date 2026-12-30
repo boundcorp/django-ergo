@@ -144,8 +144,28 @@ async def session_events(request, session_id):
         except (TypeError, ValueError):
             pass
 
-    async def changes():
-        """Wait for this session to change: a Redis notice, or the poll interval."""
+    async def changes(local_sub_state: dict | None = None):
+        """Wait for this session to change: a local notifier, Redis notice, or poll interval."""
+        if local_sub_state is not None:
+            notifier = local_sub_state["notifier"]
+            sub = local_sub_state["sub"]
+            loop = asyncio.get_running_loop()
+            while True:
+                if notifier.closed:
+                    return
+                started = loop.time()
+                seen_gen = local_sub_state["seen_gen"]
+                if sub.generation == seen_gen:
+                    sub.wake.clear()
+                    if sub.generation == seen_gen and not notifier.closed:
+                        try:
+                            await asyncio.wait_for(sub.wake.wait(), timeout=PUBSUB_POLL_SECONDS)
+                        except TimeoutError:
+                            pass
+                yield loop.time() - started
+                if notifier.closed:
+                    return
+
         url = os.environ.get("REDIS_URL")
         if not url:
             while True:
@@ -174,35 +194,54 @@ async def session_events(request, session_id):
             await client.aclose()
 
     async def stream():
+        from ergonaut.apps.bots.local_runner import get_local_runner, is_local_runtime
+
         seen: dict = {}
         last = after
         quiet = 0.0
         loop = asyncio.get_running_loop()
         end = loop.time() + STREAM_SECONDS
-        waits = changes()
-        while loop.time() < end:
-            messages, calls, requests, title, workers, extra = await sync_to_async(_snapshot)(session_id, last, seen)
-            # The first event carries every call and request too: something may
-            # have changed between the client's load (or the last stream) and now,
-            # and the client merges by id.
-            if messages or calls or requests is not None or title or workers is not None or extra:
-                if messages:
-                    last = max(m["line"] for m in messages)
-                event = {"messages": messages, "calls": calls}
-                if requests is not None:
-                    event["requests"] = requests
-                if title:
-                    event["title"] = title
-                if workers is not None:
-                    event["workers"] = workers
-                event.update(extra)
-                yield _event(event, last)
-                quiet = 0.0
-            elif quiet >= KEEPALIVE_SECONDS:
-                yield ": keepalive\n\n"
-                quiet = 0.0
-            quiet += await anext(waits)
-        await waits.aclose()
+        local_sub_state = None
+        if is_local_runtime():
+            notifier = get_local_runner().notifier
+            local_sub_state = {"notifier": notifier, "sub": notifier.subscribe(session_id, loop), "seen_gen": 0}
+        waits = changes(local_sub_state)
+        try:
+            while loop.time() < end:
+                if local_sub_state is not None:
+                    if local_sub_state["notifier"].closed:
+                        break
+                    local_sub_state["seen_gen"] = local_sub_state["sub"].generation
+                messages, calls, requests, title, workers, extra = await sync_to_async(_snapshot)(
+                    session_id, last, seen
+                )
+                # The first event carries every call and request too: something may
+                # have changed between the client's load (or the last stream) and now,
+                # and the client merges by id.
+                if messages or calls or requests is not None or title or workers is not None or extra:
+                    if messages:
+                        last = max(m["line"] for m in messages)
+                    event = {"messages": messages, "calls": calls}
+                    if requests is not None:
+                        event["requests"] = requests
+                    if title:
+                        event["title"] = title
+                    if workers is not None:
+                        event["workers"] = workers
+                    event.update(extra)
+                    yield _event(event, last)
+                    quiet = 0.0
+                elif quiet >= KEEPALIVE_SECONDS:
+                    yield ": keepalive\n\n"
+                    quiet = 0.0
+                try:
+                    quiet += await anext(waits)
+                except StopAsyncIteration:
+                    break
+        finally:
+            await waits.aclose()
+            if local_sub_state is not None:
+                local_sub_state["notifier"].unsubscribe(session_id, local_sub_state["sub"])
 
     response = StreamingHttpResponse(stream(), content_type="text/event-stream")
     response["Cache-Control"] = "no-cache"

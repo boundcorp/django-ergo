@@ -10,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait
 from urllib.parse import quote
 
-import httpx
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.utils import timezone
@@ -92,6 +91,12 @@ _DECISION = re.compile(
     r"let'?s|i want|i'd like|ship it|merge|use)\b",
     re.IGNORECASE,
 )
+_EXPLICIT_RETENTION_SIGNAL = re.compile(
+    r"\b(remember|from now on|going forward|always|never|prefer\w*|decid\w*|"
+    r"don'?t forget|do not forget)\b",
+    re.IGNORECASE,
+)
+_RETENTION_CACHE_LIMIT = 2048
 _WORDS = re.compile(r"[a-z0-9]+")
 _models_cache: dict[tuple[str, str], tuple[float, dict | str | None]] = {}
 _models_lock = threading.Lock()
@@ -104,6 +109,13 @@ def _service() -> tuple[str, str] | None:
 
 
 def _request(method: str, bank: str, path: str, payload, timeout: float) -> dict:
+    try:
+        import httpx
+    except ImportError as exc:
+        msg = (
+            "The 'hindsight_memory' plugin requires httpx; install 'django-ergo[bots]'."
+        )
+        raise ImportError(msg) from exc
     url, key = _service() or ("", "")
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     target = f"{url}/v1/default/banks/{quote(bank, safe='')}/{path}"
@@ -197,6 +209,11 @@ def clean_assistant_text(text: str) -> str:  # noqa: C901
 def has_decision(message: str) -> bool:
     """Whether a user message looks like it carries a decision or preference."""
     return bool(_DECISION.search(message))
+
+
+def has_explicit_retention_signal(message: str) -> bool:
+    """Whether a user message carries an explicit durable directive or preference."""
+    return bool(_EXPLICIT_RETENTION_SIGNAL.search(message))
 
 
 def _tokens(text: str) -> set[str]:
@@ -1169,6 +1186,36 @@ class HindsightMemoryPlugin(BotPlugin):
             self.config.get("pr_events") or {},
             list(getattr(getattr(self.bot, "definition", None), "pull_requests", [])),
         )
+        from django_ergo.decisions.memory_gate import (
+            DEFAULT_RETENTION_CONFIDENCE_THRESHOLD,
+        )
+
+        self.retention_gate = bool(self.config.get("retention_gate", True))
+        self.retention_gate_timeout = max(
+            0.1,
+            float(
+                self.config.get(
+                    "retention_gate_timeout_seconds", min(self.timeout, 3.0)
+                )
+            ),
+        )
+        self.retention_gate_min_confidence = float(
+            self.config.get(
+                "retention_gate_min_confidence",
+                DEFAULT_RETENTION_CONFIDENCE_THRESHOLD,
+            )
+        )
+        if not 0 <= self.retention_gate_min_confidence <= 1:
+            msg = (
+                "hindsight_memory retention_gate_min_confidence must be between 0 and 1"
+            )
+            raise ValueError(msg)
+        self.retention_gate_persist = bool(
+            self.config.get("retention_gate_persist", True)
+        )
+        self.retention_gate_model = self.config.get("retention_gate_model")
+        self._retention_gate_client = self.config.get("retention_gate_client")
+        self._retention_gate_cache: dict[str, dict] = {}
         self.enabled = _service() is not None
         if not self.enabled:
             logger.warning("Hindsight memory disabled: HINDSIGHT_URL is unset")
@@ -1655,15 +1702,70 @@ class HindsightMemoryPlugin(BotPlugin):
     def _skip_retain(self, reason: str) -> None:
         self._emit("retain", "skipped", reason=reason)
 
-    async def after_turn(self, session, message, result) -> None:
-        if not self.enabled or self.retain != "after_turn":
-            return
+    async def _passes_retention_gate(self, session, message: str, content: str) -> bool:
+        """Fail-safe DecisionAssistant gate blocking ephemeral ops noise before retain."""
+        if not self.retention_gate:
+            return True
+        if has_explicit_retention_signal(message):
+            return True
+        from django_ergo.decisions.client import resolve_decisions_api_key
+        from django_ergo.decisions.memory_gate import aclassify_turn_retention
+
+        if self._retention_gate_client is None and not resolve_decisions_api_key():
+            return True
+        if len(self._retention_gate_cache) >= _RETENTION_CACHE_LIMIT:
+            self._retention_gate_cache.clear()
+        try:
+            session_user = await sync_to_async(
+                lambda: getattr(session, "user", None),
+                thread_sensitive=True,
+            )()
+            decision = await aclassify_turn_retention(
+                content,
+                client=self._retention_gate_client,
+                user=session_user,
+                confidence_threshold=self.retention_gate_min_confidence,
+                persist=self.retention_gate_persist,
+                replay_cache=self._retention_gate_cache,
+                timeout_seconds=self.retention_gate_timeout,
+                model=self.retention_gate_model,
+                metadata={
+                    "bot": getattr(self.bot, "name", ""),
+                    "session_id": str(getattr(session, "id", "")),
+                },
+            )
+        except Exception:  # noqa: BLE001 - gate failures must fall back to retaining
+            logger.warning(
+                "Hindsight retention gate errored for bot=%s; retaining turn",
+                getattr(self.bot, "name", ""),
+                exc_info=True,
+            )
+            return True
+        if not decision.retain:
+            logger.info(
+                "Hindsight retention gate skipped turn bot=%s session=%s choice=%s confidence=%.3f replayed=%s",
+                getattr(self.bot, "name", ""),
+                getattr(session, "id", ""),
+                decision.choice,
+                decision.confidence or 0.0,
+                decision.replayed,
+            )
+            self._skip_retain("ephemeral_ops_noise")
+            return False
+        if decision.used_fallback:
+            logger.debug(
+                "Hindsight retention gate fallback to retain bot=%s session=%s reason=%s",
+                getattr(self.bot, "name", ""),
+                getattr(session, "id", ""),
+                decision.fallback_reason,
+            )
+        return True
+
+    def _pre_retain_skip_reason(self, session, message: str, result) -> str:
         if not message.strip() or not result.text.strip():
-            self._skip_retain("empty")
-            return
+            return "empty"
         if result.error or result.needs_approval or result.call is None:
-            self._skip_retain("failed")
-            return
+            return "failed"
         meta = result.call.metadata or {}
         from django_ergo.bots.policy_review import is_restricted_actor
         from django_ergo.bots.tools import ToolContext
@@ -1676,10 +1778,16 @@ class HindsightMemoryPlugin(BotPlugin):
                 turn=meta,
             )
         ):
-            self._skip_retain("restricted_actor")
-            return
+            return "restricted_actor"
         if reason := self.machine_turn(meta):
-            self._skip_retain(reason)
+            return reason
+        return ""
+
+    async def after_turn(self, session, message, result) -> None:
+        if not self.enabled or self.retain != "after_turn":
+            return
+        if skip_reason := self._pre_retain_skip_reason(session, message, result):
+            self._skip_retain(skip_reason)
             return
         try:
             tools = await sync_to_async(self._tool_names, thread_sensitive=True)(
@@ -1695,4 +1803,12 @@ class HindsightMemoryPlugin(BotPlugin):
         content = f"User: {message}"
         if reply:
             content += f"\nAssistant: {reply}"
+        refusal, origin = self._privacy(session)
+        if refusal:
+            self._skip_retain("privacy")
+            return
+        if not origin and not await self._passes_retention_gate(
+            session, message, content
+        ):
+            return
         self._retain(session, content, document_id=f"ergonaut-turn-{result.call.pk}")

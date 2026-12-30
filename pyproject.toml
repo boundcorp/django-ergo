@@ -37,24 +37,63 @@ Changelog = "https://github.com/boundcorp/django-ergo/blob/master/HISTORY.md"
 # django_ergo = "django_ergo.cli:run"
 
 [project.optional-dependencies]
-analysis-runner = ["pandas>=2.2,<3", "duckdb==1.4.4", "pyarrow>=18", "openpyxl>=3.1", "matplotlib>=3.8"]
-analysis-controller = ["kubernetes>=32,<38"]
+# --- Embeddable core (no heavy factory/K8s/browser/telethon deps) ---
+# Minimal embeddable core: assistants, async_tasks, costs, and standalone
+# django_ergo.knowledge (MemoryCorpus / SQLite / Git). Uses only base deps.
+core = []
+# Reserved for the forthcoming standalone attention package.
+attention = []
+# Live HTTP transport for django_ergo.decisions (GeminiDecision2Client).
+# Offline FakeDecisionClient / StubDecisionClient and types need no extra.
+decisions = ["httpx", "idna"]
 async-tasks = ["celery>=5.3"]
-legacy = ["psycopg[binary]", "pgvector", "openai<3", "httpx"]
+celery = ["celery>=5.3"]
+
+# --- Model provider & storage extras ---
 openai = ["openai<3", "httpx"]
 google = ["httpx"]
 claude = ["anthropic"]
-celery = ["celery>=5.3"]
+legacy = ["psycopg[binary]", "pgvector", "openai<3", "httpx"]
 filesystem = ["pyyaml>=6.0"]
+
+# --- Bot framework & opt-in factory plugins ---
 bots = ["pyyaml>=6.0", "jinja2>=3.1", "markdown-it-py>=3.0", "httpx"]
+# Zero-extraction in-memory EPUB 2/3 parser (stdlib zipfile + expat).
+epub = []
+# Orca CLI plugin (talks to host orca / orca-ide CLI).
+orca = []
+# Kubectl CLI plugin (talks to configured cluster kubectl CLI).
+kubectl = []
+# Native RunPod GPU rental plugin (add django_ergo.plugins.runpod.apps.RunpodConfig to INSTALLED_APPS).
+runpod = []
 browser = ["playwright>=1.64"]  # the browser plugin (connects to Chrome over CDP)
 images = ["Pillow"]  # downscale images before they go to the model
 observability = ["matplotlib>=3.8"]  # data charts for the observability plugin (Agg, lazy-imported)
 telegram = ["telethon>=1.42,<2"]  # MTProto client for private Telegram archive bots
+analysis-runner = ["pandas>=2.2,<3", "duckdb==1.4.4", "pyarrow>=18", "openpyxl>=3.1", "matplotlib>=3.8"]
+analysis-controller = ["kubernetes>=32,<38"]
 telemetry = [
     "opentelemetry-api",
     "opentelemetry-sdk",
     "opentelemetry-exporter-otlp-proto-grpc",
+]
+# Ergonaut host runtime; analysis-runner and telemetry remain separate extras.
+factory = [
+    "pyyaml>=6.0",
+    "jinja2>=3.1",
+    "markdown-it-py>=3.0",
+    "httpx",
+    "idna",
+    "playwright>=1.64",
+    "Pillow",
+    "matplotlib>=3.8",
+    "telethon>=1.42,<2",
+    "kubernetes>=32,<38",
+    "celery>=5.3",
+    "psycopg[binary]",
+    "pgvector",
+    "openai<3",
+    "anthropic",
 ]
 dev = [
     # Offline analysis/controller regressions run in the repository's [dev] CI job.

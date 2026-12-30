@@ -1101,18 +1101,33 @@ class Bot:
                 "no approved model for its ancillary calls"
             )
             raise PolicyError(msg)
+        model = decision.route if decision is not None else ""
+        if purpose == "compaction" and decision is None:
+            model = self._compaction_ref(ref)
+            if model and not self.providers.pools.legacy:
+                decision = pools.select_route(
+                    self, session, ref=model, consumer=pools.COMPACTION
+                )
+                model = decision.route
         return self.make_engine(
             selected_session,
-            decision.route if decision is not None else "",
+            model,
             purpose=purpose,
             decision=decision,
             privacy_session=session,
         )
 
-    def _delegate_compaction_engine_factory(
+    def _compaction_ref(self, ref: str) -> str:
+        if self.providers.compaction:
+            return self.providers.compaction
+        if self.providers.knows("auto/cheap"):
+            return "auto/cheap"
+        return ref
+
+    def _public_compaction_engine_factory(
         self, session: ConversationSession
     ) -> Callable[[], Engine]:
-        """Build a non-delegated ancillary engine for compacting a delegated session."""
+        """Build a public, non-delegated ancillary engine for compaction."""
 
         def build() -> Engine:
             decision = self.ancillary_decision(session, pools.COMPACTION)
@@ -1121,6 +1136,11 @@ class Bot:
             )
 
         return build
+
+    def _delegate_compaction_engine_factory(
+        self, session: ConversationSession
+    ) -> Callable[[], Engine]:
+        return self._public_compaction_engine_factory(session)
 
     def _try_delegate_spec(  # noqa: PLR0913
         self,
@@ -1402,6 +1422,8 @@ class Bot:
         if self.providers.pools.legacy or self.private_pool:
             return None
         ref = self.model_ref()
+        if consumer == pools.COMPACTION:
+            ref = self._compaction_ref(self.session_model(session) or ref)
         if not ref or self.providers.is_private(ref):
             return None
         return pools.select_route(self, session, ref=ref, consumer=consumer)
@@ -1635,7 +1657,12 @@ class Bot:
     # -- per-turn wiring ---------------------------------------------------
 
     def tool_context(self, session: ConversationSession) -> ToolContext:
-        return ToolContext(bot=self, session=session, user=session.user)
+        return ToolContext(
+            bot=self,
+            session=session,
+            user=session.user,
+            chat=self.chat_name(session),
+        )
 
     @staticmethod
     def is_root(session: ConversationSession) -> bool:
@@ -1771,6 +1798,7 @@ class Bot:
 
         ctx = self.tool_context(session)
         ctx.turn = dict(turn or {})
+        message = ctx.turn.pop("_skill_message", "")
         chat = self.chat_name(session)
         always = set(
             self.definition.chat(chat).skills if chat else self.definition.thread_skills
@@ -1801,11 +1829,12 @@ class Bot:
             permitted = allowed | {ALWAYS}
             skill_defs = [s for s in skill_defs if s.name in permitted]
             always &= permitted
-            state = (
-                {k: v for k, v in state.items() if k in permitted}
-                if isinstance(state, dict)
-                else {}
-            )
+            if isinstance(state, dict):
+                state = {k: v for k, v in state.items() if k in permitted}
+            elif isinstance(state, list):
+                state = [name for name in state if name in permitted]
+            else:
+                state = {}
             # Restricted turns must neither see nor overwrite super_admin skill state.
             persist_fn = None
 
@@ -1813,6 +1842,7 @@ class Bot:
             ctx,
             skill_defs,
             offered=_service_turn_tools(ctx),
+            message=message,
             always=always,
             unload_after_turns=self.definition.unload_after_turns,
             turn=turn_count,
@@ -1852,7 +1882,7 @@ class Bot:
     def toolkits(self, session: ConversationSession) -> list[Toolkit]:
         return [self.skillset(session)]
 
-    def context_builder(  # noqa: C901
+    def context_builder(
         self,
         session: ConversationSession,
         message: str,
@@ -1926,8 +1956,7 @@ class Bot:
                 # Not a skill (e.g. telegram): its context is always on.
                 for source in plugin.context_sources(ctx, message) or []:
                     builder.add(source)
-        for source in skills.context_sources(message):
-            builder.add(source)
+        builder.add_dynamic(lambda: skills.context_sources(message))
         return builder
 
     async def _prepare(
@@ -1943,7 +1972,9 @@ class Bot:
             _ = session.user
             self._refresh_instructions(session)
             self._refresh_compaction(session)
-            skillset = self.skillset(session, turn=turn)
+            skillset = self.skillset(
+                session, turn={**(turn or {}), "_skill_message": message}
+            )
             return [skillset], self.context_builder(
                 session, message, skillset, incoming=incoming, turn=turn
             )
@@ -2052,7 +2083,7 @@ class Bot:
                 turn_metadata=turn_metadata,
             )
 
-    async def _ask(  # noqa: C901, PLR0912, PLR0913
+    async def _ask(  # noqa: C901, PLR0912, PLR0913, PLR0915
         self,
         session: ConversationSession,
         message: str,
@@ -2160,6 +2191,7 @@ class Bot:
                 for source in builder.sources
                 if not isinstance(source, OverviewSource)
             ]
+            builder.exclude_type(OverviewSource)
             metadata["context_policy"] = "current_chat_only"
         from django_ergo.bots.recurring_reply import apply_notification_policy
 
@@ -2167,18 +2199,30 @@ class Bot:
             self.reply_spec(toolkits, session, budget), metadata
         )
         compaction_factory = None
+        allow_public_compaction_factory = False
         if self.private_pool:
             compaction_factory = lambda: self.make_ancillary_engine(  # noqa: E731
                 session, purpose="compaction"
             )
-        elif getattr(turn_engine, "delegates_turn", False):
-            compaction_factory = self._delegate_compaction_engine_factory(session)
+        elif getattr(turn_engine, "delegates_turn", False) or (
+            not self.providers.is_private(
+                self.session_model(session) or self.model_ref()
+            )
+            and (
+                self.providers.compaction
+                or self.providers.knows("auto/cheap")
+                or not self.providers.pools.legacy
+            )
+        ):
+            compaction_factory = self._public_compaction_engine_factory(session)
+            allow_public_compaction_factory = True
         outcome = await run_structured_call(
             spec,
             message,
             session=session,
             engine=turn_engine,
             compaction_engine_factory=compaction_factory,
+            allow_public_compaction_factory=allow_public_compaction_factory,
             attachments=attachments,
             context_builder=builder,
             allow_approvals=budget is None,

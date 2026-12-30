@@ -134,7 +134,7 @@ def _is_framework_handle(value) -> bool:
         "django_ergo.bots.tools",
         "django_ergo.bots.registry",
         "django_ergo.bots.plugins",
-    } or cls.__name__ in {"Bot", "ToolContext", "BotRegistry"}
+    } or cls.__name__ in {"Bot", "BotContext", "ToolContext", "BotRegistry"}
 
 
 def _object_state_fingerprint(  # noqa: C901, PLR0912
@@ -497,6 +497,10 @@ class Toolkit(ABC):
     def supports_pending_revalidation(self, tool_name: str) -> bool:
         """Opt in only when execution revalidates mutable authority under its own locks."""
         return False
+
+    def active_skill_names(self) -> list[str]:
+        """Return active skill names exposed by this toolkit for telemetry."""
+        return []
 
     def tool_revision(self, tool_name: str) -> str:
         """Deterministic digest of this tool's implementation and configuration."""

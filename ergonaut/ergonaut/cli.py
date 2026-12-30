@@ -1,6 +1,7 @@
 """The ``ergonaut`` command.
 
 ergonaut up       # everything in one process tree; see ergonaut/up.py
+ergonaut up --local  # single-process local runtime (no Redis/Celery/Garage)
 ergonaut web      # migrate, then serve the web app, API, admin and webhooks
 ergonaut worker   # Celery worker
 ergonaut beat     # Celery beat
@@ -69,6 +70,13 @@ def main(argv: list[str] | None = None) -> int:
 
         return up(rest)
     if command == "web":
+        from ergonaut.apps.bots.local_runner import validate_local_auto_login
+
+        try:
+            validate_local_auto_login(bind_host="0.0.0.0", argv=rest, require_bind_host=True)
+        except ValueError as exc:
+            print(f"refusing to start: {exc}", file=sys.stderr)
+            return 1
         manage("migrate", "--noinput")
         return run(
             sys.executable,

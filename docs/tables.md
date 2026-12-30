@@ -198,9 +198,11 @@ someone opens it:
 - `table(name)` is read-only: `filter`, `exclude`, `order_by`, `limit`,
   `count`, `sum`, `avg`, `min`, `max`, `group(fields..., alias="sum:field")`,
   `first` and `rows`.
-- `blocks.metric`, `blocks.table` and `blocks.chart(table, x, y, kind="line"|"bar", group, aggregate)`
-  render common pieces; `blocks.heading`, `markdown` and `html` fill in the
-  rest.
+- `blocks.metric`, `blocks.table(..., id=...)`, `blocks.filter_bar(target_id, fields, search)`,
+  `blocks.action_button(action, label, ...)`, `blocks.badge(text, tone)`,
+  `blocks.card_grid(items)` and `blocks.chart(table, x, y, kind="line"|"bar", group, aggregate)`
+  render interactive dashboards with zero hand-rolled JS; `blocks.heading`,
+  `markdown` and `html` fill in the rest.
 - Pin a page in a chat with `chats.<name>.pins: [pages/houses.jhtml]`, or
   let the bot write its own with the `pages` plugin.
 - A page updates itself when a table it reads changes; see

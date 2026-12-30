@@ -206,15 +206,16 @@ def _reserve_inference(spec, amount, user, guard, identity):
 def begin(  # noqa: PLR0913
     spec, fingerprint, amount, *, user, metadata, persist, paid, guard=None, identity=""
 ):
-    from django_ergo.conversation.models import InferenceOutcome
-    from django_ergo.conversation.spend_guard import _finish
-    from django_ergo.decisions.models import DecisionCall
-
     reservation = Reservation(
         f"decision:{uuid.uuid4()}", amount if paid else Decimal(0), paid=paid
     )
     if not paid and not persist:
         return reservation
+
+    from django_ergo.conversation.models import InferenceOutcome
+    from django_ergo.conversation.spend_guard import _finish
+    from django_ergo.decisions.models import DecisionCall
+
     if paid:
         assert_dispatch_outside_atomic()
         reservation.inference_id = _reserve_inference(
@@ -250,11 +251,12 @@ def begin(  # noqa: PLR0913
 
 
 def finish(reservation, spec, result, *, user, metadata):
+    if reservation.inference_id is None and reservation.row is None:
+        return
+
     from django_ergo.conversation.models import InferenceOutcome
     from django_ergo.conversation.spend_guard import _finish
 
-    if reservation.inference_id is None and reservation.row is None:
-        return
     known = result.cost_usd is not None
     with transaction.atomic():
         if reservation.inference_id:

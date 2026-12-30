@@ -543,7 +543,7 @@ async def _record_tools(call: StructuredCall, spec: StructuredCallSpec) -> None:
         ]
 
     tools = await sync_to_async(names)()
-    if tools:
+    if tools or "tools" in (call.metadata or {}):
         call.metadata = {**(call.metadata or {}), "tools": tools}
         await call.asave(update_fields=["metadata"])
 
@@ -1921,6 +1921,109 @@ async def _session_engine(
     return engine
 
 
+_NON_TEXT_BLOCK_TYPES = frozenset(
+    {
+        "image",
+        "image_url",
+        "image_ref",
+        "media_part",
+        "document",
+        "file",
+        "input_audio",
+        "audio",
+        "video",
+        "binary",
+        "thinking",
+        "redacted_thinking",
+    }
+)
+_TOOL_CALL_BLOCK_TYPES = frozenset(
+    {"tool_use", "tool_call", "function_call", "function"}
+)
+_TEXT_BLOCK_TYPES = frozenset({None, "message", "text", "input_text", "output_text"})
+
+
+def _append_nonempty_str(value: Any, parts: list[str]) -> None:
+    if isinstance(value, str) and value:
+        parts.append(value)
+
+
+def _collect_tool_call_names(call: dict[str, Any], parts: list[str]) -> None:
+    _append_nonempty_str(call.get("tool_name"), parts)
+    _append_nonempty_str(call.get("name"), parts)
+    fn = call.get("function")
+    if isinstance(fn, dict):
+        _append_nonempty_str(fn.get("tool_name"), parts)
+        _append_nonempty_str(fn.get("name"), parts)
+
+
+def _collect_nested_text_fields(
+    block: dict[str, Any], keys: tuple[str, ...], parts: list[str]
+) -> None:
+    for key in keys:
+        nested = block.get(key)
+        if isinstance(nested, str | list | tuple):
+            _collect_text_values(nested, parts)
+
+
+def _collect_dict_text_values(block: dict[str, Any], parts: list[str]) -> None:
+    raw_type = block.get("type")
+    block_type = raw_type if isinstance(raw_type, str) or raw_type is None else ""
+    if block_type in _NON_TEXT_BLOCK_TYPES:
+        return
+    if block_type in _TOOL_CALL_BLOCK_TYPES or isinstance(block.get("function"), dict):
+        _collect_tool_call_names(block, parts)
+        return
+    if block_type == "tool_result" or block.get("role") == "tool":
+        _append_nonempty_str(block.get("tool_name"), parts)
+        _append_nonempty_str(block.get("name"), parts)
+        _append_nonempty_str(block.get("text"), parts)
+        _collect_nested_text_fields(block, ("content",), parts)
+        return
+    if block_type not in _TEXT_BLOCK_TYPES:
+        return
+
+    _append_nonempty_str(block.get("text"), parts)
+    _append_nonempty_str(block.get("tool_name"), parts)
+    _collect_nested_text_fields(block, ("content", "parts"), parts)
+    tool_calls = block.get("tool_calls")
+    if isinstance(tool_calls, list | tuple):
+        for tool_call in tool_calls:
+            if isinstance(tool_call, dict):
+                _collect_tool_call_names(tool_call, parts)
+
+
+def _collect_text_values(value: Any, parts: list[str]) -> None:
+    """Extract only conversational text and tool names for skill-pruning checks."""
+    if isinstance(value, str):
+        _append_nonempty_str(value, parts)
+    elif isinstance(value, list | tuple):
+        for item in value:
+            _collect_text_values(item, parts)
+    elif isinstance(value, dict):
+        _collect_dict_text_values(value, parts)
+
+
+def _prune_compacted_skills(toolkits, session, engine, upto_sequence, message):
+    """Keep skills named in the retained tail or the incoming turn."""
+    skills = [
+        kit for kit in toolkits if callable(getattr(kit, "prune_compacted", None))
+    ]
+    if not skills:
+        return
+    try:
+        rows = engine.history_rows(session, upto_sequence)
+        parts: list[str] = []
+        _collect_text_values([message, *[item for _, item in rows]], parts)
+        retained = "\n".join(parts)
+        for skillset in skills:
+            skillset.prune_compacted(retained)
+    except Exception:
+        log.exception(
+            "Could not prune skills after compaction for session %s", session.pk
+        )
+
+
 async def _extra_system(
     spec: StructuredCallSpec, context_builder
 ) -> tuple[str, list[dict]]:
@@ -1969,7 +2072,7 @@ def _should_skip_delegated_compaction(
 
 
 @budgeted
-async def run_structured_call(  # noqa: PLR0913
+async def run_structured_call(  # noqa: C901, PLR0913
     spec: StructuredCallSpec,
     message: str | Sequence[str | MediaPart],
     *,
@@ -1986,6 +2089,7 @@ async def run_structured_call(  # noqa: PLR0913
     allow_approvals: bool = False,
     control: TurnControl | None = None,
     compaction_engine_factory: Callable[[], Engine] | None = None,
+    allow_public_compaction_factory: bool = False,
 ) -> StructuredCallResult:
     """Make one structured call, standalone or as a turn of ``session``.
 
@@ -2014,9 +2118,20 @@ async def run_structured_call(  # noqa: PLR0913
                 _should_skip_delegated_compaction, thread_sensitive=True
             )(session, active, metadata)
         if spec.budget is None and not skip_delegated_compaction:
-            await maybe_compact(
-                session, active, engine_factory=compaction_engine_factory
+            compacted = await maybe_compact(
+                session,
+                active,
+                engine_factory=compaction_engine_factory,
+                allow_public_factory=allow_public_compaction_factory,
             )
+            if compacted is not None:
+                await sync_to_async(_prune_compacted_skills, thread_sensitive=True)(
+                    spec.toolkits,
+                    session,
+                    active,
+                    compacted.upto_sequence,
+                    message_text,
+                )
         from django_ergo.conversation.compaction import latest_compaction
 
         current = await sync_to_async(latest_compaction)(session)
@@ -2027,6 +2142,10 @@ async def run_structured_call(  # noqa: PLR0913
             spec.pre_seed_each_turn or not await seeded.aexists()
         )
         metadata = dict(metadata or {})
+        metadata["subscription"] = (
+            getattr(active, "transport_type", "") == "cli"
+            or getattr(active, "engine_type", "") == "antigravity"
+        )
         if not delegated and seed:
             metadata["seeded"] = True
         call = await StructuredCall.objects.acreate(
@@ -2057,7 +2176,13 @@ async def run_structured_call(  # noqa: PLR0913
             request=message_text,
             engine_type=getattr(active, "engine_type", ""),
             system_prompt=spec.system_prompt,
-            metadata=metadata or {},
+            metadata={
+                **(metadata or {}),
+                "subscription": (
+                    getattr(active, "transport_type", "") == "cli"
+                    or getattr(active, "engine_type", "") == "antigravity"
+                ),
+            },
         )
         transcript = _MemoryTranscript(active, call, history)
 
@@ -2084,7 +2209,12 @@ async def run_structured_call(  # noqa: PLR0913
 
     if getattr(active, "delegates_turn", False):
         return await _delegated_or_fallback(
-            run, session=session, initial_seed=_seed_initial_turn
+            run,
+            session=session,
+            initial_seed=_seed_initial_turn,
+            compaction_engine_factory=compaction_engine_factory,
+            allow_public_compaction_factory=allow_public_compaction_factory,
+            context_builder=context_builder,
         )
     await _seed_initial_turn()
     return await _loop(run)
@@ -2127,8 +2257,14 @@ async def _seed_initial_call(  # noqa: PLR0913
         await transcript.append_tool_exchange(await _run_pre_seeds(pre_seeds))
 
 
-async def _delegated_or_fallback(
-    run: _Run, *, session, initial_seed=None
+async def _delegated_or_fallback(  # noqa: PLR0913
+    run: _Run,
+    *,
+    session,
+    initial_seed=None,
+    compaction_engine_factory=None,
+    allow_public_compaction_factory: bool = False,
+    context_builder: ContextBuilder | None = None,
 ) -> StructuredCallResult:
     from django_ergo.conversation.delegate import DelegatePreStartFallback
 
@@ -2137,14 +2273,32 @@ async def _delegated_or_fallback(
     except DelegatePreStartFallback as fb:
         fb_spec = EngineSpec(**fb.fallback_spec)
         fb_engine = _engine(run.spec, fb_spec)
+        compacted = None
         if session is not None:
             fb_engine = await _session_engine(run.spec, session, fb_engine)
             if run.spec.budget is None:
-                await maybe_compact(session, fb_engine, engine_factory=None)
+                compacted = await maybe_compact(
+                    session,
+                    fb_engine,
+                    engine_factory=compaction_engine_factory,
+                    allow_public_factory=allow_public_compaction_factory,
+                )
+                if compacted is not None:
+                    await sync_to_async(_prune_compacted_skills, thread_sensitive=True)(
+                        run.spec.toolkits,
+                        session,
+                        fb_engine,
+                        compacted.upto_sequence,
+                        run.call.request or "",
+                    )
         call = run.call
         call.engine_type = getattr(fb_engine, "engine_type", "") or call.engine_type
         call.metadata = {
             **(call.metadata or {}),
+            "subscription": (
+                getattr(fb_engine, "transport_type", "") == "cli"
+                or getattr(fb_engine, "engine_type", "") == "antigravity"
+            ),
             "delegate_skipped": {
                 "reason": fb.reason,
                 "stage": fb.stage,
@@ -2153,6 +2307,11 @@ async def _delegated_or_fallback(
         }
         await call.asave(update_fields=["engine_type", "metadata"])
         run.transcript.engine = fb_engine
+        if compacted is not None:
+            run.transcript.extra_system, run.transcript.sections = await _extra_system(
+                run.spec, context_builder
+            )
+            await _record_tools(call, run.spec)
         if initial_seed is not None:
             await initial_seed()
         fb_run = _Run(

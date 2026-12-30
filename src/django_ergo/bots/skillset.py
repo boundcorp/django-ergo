@@ -12,7 +12,7 @@ Everything a bot can do beyond answering is a skill:
 A chat's per-turn context lists its skills before answering.
 ``ergo_skill_load`` returns a skill's
 instructions and offers its tools from the next model call on, in the same
-turn. A skill whose tools go ``unload_after_turns`` turns unused (default 30,
+turn. A skill whose tools go ``unload_after_turns`` turns unused (default 8,
 counting every turn in the chat) is dropped again; ``ergo_skill_unload``
 drops one sooner. Loaded skills are kept per chat in the session's metadata.
 
@@ -111,31 +111,61 @@ class SkillSet(Toolkit):
         skills: list[SkillDef],
         *,
         always: set[str] | None = None,
-        unload_after_turns: int = 30,
+        unload_after_turns: int = 8,
         turn: int = 0,
         save: Callable[[dict], None] | None = None,
         state: dict | None = None,
         offered: set[str] | None = None,
+        message: str = "",
     ):
         # Single tools offered without loading their skill (a service turn's plan).
         self.offered = frozenset(offered or ())
         self.ctx = ctx
         self.skills = {s.name: s for s in skills}
         self.turn = turn
+        self.unload_after_turns = unload_after_turns
         self._save = save
         self._toolkits: dict[str, list[Toolkit]] = {}
         self.always = {n for n in (always or set()) | {ALWAYS} if n in self.skills}
         self.always |= {s.name for s in skills if s.always}
         self.always = self.closure(self.always)
-        loaded = {k: int(v) for k, v in (state or {}).items() if k in self.skills}
+        # Legacy sessions stored only names; start their idle clock now.
+        if isinstance(state, list):
+            loaded = {name: turn for name in state if name in self.skills}
+        else:
+            loaded = {k: int(v) for k, v in (state or {}).items() if k in self.skills}
+        referenced = set()
+        if isinstance(message, str) and message:
+            import re
+
+            for name in loaded:
+                names = [name, *self.tool_names(name)]
+                if any(
+                    re.search(
+                        r"(?<![\w-])" + re.escape(n) + r"(?![\w-])",
+                        message,
+                        re.IGNORECASE,
+                    )
+                    for n in names
+                ):
+                    referenced.add(name)
+                    loaded[name] = turn
         if unload_after_turns > 0:
             stale = [
-                k for k, last in loaded.items() if turn - last > unload_after_turns
+                k
+                for k, last in loaded.items()
+                if k not in self.always
+                and k not in referenced
+                and turn - last > unload_after_turns
             ]
+            protected = self.closure(set(loaded) - set(stale) | self.always)
+            stale = [name for name in stale if name not in protected]
             for name in stale:
                 loaded.pop(name)
             self.loaded = loaded
-            if stale:
+            if stale or referenced or isinstance(state, list):
+                if stale:
+                    logger.info("Auto-pruned idle skills: %s", ", ".join(sorted(stale)))
                 self.persist()
         else:
             self.loaded = loaded
@@ -159,6 +189,9 @@ class SkillSet(Toolkit):
     @property
     def active(self) -> list[str]:
         return [n for n in self.skills if self.is_loaded(n)]
+
+    def active_skill_names(self) -> list[str]:
+        return self.active
 
     def persist(self) -> None:
         if self._save is not None:
@@ -189,6 +222,29 @@ class SkillSet(Toolkit):
             return f"{name} wasn't loaded."
         self.persist()
         return f"Unloaded {name}; load it again any time."
+
+    def prune_compacted(self, retained_text: str) -> None:
+        """Drop idle skills absent from retained history, preserving dependencies."""
+        import re
+
+        protected = set(self.always)
+        for name, last in self.loaded.items():
+            if last >= self.turn or any(
+                re.search(
+                    r"(?<![\w-])" + re.escape(value) + r"(?![\w-])",
+                    retained_text,
+                    re.IGNORECASE,
+                )
+                for value in [name, *self.tool_names(name)]
+            ):
+                protected.add(name)
+        protected = self.closure(protected)
+        stale = set(self.loaded) - protected
+        if stale:
+            for name in stale:
+                self.loaded.pop(name, None)
+            logger.info("Auto-pruned compacted skills: %s", ", ".join(sorted(stale)))
+            self.persist()
 
     def toolkits_of(self, name: str) -> list[Toolkit]:
         if name not in self._toolkits:
@@ -237,8 +293,10 @@ class SkillSet(Toolkit):
 
     def listing(self) -> str:
         lines = [
-            "Skills (ergo_skill_load gives you a skill's instructions and tools; "
-            "load one before doing that kind of task):"
+            (
+                "Skills (ergo_skill_load gives you a skill's instructions and tools; "
+                "load one before doing that kind of task):"
+            )
         ]
         for name, skill in self._listable_skills():
             tools = self.tool_names(name)
@@ -371,10 +429,13 @@ class SkillSet(Toolkit):
             msg = f"Unknown tool: {tool_name}"
             raise ValueError(msg)
         name, toolkit = found
-        if name not in self.always and tool_name not in self.offered:
+        if name not in self.always and (
+            name in self.loaded or tool_name not in self.offered
+        ):
             # Using a tool keeps its skill loaded (and loads it if it wasn't);
             # an offered tool stays the only one offered.
-            self.loaded[name] = self.turn
+            for each in self.closure({name}) - self.always:
+                self.loaded[each] = self.turn
             self.persist()
         return toolkit.execute_tool(tool_name, arguments)
 

@@ -212,6 +212,57 @@ jobs:
           docker exec smoke /usr/local/bin/python3 -c "import yaml; assert yaml.safe_load('value: 1') == {'value': 1}"
           # Non-Python package files ship in the image (package-data in pyproject.toml).
           docker exec smoke python -c "import django_ergo, pathlib; p = pathlib.Path(django_ergo.__file__).parent; missing = [f for f in ['bots/skill_library/skillbuilder/SKILL.md', 'templates/admin/django_ergo/chat_history.html'] if not (p / f).exists()]; assert not missing, missing"
+          # Voice bridge isolated virtualenv (/app/.voice-venv) runs as uid 1000 and imports cleanly.
+          docker exec -e DJANGO_SETTINGS_MODULE=ergonaut.settings.project smoke /app/.voice-venv/bin/python -c '
+          import os
+          import sys
+          import aiohttp
+          import django
+          import httpx
+          import jwt
+          import openai
+          import redis
+          import redis.asyncio
+          import yaml
+          from livekit import agents, api, protocol, rtc
+          from livekit.plugins import elevenlabs, silero
+
+          assert os.getuid() == 1000, os.getuid()
+          assert sys.prefix == "/app/.voice-venv", sys.prefix
+          assert int(openai.__version__.split(".", 1)[0]) >= 3, openai.__version__
+          with httpx.Client() as client:
+              assert client is not None
+
+          django.setup()
+
+          import ergonaut.api.realtime_voice
+          import ergonaut.api.voice
+          import ergonaut.realtime_voice_bridge as bridge
+          import ergonaut.realtime_voice_diagnostics
+          import ergonaut.realtime_voice_execution
+          import ergonaut.realtime_voice_formatter
+          import ergonaut.realtime_voice_outbox
+          import ergonaut.realtime_voice_preflight
+          import ergonaut.realtime_voice_text
+          import ergonaut.realtime_voice_text_bridge as text_bridge
+          import ergonaut.realtime_voice_tts as tts
+          import ergonaut.runtime_report
+          from django_ergo.conversation.attachments import openai_transcription
+
+          assert bridge.server is not None
+          assert callable(bridge.voice_session)
+          assert callable(text_bridge.text_voice_session)
+          assert callable(openai_transcription)
+          assert callable(agents.cli.run_app)
+          assert tts.get_tts_provider("elevenlabs") is not None
+          assert elevenlabs.TTS is not None
+          assert silero.VAD.load() is not None
+          assert api.AccessToken is not None
+          assert protocol is not None
+          assert rtc.Room is not None
+          assert redis.asyncio.Redis is not None
+          '
+          docker exec -e DJANGO_SETTINGS_MODULE=ergonaut.settings.project -e ERGONAUT_RUNTIME_REPORT_SECONDS=0 smoke /app/.voice-venv/bin/python -m ergonaut.realtime_voice_bridge --help >/dev/null
       - name: Container logs
         if: always()
         run: |

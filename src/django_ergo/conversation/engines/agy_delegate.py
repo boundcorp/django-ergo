@@ -230,6 +230,7 @@ class DelegateResult:
     reported_model: str = ""
     init_seen: bool = False
     pre_start: bool = False
+    largest_request_tokens: int | None = None
 
 
 def agy_settings(server_name: str = MCP_SERVER_NAME) -> dict:
@@ -575,37 +576,11 @@ class AgyDelegateEngine(ClaudeAPIEngine):
             result.pre_start = True
         return result
 
-    async def _watch(  # noqa: C901
+    async def _watch(
         self, proc, result: DelegateResult, started: float, should_stop, on_step
     ) -> str:
         """Read agy's events until it exits; 'exited', 'timeout' or 'stopped'."""
-
-        async def read() -> None:
-            async for raw in proc.stdout:
-                line = raw.decode(errors="replace").strip()
-                if not line:
-                    continue
-                try:
-                    event = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                if event.get("event") == "init":
-                    _take_init(result, event)
-                if event.get("event") == "result":
-                    _take_result(result, event.get("result") or {})
-                    continue
-                step = step_of(event)
-                if step is None:
-                    continue
-                if len(result.steps) < MAX_STEPS_KEPT:
-                    result.steps.append(step)
-                if on_step is not None:
-                    with contextlib.suppress(Exception):
-                        await on_step(step)
-
-        reader = asyncio.ensure_future(read())
+        reader = asyncio.ensure_future(_read_events(proc.stdout, result, on_step))
         try:
             while True:
                 done, _ = await asyncio.wait({reader}, timeout=POLL_SECONDS)
@@ -624,6 +599,64 @@ class AgyDelegateEngine(ClaudeAPIEngine):
 
     def new_workdir(self) -> tempfile.TemporaryDirectory:
         return tempfile.TemporaryDirectory(prefix="ergo-agy-")
+
+
+async def _read_events(stdout, result: DelegateResult, on_step) -> None:
+    async for raw in stdout:
+        line = raw.decode(errors="replace").strip()
+        if not line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            await _handle_watch_event(result, event, on_step)
+
+
+async def _handle_watch_event(result: DelegateResult, event: dict, on_step) -> None:
+    if event.get("event") == "init":
+        _take_init(result, event)
+    if event.get("event") == "result":
+        _take_result(result, event.get("result") or {})
+        return
+    if (step_tokens := _step_prompt_tokens(event)) is not None:
+        result.largest_request_tokens = max(
+            result.largest_request_tokens or 0, step_tokens
+        )
+    step = step_of(event)
+    if step is None:
+        return
+    if len(result.steps) < MAX_STEPS_KEPT:
+        result.steps.append(step)
+    if on_step is not None:
+        with contextlib.suppress(Exception):
+            await on_step(step)
+
+
+def _step_prompt_tokens(event: dict) -> int | None:
+    """Prompt tokens for a single step_update event when agy reports per-step usage."""
+    nested = event.get("step_update")
+    if not isinstance(nested, dict):
+        return None
+    usage = nested.get("usage")
+    if not isinstance(usage, dict):
+        return None
+    keys = (
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_tokens"
+        if "cache_read_tokens" in usage
+        else "cache_read_input_tokens",
+    )
+    total = 0
+    seen = False
+    for key in keys:
+        value = usage.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            total += value
+            seen = True
+    return total if seen else None
 
 
 def _take_init(result: DelegateResult, event: dict) -> None:

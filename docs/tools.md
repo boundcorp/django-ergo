@@ -47,13 +47,18 @@ def add_to_shopping_list(ctx, item: str, amount: str = "") -> str:
 - Tools are plain synchronous functions, run off the event loop, so the
   Django ORM and blocking HTTP clients are fine.
 
-## The tool context
+## The tool context (`BotContext`)
 
-With `takes_context=True` the first argument is a `ToolContext`:
+`@bot_tool(takes_context=True)`, `@page_action`, and schedule `workflow: python:`
+steps all receive the same unified `BotContext` (`ToolContext` is preserved as a
+backward-compatible alias). It supports both attribute access and mapping/dict
+access (`ctx["bot"]`, `ctx.get("result")`, `"key" in ctx`, `ctx["var"] = value`):
 
 | | |
 | --- | --- |
 | `ctx.bot`, `ctx.session`, `ctx.user` | the bot, the chat session and the person |
+| `ctx.page`, `ctx.chat`, `ctx.params`, `ctx.request` | the page (in `@page_action`), chat name, call/step args, and optional request |
+| `ctx.run`, `ctx.result`, `ctx.vars`, `ctx.steps` | the `ScheduleRun`, previous step result, workflow variables (`save_as` / `ctx["k"] = v`), and step audit list |
 | `ctx.is_root` | true in a top-level chat, false in a thread |
 | `ctx.secret(NAME)` | `NAME__<USERNAME>` from the environment if set, else `NAME`, so each person can bring their own key |
 | `ctx.now()`, `ctx.timezone` | the time in the person's timezone, else the bot's, else `TIME_ZONE` |

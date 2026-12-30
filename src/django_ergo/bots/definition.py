@@ -68,7 +68,7 @@ bot.yaml::
       default_compaction: {mode: context_size, config: {}} # rolling/stream aliases
     skills:                            # see django_ergo.bots.skillset
       folder: skills                   # default
-      unload_after_turns: 30           # drop a lazily loaded skill unused this long
+      unload_after_turns: 8           # drop a lazily loaded skill unused this long
       requires: {meal-planning: [tandoor]}
       include: [skillbuilder]          # skills from Ergo's library (bots.skills)
       exclude: [skillbuilder]          # leave out some of DJANGO_ERGO["DEFAULT_SKILLS"]
@@ -273,7 +273,7 @@ class BotDefinition:
     schedules: list = field(default_factory=list)  # bots.schedules.Schedule
     chats: dict[str, ChatDefinition] = field(default_factory=dict)  # main + named
     thread_skills: list[str] = field(default_factory=list)
-    unload_after_turns: int = 30
+    unload_after_turns: int = 8
     max_turns: int = 100  # model calls one reply may use (tool calls and all)
     # Large tool results each model call carries in full (None: the
     # DJANGO_ERGO["TOOL_RESULTS_IN_CONTEXT"] setting); see conversation.tool_results.
@@ -381,7 +381,7 @@ class BotDefinition:
             ],
             chats=chats,
             thread_skills=[str(s) for s in sessions.get("skills") or []],
-            unload_after_turns=int(skills_config.get("unload_after_turns", 30) or 0),
+            unload_after_turns=int(skills_config.get("unload_after_turns", 8) or 0),
             skill_requires={
                 str(k): [str(v) for v in (vs or [])]
                 for k, vs in (skills_config.get("requires") or {}).items()

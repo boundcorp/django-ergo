@@ -113,3 +113,64 @@ def test_requests_are_priced_one_by_one_with_the_long_context_surcharge():
 
 def test_million_context_suffix_uses_base_model_price():
     assert price_for("claude-opus-5-5[1m]") == price_for("claude-opus-5-5")
+
+
+@pytest.mark.parametrize(
+    ("selector", "expected"),
+    [
+        ("openai-codex/gpt-6.1-sol-xhigh", (2, 10, 0.1)),
+        ("antigravity/gemini-4-neon-high", (3, 15, 0.15)),
+        ("xai-oauth/grok-4.7", (2, 6, 0.5)),
+        ("accounts/fireworks/models/deepseek-v4p1-flash-1017", (0.3, 1.2, 0.006)),
+    ],
+)
+def test_provider_selectors_and_effort_suffixes(selector, expected):
+    price = price_for(selector)
+    assert (price.input, price.output, price.cache_read) == expected
+
+
+def test_subscription_attribution_uses_call_metadata_before_session_transport():
+    subscription = call("gemini-4-neon", 1_000_000)
+    subscription.engine_type = "antigravity"
+    subscription.session = SimpleNamespace(transport_type="api")
+    assert call_cost(subscription) == 0
+    subscription.engine_type = "google"
+    subscription.metadata = {"subscription": False}
+    subscription.session.transport_type = "cli"
+    assert call_cost(subscription) == 3
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("claude-fable-5-2", (8, 40, 10, 0.2)),
+        ("claude-mythos-5-2", (8, 40, 10, 0.2)),
+        ("gemini-4-carbon", (4, 20, 4, 0.2)),
+        ("gpt-6.3-astra", (8, 40, 8, 0.4)),
+    ],
+)
+def test_new_model_tariffs(model, expected):
+    price = price_for(model)
+    assert (price.input, price.output, price.cache_write, price.cache_read) == expected
+
+
+def test_transcription_settlement_records_duration_parts_and_preserves_metadata():
+    from decimal import Decimal
+
+    from django_ergo.conversation.spend_guard import _apply_transcription_settlement
+
+    row = SimpleNamespace(
+        model_name="gpt-transcribe", metadata={"existing": True}, cost_usd=None
+    )
+    response = SimpleNamespace(
+        usage=SimpleNamespace(seconds=60, input_tokens=100, output_tokens=0)
+    )
+    _apply_transcription_settlement(row, response, is_local=False)
+    assert row.cost_usd == Decimal("0.0045")
+    assert row.metadata["existing"] is True
+    assert row.metadata["cost_parts"] == {
+        "input": 0.0045,
+        "cache_write": 0.0,
+        "cache_read": 0.0,
+        "output": 0.0,
+    }

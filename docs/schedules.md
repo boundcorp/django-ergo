@@ -135,10 +135,14 @@ Steps run in order:
   bot-scoped queries over the bot's own tables.
   `python: tools/checks.py:check` calls a trusted bot-folder function via the
   same loader as bot tools, not an arbitrary installed Python import.
-  It receives a context dictionary first, followed by optional `args` keyword
-  arguments. The context contains `bot`, `user`, `run`, `result` (the previous
-  Python result), and results named by earlier `save_as` steps. Return JSON
-  data, not credentials or provider response objects.
+  It receives a unified `BotContext` first (supporting both mapping access
+  `ctx["bot"]`, `ctx["user"]`, `ctx["run"]`, `ctx["result"]`, `ctx["foo"] = bar`
+  and attribute access `ctx.bot`, `ctx.user`, `ctx.run`, `ctx.result`,
+  `ctx.table(...)`, `ctx.vars`, `ctx.steps`, `ctx.params`), followed by optional
+  `args` keyword arguments. The context exposes `bot`, `user`, `run`, `result`
+  (the previous Python result), and results named by earlier `save_as` steps.
+  JSON-safe variables written to `ctx["name"] = value` also flow to later
+  steps. Return JSON data, not credentials or provider response objects.
 - `save_as: models` names a Python result for later steps. `{models}` in a
   prompt inserts its JSON representation; `{result}` uses the previous result.
 - `if: models.notify` continues only when the expression is truthy. A false

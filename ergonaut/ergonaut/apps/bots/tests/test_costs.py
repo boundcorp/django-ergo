@@ -1245,3 +1245,95 @@ def test_costs_sql_aggregation_avoids_loading_large_blob_columns(client, lee):
         lower = sql.lower()
         assert '"args"' not in lower
         assert '"result"' not in lower
+
+
+@pytest.mark.django_db
+def test_delegated_subscription_and_paid_calls_are_separated(client, lee):
+    session = ConversationSession.objects.create(user=lee, engine_type="google", transport_type="api")
+    for engine, metadata in [("antigravity", {}), ("google", {}), ("google", {"subscription": True})]:
+        StructuredCall.objects.create(
+            kind="chat_reply",
+            user=lee,
+            session=session,
+            engine_type=engine,
+            model_name="gemini-4-neon-high",
+            input_tokens=1_000_000,
+            metadata=metadata,
+        )
+    cli_session = ConversationSession.objects.create(user=lee, engine_type="claude", transport_type="cli")
+    StructuredCall.objects.create(
+        kind="chat_reply",
+        user=lee,
+        session=cli_session,
+        engine_type="google",
+        model_name="gemini-4-neon",
+        input_tokens=1_000_000,
+        metadata={"subscription": False},
+    )
+    total = client.get("/api/costs").json()["total"]
+    assert total["subscription_calls"] == 2
+    assert total["cost"] == pytest.approx(6)
+
+
+@pytest.mark.django_db
+def test_costs_use_unambiguous_configured_price_fallback(client, lee, monkeypatch):
+    from django_ergo.bots import webhooks
+    from django_ergo.bots.providers import Providers
+    from django_ergo.bots.registry import BotRegistry
+
+    registry = BotRegistry()
+    registry.providers = Providers.from_dict(
+        {
+            "providers": {
+                "custom": {
+                    "type": "openai",
+                    "models": [{"name": "house-model", "price": {"input": 3, "output": 7, "cached": 0.3}}],
+                }
+            }
+        }
+    )
+    monkeypatch.setattr(webhooks, "get_registry", lambda: registry)
+    StructuredCall.objects.create(
+        user=lee,
+        kind="chat_reply",
+        model_name="custom/house-model",
+        input_tokens=1_000_000,
+    )
+    total = client.get("/api/costs").json()["total"]
+    assert total["cost"] == pytest.approx(3)
+    assert total["unpriced_calls"] == 0
+    StructuredCall.objects.create(
+        user=lee,
+        kind="chat_reply",
+        model_name="custom/house-model",
+        cache_creation_input_tokens=10,
+    )
+    total = client.get("/api/costs").json()["total"]
+    assert total["unpriced_calls"] == 1
+
+
+@pytest.mark.django_db
+def test_historical_voice_and_delegated_subscription_usage(client, lee):
+    session = ConversationSession.objects.create(user=lee, engine_type="google", transport_type="api")
+    StructuredCall.objects.create(
+        user=lee,
+        session=session,
+        kind="voice_transcription",
+        model_name="gpt-transcribe",
+        input_tokens=100,
+        cost_usd="0.01",
+        metadata={},
+    )
+    StructuredCall.objects.create(
+        user=lee,
+        session=session,
+        kind="chat_reply",
+        engine_type="antigravity",
+        model_name="gemini-4-neon",
+        input_tokens=300,
+    )
+    data = client.get("/api/costs").json()
+    assert data["total"]["unpriced_calls"] == 0
+    assert "gpt-transcribe" not in data["estimate"]["bot"]["unpriced_models"]
+    assert data["usage"]["headline"]["subscription"] == pytest.approx(0.75)
+    assert next(row for row in data["usage"]["threads"] if row["tokens"] == 400)["subscription"]
