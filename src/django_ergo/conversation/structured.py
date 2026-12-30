@@ -3172,7 +3172,11 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         else:
             result, is_error = "The user declined this tool call.", True
         results.append((item["id"], result, is_error))
-        attention = _blocking_attention_payload(item["name"], result, is_error)
+        attention = (
+            _blocking_attention_payload(item["name"], result, is_error)
+            if not delegated
+            else None
+        )
         if attention is not None:
             blocking_attention = {
                 **attention,
@@ -3224,7 +3228,7 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         )(call):
             msg = "Delegated approval result was superseded"
             raise StructuredCallError(msg)
-    if not delegated or blocking_attention is not None:
+    if not delegated:
         call.metadata = {
             k: v
             for k, v in call.metadata.items()

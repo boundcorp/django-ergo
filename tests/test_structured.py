@@ -239,3 +239,77 @@ async def test_approval_resumed_attention_suspends_and_continues(  # noqa: PLR09
     assert done.call.metadata["attention_continuation"]["state"] == "consumed"
     assert executed == []
     assert len(engine._client.calls) == 2
+
+
+async def test_delegated_approved_blocking_attention_continues(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from django_ergo.conversation import structured
+    from django_ergo.conversation.toolkit import approval_pending_digest
+    from django_ergo.conversation.toolkit import authenticated_approval_batch
+
+    user = await get_user_model().objects.acreate(username="delegated-attention")
+    session = await ConversationSession.objects.acreate(user=user, bot_name="test")
+    toolkit = attention_toolkit(ToolContext(session=session, user=user))
+    monkeypatch.setattr(toolkit, "requires_approval", lambda name: True)
+    engine = claude_engine(
+        claude_tool(
+            "ergo_ask_human", {"title": "Choose", "stage": "blocking"}, tool_id="ask"
+        )
+    )
+    spec = StructuredCallSpec(kind="chat_reply", output_parser=str, toolkits=[toolkit])
+    call = (
+        await run_structured_call(
+            spec, "Ask", session=session, engine=engine, allow_approvals=True
+        )
+    ).call
+    pending = call.metadata["pending_approvals"]
+    batch = {
+        "id": "batch",
+        "actor_id": str(user.pk),
+        "call_id": str(call.pk),
+        "decisions": {"ask": True},
+        "pending_sha256": approval_pending_digest(pending),
+        "shown_verified": True,
+    }
+    call.engine_type = "antigravity"
+    call.metadata["authenticated_approval_decisions"] = [batch]
+    await call.asave(update_fields=["engine_type", "metadata"])
+    engine.delegates_turn = True
+    engine.owner = user.username
+    from django_ergo.conversation import delegate
+
+    monkeypatch.setattr(delegate, "owner_only_refusal", lambda *a, **k: "")
+    monkeypatch.setattr(structured, "_delegate_approval_expired", lambda *a, **k: False)
+    monkeypatch.setattr(structured, "_delegate_tool_revision_matches", lambda *a: True)
+    monkeypatch.setattr(structured, "_current_pending_review", lambda *a, **k: True)
+    monkeypatch.setattr(structured, "_claim_pending_review", lambda *a, **k: True)
+    monkeypatch.setattr(
+        structured, "_append_delegate_result_once", AsyncMock(return_value=True)
+    )
+    monkeypatch.setattr(structured, "_persist_delegate_result_marker", lambda *a: True)
+    monkeypatch.setattr(structured, "_mark_delegate_continuation", lambda *a, **k: True)
+    continuation = AsyncMock(
+        return_value=structured.StructuredCallResult(call=call, parsed=None)
+    )
+    monkeypatch.setattr(structured, "_delegated", continuation)
+    original = structured._Run.run_tool
+
+    async def run_tool(self, name, args, tool_id, **kwargs):
+        return await original(self, name, args, tool_id)
+
+    monkeypatch.setattr(structured._Run, "run_tool", run_tool)
+    token = authenticated_approval_batch.set(batch)
+    try:
+        await structured.resume_structured_call(
+            spec, call, {"ask": True}, engine=engine
+        )
+    finally:
+        authenticated_approval_batch.reset(token)
+    await call.arefresh_from_db()
+    item = await AttentionItem.objects.aget(subject_id=str(session.pk))
+    assert "pending_attention" not in call.metadata
+    result = continuation.await_args.kwargs["continuation"][0]
+    assert result["name"] == "ergo_ask_human"
+    assert result["is_error"] is False
+    assert str(item.pk) in str(result["result"])

@@ -699,7 +699,28 @@ def answer_attention(session, call_id: str) -> None:
     try:
         bot = loaded_bot(session)
         bot_loaded = True
-        async_to_sync(bot.resume)(session, {}, call_id=call_id, control=InboxControl(session))
+        async_to_sync(bot.resume)(session, {}, call_id=call_id, control=InboxControl(session), raise_on_call_error=True)
+        from django.db import transaction
+
+        with transaction.atomic():
+            call = StructuredCall.objects.select_for_update().get(pk=call_id, session=session)
+            cont = dict((call.metadata or {}).get("attention_continuation") or {})
+            if (
+                call.status == "awaiting_approval"
+                and not (call.metadata or {}).get("pending_attention")
+                and cont.get("state") in {"pending", "enqueued"}
+            ):
+                attempts = int(cont.get("attempts") or 0) + 1
+                failed = attempts >= ATTENTION_CONTINUATION_MAX_ATTEMPTS
+                error = "Attention continuation returned without claiming the call"
+                cont.update(state="failed" if failed else "pending", attempts=attempts, error=error)
+                call.metadata = {**(call.metadata or {}), "attention_continuation": cont}
+                fields = ["metadata", "updated_at"]
+                if failed:
+                    call.status = "failed"
+                    call.error = error
+                    fields.extend(["status", "error"])
+                call.save(update_fields=fields)
     except Exception as exc:
         from django.db import transaction
         from django_ergo.conversation.structured import StructuredCallError
@@ -708,7 +729,13 @@ def answer_attention(session, call_id: str) -> None:
         with transaction.atomic():
             call = StructuredCall.objects.select_for_update().get(pk=call_id, session=session)
             cont = dict((call.metadata or {}).get("attention_continuation") or {})
-            if call.status != "awaiting_approval" or cont.get("state") not in {"pending", "enqueued"}:
+            if (
+                call.status != "awaiting_approval"
+                or cont.get("state") not in {"pending", "enqueued"}
+                or (call.metadata or {}).get("pending_attention")
+            ):
+                if isinstance(exc, StructuredCallError):
+                    return
                 raise
             attempts = int(cont.get("attempts") or 0) + 1
             failed = (

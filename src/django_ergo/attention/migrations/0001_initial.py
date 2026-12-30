@@ -1,6 +1,7 @@
+import uuid
+
 from django.db import migrations
 from django.db import models
-import uuid
 
 
 class Migration(migrations.Migration):

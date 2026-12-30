@@ -1348,3 +1348,101 @@ def test_postclaim_attention_error_preserves_terminal_state(cook, monkeypatch, c
     call.refresh_from_db()
     assert call.status == claimed_status
     assert call.metadata["attention_continuation"] == {"state": claimed_state}
+
+
+@pytest.mark.django_db(transaction=True)
+def test_real_resume_propagates_attention_error_and_stops_reconciliation(cook, kitchen_bot, monkeypatch):  # noqa: F811
+    from asgiref.sync import async_to_sync
+    from django_ergo.bots import runtime
+    from django_ergo.conversation.structured import StructuredCallError
+
+    from ergonaut.apps.bots.tests.fakes import tool_call
+
+    registry, _ = kitchen_bot(tool_call("ergo_ask_human", {"title": "Wait"}), say("Resumed"))
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    bot = registry.get("kitchen")
+    monkeypatch.setattr(tasks, "redis_client", lambda: None)
+    call = async_to_sync(bot.ask)(session, "Ask").call
+    monkeypatch.setattr(tasks, "_dispatch", lambda *args, **kwargs: None)
+    item = AttentionItem.objects.get(subject_id=str(session.pk))
+    AttentionInbox.resolve(item.pk, principal=cook)
+
+    async def reject(*args, **kwargs):
+        raise StructuredCallError("pre-claim rejection")
+
+    monkeypatch.setattr(runtime, "resume_structured_call", reject)
+    assert async_to_sync(bot.resume)(session, {}, call_id=str(call.pk)).call is None
+    with pytest.raises(StructuredCallError, match="pre-claim rejection"):
+        async_to_sync(bot.resume)(session, {}, call_id=str(call.pk), raise_on_call_error=True)
+    monkeypatch.setattr(tasks, "loaded_bot", lambda session: bot)
+    tasks.answer_attention(session, str(call.pk))
+    call.refresh_from_db()
+    assert call.status == "failed"
+    assert call.metadata["attention_continuation"]["state"] == "failed"
+    assert "pre-claim rejection" in call.error
+    dispatched = []
+    monkeypatch.setattr(tasks, "_dispatch", lambda *args, **kwargs: dispatched.append(args))
+    tasks.reconcile_attention_continuations()
+    assert not dispatched
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("claim", ["status", "state"])
+def test_attention_structured_error_after_concurrent_claim_is_ignored(cook, monkeypatch, claim):  # noqa: F811
+    from types import SimpleNamespace
+
+    from django_ergo.conversation.structured import StructuredCallError
+
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    call = StructuredCall.objects.create(
+        kind="chat_reply",
+        session=session,
+        user=cook,
+        status="awaiting_approval",
+        metadata={"attention_continuation": {"state": "enqueued"}},
+    )
+
+    async def claimed_resume(*args, **kwargs):
+        if claim == "status":
+            await StructuredCall.objects.filter(pk=call.pk).aupdate(status="in_progress")
+        else:
+            await StructuredCall.objects.filter(pk=call.pk).aupdate(
+                metadata={"attention_continuation": {"state": "consumed"}}
+            )
+        raise StructuredCallError("another worker claimed")
+
+    monkeypatch.setattr(tasks, "loaded_bot", lambda session: SimpleNamespace(resume=claimed_resume))
+    monkeypatch.setattr(tasks, "redis_client", lambda: None)
+    tasks.answer_attention(session, str(call.pk))
+    call.refresh_from_db()
+    assert call.status == ("in_progress" if claim == "status" else "awaiting_approval")
+    assert call.metadata["attention_continuation"]["state"] == ("enqueued" if claim == "status" else "consumed")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_attention_silent_resume_is_bounded(cook, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+
+    from django_ergo.bots.runtime import TurnResult
+
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    call = StructuredCall.objects.create(
+        kind="chat_reply",
+        session=session,
+        user=cook,
+        status="awaiting_approval",
+        metadata={"attention_continuation": {"state": "enqueued"}},
+    )
+
+    async def no_claim(*args, **kwargs):
+        return TurnResult(session=session)
+
+    monkeypatch.setattr(tasks, "loaded_bot", lambda session: SimpleNamespace(resume=no_claim))
+    monkeypatch.setattr(tasks, "redis_client", lambda: None)
+    for attempt in range(1, tasks.ATTENTION_CONTINUATION_MAX_ATTEMPTS + 1):
+        tasks.answer_attention(session, str(call.pk))
+        call.refresh_from_db()
+        assert call.metadata["attention_continuation"]["attempts"] == attempt
+    assert call.status == "failed"
+    assert call.metadata["attention_continuation"]["state"] == "failed"
+    assert "without claiming" in call.error

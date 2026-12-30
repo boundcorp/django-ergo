@@ -2261,6 +2261,7 @@ class Bot:
         revalidate_call_id: str = "",
         revalidate_digest: str = "",
         call_id: str = "",
+        raise_on_call_error: bool = False,
     ) -> TurnResult:
         """Continue a turn that stopped for approval.
 
@@ -2268,6 +2269,7 @@ class Bot:
         every pending tool call. ``control`` works as in ``ask``.
         When ``call_id`` is supplied, resumes that exact awaiting call (including
         non-blocking parked escalations) instead of only the latest blocking call.
+        ``raise_on_call_error`` propagates structured call rejections to the caller.
         """
         if call_id:
             from django_ergo.conversation.models import StructuredCallStatus
@@ -2479,6 +2481,8 @@ class Bot:
                     call.engine_type,
                     exc,
                 )
+                if raise_on_call_error:
+                    raise
                 return TurnResult(session=session)  # someone else answered it first
             result = TurnResult.from_call(session, outcome)
             for plugin in self.plugins:
