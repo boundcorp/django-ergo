@@ -3,6 +3,7 @@
 A ``providers.yaml`` at the top of a bot path lists them::
 
     default: openai/gpt-6-luna         # chats with no model picked, bots with no engine
+    compaction: auto/cheap             # optional delegated compaction route
     providers:
       openai:
         type: openai                   # engine type: openai or claude
@@ -312,6 +313,7 @@ class Provider:
 class Providers:
     providers: dict[str, Provider] = field(default_factory=dict)
     default: str = ""
+    compaction: str = ""
     routing: Routing = field(default_factory=Routing)
     # Private pools by name: never in models(), find(), tiers or the default.
     private_pools: dict[str, PrivatePool] = field(default_factory=dict)
@@ -480,7 +482,11 @@ class Providers:
                     f"Unknown key {key!r}; private models go under {PRIVATE_POOLS_KEY}"
                 )
                 raise ProvidersError(msg)
-        result = cls(providers=providers, default=str(data.get("default") or ""))
+        result = cls(
+            providers=providers,
+            default=str(data.get("default") or ""),
+            compaction=str(data.get("compaction") or ""),
+        )
         hidden = data.get("hidden_usage_windows") or {}
         if not isinstance(hidden, dict) or any(
             not isinstance(account, str)
@@ -502,6 +508,9 @@ class Providers:
             raise ProvidersError(str(exc)) from exc
         if result.default and not result.knows(result.default):
             msg = f"default {result.default!r} isn't one of the listed models"
+            raise ProvidersError(msg)
+        if result.compaction and not result.knows(result.compaction):
+            msg = f"compaction {result.compaction!r} is not a listed model or tier"
             raise ProvidersError(msg)
         result._check_public()
         return result
@@ -526,6 +535,8 @@ class Providers:
             self._check_public_provider(provider)
         if self.default:
             self._check_public_ref(self.default, "default")
+        if self.compaction:
+            self._check_public_ref(self.compaction, "compaction")
         for tier, refs in self.routing.tiers.items():
             for ref in refs:
                 self._check_public_ref(ref, f"tiers.{tier}")

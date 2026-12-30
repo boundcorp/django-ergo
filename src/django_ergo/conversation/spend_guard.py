@@ -1076,12 +1076,18 @@ def _valid_positive_seconds(seconds) -> float | None:
     return None
 
 
-def _apply_transcription_settlement(call, response, *, is_local: bool) -> None:
+def _apply_transcription_settlement(call, response, *, is_local: bool) -> None:  # noqa: C901
     from django_ergo.conversation.models import StructuredCallStatus
 
     if response is None:
         call.status = StructuredCallStatus.FAILED
         call.cost_usd = Decimal(0)
+        call.metadata = {
+            **(call.metadata or {}),
+            "cost_parts": dict.fromkeys(
+                ("input", "cache_write", "cache_read", "output"), 0.0
+            ),
+        }
         return
 
     call.status = StructuredCallStatus.COMPLETED
@@ -1114,19 +1120,38 @@ def _apply_transcription_settlement(call, response, *, is_local: bool) -> None:
             audio * Decimal("3") + text * Decimal("1.25") + output * Decimal("5")
         ) / Decimal(1_000_000)
         call.metadata = {
+            **(call.metadata or {}),
             "transcription": {
                 "cost_source": "tokens",
                 "audio_tokens": audio,
                 "text_tokens": text,
-            }
+            },
         }
     elif seconds is not None:
         rate = TRANSCRIPTION_MINUTE_PRICES.get(call.model_name)
         if rate is not None:
             call.cost_usd = Decimal(str(seconds)) * rate / Decimal(60)
             call.metadata = {
-                "transcription": {"cost_source": "duration", "seconds": seconds}
+                **(call.metadata or {}),
+                "transcription": {"cost_source": "duration", "seconds": seconds},
             }
+    if call.cost_usd is not None:
+        parts = {
+            "input": float(call.cost_usd),
+            "cache_write": 0.0,
+            "cache_read": 0.0,
+            "output": 0.0,
+        }
+        if (
+            not is_local
+            and call.model_name == "gpt-4o-mini-transcribe"
+            and valid_tokens
+        ):
+            parts["input"] = float(
+                (audio * Decimal("3") + text * Decimal("1.25")) / Decimal(1_000_000)
+            )
+            parts["output"] = float(output * Decimal("5") / Decimal(1_000_000))
+        call.metadata = {**(call.metadata or {}), "cost_parts": parts}
     for token_field in ("input_tokens", "output_tokens"):
         value = getattr(usage, token_field, None)
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
