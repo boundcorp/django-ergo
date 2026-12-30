@@ -141,7 +141,15 @@ class TurnResult:
 
     @property
     def needs_approval(self) -> bool:
-        return bool(self.approvals)
+        metadata = (self.call.metadata or {}) if self.call is not None else {}
+        return (
+            bool(self.approvals)
+            or bool(metadata.get("pending_attention"))
+            or (
+                metadata.get("attention_continuation", {}).get("state")
+                in {"pending", "enqueued"}
+            )
+        )
 
     @property
     def error(self) -> str:

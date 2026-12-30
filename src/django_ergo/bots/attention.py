@@ -172,7 +172,7 @@ def attention_toolkit(ctx: ToolContext) -> FunctionToolkit:
         },
         required=["title"],
     )
-    def ask_human(  # noqa: PLR0913
+    def ask_human(  # noqa: PLR0913, PLR0917
         title: str,
         summary: str = "",
         kind: str = "decision",
@@ -227,7 +227,7 @@ def attention_toolkit(ctx: ToolContext) -> FunctionToolkit:
         if notifier is not None:
             try:
                 notifier(str(session.pk))
-            except Exception:  # noqa: BLE001 — live view notice is best-effort
+            except Exception:
                 logger.debug("Could not notify session %s", session.pk, exc_info=True)
         return item.to_dict()
 
@@ -249,3 +249,25 @@ def attention_skills() -> list[SkillDef]:
             source="built-in",
         )
     ]
+
+
+def persist_attention_suspension(call) -> None:
+    """Publish the suspended call atomically against an early human decision."""
+    from django.db import transaction
+
+    if not is_attention_installed():
+        call.save()
+        return
+    from django_ergo.attention.adapters import get_subject_adapter
+    from django_ergo.attention.models import AttentionItem
+
+    with transaction.atomic():
+        pending = call.metadata["pending_attention"]
+        item = AttentionItem.objects.select_for_update().get(pk=pending["item_id"])
+        call.save()
+        if item.status != "open":
+            adapter = get_subject_adapter(item.subject_type)
+            closed = getattr(adapter, "attention_closed", None)
+            if callable(closed):
+                closed(item)
+                call.refresh_from_db()

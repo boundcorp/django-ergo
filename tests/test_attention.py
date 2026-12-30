@@ -65,6 +65,11 @@ for encoded in (str(subject_uuid), subject_uuid.hex):
     AttentionInbox.emit(subject_type='uuid-subject', subject_id=encoded, kind='question',
                         stage='blocking', title='UUID matching')
 assert AttentionInbox.close_for_subject('uuid-subject', subject_uuid.hex) == 2
+same1 = AttentionInbox.emit(subject_type='uuid-subject', subject_id=subject_uuid.hex,
+                            title='First', idempotency_key='same')
+same2 = AttentionInbox.emit(subject_type='uuid-subject', subject_id=str(subject_uuid),
+                            title='Second', idempotency_key='same')
+assert same1.pk == same2.pk
 
 policy = EscalationLadderPolicy(max_auto_attempts=1)
 d1 = escalate(policy, EscalationContext(subject_type='job', subject_id='j2', attempt=0, error='boom'))
@@ -615,3 +620,37 @@ def test_raising_sink_filter_does_not_skip_other_sinks():
         assert seen == ["opened"]
     finally:
         clear_sinks()
+
+
+@pytest.mark.django_db(transaction=True)
+def test_scar_tracker_and_sink_registry_are_thread_safe():
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    from django_ergo.attention.escalation import DictScarTracker
+    from django_ergo.attention.sinks import dispatch_sinks
+    from django_ergo.attention.sinks import list_sinks
+    from django_ergo.attention.sinks import register_sink
+    from django_ergo.attention.sinks import unregister_sink
+
+    tracker = DictScarTracker()
+    sink = SimpleNamespace(notify=lambda event, item: None)
+    item = SimpleNamespace(id="thread-test")
+
+    def exercise(worker):
+        from django.db import connections
+
+        name = f"thread-test-{worker}"
+        for _ in range(100):
+            tracker.record("failure", scope="thread-test")
+            register_sink(name, sink)
+            snapshot = list_sinks()
+            assert name in snapshot
+            dispatch_sinks("emitted", item)
+            unregister_sink(name)
+        connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        list(executor.map(exercise, range(8)))
+    assert tracker.count("failure", scope="thread-test") == 800
+    assert not any(name.startswith("thread-test-") for name in list_sinks())

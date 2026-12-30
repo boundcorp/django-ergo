@@ -53,6 +53,51 @@ class ConversationSessionSubjectAdapter:
             "role": meta.get("bot_role") or "",
         }
 
+    def attention_closed(self, item: Any, *, closing_subject: bool = False) -> None:
+        """Consume exactly the call suspended on this item, inside its transaction."""
+        from django.db import transaction
+        from django_ergo.conversation.models import ConversationSession, StructuredCall
+
+        from ergonaut.apps.bots.tasks import continue_attention
+
+        if item.stage != "blocking":
+            return
+        session = ConversationSession.objects.filter(pk=item.subject_id).first()
+        if session is None:
+            return
+        calls = StructuredCall.objects.select_for_update().filter(
+            session=session, status="awaiting_approval", metadata__pending_attention__item_id=str(item.pk)
+        )
+        for call in calls:
+            meta = dict(call.metadata or {})
+            pending = meta.pop("pending_attention", None)
+            if not pending or pending.get("item_id") != str(item.pk):
+                continue
+            resolution = {
+                "item_id": str(item.pk),
+                "tool_use_id": pending.get("tool_use_id"),
+                "title": pending.get("title", ""),
+                "status": item.status,
+                "choice_id": (item.resolution_payload or {}).get("choice_id"),
+                "resolution_payload": item.resolution_payload or {},
+                "resolved_by": item.resolved_by,
+            }
+            meta["attention_resolution"] = resolution
+            closing = (
+                closing_subject
+                or session.status == "completed"
+                or (item.resolution_payload or {}).get("reason")
+                in {"session_closed", "session_completed", "session_archived", "archived"}
+            )
+            if closing or item.status not in {"resolved", "dismissed"}:
+                call.status = "completed"
+                meta["attention_continuation"] = {"state": "cancelled"}
+            else:
+                meta["attention_continuation"] = {"state": "pending"}
+                transaction.on_commit(lambda call_id=str(call.pk): continue_attention(call_id))
+            call.metadata = meta
+            call.save(update_fields=["metadata", "status", "updated_at"])
+
 
 def ergonaut_resolution_validator(
     item: Any,
@@ -105,11 +150,38 @@ def ergonaut_resolution_validator(
                 raise AttentionValidationError(msg)
 
 
+def cancel_closed_session_attention(sender, instance, **kwargs) -> None:
+    """Cancel a resolved decision still awaiting broker continuation on closure."""
+    from django.db import transaction
+    from django.db.models import Q
+    from django_ergo.conversation.models import StructuredCall
+
+    if instance.status != "completed":
+        return
+    with transaction.atomic():
+        calls = (
+            StructuredCall.objects.select_for_update()
+            .filter(session=instance, status="awaiting_approval")
+            .filter(
+                Q(metadata__has_key="pending_attention")
+                | Q(metadata__attention_continuation__state__in=["pending", "enqueued"])
+            )
+        )
+        for call in calls:
+            meta = dict(call.metadata or {})
+            meta.pop("pending_attention", None)
+            meta["attention_continuation"] = {"state": "cancelled"}
+            call.metadata = meta
+            call.status = "completed"
+            call.save(update_fields=["metadata", "status", "updated_at"])
+
+
 def register_attention_integration() -> None:
     """Wire Ergonaut's adapters, validators, and auto-close signals when opted in."""
     if not apps.is_installed("django_ergo.attention"):
         return
 
+    from django.db.models.signals import post_save
     from django_ergo.attention.adapters import (
         bind_auto_close_signal,
         register_resolution_validator,
@@ -117,6 +189,12 @@ def register_attention_integration() -> None:
     )
     from django_ergo.conversation.models import ConversationSession, SessionStatus
 
+    post_save.connect(
+        cancel_closed_session_attention,
+        sender=ConversationSession,
+        weak=False,
+        dispatch_uid="ergonaut-session-attention-cancel-continuation",
+    )
     register_subject_adapter(SUBJECT_TYPE_SESSION, ConversationSessionSubjectAdapter())
     register_resolution_validator("ergonaut-principal-and-choices", ergonaut_resolution_validator)
     bind_auto_close_signal(
@@ -267,32 +345,26 @@ def evaluate_dead_turn_escalation(
     from django_ergo.conversation.models import ConversationSession, StructuredCall
 
     meta = getattr(call, "metadata", None) or {}
-    prev = (
-        StructuredCall.objects.filter(session_id=call.session_id, kind="chat_reply")
-        .exclude(pk=call.pk)
-        .order_by("-created_at", "-id")
-        .first()
-    )
-    prev_meta = (
-        (prev.metadata or {})
-        if prev is not None and prev.status == "failed" and (prev.metadata or {}).get("dead_turn_auto_retried")
-        else {}
-    )
-    attempt = max(
-        int(meta.get("dead_turn_retry_attempt") or 0),
-        int(prev_meta.get("dead_turn_retry_attempt") or 0),
-    )
+    # Retry counts belong to the original turn, never to the session's
+    # latest call (which may be an unrelated, interleaved request).
+    attempt = int(meta.get("dead_turn_retry_attempt") or 0)
+    origin_id = meta.get("dead_turn_retry_origin_call_id") or str(call.pk)
+    if origin_id != str(call.pk):
+        origin = StructuredCall.objects.filter(pk=origin_id, session_id=call.session_id).first()
+        if origin is None:
+            attempt = max(attempt, 1)  # malformed/missing lineage fails closed
+        else:
+            attempt = max(
+                attempt, int(((origin.metadata or {}).get("dead_turn_retry_outbox") or {}).get("attempt") or 1)
+            )
 
     is_read_only, safety_reason = turn_is_verified_read_only(call, bot_loader=bot_loader)
     session = call.session
     with transaction.atomic():
         locked_session = ConversationSession.objects.select_for_update().get(pk=session.pk)
         session_meta = dict(locked_session.metadata or {})
-        scar_store = (
-            {}
-            if (prev is not None and prev.status == "completed")
-            else dict(session_meta.get("attention_dead_turn_scars") or {})
-        )
+        scars = dict(session_meta.get("attention_dead_turn_scars") or {})
+        scar_store = dict(scars.get(origin_id) or {})
         scope = f"bot:{session.bot_name}" if getattr(session, "bot_name", "") else ""
 
         policy = EscalationLadderPolicy(
@@ -324,7 +396,8 @@ def evaluate_dead_turn_escalation(
             },
         )
         result = escalate(policy, context)
-        session_meta["attention_dead_turn_scars"] = scar_store
+        scars[origin_id] = scar_store
+        session_meta["attention_dead_turn_scars"] = scars
         locked_session.metadata = session_meta
         locked_session.save(update_fields=["metadata"])
         session.metadata = session_meta

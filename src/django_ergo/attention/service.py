@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hmac
 import uuid
+from contextlib import suppress
 from typing import TYPE_CHECKING
 from typing import Any
 
@@ -41,6 +42,29 @@ def _item_model():
     return AttentionItem
 
 
+def _subject_ids(subject_id: Any) -> set[str]:
+    variants = {str(subject_id)}
+    try:
+        subject_uuid = uuid.UUID(str(subject_id))
+    except (ValueError, TypeError, AttributeError):
+        pass
+    else:
+        variants.update((str(subject_uuid), subject_uuid.hex))
+    return variants
+
+
+def _dispatch_transition(
+    event: str, item: Any, *, closing_subject: bool = False
+) -> None:
+    """Allow the subject adapter to consume pending work in this transaction."""
+    if event in TERMINAL_STATUSES:
+        adapter = get_subject_adapter(item.subject_type)
+        closed = getattr(adapter, "attention_closed", None)
+        if callable(closed):
+            closed(item, closing_subject=closing_subject)
+    dispatch_sinks(event, item)
+
+
 class AttentionInbox:
     """Service layer for emitting, querying, resolving, and closing attention items."""
 
@@ -74,6 +98,11 @@ class AttentionInbox:
                 context=context,
             )
         )
+        if idempotency_key:
+            # Canonicalize new idempotent UUID subjects so the database's
+            # uniqueness constraint also fences concurrent mixed encodings.
+            with suppress(ValueError, TypeError, AttributeError):
+                resolved_id = str(uuid.UUID(resolved_id))
         normalized_choices = list(choices or [])
         now = timezone.now()
 
@@ -83,7 +112,7 @@ class AttentionInbox:
                     item_cls.objects.select_for_update()
                     .filter(
                         subject_type=resolved_type,
-                        subject_id=resolved_id,
+                        subject_id__in=_subject_ids(resolved_id),
                         idempotency_key=idempotency_key,
                         status=STATUS_OPEN,
                     )
@@ -106,7 +135,7 @@ class AttentionInbox:
                                 "updated_at",
                             ]
                         )
-                        dispatch_sinks("expired", existing)
+                        _dispatch_transition("expired", existing)
                     else:
                         cls._apply_mutable_fields(
                             existing,
@@ -147,7 +176,7 @@ class AttentionInbox:
                     raise
                 existing = item_cls.objects.select_for_update().get(
                     subject_type=resolved_type,
-                    subject_id=resolved_id,
+                    subject_id__in=_subject_ids(resolved_id),
                     idempotency_key=idempotency_key,
                     status=STATUS_OPEN,
                 )
@@ -364,7 +393,7 @@ class AttentionInbox:
                     "updated_at",
                 ]
             )
-            dispatch_sinks("resolved", item)
+            _dispatch_transition("resolved", item)
             return item
 
     @classmethod
@@ -414,7 +443,7 @@ class AttentionInbox:
                     "updated_at",
                 ]
             )
-            dispatch_sinks("dismissed", item)
+            _dispatch_transition("dismissed", item)
             return item
 
     @classmethod
@@ -450,7 +479,7 @@ class AttentionInbox:
                     "updated_at",
                 ]
             )
-            dispatch_sinks("superseded", item)
+            _dispatch_transition("superseded", item)
             return item
 
     @classmethod
@@ -471,13 +500,7 @@ class AttentionInbox:
         now = timezone.now()
         payload = {"reason": reason} if reason else {}
 
-        subject_ids = {str(subject_id)}
-        try:
-            subject_uuid = uuid.UUID(str(subject_id))
-        except (ValueError, TypeError, AttributeError):
-            pass
-        else:
-            subject_ids.update((str(subject_uuid), subject_uuid.hex))
+        subject_ids = _subject_ids(subject_id)
 
         with transaction.atomic():
             items = list(
@@ -503,7 +526,7 @@ class AttentionInbox:
                         "updated_at",
                     ]
                 )
-                dispatch_sinks(status, item)
+                _dispatch_transition(status, item, closing_subject=True)
             return len(items)
 
     @classmethod
@@ -535,5 +558,5 @@ class AttentionInbox:
                         "updated_at",
                     ]
                 )
-                dispatch_sinks("expired", item)
+                _dispatch_transition("expired", item)
             return len(items)

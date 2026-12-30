@@ -557,7 +557,7 @@ async def _run_pre_seeds(pre_seeds: list[PreSeedCall]) -> list[SeededToolCall]:
             result = await sync_to_async(seed.handler, thread_sensitive=True)(
                 seed.tool_input
             )
-        except Exception:  # noqa: BLE001
+        except Exception:
             log.warning("pre-seed %r raised; skipping", seed.tool_name, exc_info=True)
             continue
         calls.append(
@@ -1683,12 +1683,48 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
                 else:
                     result, is_error = await run.run_tool(name, args, tool_id)
                 results.append((tool_id, result, is_error))
+                if name == "ergo_ask_human" and not is_error:
+                    attention = result
+                    if isinstance(attention, str):
+                        try:
+                            attention = json.loads(attention)
+                        except (TypeError, ValueError):
+                            attention = None
+                    if (
+                        isinstance(attention, dict)
+                        and attention.get("stage") == "blocking"
+                        and attention.get("id")
+                    ):
+                        call.metadata = {
+                            **(call.metadata or {}),
+                            "pending_attention": {
+                                **attention,
+                                "item_id": str(attention["id"]),
+                                "tool_use_id": tool_id,
+                                "tool_name": name,
+                            },
+                        }
+                        # Close every announced call without executing tools after
+                        # the human gate (including earlier deferred approvals).
+                        results.extend(
+                            (a.tool_use_id, _NOT_RUN, True) for a in approvals
+                        )
+                        approvals.clear()
+                        results.extend(
+                            (pending.tool_use["id"], _NOT_RUN, True)
+                            for pending in tool_events[index + 1 :]
+                        )
+                        call.status = StructuredCallStatus.AWAITING_APPROVAL
+                        finished = True
+                        break
             if interrupted:
                 if finished:
                     break
                 continue
             if results:
                 await transcript.append_tool_results(results)
+            if (call.metadata or {}).get("pending_attention"):
+                break
             if approvals:
                 call.status = StructuredCallStatus.AWAITING_APPROVAL
                 call.metadata = {
@@ -1826,7 +1862,14 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
         call.metadata = {**(call.metadata or {}), "budget": meter.summary(call)}
     await transcript.finish()
     call.error = call.error[:MAX_ERROR_CHARS]
-    await call.asave()
+    if (call.metadata or {}).get("pending_attention"):
+        # The optional bot bridge serializes persistence against item closure;
+        # structured calls never import the optional attention application.
+        from django_ergo.bots.attention import persist_attention_suspension
+
+        await sync_to_async(persist_attention_suspension, thread_sensitive=True)(call)
+    else:
+        await call.asave()
     if approvals:
         await sync_to_async(_lifecycle_approvals, thread_sensitive=True)(
             call, approvals, "blocker_created"
@@ -2816,6 +2859,9 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
     if call.status != StructuredCallStatus.AWAITING_APPROVAL:
         msg = f"Call {call.pk} is not waiting for approval"
         raise StructuredCallError(msg)
+    if (call.metadata or {}).get("pending_attention"):
+        msg = "Call is waiting for an attention decision"
+        raise StructuredCallError(msg)
     pending = (call.metadata or {}).get("pending_approvals", [])
     if revalidate_digest and (
         decisions
@@ -2972,6 +3018,14 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         msg = f"Call {call.pk} was already answered or superseded"
         raise StructuredCallError(msg)
     call.status = StructuredCallStatus.IN_PROGRESS
+    if (call.metadata or {}).get("attention_continuation", {}).get("state") in {
+        "pending",
+        "enqueued",
+    }:
+        call.metadata = {
+            **call.metadata,
+            "attention_continuation": {"state": "consumed"},
+        }
     call.updated_at = claimed_at
     batch = authenticated_approval_batch.get()
     if batch is not None:
@@ -3147,6 +3201,12 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 {"name": item["name"], "result": result, "is_error": error}
                 for item, (_, result, error) in zip(pending, results, strict=True)
             ],
+        )
+    resolution = (call.metadata or {}).get("attention_resolution")
+    if resolution:
+        await transcript.append_user(
+            "[Human attention decision]\n" + json.dumps(resolution, sort_keys=True),
+            system=True,
         )
     return await _loop(run)
 

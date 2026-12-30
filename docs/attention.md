@@ -98,8 +98,15 @@ AttentionInbox.resolve(item.id, resolved_by="ops-lead", expected_payload_hash=co
 ### 4. Ergonaut (Built-In Adoption)
 
 Ergonaut enables `"django_ergo.attention"` in `INSTALLED_APPS`:
-- **Bot tool (`ergo_ask_human`)**: Enabled automatically via `django_ergo.bots.attention`, binding structured items to `conversation_session` (`scope="bot:<bot_name>"`).
+- **Bot tool (`ergo_ask_human`)**: Enabled automatically via `django_ergo.bots.attention`, binding structured items to `conversation_session` (`scope="bot:<bot_name>"`). Blocking items suspend the structured call as `awaiting_approval` with `metadata.pending_attention`; remaining tools in that response are skipped. Advisory items continue normally. Resolving or dismissing the blocking item atomically consumes that pending state and schedules continuation with the structured human decision only after commit. Session closure cancels the suspension; stale or duplicate decisions cannot resume it twice.
 - **Session lifecycle & thread list**: `ergonaut.api.bots` batch-attaches open `AttentionItem`s (`attach_attention`, zero N+1), keeps `attention=False` / `waiting_for=""` on completed threads, and auto-closes open items on thread resolve/archive/completion.
 - **HTTP API**: `GET /api/attention/inbox`, `POST /api/attention/<id>/resolve`, `POST /api/attention/<id>/dismiss` (accessible with user session or Bearer API key; enforced by Ergonaut's ownership, `payload_hash`, and `choice_id` validator).
 - **CLI**: `ergonaut-remote inbox`, `ergonaut-remote attention-resolve`, `ergonaut-remote attention-dismiss`.
-- **Fail-safe crash recovery**: `recover_dead_turns` uses `EscalationLadderPolicy(max_auto_attempts=1)` to auto-retry a crashed turn **only** when zero mutating/approved/unknown tools executed (`turn_is_verified_read_only`), escalating immediately to a blocking `needs_human` `AttentionItem` otherwise or if the retry also crashes.
+- **Fail-safe crash recovery**: `recover_dead_turns` uses `EscalationLadderPolicy(max_auto_attempts=1)` to auto-retry a crashed turn **only** when recorded tools and the entire active skillset are verified read-only (`turn_is_verified_read_only`), escalating immediately to a blocking `needs_human` `AttentionItem` otherwise or if the retry also crashes. The failed call stores a durable `metadata.dead_turn_retry_outbox` before dispatch. Recovery reconciles pending dispatches and reservations or enqueued tasks older than two minutes, checking child calls and the session turn lock first. Dispatch has a two-publish budget; persistent broker failure or exhausted delivery attempts escalate to blocking human attention. Origin, parent, and attempt metadata follow the retry into its new structured call, so unrelated session calls cannot reset the one-retry limit.
+
+Subject adapters may implement `attention_closed(item, *, closing_subject=False)`
+to consume application state inside the item's closing transaction. Schedule any
+continuation with `transaction.on_commit`; `closing_subject=True` identifies bulk
+subject closure, which should cancel suspended work. Notification sinks remain
+independent and run after commit. UUID subject lookups accept both hyphenated and
+compact forms; new idempotent UUID subjects use the canonical hyphenated form.
