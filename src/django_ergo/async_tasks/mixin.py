@@ -2012,10 +2012,12 @@ def _is_cancel_requested_task(instance: models.Model, spec: AsyncTaskSpec) -> bo
         if lease is not None:
             return True
         return getattr(instance, spec.status_field) == AsyncTaskStatus.CANCELLED
+    db = instance._state.db or "default"  # noqa: SLF001
     if lease is not None:
         still_owned = (
-            type(instance)
-            .objects.filter(
+            type(instance)  # noqa: SLF001
+            ._default_manager.using(db)
+            .filter(
                 pk=instance.pk,
                 **{
                     spec.status_field: AsyncTaskStatus.IN_PROGRESS,
@@ -2027,8 +2029,9 @@ def _is_cancel_requested_task(instance: models.Model, spec: AsyncTaskSpec) -> bo
         )
         return not still_owned
     status = (
-        type(instance)
-        .objects.filter(pk=instance.pk)
+        type(instance)  # noqa: SLF001
+        ._default_manager.using(db)
+        .filter(pk=instance.pk)
         .values_list(spec.status_field, flat=True)
         .first()
     )

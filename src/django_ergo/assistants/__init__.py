@@ -41,6 +41,7 @@ __all__ = [
     "BatchState",
     "BatchStatus",
     "BatchSubmission",
+    "BotReplyAssistant",
     "FakeBatchClient",
     "FunctionToolkit",
     "GeminiBatchAdapter",
@@ -68,6 +69,7 @@ __all__ = [
     "arun_batch_continuation",
     "get_provider_batch_client",
     "is_zero_cash_mode",
+    "make_async_assistant_mixin",
     "normalize_batch_items",
     "poll_provider_batch_step",
     "record_provider_batch_cost",
@@ -124,6 +126,14 @@ _LAZY_PROVIDER_BATCH_EXPORTS = frozenset(
 
 
 def __getattr__(name: str):
+    if name == "BotReplyAssistant":
+        from django_ergo.assistants.bot_reply import BotReplyAssistant
+
+        return BotReplyAssistant
+    if name == "make_async_assistant_mixin":
+        from django_ergo.assistants.async_task import make_async_assistant_mixin
+
+        return make_async_assistant_mixin
     if name in _LAZY_BATCH_EXPORTS:
         from django_ergo.assistants import batch
 
