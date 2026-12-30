@@ -46,9 +46,10 @@ import time
 import uuid
 
 from asgiref.sync import async_to_sync
-from celery import shared_task
 from django.apps import apps
 from django_ergo.daemon import start_daemon
+
+from ergonaut.task_adapter import shared_task
 
 logger = logging.getLogger(__name__)
 
@@ -1548,7 +1549,7 @@ def resume_workers() -> int:
         Q(next_poll_at__lt=now - timezone.timedelta(minutes=3))
         | Q(next_poll_at__isnull=True, created_at__lt=now - timezone.timedelta(minutes=3)),
         status__in=["queued", "running"],
-    )
+    ).exclude(function__startswith="spoke:")  # Externally driven workers have no local runner.
     count = 0
     for worker in overdue[:100]:
         workers.schedule(worker, 0)

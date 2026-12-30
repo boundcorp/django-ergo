@@ -498,6 +498,10 @@ class Toolkit(ABC):
         """Opt in only when execution revalidates mutable authority under its own locks."""
         return False
 
+    def active_skill_names(self) -> list[str]:
+        """Return active skill names exposed by this toolkit for telemetry."""
+        return []
+
     def tool_revision(self, tool_name: str) -> str:
         """Deterministic digest of this tool's implementation and configuration."""
         if not self.has_tool(tool_name):

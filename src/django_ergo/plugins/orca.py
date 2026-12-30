@@ -86,6 +86,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from django_ergo.bots import wakes
 from django_ergo.bots.agents import AgentCheck
 from django_ergo.bots.agents import AgentManager
 from django_ergo.bots.agents import AgentQuestion
@@ -104,6 +105,9 @@ from django_ergo.plugins._common import clip
 from django_ergo.plugins._common import is_secret
 from django_ergo.plugins._common import record_agent_usage
 from django_ergo.plugins._common import trim
+from django_ergo.plugins.orca_wake_gate import orca_pre_wake_gate
+from django_ergo.plugins.orca_wake_gate import orca_pre_wake_gate_applies
+from django_ergo.plugins.orca_wake_gate import orca_pre_wake_gate_recheck
 from django_ergo.protected_env import scrubbed_env
 
 if TYPE_CHECKING:
@@ -642,6 +646,8 @@ class OrcaPlugin(BotPlugin):
                 msg = "Scoped Orca cannot be combined with bash or local_shell"
                 raise ValueError(msg)
         self.manager = OrcaAgents(self)
+        self.liveness_client = getattr(self, "liveness_client", None)
+        register_wake_liveness_gate()
 
     def argv(self, args: list[str]) -> list[str]:
         args = [str(a) for a in args]
@@ -980,13 +986,13 @@ class OrcaPlugin(BotPlugin):
 
     # -- supervised Orca workers as thread Workers ---------------------------
 
-    def cli_json(self, args: list[str]) -> dict:
+    def cli_json(self, args: list[str], *, timeout: float | None = None) -> dict:
         """Run a CLI command and return its JSON result; raise with Orca's error."""
         proc = subprocess.run(  # noqa: S603 — argv list, no shell
             self.argv(args),
             capture_output=True,
             text=True,
-            timeout=self.timeout,
+            timeout=self.timeout if timeout is None else timeout,
             check=False,
             env=scrubbed_env(),
         )
@@ -1146,15 +1152,25 @@ class OrcaPlugin(BotPlugin):
 
     epoch = staticmethod(_epoch)
 
-    def worker_show_full(self, dispatch: str) -> dict:
+    def worker_show_full(self, dispatch: str, *, timeout: float | None = None) -> dict:
         """``worker-show`` with the full projection; older Orca prints it by
         default and doesn't know ``--full``."""
         args = ["orchestration", "worker-show", "--dispatch", dispatch]
+        started = time.monotonic() if timeout is not None else None
         try:
-            return self.cli_json([*args, "--full"])
+            return self.cli_json(
+                [*args, "--full"],
+                **({"timeout": timeout} if timeout is not None else {}),
+            )
         except OrcaError as exc:
             if "Unknown flag --full" not in str(exc):
                 raise
+            if timeout is not None:
+                remaining = timeout - (time.monotonic() - started)
+                if remaining <= 0:
+                    msg = "Orca worker-show timeout exceeded"
+                    raise TimeoutError(msg) from exc
+                return self.cli_json(args, timeout=remaining)
             return self.cli_json(args)
 
     def resolved_worktree(self, selector: str) -> tuple[str, str | None]:
@@ -5013,3 +5029,16 @@ class OrcaAgents(AgentManager):
             "run": args.get("run", ""),
             "task": (worker.state or {}).get("task", ""),
         }
+
+
+def register_wake_liveness_gate() -> None:
+    """Register Orca's pre-wake liveness gate with ``django_ergo.bots.wakes``."""
+    wakes.register_pre_wake_gate(
+        "orca",
+        orca_pre_wake_gate,
+        applies=orca_pre_wake_gate_applies,
+        recheck=orca_pre_wake_gate_recheck,
+    )
+
+
+register_wake_liveness_gate()

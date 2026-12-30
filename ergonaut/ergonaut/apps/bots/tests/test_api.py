@@ -2378,6 +2378,247 @@ def test_context_snapshot_compactions_and_visibility(client, cook, use_bots):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_delegated_context_endpoints_and_context_out(client, cook, use_bots):
+    from types import SimpleNamespace
+
+    from django_ergo.bots.skillset import SkillDef, SkillSet
+    from django_ergo.conversation.delegate import _delegate_context
+    from django_ergo.conversation.models import ConversationSession, StructuredCall
+
+    from ergonaut.api.bots import context_out
+
+    use_bots(say("hi"))
+    session_id = post(client, "/api/bots/kitchen/root").json()["id"]
+    session = ConversationSession.objects.get(pk=session_id)
+    kit = SkillSet(None, [SkillDef("history", ""), SkillDef("pantry", "")], state={"pantry": 0})
+    run = SimpleNamespace(
+        toolkits=[kit],
+        tool_schemas=[{}, {}, {}],
+        transcript=SimpleNamespace(
+            sections=[
+                {"title": "This chat", "tokens": 12, "text": "SUPER_SECRET_PROMPT_TEXT", "complete": True},
+                {"title": "Skills", "tokens": 8, "text": "SUPER_SECRET_SKILLS_TEXT", "complete": True},
+            ]
+        ),
+    )
+    delegated_ctx = _delegate_context(
+        run,
+        "SUPER_SECRET_USER_PROMPT",
+        "SUPER_SECRET_RULES",
+        {"largest_request_tokens": 420},
+        num_turns=2,
+    )
+    call = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        engine_type="antigravity",
+        input_tokens=500,
+        cache_read_input_tokens=100,
+        metadata={"context": delegated_ctx},
+    )
+
+    out = context_out(call)
+    assert out is not None
+    assert out["section_tokens"] == 20
+    assert isinstance(out["section_tokens"], int)
+    assert out["section_tokens_by_title"] == {"This chat": 12, "Skills": 8}
+    assert out["tool_count"] == 3
+    assert out["active_skills"] == ["history", "pantry"]
+    assert out["prompt_chars"] == len("SUPER_SECRET_USER_PROMPT") + len("SUPER_SECRET_RULES")
+    assert out["prompt_tokens"] == 600
+    assert out["request_tokens"] == 420
+    assert out["requests"] == 2
+    assert all("text" not in s for s in out["sections"])
+    assert "SUPER_SECRET" not in json.dumps(out)
+
+    session_payload = client.get(f"/api/sessions/{session_id}").json()
+    session_call = next(c for c in session_payload["calls"] if c["id"] == str(call.pk))
+    assert session_call["context"]["section_tokens"] == 20
+    assert session_call["context"]["section_tokens_by_title"] == {"This chat": 12, "Skills": 8}
+    assert "SUPER_SECRET" not in json.dumps(session_call["context"])
+
+    ctx_resp = client.get(f"/api/calls/{call.pk}/context").json()
+    assert ctx_resp["section_tokens"] == 20
+    assert ctx_resp["section_tokens_by_title"] == {"This chat": 12, "Skills": 8}
+    assert ctx_resp["tool_count"] == 3
+    assert ctx_resp["active_skills"] == ["history", "pantry"]
+    assert ctx_resp["prompt_chars"] == out["prompt_chars"]
+    assert ctx_resp["prompt_tokens"] == 600
+    assert ctx_resp["request_tokens"] == 420
+    assert ctx_resp["requests"] == 2
+    assert [s["title"] for s in ctx_resp["sections"]] == ["This chat", "Skills"]
+    assert all("text" not in s for s in ctx_resp["sections"])
+    assert "SUPER_SECRET" not in json.dumps(ctx_resp)
+
+
+@pytest.mark.django_db(transaction=True)
+def test_malformed_context_metadata_is_normalized_in_context_endpoints(client, cook, use_bots):
+    from django_ergo.conversation.models import ConversationSession, StructuredCall
+
+    from ergonaut.api.bots import context_out
+
+    use_bots(say("hi"))
+    session_id = post(client, "/api/bots/kitchen/root").json()["id"]
+    session = ConversationSession.objects.get(pk=session_id)
+
+    non_dict_ctx = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        metadata={"context": "bad-string"},
+    )
+    assert context_out(non_dict_ctx) is None
+    resp = client.get(f"/api/calls/{non_dict_ctx.pk}/context")
+    assert resp.status_code == 200
+    assert resp.json() is None
+
+    bad_sections_int = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        metadata={"context": {"sections": 42, "section_tokens": {"Skills": 7, "Bool": True, "Str": "5"}}},
+    )
+    out_int = context_out(bad_sections_int)
+    assert out_int["sections"] == []
+    assert out_int["section_tokens"] == 7
+    assert out_int["section_tokens_by_title"] == {"Skills": 7}
+    resp_int = client.get(f"/api/calls/{bad_sections_int.pk}/context")
+    assert resp_int.status_code == 200
+    assert resp_int.json()["sections"] == []
+    assert resp_int.json()["section_tokens"] == 7
+
+    bad_sections_str = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        metadata={
+            "context": {
+                "sections": "oops",
+                "compaction": "not-a-dict",
+                "active_skills": "not-a-list",
+            }
+        },
+    )
+    out_str = context_out(bad_sections_str)
+    assert out_str["sections"] == []
+    assert out_str["section_tokens"] == 0
+    assert out_str["compaction"] is None
+    assert "active_skills" not in out_str
+    resp_str = client.get(f"/api/calls/{bad_sections_str.pk}/context")
+    assert resp_str.status_code == 200
+    assert resp_str.json()["sections"] == []
+    assert resp_str.json()["compaction"] is None
+
+    mixed_sections = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        input_tokens=10,
+        metadata={
+            "context": {
+                "sections": [
+                    "non-dict-entry",
+                    42,
+                    {"title": "Valid", "tokens": 11, "complete": False, "text": "body-text"},
+                    {"title": 999, "tokens": None, "text": 123},
+                    {"tokens": True},
+                    {"title": "BadTokens", "tokens": "99", "complete": None},
+                ],
+                "active_skills": ["history", 123, None, "pantry"],
+                "compaction": {"id": "not-a-uuid", "upto_sequence": 3},
+                "prompt_chars": True,
+            }
+        },
+    )
+    out_mixed = context_out(mixed_sections)
+    assert out_mixed["sections"] == [
+        {"title": "Valid", "tokens": 11, "complete": False},
+        {"title": "", "tokens": 0, "complete": True},
+        {"title": "", "tokens": 0, "complete": True},
+        {"title": "BadTokens", "tokens": 0, "complete": True},
+    ]
+    assert out_mixed["section_tokens"] == 11
+    assert out_mixed["active_skills"] == ["history", "pantry"]
+    assert "prompt_chars" not in out_mixed
+
+    session_payload = client.get(f"/api/sessions/{session_id}").json()
+    for call_id in (non_dict_ctx.pk, bad_sections_int.pk, bad_sections_str.pk, mixed_sections.pk):
+        assert any(c["id"] == str(call_id) for c in session_payload["calls"])
+    mixed_session_call = next(c for c in session_payload["calls"] if c["id"] == str(mixed_sections.pk))
+    assert mixed_session_call["context"]["sections"] == out_mixed["sections"]
+
+    resp_mixed = client.get(f"/api/calls/{mixed_sections.pk}/context")
+    assert resp_mixed.status_code == 200
+    mixed_json = resp_mixed.json()
+    assert mixed_json["sections"] == [
+        {"title": "Valid", "tokens": 11, "complete": False, "text": "body-text"},
+        {"title": "", "tokens": 0, "complete": True},
+        {"title": "", "tokens": 0, "complete": True},
+        {"title": "BadTokens", "tokens": 0, "complete": True},
+    ]
+    assert mixed_json["section_tokens"] == 11
+    assert mixed_json["active_skills"] == ["history", "pantry"]
+    assert mixed_json["compaction"] == {
+        "id": "not-a-uuid",
+        "upto_sequence": 3,
+        "message_count": None,
+        "reason": "",
+        "created_at": "",
+        "summary": "",
+    }
+
+
+@pytest.mark.django_db(transaction=True)
+def test_malformed_nested_context_is_safe_in_context_endpoints(client, cook, use_bots):
+    from django_ergo.conversation.models import ConversationSession, StructuredCall
+
+    use_bots(say("hi"))
+    session_id = post(client, "/api/bots/kitchen/root").json()["id"]
+    call = StructuredCall.objects.create(
+        user=cook,
+        session=ConversationSession.objects.get(pk=session_id),
+        kind="chat_reply",
+        metadata={
+            "context": {
+                "compaction": {
+                    "reason": {},
+                    "upto_sequence": {},
+                    "message_count": True,
+                    "created_at": [],
+                    "id": {},
+                    "summary": {},
+                },
+                "native_messages": {"count": {}, "first_sequence": []},
+                "context_window": {},
+                "estimated_tokens": True,
+                "compact_at_tokens": [],
+                "stubbed_results": "2",
+            }
+        },
+    )
+    session = client.get(f"/api/sessions/{session_id}").json()
+    session_context = next(c["context"] for c in session["calls"] if c["id"] == str(call.pk))
+    detail = client.get(f"/api/calls/{call.pk}").json()["context"]
+    response = client.get(f"/api/calls/{call.pk}/context")
+    assert response.status_code == 200
+    for context in (session_context, detail, response.json()):
+        assert context["native_messages"] is None
+        assert context["compaction"] == {
+            "id": None,
+            "upto_sequence": None,
+            "message_count": None,
+            "reason": "",
+            "created_at": "",
+            "summary": "",
+        }
+        assert all(
+            context[key] is None
+            for key in ("context_window", "estimated_tokens", "compact_at_tokens", "stubbed_results")
+        )
+
+
+@pytest.mark.django_db(transaction=True)
 def test_routing_page_shows_tiers_and_admins_set_the_priorities(client, cook, use_bots, monkeypatch):
     from django_ergo.bots.providers import Providers
     from django_ergo.conversation.models import RoutingText

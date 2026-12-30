@@ -60,6 +60,14 @@ DEFAULTS = {
     "GEMINI_API_KEY_ENV": "",
     "DECISIONS_API_KEY": "",
     "GEMINI_WEEKLY_BUDGET_USD": "40",
+    # Smart pre-wake worker liveness gate (enabled by default whenever a Decisions
+    # provider is configured; emergency kill-switch only).
+    "WAKE_LIVENESS_GATE_ENABLED": True,
+    "WAKE_LIVENESS_MIN_CONFIDENCE": 0.80,
+    "WAKE_LIVENESS_MAX_EXTENSIONS": 12,
+    "WAKE_LIVENESS_MAX_WALL_CLOCK_SECONDS": 4 * 60 * 60,
+    "WAKE_LIVENESS_DEFAULT_EXTENSION_SECONDS": 5 * 60,
+    "WAKE_LIVENESS_DECISIONS_MODEL": "",
     # Host-wide Anthropic credential selector: the name of the environment
     # variable ClaudeAPIEngine reads when its config has no api_key_env. When
     # set, a missing or empty key fails closed (AuthenticationError) and

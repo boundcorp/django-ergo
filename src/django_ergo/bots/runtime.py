@@ -1809,6 +1809,7 @@ class Bot:
 
         ctx = self.tool_context(session)
         ctx.turn = dict(turn or {})
+        message = ctx.turn.pop("_skill_message", "")
         chat = self.chat_name(session)
         always = set(
             self.definition.chat(chat).skills if chat else self.definition.thread_skills
@@ -1839,11 +1840,12 @@ class Bot:
             permitted = allowed | {ALWAYS}
             skill_defs = [s for s in skill_defs if s.name in permitted]
             always &= permitted
-            state = (
-                {k: v for k, v in state.items() if k in permitted}
-                if isinstance(state, dict)
-                else {}
-            )
+            if isinstance(state, dict):
+                state = {k: v for k, v in state.items() if k in permitted}
+            elif isinstance(state, list):
+                state = [name for name in state if name in permitted]
+            else:
+                state = {}
             # Restricted turns must neither see nor overwrite super_admin skill state.
             persist_fn = None
 
@@ -1851,6 +1853,7 @@ class Bot:
             ctx,
             skill_defs,
             offered=_service_turn_tools(ctx),
+            message=message,
             always=always,
             unload_after_turns=self.definition.unload_after_turns,
             turn=turn_count,
@@ -1890,7 +1893,7 @@ class Bot:
     def toolkits(self, session: ConversationSession) -> list[Toolkit]:
         return [self.skillset(session)]
 
-    def context_builder(  # noqa: C901
+    def context_builder(
         self,
         session: ConversationSession,
         message: str,
@@ -1964,8 +1967,7 @@ class Bot:
                 # Not a skill (e.g. telegram): its context is always on.
                 for source in plugin.context_sources(ctx, message) or []:
                     builder.add(source)
-        for source in skills.context_sources(message):
-            builder.add(source)
+        builder.add_dynamic(lambda: skills.context_sources(message))
         return builder
 
     async def _prepare(
@@ -1981,7 +1983,9 @@ class Bot:
             _ = session.user
             self._refresh_instructions(session)
             self._refresh_compaction(session)
-            skillset = self.skillset(session, turn=turn)
+            skillset = self.skillset(
+                session, turn={**(turn or {}), "_skill_message": message}
+            )
             return [skillset], self.context_builder(
                 session, message, skillset, incoming=incoming, turn=turn
             )
@@ -2198,6 +2202,7 @@ class Bot:
                 for source in builder.sources
                 if not isinstance(source, OverviewSource)
             ]
+            builder.exclude_type(OverviewSource)
             metadata["context_policy"] = "current_chat_only"
         from django_ergo.bots.recurring_reply import apply_notification_policy
 

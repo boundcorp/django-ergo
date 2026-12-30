@@ -33,6 +33,12 @@ SCRIPT = django_ergo.bots.__path__[0] + "/skill_library/ergo-client/scripts/ergo
 
 
 @pytest.fixture(autouse=True)
+def _disable_external_auto_tagging(monkeypatch):
+    # Attention tests must not start unrelated background DB work or use host credentials.
+    monkeypatch.setattr("django_ergo.decisions.client.resolve_decisions_api_key", lambda: "")
+
+
+@pytest.fixture(autouse=True)
 def _ensure_admission_drain_singleton(request):
     marker = request.node.get_closest_marker("django_db")
     if marker is not None:

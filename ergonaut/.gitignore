@@ -22,3 +22,6 @@ coverage.xml
 
 .settings
 .venv
+
+/ergonaut/frontend_dist/
+/dist/
