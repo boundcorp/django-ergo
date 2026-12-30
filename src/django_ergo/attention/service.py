@@ -13,6 +13,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from django_ergo.attention.adapters import _RESOLUTION_ACTION
+from django_ergo.attention.adapters import authorize_resolution
 from django_ergo.attention.adapters import get_subject_adapter
 from django_ergo.attention.adapters import validate_resolution
 from django_ergo.attention.sinks import dispatch_sinks
@@ -339,13 +340,14 @@ class AttentionInbox:
         }
 
     @classmethod
-    def resolve(
+    def resolve(  # noqa: PLR0913
         cls,
         item_id: Any,
         *,
         resolved_by: str = "",
         resolution_payload: dict[str, Any] | None = None,
         expected_payload_hash: str | None = None,
+        require_payload_hash: bool = False,
         principal: Any = None,
     ) -> AttentionItem:
         """Atomically validate and resolve an open AttentionItem."""
@@ -355,6 +357,7 @@ class AttentionInbox:
 
         with transaction.atomic():
             item = item_cls.objects.select_for_update().get(pk=item_id)
+            authorize_resolution(item, resolved_by=resolved_by, principal=principal)
             if item.status != STATUS_OPEN:
                 msg = f"Attention item {item.pk} is already {item.status!r}"
                 raise AttentionStateError(msg)
@@ -367,6 +370,10 @@ class AttentionInbox:
                 ):
                     msg = f"Payload hash mismatch for attention item {item.pk}"
                     raise AttentionPayloadHashError(msg)
+
+            elif require_payload_hash and item.payload_hash:
+                msg = f"Payload hash required for attention item {item.pk}"
+                raise AttentionPayloadHashError(msg)
 
             token = _RESOLUTION_ACTION.set("resolve")
             try:
@@ -415,8 +422,12 @@ class AttentionInbox:
 
         with transaction.atomic():
             item = item_cls.objects.select_for_update().get(pk=item_id)
+            authorize_resolution(item, resolved_by=resolved_by, principal=principal)
             if item.status != STATUS_OPEN:
                 msg = f"Attention item {item.pk} is already {item.status!r}"
+                raise AttentionStateError(msg)
+            if item.is_expired(now):
+                msg = f"Attention item {item.pk} has expired"
                 raise AttentionStateError(msg)
             token = _RESOLUTION_ACTION.set("dismiss")
             try:

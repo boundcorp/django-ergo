@@ -251,12 +251,12 @@ def attention_skills() -> list[SkillDef]:
     ]
 
 
-def persist_attention_suspension(call) -> None:
+def persist_attention_suspension(call, *, update_fields=None) -> None:
     """Publish the suspended call atomically against an early human decision."""
     from django.db import transaction
 
     if not is_attention_installed():
-        call.save()
+        call.save(update_fields=update_fields)
         return
     from django_ergo.attention.adapters import get_subject_adapter
     from django_ergo.attention.models import AttentionItem
@@ -264,7 +264,7 @@ def persist_attention_suspension(call) -> None:
     with transaction.atomic():
         pending = call.metadata["pending_attention"]
         item = AttentionItem.objects.select_for_update().get(pk=pending["item_id"])
-        call.save()
+        call.save(update_fields=update_fields)
         if item.status != "open":
             adapter = get_subject_adapter(item.subject_type)
             closed = getattr(adapter, "attention_closed", None)

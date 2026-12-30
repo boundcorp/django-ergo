@@ -99,16 +99,13 @@ class ConversationSessionSubjectAdapter:
             call.save(update_fields=["metadata", "status", "updated_at"])
 
 
-def ergonaut_resolution_validator(
+def ergonaut_resolution_authorizer(
     item: Any,
     *,
     resolved_by: str = "",  # noqa: ARG001
-    resolution_payload: dict[str, Any] | None = None,
     principal: Any = None,
 ) -> None:
-    """Enforce Ergonaut principal ownership and typed choice validation."""
-    from django_ergo.attention.adapters import current_resolution_action
-    from django_ergo.attention.types import AttentionValidationError
+    """Check ownership before the inbox reveals state, expiry or payload hashes."""
     from django_ergo.conversation.models import ConversationSession
 
     if (
@@ -137,6 +134,31 @@ def ergonaut_resolution_validator(
         if not authorized:
             msg = "You do not have permission to act on this attention item"
             raise PermissionError(msg)
+
+
+def ergonaut_resolution_validator(
+    item: Any,
+    *,
+    resolved_by: str = "",
+    resolution_payload: dict[str, Any] | None = None,
+    principal: Any = None,
+) -> None:
+    """Keep direct validator calls authorized as well as validating choices."""
+    ergonaut_resolution_authorizer(item, resolved_by=resolved_by, principal=principal)
+    ergonaut_choice_validator(item, resolution_payload=resolution_payload)
+
+
+def ergonaut_choice_validator(
+    item: Any,
+    *,
+    resolved_by: str = "",  # noqa: ARG001
+    resolution_payload: dict[str, Any] | None = None,
+    principal: Any = None,  # noqa: ARG001
+) -> None:
+    """Validate the answer after authorization and conflict checks have passed."""
+    from django_ergo.attention.adapters import current_resolution_action
+    from django_ergo.attention.types import AttentionValidationError
+
     if current_resolution_action() == "resolve" and item.choices:
         valid_ids = [
             str(choice.get("id"))
@@ -184,6 +206,7 @@ def register_attention_integration() -> None:
     from django.db.models.signals import post_save
     from django_ergo.attention.adapters import (
         bind_auto_close_signal,
+        register_resolution_authorizer,
         register_resolution_validator,
         register_subject_adapter,
     )
@@ -196,7 +219,8 @@ def register_attention_integration() -> None:
         dispatch_uid="ergonaut-session-attention-cancel-continuation",
     )
     register_subject_adapter(SUBJECT_TYPE_SESSION, ConversationSessionSubjectAdapter())
-    register_resolution_validator("ergonaut-principal-and-choices", ergonaut_resolution_validator)
+    register_resolution_authorizer("ergonaut-principal", ergonaut_resolution_authorizer)
+    register_resolution_validator("ergonaut-principal-and-choices", ergonaut_choice_validator)
     bind_auto_close_signal(
         ConversationSession,
         subject_type=SUBJECT_TYPE_SESSION,

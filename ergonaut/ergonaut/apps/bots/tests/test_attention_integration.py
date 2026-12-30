@@ -1046,7 +1046,8 @@ def test_attention_continuation_reconciles_broker_failure(cook, monkeypatch, dja
 
 
 @pytest.mark.django_db(transaction=True)
-def test_attention_decision_before_suspension_persistence(cook, kitchen_bot, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("approval_resumed", [False, True])
+def test_attention_decision_before_suspension_persistence(cook, kitchen_bot, monkeypatch, approval_resumed):  # noqa: F811
     from asgiref.sync import async_to_sync
 
     from ergonaut.apps.bots.tests.fakes import tool_call
@@ -1064,7 +1065,21 @@ def test_attention_decision_before_suspension_persistence(cook, kitchen_bot, mon
         return item
 
     monkeypatch.setattr(AttentionInbox, "emit", emit_then_dismiss)
-    result = async_to_sync(registry.get("kitchen").ask)(session, "Ask first")
+    bot = registry.get("kitchen")
+    if approval_resumed:
+        from django_ergo.conversation.structured import _Run
+
+        original_needs_approval = _Run.needs_approval
+        monkeypatch.setattr(
+            _Run,
+            "needs_approval",
+            lambda run, name: name == "ergo_ask_human" or original_needs_approval(run, name),
+        )
+    result = async_to_sync(bot.ask)(session, "Ask first")
+    if approval_resumed:
+        assert "pending_attention" not in result.call.metadata
+        decisions = {item["id"]: True for item in result.call.metadata["pending_approvals"]}
+        result = async_to_sync(bot.resume)(session, decisions, call_id=str(result.call.pk))
     assert result.needs_approval  # the decision's continuation is still pending
     assert len(sdk.calls) == 1
     assert len(enqueued) == 1
@@ -1077,3 +1092,259 @@ def test_attention_decision_before_suspension_persistence(cook, kitchen_bot, mon
     call.refresh_from_db()
     assert call.status == "completed", call.error
     assert len(sdk.calls) == 2
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("action", ["resolve", "dismiss"])
+@pytest.mark.parametrize("state", ["open", "resolved", "dismissed", "expired"])
+@pytest.mark.parametrize("supplied_hash", [None, "", "wrong", "correct"])
+def test_attention_api_authorization_precedes_conflicts(client, cook, action, state, supplied_hash):  # noqa: F811
+    other = get_user_model().objects.create_user("intruder")
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    item = AttentionInbox.emit(
+        subject_type="conversation_session", subject_id=str(session.pk), title="Private", payload_hash="correct"
+    )
+    if state == "expired":
+        item.expires_at = timezone.now() - timezone.timedelta(seconds=1)
+    else:
+        item.status = state
+    item.save()
+    client.force_login(other)
+    response = client.post(
+        f"/api/attention/{item.pk}/{action}",
+        data=json.dumps({"payload_hash": supplied_hash}),
+        content_type="application/json",
+    )
+    assert response.status_code == 403, response.content
+    item.refresh_from_db()
+    assert item.status == ("open" if state == "expired" else state)
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("stored_hash", ["", "correct"])
+@pytest.mark.parametrize("supplied_hash", [None, "", "wrong", "correct"])
+def test_attention_api_requires_locked_hash(client, cook, stored_hash, supplied_hash):  # noqa: F811
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    item = AttentionInbox.emit(
+        subject_type="conversation_session",
+        subject_id=str(session.pk),
+        title="Private",
+        payload_hash=stored_hash,
+        choices=[{"id": "yes", "label": "Yes"}],
+    )
+    client.force_login(cook)
+    payload = {"payload_hash": supplied_hash, "choice_id": "yes"}
+    with CaptureQueriesContext(connection) as queries:
+        response = client.post(
+            f"/api/attention/{item.pk}/resolve",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+    item_reads = [
+        query["sql"]
+        for query in queries
+        if query["sql"].startswith("SELECT") and f'"{AttentionItem._meta.db_table}"' in query["sql"]
+    ]
+    assert len(item_reads) == 1
+    assert "FOR UPDATE" in item_reads[0]
+    expected = 200 if (supplied_hash or "") == stored_hash else 409
+    assert response.status_code == expected, response.content
+    item.refresh_from_db()
+    assert item.status == ("resolved" if expected == 200 else "open")
+    if expected == 200:
+        again = client.post(
+            f"/api/attention/{item.pk}/resolve",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        assert again.status_code == 409
+
+
+@pytest.mark.django_db
+def test_attention_disabled_recovery_does_not_query(monkeypatch, django_assert_num_queries):
+    original = tasks.apps.is_installed
+    monkeypatch.setattr(
+        tasks.apps, "is_installed", lambda name: False if name == "django_ergo.attention" else original(name)
+    )
+    with django_assert_num_queries(0):
+        assert tasks.reconcile_attention_continuations() is None
+        assert tasks.reconcile_dead_turn_retries() == 0
+        assert tasks.continue_attention("not-a-call") is False
+        assert tasks.dispatch_dead_turn_retry("not-a-call") is False
+        assert tasks.answer_attention(None, "not-a-call") is None
+        assert tasks.attention_waiting("not-a-session") is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_local_recovery_reconciles_attention_and_dead_retry_without_redis(cook, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("ERGONAUT_RUNTIME", "local")
+    monkeypatch.setattr(tasks, "redis_client", lambda: None)
+    tasks._RECOVERY_CURSORS.clear()
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    call = StructuredCall.objects.create(
+        kind="chat_reply",
+        session=session,
+        user=cook,
+        status="awaiting_approval",
+        metadata={"attention_continuation": {"state": "pending"}},
+    )
+    retry_session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    retry = StructuredCall.objects.create(kind="chat_reply", session=retry_session, user=cook, status="failed")
+    retry.metadata = {
+        "dead_turn_retry_outbox": {
+            "state": "pending",
+            "origin_call_id": str(retry.pk),
+            "parent_call_id": str(retry.pk),
+            "session_id": str(retry_session.pk),
+            "attempt": 1,
+            "prompt": "Try again",
+        }
+    }
+    retry.save(update_fields=["metadata"])
+    dispatched = []
+    monkeypatch.setattr(tasks, "_dispatch", lambda *args, **kwargs: dispatched.append((args, kwargs)))
+    assert tasks.turn_running(session.pk) is False
+    assert tasks.recover_dead_turns() == 1
+    call.refresh_from_db()
+    retry.refresh_from_db()
+    assert call.metadata["attention_continuation"]["state"] == "enqueued"
+    assert retry.metadata["dead_turn_retry_outbox"]["state"] == "enqueued"
+    assert len(dispatched) == 2
+    tasks.recover_dead_turns()
+    assert len(dispatched) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("error_type", [RuntimeError, ValueError, LookupError, KeyError, "structured"])
+@pytest.mark.parametrize("during_resume", [False, True])
+def test_preclaim_attention_failures_are_bounded_and_unblock_session(cook, monkeypatch, error_type, during_resume):  # noqa: F811
+    from django_ergo.conversation.structured import StructuredCallError
+
+    if error_type == "structured":
+        error_type = StructuredCallError
+    monkeypatch.setattr(tasks, "redis_client", lambda: None)
+    session = ConversationSession.objects.create(user=cook, bot_name="missing-bot")
+    call = StructuredCall.objects.create(
+        kind="chat_reply",
+        session=session,
+        user=cook,
+        status="awaiting_approval",
+        metadata={"attention_continuation": {"state": "pending", "tracking": "keep"}},
+    )
+
+    async def broken_resume(*args, **kwargs):
+        raise error_type("cannot load bot")
+
+    def broken_bot(session):
+        from types import SimpleNamespace
+
+        if during_resume:
+            return SimpleNamespace(resume=broken_resume)
+        raise error_type("cannot load bot")
+
+    monkeypatch.setattr(tasks, "loaded_bot", broken_bot)
+    enqueued = []
+    monkeypatch.setattr(tasks, "_dispatch", lambda *args, **kwargs: enqueued.append((args, kwargs)))
+    retryable = error_type is RuntimeError or (during_resume and error_type is not StructuredCallError)
+    limit = tasks.ATTENTION_CONTINUATION_MAX_ATTEMPTS if retryable else 1
+    for attempt in range(1, limit + 1):
+        assert tasks.continue_attention(str(call.pk))
+        tasks.answer_attention(session, str(call.pk))
+        call.refresh_from_db()
+        cont = call.metadata["attention_continuation"]
+        assert cont["attempts"] == attempt
+        assert cont["tracking"] == "keep"
+        assert cont["error"] == f"{error_type.__name__}: {error_type('cannot load bot')}"
+    assert call.status == "failed"
+    assert call.error == cont["error"]
+    assert cont["state"] == "failed"
+    enqueued.clear()
+    tasks.reconcile_attention_continuations()
+    assert enqueued == []
+    assert tasks.continue_attention(str(call.pk)) is False
+    # Failed continuations no longer trigger queue_inbox_turn's approval guard.
+    assert tasks.queue_inbox_turn(str(session.pk)) is True
+    assert len(enqueued) == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_transient_preclaim_attention_error_preserves_attempts_and_resumes(cook, kitchen_bot, monkeypatch):  # noqa: F811
+    from asgiref.sync import async_to_sync
+
+    from ergonaut.apps.bots.tests.fakes import tool_call
+
+    registry, sdk = kitchen_bot(tool_call("ergo_ask_human", {"title": "Wait"}), say("Resumed"))
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    bot = registry.get("kitchen")
+    monkeypatch.setattr(tasks, "redis_client", lambda: None)
+    call = async_to_sync(bot.ask)(session, "Ask").call
+    monkeypatch.setattr(tasks, "_dispatch", lambda *args, **kwargs: None)
+    item = AttentionItem.objects.get(subject_id=str(session.pk))
+    AttentionInbox.resolve(item.pk, principal=cook)
+
+    def unavailable(session):
+        raise RuntimeError("temporary failure")
+
+    monkeypatch.setattr(tasks, "loaded_bot", unavailable)
+    tasks.answer_attention(session, str(call.pk))
+    call.refresh_from_db()
+    assert call.metadata["attention_continuation"]["attempts"] == 1
+    assert call.metadata["attention_continuation"]["state"] == "pending"
+
+    def broker_down(*args, **kwargs):
+        raise ConnectionError("broker down")
+
+    monkeypatch.setattr(tasks, "_dispatch", broker_down)
+    assert tasks.continue_attention(str(call.pk))
+    call.refresh_from_db()
+    assert call.metadata["attention_continuation"]["attempts"] == 1
+    assert call.metadata["attention_continuation"]["state"] == "pending"
+    monkeypatch.setattr(tasks, "_dispatch", lambda *args, **kwargs: None)
+    assert tasks.continue_attention(str(call.pk))
+    call.refresh_from_db()
+    assert call.metadata["attention_continuation"]["attempts"] == 1
+    assert call.metadata["attention_continuation"]["state"] == "enqueued"
+    monkeypatch.setattr(tasks, "loaded_bot", lambda session: bot)
+    tasks.answer_attention(session, str(call.pk))
+    call.refresh_from_db()
+    assert call.status == "completed", call.error
+    assert call.metadata["attention_continuation"]["state"] == "consumed"
+    assert len(sdk.calls) == 2
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    ("claimed_status", "claimed_state"),
+    [
+        ("in_progress", "pending"),
+        ("in_progress", "consumed"),
+        ("awaiting_approval", "consumed"),
+        ("awaiting_approval", "cancelled"),
+        ("failed", "failed"),
+    ],
+)
+def test_postclaim_attention_error_preserves_terminal_state(cook, monkeypatch, claimed_status, claimed_state):  # noqa: F811
+    from types import SimpleNamespace
+
+    session = ConversationSession.objects.create(user=cook, bot_name="kitchen")
+    call = StructuredCall.objects.create(
+        kind="chat_reply",
+        session=session,
+        user=cook,
+        status="awaiting_approval",
+        metadata={"attention_continuation": {"state": "pending"}},
+    )
+
+    async def claimed_resume(*args, **kwargs):
+        await StructuredCall.objects.filter(pk=call.pk).aupdate(
+            status=claimed_status,
+            metadata={"attention_continuation": {"state": claimed_state}},
+        )
+        raise RuntimeError("after claim")
+
+    monkeypatch.setattr(tasks, "loaded_bot", lambda session: SimpleNamespace(resume=claimed_resume))
+    with pytest.raises(RuntimeError, match="after claim"):
+        tasks.answer_attention(session, str(call.pk))
+    call.refresh_from_db()
+    assert call.status == claimed_status
+    assert call.metadata["attention_continuation"] == {"state": claimed_state}

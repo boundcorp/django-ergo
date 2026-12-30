@@ -34,6 +34,7 @@ __all__ = [
     "ScarTracker",
     "SinkFilter",
     "SubjectAdapter",
+    "authorize_resolution",
     "bind_auto_close_signal",
     "clear_policies",
     "clear_resolution_validators",
@@ -48,11 +49,13 @@ __all__ = [
     "list_sinks",
     "list_subject_adapters",
     "register_policy",
+    "register_resolution_authorizer",
     "register_resolution_validator",
     "register_sink",
     "register_subject_adapter",
     "unbind_auto_close_signal",
     "unregister_policy",
+    "unregister_resolution_authorizer",
     "unregister_resolution_validator",
     "unregister_sink",
     "unregister_subject_adapter",
@@ -60,6 +63,15 @@ __all__ = [
 ]
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "unregister_resolution_authorizer": (
+        "django_ergo.attention.adapters",
+        "unregister_resolution_authorizer",
+    ),
+    "register_resolution_authorizer": (
+        "django_ergo.attention.adapters",
+        "register_resolution_authorizer",
+    ),
+    "authorize_resolution": ("django_ergo.attention.adapters", "authorize_resolution"),
     "AttentionError": ("django_ergo.attention.types", "AttentionError"),
     "AttentionKind": ("django_ergo.attention.types", "AttentionKind"),
     "AttentionPayloadHashError": (

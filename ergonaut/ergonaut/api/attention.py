@@ -32,7 +32,7 @@ router = Router(tags=["attention"], auth=user_auth)
 class AttentionResolveIn(Schema):
     choice_id: str = ""
     resolution_payload: dict[str, Any] = {}
-    payload_hash: str = ""
+    payload_hash: str | None = None
 
 
 class AttentionDismissIn(Schema):
@@ -142,17 +142,13 @@ def resolve_attention_item(request, item_id: str, data: AttentionResolveIn):
     if data.choice_id:
         payload["choice_id"] = data.choice_id
 
-    existing_hash = AttentionItem.objects.filter(pk=target_id).values_list("payload_hash", flat=True).first()
-    if existing_hash is None:
-        raise HttpError(404, "No such attention item")
-    expected_hash = data.payload_hash if (data.payload_hash or existing_hash) else None
-
     try:
         item = AttentionInbox.resolve(
             target_id,
             resolved_by=request.auth.get_username(),
             resolution_payload=payload,
-            expected_payload_hash=expected_hash,
+            expected_payload_hash=data.payload_hash or None,
+            require_payload_hash=True,
             principal=request.auth,
         )
     except AttentionItem.DoesNotExist:

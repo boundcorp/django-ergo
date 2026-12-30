@@ -47,6 +47,7 @@ import uuid
 
 from asgiref.sync import async_to_sync
 from celery import shared_task
+from django.apps import apps
 from django_ergo.daemon import start_daemon
 
 logger = logging.getLogger(__name__)
@@ -62,6 +63,7 @@ LOCK_TTL_SECONDS = 60
 LOCK_RENEW_SECONDS = 20
 # How long a @bot_task wait() blocks when the tool gives no timeout.
 DEFAULT_TASK_WAIT_SECONDS = 600
+ATTENTION_CONTINUATION_MAX_ATTEMPTS = 3
 # A stop nobody acted on (no turn reached a step) is forgotten after this long.
 STOP_TTL_SECONDS = 10 * 60
 # Messages left in an inbox nobody drained (no worker running) expire after this long.
@@ -637,6 +639,9 @@ def run_turn(  # noqa: PLR0913
 
 def continue_attention(call_id: str) -> bool:
     """Reserve after commit, keeping broker failures and lost tasks recoverable."""
+    if not apps.is_installed("django_ergo.attention"):
+        return False
+
     from django.db import transaction
     from django.utils import timezone
     from django.utils.dateparse import parse_datetime
@@ -659,7 +664,7 @@ def continue_attention(call_id: str) -> bool:
         stamp = timezone.now().isoformat()
         call.metadata = {
             **(call.metadata or {}),
-            "attention_continuation": {"state": "enqueued", "dispatched_at": stamp},
+            "attention_continuation": {**journal, "state": "enqueued", "dispatched_at": stamp},
         }
         call.save(update_fields=["metadata", "updated_at"])
     try:
@@ -668,13 +673,20 @@ def continue_attention(call_id: str) -> bool:
         logger.exception("Attention continuation dispatch failed for %s", call.pk)
         with transaction.atomic():
             call = StructuredCall.objects.select_for_update().get(pk=call_id)
-            if (call.metadata or {}).get("attention_continuation") == {"state": "enqueued", "dispatched_at": stamp}:
-                call.metadata = {**call.metadata, "attention_continuation": {"state": "pending"}}
+            if (call.metadata or {}).get("attention_continuation") == {
+                **journal,
+                "state": "enqueued",
+                "dispatched_at": stamp,
+            }:
+                call.metadata = {**call.metadata, "attention_continuation": {**journal, "state": "pending"}}
                 call.save(update_fields=["metadata", "updated_at"])
     return True
 
 
 def answer_attention(session, call_id: str) -> None:
+    if not apps.is_installed("django_ergo.attention"):
+        return
+
     from django_ergo.conversation.models import StructuredCall
 
     call = StructuredCall.objects.filter(pk=call_id, session=session, status="awaiting_approval").first()
@@ -683,8 +695,36 @@ def answer_attention(session, call_id: str) -> None:
     meta = dict(call.metadata or {})
     if meta.get("attention_continuation", {}).get("state") not in {"pending", "enqueued"}:
         return
+    bot_loaded = False
     try:
-        async_to_sync(loaded_bot(session).resume)(session, {}, call_id=call_id, control=InboxControl(session))
+        bot = loaded_bot(session)
+        bot_loaded = True
+        async_to_sync(bot.resume)(session, {}, call_id=call_id, control=InboxControl(session))
+    except Exception as exc:
+        from django.db import transaction
+        from django_ergo.conversation.structured import StructuredCallError
+
+        error = f"{type(exc).__name__}: {exc}"[:1000]
+        with transaction.atomic():
+            call = StructuredCall.objects.select_for_update().get(pk=call_id, session=session)
+            cont = dict((call.metadata or {}).get("attention_continuation") or {})
+            if call.status != "awaiting_approval" or cont.get("state") not in {"pending", "enqueued"}:
+                raise
+            attempts = int(cont.get("attempts") or 0) + 1
+            failed = (
+                isinstance(exc, StructuredCallError)
+                or (not bot_loaded and isinstance(exc, LookupError | ValueError))
+                or attempts >= ATTENTION_CONTINUATION_MAX_ATTEMPTS
+            )
+            cont.update(state="failed" if failed else "pending", attempts=attempts, error=error)
+            call.metadata = {**(call.metadata or {}), "attention_continuation": cont}
+            fields = ["metadata", "updated_at"]
+            if failed:
+                call.status = "failed"
+                call.error = error
+                fields.extend(["status", "error"])
+            call.save(update_fields=fields)
+        logger.exception("Attention continuation %s %s", call_id, "failed" if failed else "will retry")
     finally:
         notify(session.pk)
 
@@ -859,6 +899,9 @@ def answer_approval(
 
 
 def attention_waiting(session_id) -> bool:
+    if not apps.is_installed("django_ergo.attention"):
+        return False
+
     from django.db.models import Q
     from django_ergo.conversation.models import StructuredCall
 
@@ -1675,6 +1718,9 @@ def dispatch_dead_turn_retry(call_id: str, *, reconcile: bool = False) -> bool:
     A crash around broker acknowledgement can repeat a delivery. Persisted
     lineage and the consumer's session lock allow at most one retry turn.
     """
+    if not apps.is_installed("django_ergo.attention"):
+        return False
+
     from django.db import transaction
     from django.utils import timezone
     from django.utils.dateparse import parse_datetime
@@ -1758,6 +1804,9 @@ def dispatch_dead_turn_retry(call_id: str, *, reconcile: bool = False) -> bool:
 
 
 def reconcile_attention_continuations() -> None:
+    if not apps.is_installed("django_ergo.attention"):
+        return None
+
     from django.db import transaction
     from django_ergo.conversation.models import StructuredCall
 
@@ -1784,6 +1833,9 @@ def reconcile_attention_continuations() -> None:
 
 
 def reconcile_dead_turn_retries() -> int:
+    if not apps.is_installed("django_ergo.attention"):
+        return 0
+
     from django_ergo.conversation.models import StructuredCall
 
     calls = StructuredCall.objects.filter(
@@ -2092,9 +2144,10 @@ def recover_dead_turns() -> int:
         from django_ergo.bots.policy_review import POLICY_REFUSED_CATEGORY
 
         old = timezone.now() - timezone.timedelta(minutes=DEAD_TURN_MINUTES)
-        if redis_client() is not None and not is_draining():
+        can_reconcile = (redis_client() is not None or is_local_runtime()) and not is_draining()
+        if can_reconcile:
             reconcile_attention_continuations()
-        recovered = reconcile_dead_turn_retries() if redis_client() is not None and not is_draining() else 0
+        recovered = reconcile_dead_turn_retries() if can_reconcile else 0
         recovered += fail_dead_calls(
             StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session__isnull=False)
         )

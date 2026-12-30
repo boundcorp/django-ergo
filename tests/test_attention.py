@@ -654,3 +654,74 @@ def test_scar_tracker_and_sink_registry_are_thread_safe():
         list(executor.map(exercise, range(8)))
     assert tracker.count("failure", scope="thread-test") == 800
     assert not any(name.startswith("thread-test-") for name in list_sinks())
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("action", ["resolve", "dismiss"])
+@pytest.mark.parametrize("state", ["open", "resolved", "dismissed", "expired"])
+@pytest.mark.parametrize("supplied_hash", [None, "", "wrong", "correct"])
+def test_authorization_precedes_state_expiry_and_hash(action, state, supplied_hash):
+    from django_ergo.attention import AttentionInbox
+    from django_ergo.attention import register_resolution_authorizer
+    from django_ergo.attention import unregister_resolution_authorizer
+
+    item = AttentionInbox.emit(
+        subject_type="private", subject_id="1", title="Gate", payload_hash="correct"
+    )
+    if state == "expired":
+        item.expires_at = timezone.now() - timedelta(seconds=1)
+    else:
+        item.status = state
+    item.save()
+    seen = []
+
+    def authorize(locked_item, *, resolved_by, principal):
+        assert connection.in_atomic_block
+        seen.append((locked_item.pk, resolved_by, principal))
+        raise PermissionError("private item")  # noqa: EM101, TRY003
+
+    register_resolution_authorizer("test-private", authorize)
+    try:
+        kwargs = (
+            {"expected_payload_hash": supplied_hash, "require_payload_hash": True}
+            if action == "resolve"
+            else {}
+        )
+        with pytest.raises(PermissionError, match="private item"):
+            getattr(AttentionInbox, action)(
+                item.pk, resolved_by="intruder", principal="intruder", **kwargs
+            )
+        assert seen == [(item.pk, "intruder", "intruder")]
+        item.refresh_from_db()
+        assert item.status == ("open" if state == "expired" else state)
+    finally:
+        assert unregister_resolution_authorizer("test-private")
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("require_hash", [False, True])
+@pytest.mark.parametrize("stored_hash", ["", "correct"])
+@pytest.mark.parametrize("supplied_hash", [None, "", "wrong", "correct"])
+def test_locked_resolution_hash_validation(require_hash, stored_hash, supplied_hash):
+    from django_ergo.attention import AttentionInbox
+    from django_ergo.attention import AttentionPayloadHashError
+
+    item = AttentionInbox.emit(
+        subject_type="job", subject_id="1", title="Gate", payload_hash=stored_hash
+    )
+    fails = (
+        (not stored_hash or supplied_hash != stored_hash)
+        if supplied_hash is not None
+        else (require_hash and bool(stored_hash))
+    )
+    kwargs = {
+        "expected_payload_hash": supplied_hash,
+        "require_payload_hash": require_hash,
+    }
+    if fails:
+        with pytest.raises(AttentionPayloadHashError):
+            AttentionInbox.resolve(item.pk, **kwargs)
+        item.refresh_from_db()
+        assert item.status == "open"
+    else:
+        assert AttentionInbox.resolve(item.pk, **kwargs).status == "resolved"

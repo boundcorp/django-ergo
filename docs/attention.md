@@ -110,3 +110,12 @@ continuation with `transaction.on_commit`; `closing_subject=True` identifies bul
 subject closure, which should cancel suspended work. Notification sinks remain
 independent and run after commit. UUID subject lookups accept both hyphenated and
 compact forms; new idempotent UUID subjects use the canonical hyphenated form.
+
+Resolution authorization hooks registered with `register_resolution_authorizer(name,
+authorizer)` receive `(item, *, resolved_by, principal)` inside the row lock, before
+state, expiry, hash, and payload validation for both resolve and dismiss. Raise
+`PermissionError` to deny access without exposing item state; remove hooks with
+`unregister_resolution_authorizer(name)`. Choice/payload checks remain resolution
+validators. `AttentionInbox.resolve(require_payload_hash=True)` requires callers
+to provide a matching hash whenever the locked item has one. Ergonaut's API treats
+an empty hash as omitted, so it only succeeds for items without a hash.

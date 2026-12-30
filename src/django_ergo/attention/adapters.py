@@ -49,6 +49,7 @@ class ResolutionValidator(Protocol):
 
 _LOCK = threading.RLock()
 _SUBJECT_ADAPTERS: dict[str, SubjectAdapter] = {}
+_RESOLUTION_AUTHORIZERS: dict[str, Callable[..., None]] = {}
 _GLOBAL_VALIDATORS: dict[str, Callable[..., None]] = {}
 _SUBJECT_VALIDATORS: dict[str, dict[str, Callable[..., None]]] = {}
 _RESOLUTION_ACTION: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -89,6 +90,28 @@ def clear_subject_adapters() -> None:
     """Clear all registered subject adapters."""
     with _LOCK:
         _SUBJECT_ADAPTERS.clear()
+
+
+def register_resolution_authorizer(name: str, authorizer: Callable[..., None]) -> None:
+    """Register a principal check that runs under lock before exposing item state."""
+    with _LOCK:
+        _RESOLUTION_AUTHORIZERS[name] = authorizer
+
+
+def unregister_resolution_authorizer(name: str) -> bool:
+    """Remove a principal check; return whether it was registered."""
+    with _LOCK:
+        return _RESOLUTION_AUTHORIZERS.pop(name, None) is not None
+
+
+def authorize_resolution(
+    item: Any, *, resolved_by: str = "", principal: Any = None
+) -> None:
+    """Authorize resolve/dismiss before state, expiry, hash or payload validation."""
+    with _LOCK:
+        authorizers = list(_RESOLUTION_AUTHORIZERS.values())
+    for authorizer in authorizers:
+        authorizer(item, resolved_by=resolved_by, principal=principal)
 
 
 def register_resolution_validator(
