@@ -1459,16 +1459,25 @@ def _scan_with_cursor(  # noqa: PLR0913
     return actions
 
 
-def fail_dead_calls(calls, *, cursor_key: str = "ergonaut:recover_dead_turns:dead_calls_cursor") -> int:
+def fail_dead_calls(
+    calls,
+    *,
+    cursor_key: str = "ergonaut:recover_dead_turns:dead_calls_cursor",
+    allow_auto_retry: bool = True,
+) -> int:
     """Fail the given in-progress calls whose session holds no turn lock; needs Redis.
 
     Verifies call/envelope integrity under ``select_for_update`` inside a
     transaction before any write or enqueue so forged or tampered service
-    envelopes are never mutated, and fairly paginates past skipped/forged rows."""
+    envelopes are never mutated, and fairly paginates past skipped/forged rows.
+    When ``allow_auto_retry`` is True and ``django_ergo.attention`` is
+    installed, evaluates the 4-stage escalation policy for non-delegated user
+    turns (fail-closed Stage-1 auto-retry only when positively verified read-only)."""
+    from django.apps import apps
     from django.db import transaction
     from django.utils import timezone
     from django_ergo.bots.service_intake import verify_call_service_envelope
-    from django_ergo.conversation.models import StructuredCall
+    from django_ergo.conversation.models import SessionMessage, StructuredCall
 
     if redis_client() is None:
         return 0
@@ -1478,6 +1487,7 @@ def fail_dead_calls(calls, *, cursor_key: str = "ergonaut:recover_dead_turns:dea
             return False
         enqueue_recovery = False
         failed = False
+        retry_payload: tuple[str, str] | None = None
         with transaction.atomic():
             locked = (
                 StructuredCall.objects.select_for_update(of=("self",))
@@ -1504,11 +1514,51 @@ def fail_dead_calls(calls, *, cursor_key: str = "ergonaut:recover_dead_turns:dea
                 locked.status = "failed"
                 locked.error = error
                 locked.updated_at = timezone.now()
-                locked.save(update_fields=["status", "error", "updated_at"])
+                update_fields = ["status", "error", "updated_at"]
+                meta = locked.metadata or {}
+                if (
+                    allow_auto_retry
+                    and apps.is_installed("django_ergo.attention")
+                    and not meta.get("thread_message")
+                    and not meta.get("service_actor")
+                    and not meta.get("recurring_wake")
+                ):
+                    from django_ergo.attention.escalation import EscalationStage
+
+                    from ergonaut.apps.bots.attention import evaluate_dead_turn_escalation
+
+                    escalation = evaluate_dead_turn_escalation(locked, error_text=error)
+                    if escalation.decision.stage == EscalationStage.AUTO_RETRY:
+                        locked.metadata = {
+                            **meta,
+                            "dismissed": True,
+                            "dead_turn_auto_retried": True,
+                            "dead_turn_retry_attempt": escalation.decision.next_attempt,
+                        }
+                        update_fields.append("metadata")
+                        user_msg_persisted = (
+                            locked.first_sequence is not None
+                            and SessionMessage.objects.filter(
+                                session_id=locked.session_id,
+                                sequence=locked.first_sequence,
+                                role="user",
+                            ).exists()
+                        )
+                        prompt = (
+                            "[Auto-retry] Your previous turn stopped unexpectedly before finishing "
+                            "(no side-effecting tools ran). Continue and complete the request without "
+                            "repeating completed steps."
+                            if user_msg_persisted
+                            else (locked.request or "[Auto-retry] Continue the previous turn.")
+                        )
+                        retry_payload = (str(locked.session_id), prompt)
+                locked.save(update_fields=update_fields)
                 failed = True
         if enqueue_recovery:
             recover_delegate_approval.delay(str(call.session_id), str(call.pk))
             return True
+        if retry_payload is not None:
+            run_turn.delay(*retry_payload)
         if failed:
             notify(call.session_id)
             queue_waiting(call.session_id)
@@ -1837,6 +1887,7 @@ def recover_stopped_session(session_id) -> int:
     recovered = fail_dead_calls(
         StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session_id=session_id),
         cursor_key=f"ergonaut:recover_stopped:{session_id}",
+        allow_auto_retry=False,
     )
     recover_dead_deliveries(session_id)
     return recovered

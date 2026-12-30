@@ -40,6 +40,7 @@ INSTALLED_APPS = [
     "django_extensions",
     # Core django-ergo plugin
     "django_ergo",
+    "django_ergo.attention",
     "django_ergo.knowledge",
     "django_ergo.plugins.runpod.apps.RunpodConfig",
     # API Example dependencies (demonstrates django-ergo usage)

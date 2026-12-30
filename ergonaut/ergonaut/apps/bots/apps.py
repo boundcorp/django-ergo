@@ -74,3 +74,8 @@ class BotsConfig(AppConfig):
         from ergonaut.observability import ergo as ergo_metrics
 
         ergo_metrics.connect()
+
+        # Opt-in attention inbox adapters, validators, and session auto-close hooks.
+        from ergonaut.apps.bots.attention import register_attention_integration
+
+        register_attention_integration()

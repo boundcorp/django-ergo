@@ -21,6 +21,7 @@ def healthz(request):
 
 
 # Import routers
+from ergonaut.api.attention import router as attention_router
 from ergonaut.api.auth import router as auth_router
 from ergonaut.api.bots import router as bots_router
 from ergonaut.api.costs import router as costs_router
@@ -31,6 +32,7 @@ from ergonaut.api.studio_render_bridge import router as studio_render_bridge_rou
 from ergonaut.api.version import router as version_router
 from ergonaut.api.voice import router as voice_router
 
+api.add_router("/", attention_router)
 api.add_router("/auth/", auth_router)
 api.add_router("/", bots_router)
 api.add_router("/", costs_router)

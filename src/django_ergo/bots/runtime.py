@@ -349,6 +349,9 @@ class Bot:
         from django_ergo.bots.live_watch import live_skills
 
         defs.extend(live_skills())
+        from django_ergo.bots.attention import attention_skills
+
+        defs.extend(attention_skills())
         from django_ergo.bots.agents import AGENTS_INSTRUCTIONS
         from django_ergo.bots.agents import agent_toolkit
         from django_ergo.bots.agents import managers

@@ -1,0 +1,313 @@
+"""Ergonaut integration with ``django_ergo.attention``.
+
+Registers the ConversationSession subject adapter, automatic closure on session
+completion/archival, and Ergonaut's principal/choice resolution validator.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from django.apps import apps
+
+SUBJECT_TYPE_SESSION = "conversation_session"
+
+# Pure, read-only built-in tool names that have zero external side effects and
+# do not mutate session/bot state. Anything outside this set must be positively
+# verified via the loaded bot's toolkit (repeat_safe=True and not requires_approval).
+VERIFIED_PURE_READ_ONLY_TOOLS = frozenset(
+    {
+        "ergo_skills_list",
+        "ergo_self_overview",
+        "ergo_self_files",
+        "ergo_self_read",
+        "ergo_chat_history_sources",
+        "ergo_chat_history_search",
+        "ergo_chat_history_read",
+        "ergo_chat_history_around",
+        "ergo_chat_history_by_date",
+        "ergo_chat_history_tail",
+        "ergo_chat_history_open_link",
+    }
+)
+
+
+class ConversationSessionSubjectAdapter:
+    """SubjectAdapter binding ConversationSession instances to AttentionItem."""
+
+    subject_type = SUBJECT_TYPE_SESSION
+
+    def subject_id(self, subject: Any) -> str:
+        return str(subject.pk)
+
+    def derive_scope(self, subject: Any) -> str:
+        bot_name = getattr(subject, "bot_name", "") or ""
+        return f"bot:{bot_name}" if bot_name else ""
+
+    def display_metadata(self, subject: Any) -> dict[str, Any]:
+        meta = getattr(subject, "metadata", None) or {}
+        return {
+            "bot_name": getattr(subject, "bot_name", "") or "",
+            "user_id": str(getattr(subject, "user_id", "") or ""),
+            "role": meta.get("bot_role") or "",
+        }
+
+
+def ergonaut_resolution_validator(
+    item: Any,
+    *,
+    resolved_by: str = "",  # noqa: ARG001
+    resolution_payload: dict[str, Any] | None = None,
+    principal: Any = None,
+) -> None:
+    """Enforce Ergonaut principal ownership and typed choice validation."""
+    from django_ergo.attention.adapters import current_resolution_action
+    from django_ergo.attention.types import AttentionValidationError
+    from django_ergo.conversation.models import ConversationSession
+
+    if (
+        principal is None
+        or not getattr(principal, "is_authenticated", False)
+        or not getattr(principal, "is_active", False)
+    ):
+        msg = "An active authenticated user is required to resolve attention items"
+        raise PermissionError(msg)
+
+    if not getattr(principal, "is_superuser", False):
+        if item.subject_type == SUBJECT_TYPE_SESSION:
+            session = ConversationSession.objects.filter(pk=item.subject_id).only("id", "user_id").first()
+            if session is None or session.user_id != principal.pk:
+                msg = "You do not have permission to act on this attention item"
+                raise PermissionError(msg)
+        else:
+            owner_id = str((item.context or {}).get("user_id") or "")
+            if not owner_id or owner_id != str(principal.pk):
+                msg = "You do not have permission to act on this attention item"
+                raise PermissionError(msg)
+
+    if current_resolution_action() == "resolve" and item.choices:
+        valid_ids = [
+            str(choice.get("id"))
+            for choice in item.choices
+            if isinstance(choice, dict) and choice.get("id") is not None
+        ]
+        if valid_ids:
+            chosen = (resolution_payload or {}).get("choice_id")
+            if chosen is None or str(chosen) not in set(valid_ids):
+                msg = f"choice_id must be one of: {', '.join(valid_ids)}"
+                raise AttentionValidationError(msg)
+
+
+def register_attention_integration() -> None:
+    """Wire Ergonaut's adapters, validators, and auto-close signals when opted in."""
+    if not apps.is_installed("django_ergo.attention"):
+        return
+
+    from django_ergo.attention.adapters import (
+        bind_auto_close_signal,
+        register_resolution_validator,
+        register_subject_adapter,
+    )
+    from django_ergo.conversation.models import ConversationSession, SessionStatus
+
+    register_subject_adapter(SUBJECT_TYPE_SESSION, ConversationSessionSubjectAdapter())
+    register_resolution_validator("ergonaut-principal-and-choices", ergonaut_resolution_validator)
+    bind_auto_close_signal(
+        ConversationSession,
+        subject_type=SUBJECT_TYPE_SESSION,
+        should_close=lambda session, created=False, **_: (  # noqa: ARG005
+            session.status == SessionStatus.COMPLETED
+        ),
+        reason="session_completed",
+        status="dismissed",
+        resolved_by="system",
+        dispatch_uid="ergonaut-session-attention-autoclose",
+    )
+
+
+def _extract_transcript_tool_names(transcript: Any) -> list[str] | None:
+    """Return tool names found in ``call.transcript``, or None if unparseable."""
+    if not transcript:
+        return []
+    if not isinstance(transcript, list):
+        return None
+    names: list[str] = []
+    for entry in transcript:
+        if not isinstance(entry, dict):
+            return None
+        tool_calls = entry.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                if not isinstance(tc, dict):
+                    return None
+                fn = tc.get("function")
+                name = fn.get("name") if isinstance(fn, dict) else tc.get("name")
+                if not name:
+                    return None
+                names.append(str(name))
+        content = entry.get("content")
+        if isinstance(content, list):
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    name = block.get("name")
+                    if not name:
+                        return None
+                    names.append(str(name))
+    return names
+
+
+def turn_is_verified_read_only(call: Any, *, bot_loader=None) -> tuple[bool, str]:
+    """Fail-closed check: True ONLY when zero mutating/approved/unknown tools ran.
+
+    Requires a concrete non-delegated chat_reply turn with a known ``first_sequence``,
+    no approval/delegated/service/wake envelopes, and every executed/in-flight tool
+    positively verified read-only/pure.
+    """
+    from django_ergo.conversation.models import MessageBlock
+
+    if getattr(call, "engine_type", "") == "antigravity":
+        return False, "delegated_engine"
+    if getattr(call, "kind", "") != "chat_reply":
+        return False, "non_chat_reply"
+    if getattr(call, "session_id", None) is None:
+        return False, "no_session"
+
+    meta = getattr(call, "metadata", None) or {}
+    for key in (
+        "thread_message",
+        "service_actor",
+        "recurring_wake",
+        "telegram_actor",
+        "authenticated_approval_decisions",
+        "pending_approvals",
+        "delegate_approval_recovery",
+    ):
+        if meta.get(key):
+            return False, f"non_retryable_turn:{key}"
+
+    if meta.get("dead_turn_auto_retried"):
+        return False, "already_retried"
+
+    first_seq = getattr(call, "first_sequence", None)
+    if first_seq is None:
+        return False, "unknown_sequence_span"
+
+    tool_names = [
+        str(name or "")
+        for name in MessageBlock.objects.filter(
+            message__session_id=call.session_id,
+            message__sequence__gte=first_seq,
+            block_type="tool_use",
+        ).values_list("tool_name", flat=True)
+    ]
+    transcript_tools = _extract_transcript_tool_names(getattr(call, "transcript", None))
+    if transcript_tools is None:
+        return False, "unparseable_transcript"
+    tool_names.extend(transcript_tools)
+
+    if not tool_names:
+        return True, "zero_tool_calls"
+
+    if bot_loader is None:
+        from ergonaut.apps.bots.tasks import loaded_bot
+
+        bot_loader = loaded_bot
+
+    try:
+        bot = bot_loader(call.session)
+        skillset = bot.skillset(call.session)
+    except Exception:  # noqa: BLE001 — fail closed when bot/skillset cannot verify tools
+        return False, "bot_unavailable_for_tool_verification"
+
+    for tname in tool_names:
+        if not tname:
+            return False, "unnamed_tool"
+        if skillset.requires_approval(tname):
+            return False, f"requires_approval:{tname}"
+        if tname == "ergo_skills_list":
+            continue
+        if skillset.repeat_safe(tname):
+            continue
+        if tname in VERIFIED_PURE_READ_ONLY_TOOLS and skillset.owner_of(tname) is not None:
+            continue
+        return False, f"unverified_or_mutating_tool:{tname}"
+
+    return True, "all_tools_verified_read_only"
+
+
+def evaluate_dead_turn_escalation(
+    call: Any,
+    *,
+    error_text: str,
+    bot_loader=None,
+):
+    """Run the 4-stage escalation policy for a dead turn and emit blocking items."""
+    from django_ergo.attention.escalation import (
+        DictScarTracker,
+        EscalationContext,
+        EscalationLadderPolicy,
+        EscalationStage,
+        escalate,
+    )
+    from django_ergo.conversation.models import ConversationSession, StructuredCall
+
+    meta = getattr(call, "metadata", None) or {}
+    prev = (
+        StructuredCall.objects.filter(session_id=call.session_id, kind="chat_reply")
+        .exclude(pk=call.pk)
+        .order_by("-created_at", "-id")
+        .first()
+    )
+    prev_meta = (
+        (prev.metadata or {})
+        if prev is not None and prev.status == "failed" and (prev.metadata or {}).get("dead_turn_auto_retried")
+        else {}
+    )
+    attempt = max(
+        int(meta.get("dead_turn_retry_attempt") or 0),
+        int(prev_meta.get("dead_turn_retry_attempt") or 0),
+    )
+
+    is_read_only, safety_reason = turn_is_verified_read_only(call, bot_loader=bot_loader)
+    session = call.session
+    session_meta = dict(getattr(session, "metadata", None) or {})
+    scar_store = (
+        {}
+        if (prev is not None and prev.status == "completed")
+        else dict(session_meta.get("attention_dead_turn_scars") or {})
+    )
+    scope = f"bot:{session.bot_name}" if getattr(session, "bot_name", "") else ""
+
+    policy = EscalationLadderPolicy(
+        max_auto_attempts=1,
+        scar_threshold=2,
+        exhausted_stage=EscalationStage.NEEDS_HUMAN,
+        scar_promoted_stage=EscalationStage.NEEDS_HUMAN,
+        scar_tracker=DictScarTracker(scar_store),
+        retry_predicate=lambda ctx: bool(ctx.metadata.get("verified_read_only")),
+    )
+    context = EscalationContext(
+        subject_type=SUBJECT_TYPE_SESSION,
+        subject_id=str(call.session_id),
+        scope=scope,
+        attempt=attempt,
+        error=error_text,
+        failure_signature=f"dead_turn:{safety_reason}",
+        kind="exception",
+        urgency="high",
+        title=f"Dead turn stopped ({session.bot_name or 'bot'})",
+        summary=(f"{error_text} Safety check: {safety_reason}."),
+        idempotency_key=f"dead_turn:{call.pk}",
+        metadata={
+            "call_id": str(call.pk),
+            "verified_read_only": is_read_only,
+            "safety_reason": safety_reason,
+            "bot_name": getattr(session, "bot_name", "") or "",
+            "user_id": str(getattr(session, "user_id", "") or ""),
+        },
+    )
+    result = escalate(policy, context)
+    session_meta["attention_dead_turn_scars"] = scar_store
+    ConversationSession.objects.filter(pk=session.pk).update(metadata=session_meta)
+    session.metadata = session_meta
+    return result
