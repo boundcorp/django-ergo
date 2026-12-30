@@ -64,7 +64,7 @@ threads: # child threads (`sessions:` also works)
     } # optional; window-relative defaults
 skills:
   folder: skills # default
-  unload_after_turns: 30 # drop a loaded skill unused this many turns
+  unload_after_turns: 8 # drop a loaded skill unused this many turns
   requires: { meal-planning: [tandoor] }
   include: [skillbuilder] # skills from Ergo's library (docs/skills.md)
   exclude: [skillbuilder] # leave out some of DJANGO_ERGO["DEFAULT_SKILLS"]
@@ -366,7 +366,7 @@ when the model needs the fuller listing, including tool counts and hints.
 `ergo_skill_load(name)` returns the skill's instructions and context and
 offers its tools from the next model call on (the same turn); using a skill's
 tool keeps it loaded, and one unused for `skills.unload_after_turns` turns
-(default 30, counting every turn in the chat) is dropped again.
+(default 8, counting every turn in the chat) is dropped again.
 `ergo_skill_unload` drops one sooner. Loaded skills are kept per chat.
 `history` and the skills a chat lists under `chats.<name>.skills` (or
 `threads.skills`) are always loaded there.

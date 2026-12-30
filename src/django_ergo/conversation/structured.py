@@ -543,7 +543,7 @@ async def _record_tools(call: StructuredCall, spec: StructuredCallSpec) -> None:
         ]
 
     tools = await sync_to_async(names)()
-    if tools:
+    if tools or "tools" in (call.metadata or {}):
         call.metadata = {**(call.metadata or {}), "tools": tools}
         await call.asave(update_fields=["metadata"])
 
@@ -1921,16 +1921,30 @@ async def _session_engine(
     return engine
 
 
+def _collect_text_values(value: Any, parts: list[str]) -> None:
+    if isinstance(value, str):
+        if value:
+            parts.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_text_values(item, parts)
+    elif isinstance(value, list | tuple | set):
+        for item in value:
+            _collect_text_values(item, parts)
+
+
 def _prune_compacted_skills(toolkits, session, engine, upto_sequence, message):
     """Keep skills named in the retained tail or the incoming turn."""
-    from django_ergo.bots.skillset import SkillSet
-
-    skills = [kit for kit in toolkits if isinstance(kit, SkillSet)]
+    skills = [
+        kit for kit in toolkits if callable(getattr(kit, "prune_compacted", None))
+    ]
     if not skills:
         return
     try:
         rows = engine.history_rows(session, upto_sequence)
-        retained = json.dumps([message, *[item for _, item in rows]], default=str)
+        parts: list[str] = []
+        _collect_text_values([message, *[item for _, item in rows]], parts)
+        retained = "\n".join(parts)
         for skillset in skills:
             skillset.prune_compacted(retained)
     except Exception:
@@ -2129,6 +2143,7 @@ async def run_structured_call(  # noqa: C901, PLR0913
             initial_seed=_seed_initial_turn,
             compaction_engine_factory=compaction_engine_factory,
             allow_public_compaction_factory=allow_public_compaction_factory,
+            context_builder=context_builder,
         )
     await _seed_initial_turn()
     return await _loop(run)
@@ -2171,13 +2186,14 @@ async def _seed_initial_call(  # noqa: PLR0913
         await transcript.append_tool_exchange(await _run_pre_seeds(pre_seeds))
 
 
-async def _delegated_or_fallback(
+async def _delegated_or_fallback(  # noqa: PLR0913
     run: _Run,
     *,
     session,
     initial_seed=None,
     compaction_engine_factory=None,
     allow_public_compaction_factory: bool = False,
+    context_builder: ContextBuilder | None = None,
 ) -> StructuredCallResult:
     from django_ergo.conversation.delegate import DelegatePreStartFallback
 
@@ -2186,6 +2202,7 @@ async def _delegated_or_fallback(
     except DelegatePreStartFallback as fb:
         fb_spec = EngineSpec(**fb.fallback_spec)
         fb_engine = _engine(run.spec, fb_spec)
+        compacted = None
         if session is not None:
             fb_engine = await _session_engine(run.spec, session, fb_engine)
             if run.spec.budget is None:
@@ -2219,6 +2236,11 @@ async def _delegated_or_fallback(
         }
         await call.asave(update_fields=["engine_type", "metadata"])
         run.transcript.engine = fb_engine
+        if compacted is not None:
+            run.transcript.extra_system, run.transcript.sections = await _extra_system(
+                run.spec, context_builder
+            )
+            await _record_tools(call, run.spec)
         if initial_seed is not None:
             await initial_seed()
         fb_run = _Run(

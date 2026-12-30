@@ -996,12 +996,36 @@ def context_out(call: StructuredCall) -> dict | None:
     context = (call.metadata or {}).get("context")
     if context is None:
         return None
+    raw_sections = list(context.get("sections") or [])
+    raw_section_tokens = context.get("section_tokens")
+    section_tokens = (
+        sum(
+            section.get("tokens", 0)
+            for section in raw_sections
+            if isinstance(section, dict)
+            and isinstance(section.get("tokens"), int)
+            and not isinstance(section.get("tokens"), bool)
+        )
+        if raw_sections
+        else (
+            sum(
+                tokens
+                for tokens in raw_section_tokens.values()
+                if isinstance(tokens, int) and not isinstance(tokens, bool)
+            )
+            if isinstance(raw_section_tokens, dict)
+            else 0
+        )
+    )
     return {
         **{key: value for key, value in context.items() if key != "sections"},
+        **({"section_tokens_by_title": raw_section_tokens} if isinstance(raw_section_tokens, dict) else {}),
         "sections": [
-            {key: value for key, value in section.items() if key != "text"} for section in context.get("sections", [])
+            {key: value for key, value in section.items() if key != "text"}
+            for section in raw_sections
+            if isinstance(section, dict)
         ],
-        "section_tokens": sum(section.get("tokens", 0) for section in context.get("sections", [])),
+        "section_tokens": section_tokens,
         # The turn's total over all its requests; request_tokens is the largest single one.
         "prompt_tokens": call.input_tokens + call.cache_creation_input_tokens + call.cache_read_input_tokens,
         "request_tokens": context.get("largest_request_tokens"),
@@ -1501,8 +1525,13 @@ def call_context(request, call_id: str):
     if context is None:
         return None
     summary = detail["context"] or {}
+    raw_section_tokens = context.get("section_tokens")
+    sections = list(context.get("sections") or [])
     context = {
         **context,
+        **({"section_tokens_by_title": raw_section_tokens} if isinstance(raw_section_tokens, dict) else {}),
+        "sections": sections,
+        "section_tokens": summary.get("section_tokens", 0),
         "prompt_tokens": summary.get("prompt_tokens", 0),
         "request_tokens": summary.get("request_tokens"),
         "requests": summary.get("requests"),

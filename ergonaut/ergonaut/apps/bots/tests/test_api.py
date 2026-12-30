@@ -2378,6 +2378,81 @@ def test_context_snapshot_compactions_and_visibility(client, cook, use_bots):
 
 
 @pytest.mark.django_db(transaction=True)
+def test_delegated_context_endpoints_and_context_out(client, cook, use_bots):
+    from types import SimpleNamespace
+
+    from django_ergo.bots.skillset import SkillDef, SkillSet
+    from django_ergo.conversation.delegate import _delegate_context
+    from django_ergo.conversation.models import ConversationSession, StructuredCall
+
+    from ergonaut.api.bots import context_out
+
+    use_bots(say("hi"))
+    session_id = post(client, "/api/bots/kitchen/root").json()["id"]
+    session = ConversationSession.objects.get(pk=session_id)
+    kit = SkillSet(None, [SkillDef("history", ""), SkillDef("pantry", "")], state={"pantry": 0})
+    run = SimpleNamespace(
+        toolkits=[kit],
+        tool_schemas=[{}, {}, {}],
+        transcript=SimpleNamespace(
+            sections=[
+                {"title": "This chat", "tokens": 12, "text": "SUPER_SECRET_PROMPT_TEXT", "complete": True},
+                {"title": "Skills", "tokens": 8, "text": "SUPER_SECRET_SKILLS_TEXT", "complete": True},
+            ]
+        ),
+    )
+    delegated_ctx = _delegate_context(
+        run,
+        "SUPER_SECRET_USER_PROMPT",
+        "SUPER_SECRET_RULES",
+        {"largest_request_tokens": 420},
+        num_turns=2,
+    )
+    call = StructuredCall.objects.create(
+        user=cook,
+        session=session,
+        kind="chat_reply",
+        engine_type="antigravity",
+        input_tokens=500,
+        cache_read_input_tokens=100,
+        metadata={"context": delegated_ctx},
+    )
+
+    out = context_out(call)
+    assert out is not None
+    assert out["section_tokens"] == 20
+    assert isinstance(out["section_tokens"], int)
+    assert out["section_tokens_by_title"] == {"This chat": 12, "Skills": 8}
+    assert out["tool_count"] == 3
+    assert out["active_skills"] == ["history", "pantry"]
+    assert out["prompt_chars"] == len("SUPER_SECRET_USER_PROMPT") + len("SUPER_SECRET_RULES")
+    assert out["prompt_tokens"] == 600
+    assert out["request_tokens"] == 420
+    assert out["requests"] == 2
+    assert all("text" not in s for s in out["sections"])
+    assert "SUPER_SECRET" not in json.dumps(out)
+
+    session_payload = client.get(f"/api/sessions/{session_id}").json()
+    session_call = next(c for c in session_payload["calls"] if c["id"] == str(call.pk))
+    assert session_call["context"]["section_tokens"] == 20
+    assert session_call["context"]["section_tokens_by_title"] == {"This chat": 12, "Skills": 8}
+    assert "SUPER_SECRET" not in json.dumps(session_call["context"])
+
+    ctx_resp = client.get(f"/api/calls/{call.pk}/context").json()
+    assert ctx_resp["section_tokens"] == 20
+    assert ctx_resp["section_tokens_by_title"] == {"This chat": 12, "Skills": 8}
+    assert ctx_resp["tool_count"] == 3
+    assert ctx_resp["active_skills"] == ["history", "pantry"]
+    assert ctx_resp["prompt_chars"] == out["prompt_chars"]
+    assert ctx_resp["prompt_tokens"] == 600
+    assert ctx_resp["request_tokens"] == 420
+    assert ctx_resp["requests"] == 2
+    assert [s["title"] for s in ctx_resp["sections"]] == ["This chat", "Skills"]
+    assert all("text" not in s for s in ctx_resp["sections"])
+    assert "SUPER_SECRET" not in json.dumps(ctx_resp)
+
+
+@pytest.mark.django_db(transaction=True)
 def test_routing_page_shows_tiers_and_admins_set_the_priorities(client, cook, use_bots, monkeypatch):
     from django_ergo.bots.providers import Providers
     from django_ergo.conversation.models import RoutingText

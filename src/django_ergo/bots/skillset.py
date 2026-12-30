@@ -135,7 +135,7 @@ class SkillSet(Toolkit):
         else:
             loaded = {k: int(v) for k, v in (state or {}).items() if k in self.skills}
         referenced = set()
-        if message:
+        if isinstance(message, str) and message:
             import re
 
             for name in loaded:
@@ -190,6 +190,9 @@ class SkillSet(Toolkit):
     def active(self) -> list[str]:
         return [n for n in self.skills if self.is_loaded(n)]
 
+    def active_skill_names(self) -> list[str]:
+        return self.active
+
     def persist(self) -> None:
         if self._save is not None:
             try:
@@ -226,20 +229,13 @@ class SkillSet(Toolkit):
 
         protected = set(self.always)
         for name, last in self.loaded.items():
-            if (
-                (
-                    self.unload_after_turns > 0
-                    and self.turn - last <= self.unload_after_turns
+            if last >= self.turn or any(
+                re.search(
+                    r"(?<![\w-])" + re.escape(value) + r"(?![\w-])",
+                    retained_text,
+                    re.IGNORECASE,
                 )
-                or last >= self.turn
-                or any(
-                    re.search(
-                        r"(?<![\w-])" + re.escape(value) + r"(?![\w-])",
-                        retained_text,
-                        re.IGNORECASE,
-                    )
-                    for value in [name, *self.tool_names(name)]
-                )
+                for value in [name, *self.tool_names(name)]
             ):
                 protected.add(name)
         protected = self.closure(protected)

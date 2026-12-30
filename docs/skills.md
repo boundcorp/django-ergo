@@ -141,7 +141,7 @@ when the model needs the fuller listing, including tool counts and hints.
   context, if any) and adds its tools from the next model call, in the same
   turn. Skills it `requires` load with it.
 - A loaded skill whose tools go unused for `skills.unload_after_turns` turns
-  (default 30, counting every turn in the chat) is dropped.
+  (default 8, counting every turn in the chat) is dropped.
   `ergo_skill_unload(name)` drops one sooner.
 - Loaded skills are remembered per chat.
 
@@ -157,7 +157,7 @@ threads:
   skills: [triage]                      # always loaded in child threads
 skills:
   folder: skills                        # default
-  unload_after_turns: 30
+  unload_after_turns: 8
   requires: {meal-planning: [tandoor]}  # same as front matter requires
   include: [skillbuilder]               # skills from Ergo's library
   exclude: [skillbuilder]               # leave out some default skills

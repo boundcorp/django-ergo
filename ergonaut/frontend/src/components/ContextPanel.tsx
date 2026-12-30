@@ -33,31 +33,54 @@ export function ContextPanel({ call }: { call: Call }) {
                 {context.request_tokens ? (
                   <>
                     <p>
-                      {context.request_tokens.toLocaleString()} prompt tokens (largest request) /{' '}
-                      {context.context_window.toLocaleString()} window
+                      {context.request_tokens.toLocaleString()} prompt tokens (largest request)
+                      {context.context_window != null && <> / {context.context_window.toLocaleString()} window</>}
                     </p>
                     <p className="mt-1 text-muted">
-                      Turn total: {context.prompt_tokens.toLocaleString()} over {context.requests}{' '}
-                      {context.requests === 1 ? 'request' : 'requests'}
+                      Turn total: {(context.prompt_tokens ?? 0).toLocaleString()}
+                      {context.requests != null && (
+                        <>
+                          {' '}
+                          over {context.requests} {context.requests === 1 ? 'request' : 'requests'}
+                        </>
+                      )}
                     </p>
                   </>
                 ) : (
-                  <p>{context.prompt_tokens.toLocaleString()} prompt tokens (turn total)</p>
+                  <p>{(context.prompt_tokens ?? 0).toLocaleString()} prompt tokens (turn total)</p>
                 )}
-                <p className="mt-1 text-muted">
-                  Estimated: {context.estimated_tokens.toLocaleString()} · Compact at:{' '}
-                  {context.compact_at_tokens?.toLocaleString() ?? 'off'}
-                </p>
-                <p className="mt-1">
-                  {context.native_messages.count} native messages (oldest #
-                  {context.native_messages.first_sequence ?? '—'}) · {context.stubbed_results} tool results stubbed
-                </p>
-                {context.sections.map((section, i) => (
+                {context.estimated_tokens != null && (
+                  <p className="mt-1 text-muted">
+                    Estimated: {context.estimated_tokens.toLocaleString()} · Compact at:{' '}
+                    {context.compact_at_tokens?.toLocaleString() ?? 'off'}
+                  </p>
+                )}
+                {context.native_messages != null && (
+                  <p className="mt-1">
+                    {context.native_messages.count} native messages (oldest #
+                    {context.native_messages.first_sequence ?? '—'})
+                    {context.stubbed_results != null && <> · {context.stubbed_results} tool results stubbed</>}
+                  </p>
+                )}
+                {(context.tool_count != null || context.prompt_chars != null || context.active_skills != null) && (
+                  <p className="mt-1 text-muted">
+                    {[
+                      context.tool_count != null ? `${context.tool_count} tools` : null,
+                      context.prompt_chars != null ? `${context.prompt_chars.toLocaleString()} prompt chars` : null,
+                      context.active_skills != null
+                        ? `Skills: ${context.active_skills.length > 0 ? context.active_skills.join(', ') : 'none'}`
+                        : null,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')}
+                  </p>
+                )}
+                {(context.sections ?? []).map((section, i) => (
                   <details key={i} className="mt-2">
                     <summary className="cursor-pointer">
                       {section.title} · {section.tokens.toLocaleString()} tokens{section.complete ? '' : ' · truncated'}
                     </summary>
-                    <pre className="mt-1 whitespace-pre-wrap break-words">{section.text}</pre>
+                    {section.text ? <pre className="mt-1 whitespace-pre-wrap break-words">{section.text}</pre> : null}
                   </details>
                 ))}
                 {context.compaction && (

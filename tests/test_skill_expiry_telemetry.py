@@ -1,8 +1,28 @@
+import stat
 from types import SimpleNamespace
 
+import pytest
+from django.contrib.auth import get_user_model
+
+from django_ergo.bots.definition import BotDefinition
+from django_ergo.bots.definition import ChatDefinition
+from django_ergo.bots.runtime import Bot
+from django_ergo.bots.skillset import STATE_KEY
 from django_ergo.bots.skillset import SkillDef
 from django_ergo.bots.skillset import SkillSet
+from django_ergo.bots.tools import BotTool
+from django_ergo.bots.tools import FunctionToolkit
+from django_ergo.conversation.context import TextContextSource
 from django_ergo.conversation.delegate import _delegate_context
+from django_ergo.conversation.engines.agy_delegate import _step_prompt_tokens
+from django_ergo.conversation.engines.claude_api import ClaudeAPIEngine
+from django_ergo.conversation.messages import add_message
+from django_ergo.conversation.models import StructuredCall
+from django_ergo.conversation.models import StructuredCallStatus
+from tests.test_conversation_structured import claude_engine
+from tests.test_conversation_structured import claude_tool
+
+User = get_user_model()
 
 
 def test_legacy_expiry_unload_and_current_reference():
@@ -28,7 +48,19 @@ def test_legacy_expiry_unload_and_current_reference():
     assert expired.is_loaded("core")
 
 
-def test_compaction_preserves_referenced_skills_and_dependencies():
+def test_skillset_init_guards_multimodal_message():
+    skills = [SkillDef("history", ""), SkillDef("lazy", "")]
+    kit = SkillSet(
+        None,
+        skills,
+        turn=10,
+        state={"lazy": 8},
+        message=[{"type": "text", "text": "use lazy"}],
+    )
+    assert kit.loaded == {"lazy": 8}
+
+
+def test_compaction_prunes_recent_idle_skills_without_turn_mutation():
     skills = [
         SkillDef("history", ""),
         SkillDef("core", "", always=True),
@@ -37,15 +69,16 @@ def test_compaction_preserves_referenced_skills_and_dependencies():
         SkillDef("drop", ""),
     ]
     saved = []
+    # Construct SkillSet directly at the compaction turn (turn - last <= unload_after_turns).
     kit = SkillSet(
         None,
         skills,
-        turn=5,
-        state={"dep": 1, "keep": 1, "drop": 1},
-        unload_after_turns=30,
+        turn=10,
+        state={"dep": 6, "keep": 6, "drop": 6},
+        unload_after_turns=8,
         save=saved.append,
     )
-    kit.turn = 40
+    assert set(kit.loaded) == {"dep", "keep", "drop"}
     kit.prune_compacted("Please use keep")
     assert set(kit.loaded) == {"keep", "dep"}
     assert set(saved[-1]) == {"keep", "dep"}
@@ -60,21 +93,64 @@ def test_delegated_context_contains_only_safe_metrics():
         toolkits=[kit],
         tool_schemas=[{}, {}],
         transcript=SimpleNamespace(
-            sections=[{"title": "Skills", "tokens": 3, "text": "secret"}]
+            sections=[
+                {"title": "Skills", "tokens": 3, "text": "secret", "complete": True},
+                {"title": "Bad", "tokens": True, "text": "ignored"},
+            ]
         ),
     )
     context = _delegate_context(
-        run, "secret prompt", "secret rules", {"largest_request_tokens": 33}
+        run,
+        "secret prompt",
+        "secret rules",
+        {"largest_request_tokens": 33},
+        num_turns=2,
     )
     assert context == {
         "tool_count": 2,
         "active_skills": ["history", "lazy"],
         "section_tokens": {"Skills": 3},
+        "sections": [{"title": "Skills", "tokens": 3, "complete": True}],
         "prompt_chars": 25,
         "largest_request_tokens": 33,
+        "requests": 2,
     }
-    assert "largest_request_tokens" not in _delegate_context(run, "", "", {})
+    bare = _delegate_context(
+        run,
+        "",
+        "",
+        {"largest_request_tokens": True},
+        num_turns=False,
+    )
+    assert "largest_request_tokens" not in bare
+    assert "requests" not in bare
     assert "secret" not in str(context)
+    assert all("text" not in s for s in context["sections"])
+
+
+def test_step_prompt_tokens_extracts_agy_step_usage():
+    event = {
+        "event": "step_update",
+        "step_update": {
+            "step_type": "agent_response",
+            "usage": {
+                "input_tokens": 2372,
+                "output_tokens": 66,
+                "cache_read_tokens": 9104,
+            },
+        },
+    }
+    assert _step_prompt_tokens(event) == 11476
+    assert _step_prompt_tokens({"event": "step_update", "step_update": {}}) is None
+    assert (
+        _step_prompt_tokens(
+            {
+                "event": "step_update",
+                "step_update": {"usage": {"input_tokens": True}},
+            }
+        )
+        is None
+    )
 
 
 def test_tool_call_and_reload_refresh_idle_clock():
@@ -102,20 +178,232 @@ def test_compaction_retained_tool_calls_and_incoming_message():
         SkillDef("history", ""),
         SkillDef("keep", ""),
         SkillDef("incoming", ""),
+        SkillDef(
+            "newline_tool_skill",
+            "",
+            toolkits=lambda ctx: [
+                FunctionToolkit([BotTool("pantry_count", "", lambda: 1, {}, [])])
+            ],
+        ),
+        SkillDef("tab_skill", ""),
         SkillDef("drop", ""),
     ]
     kit = SkillSet(
         None,
         skills,
-        turn=5,
-        state={"keep": 1, "incoming": 1, "drop": 1},
-        unload_after_turns=30,
+        turn=10,
+        state={
+            "keep": 6,
+            "incoming": 6,
+            "newline_tool_skill": 6,
+            "tab_skill": 6,
+            "drop": 6,
+        },
+        unload_after_turns=8,
     )
     engine = SimpleNamespace(
         history_rows=lambda session, sequence: [
-            (None, {"role": "assistant", "content": "keep"})
+            (
+                None,
+                {
+                    "role": "assistant",
+                    "content": "Please run:\npantry_count\nkeep\t\ttab_skill",
+                },
+            )
         ]
     )
-    kit.turn = 40
-    _prune_compacted_skills([kit], SimpleNamespace(pk=1), engine, 10, "incoming")
-    assert set(kit.loaded) == {"keep", "incoming"}
+    _prune_compacted_skills(
+        [kit], SimpleNamespace(pk=1), engine, 10, "Also check\nincoming"
+    )
+    assert set(kit.loaded) == {"keep", "incoming", "newline_tool_skill", "tab_skill"}
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_bot_compaction_prunes_idle_skill_and_its_context_sources(monkeypatch):
+    user = await User.objects.acreate(username="prune-user", email="prune@example.com")
+    definition = BotDefinition(
+        name="prune_bot",
+        description="Test bot",
+        instructions="Base instructions.",
+        engine_type="claude",
+        engine_config={"model": "claude-test"},
+        chats={"main": ChatDefinition("main")},
+        unload_after_turns=8,
+        orchestration=False,
+        use_default_skills=False,
+    )
+    bot = Bot(definition)
+    bot.skill_defs = [
+        *bot.skill_defs,
+        SkillDef(
+            "secret_skill",
+            "Secret skill",
+            toolkits=lambda ctx: [
+                FunctionToolkit(
+                    [BotTool("secret_action", "Secret action", lambda: "ok", {}, [])]
+                )
+            ],
+            context=lambda ctx, msg: [
+                TextContextSource("Secret Skill Context", "SECRET_SKILL_MARKER")
+            ],
+        ),
+    ]
+    session = await bot.main_session(user)
+    session.compaction_mode = "context_size"
+    session.compaction_config = {"compact_at_tokens": 120, "keep_tokens": 10}
+    session.metadata = {**(session.metadata or {}), STATE_KEY: {"secret_skill": 0}}
+    await session.asave(
+        update_fields=["compaction_mode", "compaction_config", "metadata"]
+    )
+    # Record an earlier completed turn so self.turn (1) > last (0).
+    await StructuredCall.objects.acreate(
+        user=user,
+        session=session,
+        kind="chat_reply",
+        status=StructuredCallStatus.COMPLETED,
+    )
+
+    # Seed enough history to trigger compaction at compact_at_tokens=120,
+    # keeping only the latest message in the retained tail (without mentioning secret_skill).
+    for i in range(4):
+        await add_message(
+            session,
+            "user",
+            [{"block_type": "text", "text": f"Older question {i} " + ("word " * 25)}],
+        )
+        await add_message(
+            session,
+            "assistant",
+            [{"block_type": "text", "text": f"Older answer {i} " + ("word " * 25)}],
+        )
+
+    captured_systems: list[str] = []
+    client = claude_engine(
+        claude_tool("submit_output", {"summary": "Compacted cleanly"}),
+        claude_tool("send_reply", {"type": "message", "text": "Done"}),
+    )._get_client()
+    orig_create = client.messages.create
+
+    async def recording_create(**kwargs):
+        system = kwargs.get("system") or ""
+        if "submit_output" not in str(kwargs.get("tools") or []):
+            captured_systems.append(system if isinstance(system, str) else str(system))
+        return await orig_create(**kwargs)
+
+    client.messages.create = recording_create
+    monkeypatch.setattr(ClaudeAPIEngine, "_get_client", lambda self: client)
+
+    result = await bot.ask(session, "Final unrelated question")
+    assert result.call.status == StructuredCallStatus.COMPLETED
+    assert await session.compactions.acount() == 1
+    await session.arefresh_from_db()
+    assert "secret_skill" not in (session.metadata or {}).get(STATE_KEY, {})
+    assert "secret_action" not in (result.call.metadata or {}).get("tools", [])
+    assert captured_systems
+    assert "SECRET_SKILL_MARKER" not in captured_systems[-1]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_delegated_fallback_compaction_refreshes_context_and_tools(
+    tmp_path, monkeypatch, settings
+):
+    from tests.test_agy_delegate import FICSIT_YAML
+    from tests.test_agy_delegate import OWNER
+    from tests.test_agy_delegate import load_bot
+    from tests.test_agy_delegate import providers
+    from tests.test_agy_delegate import quota
+    from tests.test_delegated_agy_efficiency import sync
+
+    cmd_path = tmp_path / "agy"
+    cmd_path.write_text("#!/bin/sh\nexit 127\n")
+    cmd_path.chmod(cmd_path.stat().st_mode | stat.S_IEXEC)
+    settings.DJANGO_ERGO = {
+        **getattr(settings, "DJANGO_ERGO", {}),
+        "AGY_DELEGATE_ENABLED": True,
+        "AGY_DELEGATE_COMMAND": str(cmd_path),
+    }
+    monkeypatch.setattr(Bot, "providers", property(lambda self: providers()))
+
+    await sync(quota)()
+    yaml_text = FICSIT_YAML.replace(
+        "timeout_seconds: 20",
+        "timeout_seconds: 20\n      fallback: engine",
+    )
+    bot = load_bot(tmp_path, yaml_text)
+    bot.skill_defs = [
+        *bot.skill_defs,
+        SkillDef(
+            "secret_skill",
+            "Secret skill",
+            toolkits=lambda ctx: [
+                FunctionToolkit(
+                    [BotTool("secret_action", "Secret action", lambda: "ok", {}, [])]
+                )
+            ],
+            context=lambda ctx, msg: [
+                TextContextSource("Secret Skill Context", "FALLBACK_SKILL_MARKER")
+            ],
+        ),
+    ]
+    user = await User.objects.acreate(username=OWNER, email=OWNER)
+    session = await bot.main_session(user)
+    session.compaction_mode = "context_size"
+    session.compaction_config = {"compact_at_tokens": 180, "keep_tokens": 20}
+    session.metadata = {**(session.metadata or {}), STATE_KEY: {"secret_skill": 0}}
+    await session.asave(
+        update_fields=["compaction_mode", "compaction_config", "metadata"]
+    )
+    # Record an earlier completed turn so self.turn (1) > last (0).
+    await StructuredCall.objects.acreate(
+        user=user,
+        session=session,
+        kind="chat_reply",
+        status=StructuredCallStatus.COMPLETED,
+    )
+
+    # Seed short history (< 180 tokens) so pre-turn delegated maybe_compact does
+    # not trigger, while adding the current long user message pushes total >= 180
+    # right before DelegatePreStartFallback runs maybe_compact on fb_engine.
+    owner_author = {"kind": "django_user", "ref": str(session.user_id)}
+    for i in range(2):
+        await add_message(
+            session,
+            "user",
+            [{"block_type": "text", "text": f"Short ask {i}"}],
+            author=owner_author,
+        )
+        await add_message(
+            session,
+            "assistant",
+            [{"block_type": "text", "text": f"Short reply {i}"}],
+        )
+
+    captured_systems: list[str] = []
+    fallback_client = claude_engine(
+        claude_tool("submit_output", {"summary": "Fallback compacted"}),
+        claude_tool("send_reply", {"type": "message", "text": "Fallback ok"}),
+    )._get_client()
+    orig_create = fallback_client.messages.create
+
+    async def recording_create(**kwargs):
+        system = kwargs.get("system") or ""
+        if "submit_output" not in str(kwargs.get("tools") or []):
+            captured_systems.append(system if isinstance(system, str) else str(system))
+        return await orig_create(**kwargs)
+
+    fallback_client.messages.create = recording_create
+    monkeypatch.setattr(ClaudeAPIEngine, "_get_client", lambda self: fallback_client)
+
+    result = await bot.ask(session, "Unrelated final ask " + ("detail " * 80))
+    assert result.call.status == StructuredCallStatus.COMPLETED
+    assert result.call.metadata["delegate_skipped"]["stage"] == "pre_start"
+    assert await session.compactions.acount() == 1
+    await session.arefresh_from_db()
+    assert "secret_skill" not in (session.metadata or {}).get(STATE_KEY, {})
+    assert "secret_action" not in (result.call.metadata or {}).get("tools", [])
+    assert captured_systems
+    assert "FALLBACK_SKILL_MARKER" not in captured_systems[-1]
+    assert not any(
+        s.get("title") == "Secret Skill Context"
+        for s in (result.call.metadata.get("context") or {}).get("sections", [])
+    )

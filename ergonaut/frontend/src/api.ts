@@ -493,17 +493,22 @@ export type Compaction = {
 }
 
 export type TurnContext = {
-  sections: { title: string; tokens: number; complete: boolean; text?: string }[]
-  compaction: Compaction | null
-  native_messages: { count: number; first_sequence: number | null }
-  stubbed_results: number
-  estimated_tokens: number
-  context_window: number
-  compact_at_tokens: number | null
+  sections?: { title: string; tokens: number; complete: boolean; text?: string }[]
+  compaction?: Compaction | null
+  native_messages?: { count: number; first_sequence: number | null } | null
+  stubbed_results?: number
+  estimated_tokens?: number
+  context_window?: number
+  compact_at_tokens?: number | null
   // The turn's total over all its requests; request_tokens is the largest single one (null on older turns).
-  prompt_tokens: number
-  request_tokens: number | null
-  requests: number | null
+  prompt_tokens?: number
+  request_tokens?: number | null
+  requests?: number | null
+  tool_count?: number
+  active_skills?: string[]
+  prompt_chars?: number
+  section_tokens?: number
+  section_tokens_by_title?: Record<string, number>
 }
 
 export type Call = {

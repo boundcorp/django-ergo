@@ -1877,7 +1877,7 @@ class Bot:
     def toolkits(self, session: ConversationSession) -> list[Toolkit]:
         return [self.skillset(session)]
 
-    def context_builder(  # noqa: C901
+    def context_builder(
         self,
         session: ConversationSession,
         message: str,
@@ -1951,8 +1951,7 @@ class Bot:
                 # Not a skill (e.g. telegram): its context is always on.
                 for source in plugin.context_sources(ctx, message) or []:
                     builder.add(source)
-        for source in skills.context_sources(message):
-            builder.add(source)
+        builder.add_dynamic(lambda: skills.context_sources(message))
         return builder
 
     async def _prepare(
@@ -2187,6 +2186,7 @@ class Bot:
                 for source in builder.sources
                 if not isinstance(source, OverviewSource)
             ]
+            builder.exclude_type(OverviewSource)
             metadata["context_policy"] = "current_chat_only"
         from django_ergo.bots.recurring_reply import apply_notification_policy
 

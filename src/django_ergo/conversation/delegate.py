@@ -748,33 +748,53 @@ def _tool_result(
 # ---------------------------------------------------------------------------
 
 
-def _delegate_context(run, prompt: str, rules: str, usage: dict) -> dict:
+def _delegate_context(
+    run, prompt: str, rules: str, usage: dict, *, num_turns: int = 0
+) -> dict:
     """Record sizes and names only; never retain the delegate prompt or rules."""
-    from django_ergo.bots.skillset import SkillSet
-
-    sections = getattr(run.transcript, "sections", None) or []
-    context = {
+    raw_sections = getattr(run.transcript, "sections", None) or []
+    sections = []
+    section_tokens = {}
+    for section in raw_sections:
+        if not isinstance(section, dict):
+            continue
+        title = section.get("title")
+        tokens = section.get("tokens")
+        if (
+            isinstance(title, str)
+            and isinstance(tokens, int)
+            and not isinstance(tokens, bool)
+        ):
+            sections.append(
+                {
+                    "title": title,
+                    "tokens": tokens,
+                    "complete": bool(section.get("complete", True)),
+                }
+            )
+            section_tokens[title] = tokens
+    context: dict[str, Any] = {
         "tool_count": len(run.tool_schemas or []),
         "active_skills": sorted(
             {
                 name
                 for kit in run.toolkits
-                if isinstance(kit, SkillSet)
-                for name in kit.active
+                for name in (
+                    kit.active_skill_names()
+                    if hasattr(kit, "active_skill_names")
+                    else ()
+                )
             }
         ),
-        "section_tokens": {
-            section["title"]: section["tokens"]
-            for section in sections
-            if isinstance(section, dict)
-            and isinstance(section.get("title"), str)
-            and isinstance(section.get("tokens"), int)
-        },
+        "section_tokens": section_tokens,
+        "sections": sections,
         "prompt_chars": len(prompt) + len(rules),
     }
     largest = usage.get("largest_request_tokens")
     if isinstance(largest, int) and not isinstance(largest, bool) and largest >= 0:
         context["largest_request_tokens"] = largest
+    if isinstance(num_turns, int) and not isinstance(num_turns, bool) and num_turns > 0:
+        context["requests"] = num_turns
     return context
 
 
@@ -1016,7 +1036,22 @@ async def run_delegated(run, *, continuation=None, initial_seed=None):  # noqa: 
     )
     updated_meta = dict(call.metadata or {})
     updated_meta.pop("delegate_timeout_summary", None)
-    updated_meta["context"] = _delegate_context(run, prompt, rules, outcome.usage or {})
+    delegate_usage = dict(outcome.usage or {})
+    largest_step = getattr(outcome, "largest_request_tokens", None)
+    if (
+        "largest_request_tokens" not in delegate_usage
+        and isinstance(largest_step, int)
+        and not isinstance(largest_step, bool)
+        and largest_step >= 0
+    ):
+        delegate_usage["largest_request_tokens"] = largest_step
+    updated_meta["context"] = _delegate_context(
+        run,
+        prompt,
+        rules,
+        delegate_usage,
+        num_turns=int(getattr(outcome, "num_turns", 0) or 0),
+    )
     call.metadata = {
         **updated_meta,
         "delegate_tool_call_count": previous_calls + bridge.calls,
