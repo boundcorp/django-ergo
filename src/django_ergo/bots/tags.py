@@ -1128,11 +1128,7 @@ def backfill_auto_tags(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 if isinstance(resolved_bot, TagHints):
                     resolved_bot = None
             if not allow_private and (
-                (
-                    fail_closed_on_missing_bot
-                    and session.bot_name
-                    and resolved_bot is None
-                )
+                (fail_closed_on_missing_bot and resolved_bot is None)
                 or _is_privacy_restricted(session, resolved_bot)
             ):
                 skipped_private += 1

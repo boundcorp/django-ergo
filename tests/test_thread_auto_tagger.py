@@ -687,7 +687,9 @@ def test_real_bot_registry_handles_unregistered_and_empty_bot_name():
         persist=False,
         fail_closed_on_missing_bot=True,
     )
-    assert empty_closed.tagged_sessions == 1
+    assert empty_closed.skipped_private == 1
+    assert empty_closed.tagged_sessions == 0
+    assert not client.calls
 
     allowed = backfill_auto_tags(
         [s_unregistered, s_empty],
