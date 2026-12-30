@@ -25,7 +25,7 @@ format:
 
 venv:
 	uv venv .venv
-	uv pip install -e "..[legacy,bots,browser,images,observability,telegram]" -e .
+	uv pip install -e "..[legacy,bots,browser,images,observability,telegram]" -e ".[distributed]"
 
 precommit:
 	make format
@@ -52,3 +52,9 @@ dump_fixtures:
 
 clean:
 	find . -name '*.pyc' -delete
+
+# Build assets before `uv build` / `python -m build` for published packages.
+frontend_bundle:
+	cd ../packages/ergo-chat-ui && npm ci && npm run build
+	cd frontend && npm ci && npm run build
+	python3 build_frontend.py

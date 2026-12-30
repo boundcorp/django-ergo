@@ -7,7 +7,8 @@ import tempfile
 # importing the ergonaut package loads these settings, before the CLI gets a chance, and
 # without the broker every task (a bot's whole turn) would run inside the command.
 # Never under pytest, so tests can't reach a running instance.
-if sys.argv[1:2] != ["up"] and "pytest" not in sys.modules:
+_argv0 = os.path.basename(sys.argv[0]) if sys.argv else ""
+if sys.argv[1:2] not in (["up"], ["init"], ["remote"]) and _argv0 != "ergonaut-remote" and "pytest" not in sys.modules:
     from ergonaut.up import attach
 
     attach()
@@ -204,8 +205,19 @@ INSTALLED_APPS = [
     "ergonaut.apps.vault",
 ]
 
+
 # The built web app (npm run build in frontend/), served for unknown paths.
-FRONTEND_DIST = os.environ.get("FRONTEND_DIST", os.path.join(os.path.dirname(__file__), "../../frontend/dist"))
+def frontend_dist():
+    override = os.environ.get("FRONTEND_DIST")
+    if override:
+        return override
+    editable = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    return str(
+        editable if (editable / "index.html").is_file() else Path(__file__).resolve().parents[1] / "frontend_dist"
+    )
+
+
+FRONTEND_DIST = frontend_dist()
 
 # Ergo. Bots' webhooks are served at /hooks/; ERGONAUT_PUBLIC_URL is this
 # server's public address, e.g. https://ergonaut.example.com.
@@ -567,7 +579,19 @@ CELERY_TASK_ROUTES = {
 # A worker reserves one task per free slot, not four: a task behind a long turn in one
 # slot's buffer would wait for that turn even with other slots free.
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
-from celery.schedules import crontab  # noqa: E402
+try:
+    from celery.schedules import crontab
+except ModuleNotFoundError as exc:
+    if (
+        exc.name != "celery"
+        or os.environ.get("CELERY_BROKER_URL", "").strip()
+        or os.environ.get("APP_ENV", "").strip().lower() == "production"
+        or os.environ.get("ERGONAUT_RUNTIME", "").strip().lower() not in {"", "local"}
+    ):
+        raise
+
+    from ergonaut.task_adapter import local_crontab as crontab
+
 
 CELERY_BEAT_SCHEDULE = {
     # Bot threads idle past their bot's sessions.archive_after_days.

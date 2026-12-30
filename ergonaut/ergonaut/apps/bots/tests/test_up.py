@@ -197,3 +197,28 @@ def test_cli_web_refuses_auto_login_before_migrations(monkeypatch):
     monkeypatch.setattr(up, "attach", lambda: None)
     monkeypatch.setattr(cli, "manage", lambda *a: pytest.fail("must reject before migrations"))
     assert cli.main(["web"]) == 1
+
+
+def test_up_local_defaults_bot_migrate_path_to_data_bots(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("DATABASE_URL", "postgres://explicit-db")
+    monkeypatch.delenv("ERGONAUT_BOTS", raising=False)
+    monkeypatch.delenv("ERGONAUT_LOCAL_AUTO_LOGIN", raising=False)
+
+    ran: list[list[str]] = []
+    monkeypatch.setattr(up.subprocess, "run", lambda cmd, **kw: ran.append(list(cmd)))
+    monkeypatch.setattr(up.Supervisor, "start", lambda self, name, *args, **kw: None)
+    monkeypatch.setattr(up.Supervisor, "watch", lambda self: 0)
+    monkeypatch.setattr(up.Supervisor, "stop", lambda self: None)
+
+    assert up.up(["--local"]) == 0
+    migrate_cmds = [cmd for cmd in ran if "ergo_bot_migrate" in cmd]
+    assert migrate_cmds == [
+        [sys.executable, "-m", "ergonaut.cli", "manage", "ergo_bot_migrate", str(tmp_path / "bots")]
+    ]
+
+    ran.clear()
+    monkeypatch.setenv("ERGONAUT_BOTS", "/custom/bots")
+    assert up.up(["--local"]) == 0
+    migrate_cmds = [cmd for cmd in ran if "ergo_bot_migrate" in cmd]
+    assert migrate_cmds == [[sys.executable, "-m", "ergonaut.cli", "manage", "ergo_bot_migrate", "/custom/bots"]]

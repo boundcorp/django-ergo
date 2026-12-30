@@ -132,3 +132,15 @@ and ask.
 turn's full system prompt and transcript. Add `--json` to any command for
 the raw API output. The schema browser is at `<server>/api/docs` for staff
 users.
+
+## Local hosts and desktop spokes
+
+For local installation and setup, use the `ergonaut-local` skill.
+`ergonaut-remote status --ensure-up --wait-timeout 60` authenticates against the
+configured server and can start an unreachable loopback host in the background.
+`ergonaut-remote report-work --summary "Work completed" --cwd . --tags feature`
+reports the repository, branch and summary to a spoke session without running
+an inference turn. Reuse its session ID with `--session` for later updates.
+For pending approvals, prefer `approval_call_id` when present; `id` is the
+fallback for older calls. Always send the reviewed `shown_call_id` and complete
+`shown_approvals` batch unchanged.

@@ -1,7 +1,8 @@
-from django.conf import settings
+import os
+
 from prometheus_client import Counter, Gauge, Histogram
 
-METRIC_PREFIX = settings.TELEMETRY_NAMESPACE
+METRIC_PREFIX = os.environ.get("TELEMETRY_NAMESPACE", "ergonaut").replace("-", "_")
 
 http_requests_total = Counter(
     f"{METRIC_PREFIX}_http_requests_total",

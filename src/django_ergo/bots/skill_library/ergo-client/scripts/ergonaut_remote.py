@@ -30,6 +30,8 @@ import json
 import mimetypes
 import os
 import re
+import shlex
+import subprocess
 import sys
 import time
 import urllib.error
@@ -262,13 +264,24 @@ def print_reply(call: dict, session_id: str) -> None:
             preview = item.get("preview") or item.get("approval_preview")
             if isinstance(preview, str) and preview.strip():
                 echo(f"    preview: {preview.strip()[:300]}")
-        echo("Approval call ID: " + call["id"])
+        echo("Approval call ID: " + (call.get("approval_call_id") or call["id"]))
         echo(
             "Approval batch: "
             + json.dumps(call["pending_approvals"], ensure_ascii=True)
         )
         echo(
-            f"Answer with: ergonaut-remote approve {session_id} --shown-call-id <id> --shown-approvals '<batch>'   (or --deny / --from-show <file>)"
+            "Answer with: "
+            + shlex.join(
+                [
+                    "ergonaut-remote",
+                    "approve",
+                    session_id,
+                    "--shown-call-id",
+                    call.get("approval_call_id") or call["id"],
+                    "--shown-approvals",
+                    json.dumps(call["pending_approvals"], ensure_ascii=True),
+                ]
+            )
         )
     elif call.get("status") != "completed":
         echo(
@@ -539,6 +552,20 @@ def cmd_show(client, args) -> int:
                 )
             echo("  Approval call ID: " + r["approval_call_id"])
             echo("  Approval batch: " + json.dumps(r["approvals"], ensure_ascii=True))
+            echo(
+                "  Answer with: "
+                + shlex.join(
+                    [
+                        "ergonaut-remote",
+                        "approve",
+                        target,
+                        "--shown-call-id",
+                        r["approval_call_id"],
+                        "--shown-approvals",
+                        json.dumps(r["approvals"], ensure_ascii=True),
+                    ]
+                )
+            )
     for pr in detail.get("prs", []):
         echo(f"PR {pr.get('url')} {pr.get('state')} {pr.get('checks') or ''}".rstrip())
     calls = chat_calls(detail)
@@ -655,7 +682,10 @@ def _extract_approval_from_show(
         candidates: list[tuple[str, list[dict]]] = []
         if "calls" in payload:
             candidates.extend(
-                (str(call.get("id") or ""), call["pending_approvals"])
+                (
+                    str(call.get("approval_call_id") or call.get("id") or ""),
+                    call["pending_approvals"],
+                )
                 for call in chat_calls(payload)
                 if call.get("status") == "awaiting_approval"
                 and isinstance(call.get("pending_approvals"), list)
@@ -666,8 +696,15 @@ def _extract_approval_from_show(
                 if req.get("approval_call_id")
                 and isinstance(req.get("approvals"), list)
             )
-        elif payload.get("id") and isinstance(payload.get("pending_approvals"), list):
-            candidates.append((str(payload["id"]), payload["pending_approvals"]))
+        elif (payload.get("approval_call_id") or payload.get("id")) and isinstance(
+            payload.get("pending_approvals"), list
+        ):
+            candidates.append(
+                (
+                    str(payload.get("approval_call_id") or payload.get("id")),
+                    payload["pending_approvals"],
+                )
+            )
         return _select_from_candidates(
             candidates,
             expected_call_id=expected_call_id,
@@ -868,6 +905,151 @@ def cmd_costs(client, args) -> int:
     return 0
 
 
+def cmd_status(client, args) -> int:
+    parsed = urllib.parse.urlsplit(client.url)
+    if args.ensure_up and parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError(
+            "--ensure-up only supports loopback servers (127.0.0.1, localhost, ::1)"
+        )
+    # Bound each health probe so an unreachable server cannot consume the wait budget.
+    probe = Client(client.url, client.key, timeout=min(2, max(0.1, args.wait_timeout)))
+    try:
+        identity = probe.get("/auth/me")
+    except ApiError as exc:
+        if not args.ensure_up or exc.status != 0:
+            raise
+        if parsed.scheme != "http" or parsed.path not in {"", "/"}:
+            raise ValueError(
+                "Local auto-start requires an http URL without a path"
+            ) from None
+        sibling = Path(sys.executable).parent / "ergonaut"
+        ergonaut_bin = (
+            str(sibling)
+            if sibling.is_file() and os.access(sibling, os.X_OK)
+            else "ergonaut"
+        )
+        data = Path(os.environ.get("DATA_DIR", "~/.ergonaut")).expanduser()
+        data.mkdir(mode=0o700, parents=True, exist_ok=True)
+        log = data / "ergonaut-local.log"
+        fd = os.open(log, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "ab") as stream:
+            proc = subprocess.Popen(  # noqa: S603 - fixed executable and validated loopback arguments
+                [
+                    ergonaut_bin,
+                    "up",
+                    "--local",
+                    "--host",
+                    parsed.hostname,
+                    "--port",
+                    str(parsed.port or 80),
+                ],
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+                close_fds=True,
+            )
+        deadline = time.monotonic() + args.wait_timeout
+        while True:
+            try:
+                identity = probe.get("/auth/me")
+                break
+            except ApiError as retry:
+                if retry.status != 0:
+                    raise
+                exit_code = proc.poll()
+                if exit_code is not None:
+                    raise ApiError(
+                        0,
+                        f"local ergonaut exited with status {exit_code} before becoming ready; see {log}",
+                    ) from None
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(min(0.5, max(0, deadline - time.monotonic())))
+    result = {
+        "url": client.url,
+        "healthy": True,
+        "authenticated": True,
+        "user": identity,
+    }
+    echo(
+        json.dumps(result, indent=2)
+        if args.json
+        else f"Healthy and authenticated: {client.url}"
+    )
+    return 0
+
+
+def sanitized_remote(value: str) -> str:
+    """Remove credentials before the git remote is sent or printed."""
+    if "://" not in value:
+        if re.match(r"^[A-Za-z]:[\\/]", value):
+            return value
+        match = re.fullmatch(
+            r"(?:[^/@:\s]+@([^/:\s]+)|([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)):(.+)", value
+        )
+        if match:
+            host_part = match[1] or match[2]
+            value = f"ssh://{host_part}/{match[3].lstrip('/')}"
+        else:
+            return value
+    parsed = urllib.parse.urlsplit(value)
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    return urllib.parse.urlunsplit(
+        (
+            parsed.scheme,
+            host + (f":{parsed.port}" if parsed.port else ""),
+            parsed.path,
+            "",
+            "",
+        )
+    )
+
+
+def cmd_report_work(client, args) -> int:
+    def git(*arguments):
+        completed = subprocess.run(  # noqa: S603 - fixed git read operations; no shell
+            ["git", "-C", args.cwd, *arguments],  # noqa: S607
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return completed.stdout.strip() if completed.returncode == 0 else ""
+
+    root = git("rev-parse", "--show-toplevel") or str(Path(args.cwd).resolve())
+    repo = args.repo or git("remote", "get-url", "origin") or root
+    body = {
+        "repo": sanitized_remote(repo),
+        "repo_root": root,
+        "branch": args.branch
+        if args.branch is not None
+        else git("branch", "--show-current"),
+        "default_branch": args.default_branch
+        if args.default_branch is not None
+        else git("symbolic-ref", "--short", "refs/remotes/origin/HEAD").removeprefix(
+            "origin/"
+        ),
+        "summary": args.summary,
+        "tags": [tag.strip() for tag in args.tags.split(",") if tag.strip()],
+        "bot": args.bot,
+        "title": args.title,
+        "status": args.status,
+        "source": args.source,
+        "pr_url": args.pr_url,
+    }
+    if args.session:
+        body["session_id"] = args.session
+    result = client.post("/bots/spoke/report-work", body)
+    echo(
+        json.dumps(result, indent=2)
+        if args.json
+        else f"Reported {body['status']}: {result['session_id']} ({result['bot']})"
+    )
+    return 0
+
+
 def cmd_api(client, args) -> int:
     body = json.loads(args.body) if args.body else None
     path = args.path if args.path.startswith("/") else f"/{args.path}"
@@ -903,6 +1085,26 @@ def parser() -> argparse.ArgumentParser:
             "--timeout", type=float, default=900, help="seconds to wait (default 900)"
         )
 
+    c = add(
+        "status",
+        cmd_status,
+        "check health and authentication; optionally start a loopback server",
+    )
+    c.add_argument("--ensure-up", action="store_true")
+    c.add_argument("--wait-timeout", type=float, default=60)
+    c = add(
+        "report-work",
+        cmd_report_work,
+        "report desktop work to an Ergonaut project spoke",
+    )
+    c.add_argument("--summary", required=True)
+    for flag in ("repo", "tags", "bot", "title", "session", "pr-url"):
+        c.add_argument("--" + flag, default="")
+    c.add_argument("--branch", default=None)
+    c.add_argument("--default-branch", default=None)
+    c.add_argument("--cwd", default=".")
+    c.add_argument("--status", choices=["active", "completed"], default="active")
+    c.add_argument("--source", default="antigravity-desktop")
     c = add("login", cmd_login, "save a server and its API key", needs_client=False)
     c.add_argument("url")
     c.add_argument("--name", default="")

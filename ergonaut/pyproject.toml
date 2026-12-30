@@ -5,6 +5,11 @@ description = "Hosts Ergo bots: a bot folder in, a running bot out"
 packages = [
     { include = "ergonaut" },
 ]
+include = [
+    { path = "ergonaut/frontend_dist/**/*", format = ["sdist", "wheel"] },
+    { path = "build_backend.py", format = "sdist" },
+    { path = "build_frontend.py", format = "sdist" },
+]
 authors = ["Leeward Bound <leeward@boundcorp.net>"]
 readme = "README.md"
 
@@ -20,7 +25,7 @@ pyjwt = {extras = ["crypto"], version = ">=2.10,<3"}
 django-extensions = "*"
 django-filter = "*"
 django-storages = {extras = ["s3"], version = "*"}
-celery = {extras = ["redis"], version = "*"}
+celery = {extras = ["redis"], version = "*", optional = true}
 pgserver = "*"
 psycopg = {extras = ["binary"], version = "*"}
 uvicorn = "*"
@@ -39,12 +44,18 @@ pytest-asyncio = "*"
 django-ergo = {extras = ["legacy", "bots", "images", "observability", "telegram"], version = "*"}
 anthropic = "*"
 
+[tool.poetry.extras]
+local = []
+distributed = ["celery"]
+
 [tool.poetry.scripts]
 ergonaut = "ergonaut.cli:main"
+ergonaut-remote = "ergonaut.cli:remote_main"
 
 [build-system]
 requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+build-backend = "build_backend"
+backend-path = ["."]
 
 [tool.ruff]
 line-length = 120

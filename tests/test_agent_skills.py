@@ -14,6 +14,7 @@ AGENT_SKILLS = [
     "ergo-client",
     "ergo-developer",
     "ergo-hosting",
+    "ergonaut-local",
     "page-design",
 ]
 

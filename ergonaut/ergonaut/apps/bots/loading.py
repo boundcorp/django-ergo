@@ -66,7 +66,16 @@ class Setup:
 
 
 def bot_paths(value: str | None = None) -> list[Path]:
-    value = value if value is not None else os.environ.get("ERGONAUT_BOTS", DEFAULT_BOTS)
+    value = (
+        value
+        if value is not None
+        else os.environ.get("ERGONAUT_BOTS")
+        or (
+            str(Path(os.environ.get("DATA_DIR", "~/.ergonaut")).expanduser() / "bots")
+            if os.environ.get("ERGONAUT_RUNTIME", "").strip().lower() == "local"
+            else DEFAULT_BOTS
+        )
+    )
     return [Path(p).expanduser() for p in value.split(":") if p.strip()]
 
 
