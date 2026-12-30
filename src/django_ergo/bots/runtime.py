@@ -55,6 +55,7 @@ from django_ergo.bots.routing import tier_of
 from django_ergo.bots.skills import Skill
 from django_ergo.bots.skills import library_skills
 from django_ergo.bots.skills import load_skills
+from django_ergo.bots.skillset import AUTO_STATE_KEY
 from django_ergo.bots.skillset import STATE_KEY
 from django_ergo.bots.skillset import SkillDef
 from django_ergo.bots.skillset import SkillSet
@@ -94,6 +95,7 @@ from django_ergo.protected_env import is_protected_env
 if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
+    from typing import Any
 
     from django_ergo.bots.registry import BotRegistry
     from django_ergo.bots.tools import PageAction
@@ -187,12 +189,14 @@ class Bot:
         *,
         engine_factory: Callable[[], Engine] | None = None,
         registry: BotRegistry | None = None,
+        preturn_router_client: Any = None,
     ):
         self.definition = definition
         self.name = definition.name
         self.registry = registry
         self.parent_name = ""  # set by the registry for nested bot folders
         self._engine_factory = engine_factory
+        self._preturn_router_client = preturn_router_client
         self.tool_modules: list[ToolModule] = [
             load_tool_module(path, definition.name) for path in definition.tool_files
         ]
@@ -1923,9 +1927,14 @@ class Bot:
         def save(state: dict) -> None:
             update_metadata(session, updates={STATE_KEY: state})
 
+        def save_auto(auto_list: list[str]) -> None:
+            update_metadata(session, updates={AUTO_STATE_KEY: auto_list})
+
         skill_defs = self.skill_defs
         state = (session.metadata or {}).get(STATE_KEY)
+        auto_state = (session.metadata or {}).get(AUTO_STATE_KEY)
         persist_fn = save if session.pk is not None else None
+        persist_auto_fn = save_auto if session.pk is not None else None
         allowed = allowed_skills_for_actor(ctx)
         if allowed is not None:
             permitted = allowed | {ALWAYS}
@@ -1937,8 +1946,13 @@ class Bot:
                 state = [name for name in state if name in permitted]
             else:
                 state = {}
+            if isinstance(auto_state, list):
+                auto_state = [name for name in auto_state if name in permitted]
+            else:
+                auto_state = []
             # Restricted turns must neither see nor overwrite super_admin skill state.
             persist_fn = None
+            persist_auto_fn = None
 
         return SkillSet(
             ctx,
@@ -1947,9 +1961,12 @@ class Bot:
             message=message,
             always=always,
             unload_after_turns=self.definition.unload_after_turns,
+            auto_idle_turns=self.definition.preturn_router.idle_turns,
             turn=turn_count,
             save=persist_fn,
             state=state,
+            auto_skills=auto_state if isinstance(auto_state, list) else (),
+            save_auto=persist_auto_fn,
         )
 
     def _function_context_sources(
@@ -2125,6 +2142,305 @@ class Bot:
         builder.add_dynamic(lambda: skills.context_sources(message))
         return builder
 
+    def _build_preturn_retrievers(
+        self,
+        ctx: ToolContext,
+        session: ConversationSession,
+        skillset: SkillSet,
+        message: str,
+    ) -> list:
+        from django_ergo.bots.policy_review import allowed_skills_for_actor
+        from django_ergo.decisions.router import DEFAULT_MAX_EXACT_ENTRIES
+        from django_ergo.decisions.router import RAGRetriever
+
+        cfg = self.definition.preturn_router
+        allowed = allowed_skills_for_actor(ctx)
+        retrievers: list[RAGRetriever] = []
+
+        hindsight = self.plugin("hindsight_memory")
+        if (
+            hindsight is not None
+            and cfg.gate_hindsight
+            and hasattr(hindsight, "can_prefetch")
+            and hindsight.can_prefetch(ctx, message)
+        ):
+            retrievers.append(
+                RAGRetriever(
+                    store_key="hindsight",
+                    description="Long-term working memory facts and user preferences",
+                    read_only=True,
+                    gate_only=True,
+                )
+            )
+
+        kb = self.plugin("ergo_kb")
+        if kb is not None and (allowed is None or kb.skill_name in allowed):
+            retrievers.append(self._kb_retriever(kb, ctx, DEFAULT_MAX_EXACT_ENTRIES))
+
+        if self.tables and (allowed is None or "tables" in allowed):
+            if table_retriever := self._table_retriever(DEFAULT_MAX_EXACT_ENTRIES):
+                retrievers.append(table_retriever)
+
+        if "history" in skillset.skills and (allowed is None or "history" in allowed):
+            retrievers.append(self._history_retriever(session, ctx))
+
+        return retrievers
+
+    @staticmethod
+    def _kb_retriever(kb, ctx: ToolContext, max_exact: int):
+        from django_ergo.decisions.router import ExactEntry
+        from django_ergo.decisions.router import RAGRetriever
+
+        entries: list[ExactEntry] = []
+        if getattr(kb, "folder", None) is not None:
+            articles = kb.folder.articles()
+            non_root = [a for a in articles if a.path not in ("index.md", "README.md")]
+            if 0 < len(non_root) < max_exact:
+                entries = [
+                    ExactEntry(
+                        entry_id=a.path,
+                        title=a.title,
+                        summary=" ".join(a.body.split())[:180],
+                        content=f"# {a.path}\n\n{a.body}",
+                        store_key="kb_docs",
+                    )
+                    for a in non_root
+                ]
+
+            async def kb_search(
+                query: str, *, selected_entries: list[str] | None = None, top_k: int = 5
+            ) -> list[dict]:
+                def _run():
+                    if selected_entries:
+                        out = []
+                        for path in selected_entries[:top_k]:
+                            try:
+                                art = kb.folder.read(path)
+                                out.append(
+                                    {
+                                        "id": art.path,
+                                        "title": art.title,
+                                        "text": art.body,
+                                    }
+                                )
+                            except (OSError, ValueError):
+                                logger.debug("Skipping unreadable KB article %s", path)
+                        if out:
+                            return out
+                    return [
+                        {"id": a.path, "title": a.title, "text": a.body}
+                        for a, _score in kb.folder.search(query, top_k)
+                    ]
+
+                return await sync_to_async(_run, thread_sensitive=True)()
+
+            return RAGRetriever(
+                store_key="kb_docs",
+                description="Bot markdown knowledge base articles and reference notes",
+                read_only=True,
+                handler=kb_search,
+                tool_name="ergo_kb_search",
+                entries=entries,
+            )
+
+        async def legacy_kb_search(query: str, *, top_k: int = 5) -> str:
+            return await sync_to_async(kb._search, thread_sensitive=True)(  # noqa: SLF001
+                ctx, query
+            )
+
+        return RAGRetriever(
+            store_key="kb_docs",
+            description="Bot knowledge base documents and reference notes",
+            read_only=True,
+            handler=legacy_kb_search,
+            tool_name=getattr(kb, "search_tool", "kb_search"),
+        )
+
+    def _table_retriever(self, max_exact: int):
+        from django_ergo.bots.tables import describe
+        from django_ergo.decisions.router import ExactEntry
+        from django_ergo.decisions.router import RAGRetriever
+
+        readable = [t for t in self.tables if getattr(t, "generic_reads", True) is True]
+        if not readable:
+            return None
+        entries = (
+            [
+                ExactEntry(
+                    entry_id=t.__name__,
+                    title=t.__name__,
+                    summary=((t.__doc__ or "").strip().splitlines() or [""])[0],
+                    store_key="bot_table",
+                )
+                for t in readable
+            ]
+            if len(readable) < max_exact
+            else []
+        )
+
+        async def table_search(
+            query: str, *, selected_entries: list[str] | None = None, top_k: int = 5
+        ) -> list[dict]:
+            def _run():
+                targets = (
+                    [t for t in readable if t.__name__ in selected_entries]
+                    if selected_entries
+                    else readable[:top_k]
+                )
+                hits = []
+                for table in targets[:top_k]:
+                    schema = describe(table)
+                    rows = list(table.objects.order_by("-pk")[:top_k].values())
+                    body = schema + (f"\nRows: {rows}" if rows else "\nRows: []")
+                    hits.append(
+                        {"id": table.__name__, "title": table.__name__, "text": body}
+                    )
+                return hits
+
+            return await sync_to_async(_run, thread_sensitive=True)()
+
+        return RAGRetriever(
+            store_key="bot_table",
+            description="Structured bot database tables and records",
+            read_only=True,
+            handler=table_search,
+            tool_name="ergo_table_query",
+            entries=entries,
+        )
+
+    def _history_retriever(self, session: ConversationSession, ctx: ToolContext):
+        from django_ergo.decisions.router import RAGRetriever
+
+        async def history_search(query: str, *, top_k: int = 5) -> str:
+            def _run():
+                kit = MessageHistoryToolkit(
+                    self.history_sources(session, ctx=ctx),
+                    scope_note=self.history_scope_note(ctx),
+                )
+                return kit.execute_tool(
+                    "ergo_chat_history_search",
+                    {"query": query, "limit": top_k},
+                )
+
+            return await sync_to_async(_run, thread_sensitive=True)()
+
+        return RAGRetriever(
+            store_key="chat_history_cross_thread",
+            description="Search past chat messages across this user's conversations",
+            read_only=True,
+            handler=history_search,
+            tool_name="ergo_chat_history_search",
+        )
+
+    def _build_preturn_router(
+        self,
+        ctx: ToolContext,
+        session: ConversationSession,
+        skillset: SkillSet,
+        message: str,
+        *,
+        turn: dict | None = None,
+    ):
+        from django_ergo.decisions.router import DecisionRAGRouter
+        from django_ergo.decisions.router import DecisionToolkitSelector
+        from django_ergo.decisions.router import PreTurnDecisionRouter
+        from django_ergo.decisions.router import SkillDescriptor
+
+        cfg = self.definition.preturn_router
+        descriptors = []
+        for name, skill in skillset.skills.items():
+            hint = ""
+            if skill.hint is not None and not skillset.is_loaded(name):
+                try:
+                    hint = skill.hint(ctx) or ""
+                except Exception:  # noqa: BLE001
+                    hint = ""
+            t_names = tuple(skillset.tool_names(name))
+            descriptors.append(
+                SkillDescriptor(
+                    name=name,
+                    description=skill.description,
+                    tool_count=len(t_names),
+                    tool_names=t_names,
+                    loaded=skillset.is_loaded(name),
+                    always=name in skillset.always,
+                    requires=tuple(skill.requires),
+                    hint=hint,
+                )
+            )
+        client = (turn or {}).get("preturn_router_client")
+        if client is None:
+            client = self._preturn_router_client
+        selector = DecisionToolkitSelector(
+            descriptors,
+            auto_threshold=cfg.auto_threshold,
+            suggest_threshold=cfg.suggest_threshold,
+            max_auto_skills_per_turn=cfg.max_auto_skills_per_turn,
+            max_active_tools=cfg.max_active_tools,
+            timeout_seconds=cfg.timeout_seconds,
+            client=client,
+            persist=False,
+        )
+        retrievers = self._build_preturn_retrievers(ctx, session, skillset, message)
+        rag_router = DecisionRAGRouter(
+            retrievers,
+            auto_threshold=cfg.auto_threshold,
+            suggest_threshold=cfg.suggest_threshold,
+            max_preseed_tokens=cfg.max_preseed_tokens,
+            gate_hindsight=cfg.gate_hindsight,
+            timeout_seconds=cfg.timeout_seconds,
+            client=client,
+            persist=False,
+        )
+        return PreTurnDecisionRouter(
+            skill_selector=selector,
+            rag_router=rag_router,
+            config=cfg,
+            client=client,
+            persist=False,
+        )
+
+    def _apply_preturn_result(
+        self,
+        session: ConversationSession,
+        message: str,
+        skillset: SkillSet,
+        router_result: Any,
+        options: dict[str, Any],
+    ):
+        incoming = bool(options["incoming"])
+        turn = options["turn"]
+        effective_turn = dict(turn or {})
+        if router_result is not None:
+            if router_result.mode == "auto" and not router_result.used_fallback:
+                for skill_name in router_result.auto_loaded_skills:
+                    skillset.auto_load(
+                        skill_name,
+                        max_active_tools=self.definition.preturn_router.max_active_tools,
+                    )
+            if router_result.hindsight_skipped:
+                effective_turn["preturn_hindsight_skip"] = True
+            if any(item.store_key == "kb_docs" for item in router_result.rag_preseeds):
+                effective_turn["preturn_kb_handled"] = True
+            skillset._extra_pre_seeds = router_result.to_pre_seed_calls()  # noqa: SLF001
+            skillset._preturn_telemetry = router_result.to_telemetry()  # noqa: SLF001
+        builder = self.context_builder(
+            session,
+            message,
+            skillset,
+            incoming=incoming,
+            turn=effective_turn,
+        )
+        if router_result is not None and router_result.hint_text:
+            builder.add(
+                TextContextSource(
+                    "Pre-turn routing hints",
+                    router_result.hint_text,
+                    weight=0.5,
+                )
+            )
+        return [skillset], builder
+
     async def _prepare(
         self,
         session: ConversationSession,
@@ -2133,7 +2449,7 @@ class Bot:
         incoming: bool = True,
         turn: dict | None = None,
     ):
-        def build():
+        def setup():
             # Touch the user so sync tool code can use ctx.user.
             _ = session.user
             self._refresh_instructions(session)
@@ -2141,11 +2457,47 @@ class Bot:
             skillset = self.skillset(
                 session, turn={**(turn or {}), "_skill_message": message}
             )
-            return [skillset], self.context_builder(
-                session, message, skillset, incoming=incoming, turn=turn
+            use_router = (
+                incoming
+                and isinstance(message, str)
+                and bool(message.strip())
+                and self.definition.preturn_router.mode != "off"
+            )
+            if not use_router:
+                return skillset, None, 0, ()
+            router = self._build_preturn_router(
+                skillset.ctx, session, skillset, message, turn=turn
+            )
+            return (
+                skillset,
+                router,
+                skillset.active_tool_count(),
+                tuple(skillset.skills.keys()),
             )
 
-        return await sync_to_async(build, thread_sensitive=True)()
+        skillset, router, base_tools, allowed = await sync_to_async(
+            setup, thread_sensitive=True
+        )()
+
+        router_result = (
+            await router.aroute(
+                message,
+                loaded_skills=skillset.active,
+                allowed_skills=allowed,
+                base_tool_count=base_tools,
+                metadata={"bot": self.name, "session_id": str(session.pk or "")},
+            )
+            if router is not None
+            else None
+        )
+
+        return await sync_to_async(self._apply_preturn_result, thread_sensitive=True)(
+            session,
+            message,
+            skillset,
+            router_result,
+            {"incoming": incoming, "turn": turn},
+        )
 
     def _refresh_instructions(self, session: ConversationSession) -> None:
         """Keep a chat's instructions current with agents.md and bot.yaml."""
@@ -2357,6 +2709,17 @@ class Bot:
             else metadata
         )
         toolkits, builder = await self._prepare(session, message, turn=prepare_turn)
+        preturn_telemetry = (
+            getattr(toolkits[0], "_preturn_telemetry", None) if toolkits else None
+        )
+        if preturn_telemetry is not None:
+            ctx_meta = (
+                dict(metadata.get("context") or {})
+                if isinstance(metadata.get("context"), dict)
+                else {}
+            )
+            ctx_meta["preturn_router"] = preturn_telemetry
+            metadata["context"] = ctx_meta
         if (
             budget is not None
             and thread_message is not None

@@ -138,3 +138,7 @@ plugins:
 - A list of records you'll filter, sum or chart: a [table](tables.md).
 - A procedure: a [skill](skills.md).
 - What happened in a past conversation: nothing to do; it's in the history.
+
+See also [Decisions assistants — Pre-turn cognitive routing](decisions.md#pre-turn-cognitive-routing-preturndecisionrouter)
+for how `PreTurnDecisionRouter` gates `kb/`, `BotTable`, chat history, and
+Hindsight prefetch on each turn using strictly `read_only=True` retrievers.

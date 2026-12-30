@@ -118,6 +118,14 @@ from django_ergo.conversation.models import CompactionMode
 from django_ergo.conversation.models import normalize_compaction_mode
 from django_ergo.conversation.tag_syntax import MessageTagCatalog
 from django_ergo.conversation.tag_syntax import parse_message_tags
+from django_ergo.decisions.router import DEFAULT_AUTO_THRESHOLD
+from django_ergo.decisions.router import DEFAULT_IDLE_TURNS
+from django_ergo.decisions.router import DEFAULT_MAX_ACTIVE_TOOLS
+from django_ergo.decisions.router import DEFAULT_MAX_AUTO_SKILLS_PER_TURN
+from django_ergo.decisions.router import DEFAULT_MAX_PRESEED_TOKENS
+from django_ergo.decisions.router import DEFAULT_ROUTER_TIMEOUT_SECONDS
+from django_ergo.decisions.router import DEFAULT_SUGGEST_THRESHOLD
+from django_ergo.decisions.router import PreTurnRouterConfig
 
 CONFIG_FILE = "bot.yaml"
 # Named colors for ``color:`` (Tailwind's palette names; apps map them to a shade).
@@ -291,6 +299,7 @@ class BotDefinition:
     # A delegate agent that runs whole turns (docs/agy-delegate-engine.md),
     # parsed by ``_delegate``; {} = none.
     delegate: dict = field(default_factory=dict)
+    preturn_router: PreTurnRouterConfig = field(default_factory=PreTurnRouterConfig)
 
     def __post_init__(self):
         from django_ergo.openai_env import default_engine_is_openai
@@ -398,6 +407,7 @@ class BotDefinition:
             tool_results_in_context=_optional_int(data, "tool_results_in_context"),
             tool_results_tokens=_optional_int(data, "tool_results_tokens"),
             delegate=_delegate(data),
+            preturn_router=_preturn_router(data.get("preturn_router")),
             tags=_tags(data.get("tags")),
             message_tags=_message_tags(data.get("message_tags")),
             message_tagging_enabled=_message_tagging_enabled(
@@ -526,6 +536,87 @@ def _message_tagging_enabled(value) -> bool:
         msg = "message_tagging_enabled must be true or false"
         raise BotDefinitionError(msg)
     return value
+
+
+_PRETURN_ROUTER_KEYS = frozenset(
+    {
+        "mode",
+        "auto_threshold",
+        "suggest_threshold",
+        "max_auto_skills_per_turn",
+        "max_active_tools",
+        "max_preseed_tokens",
+        "idle_turns",
+        "timeout_seconds",
+        "gate_hindsight",
+    }
+)
+
+
+def _preturn_float(raw: dict, key: str, default: float) -> float:
+    val = raw.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, int | float):
+        msg = f"preturn_router.{key} must be a number"
+        raise BotDefinitionError(msg)
+    return float(val)
+
+
+def _preturn_int(raw: dict, key: str, default: int) -> int:
+    val = raw.get(key, default)
+    if isinstance(val, bool) or not isinstance(val, int):
+        msg = f"preturn_router.{key} must be an integer"
+        raise BotDefinitionError(msg)
+    return val
+
+
+def _preturn_router(raw: Any) -> PreTurnRouterConfig:
+    if raw is None:
+        return PreTurnRouterConfig()
+    if not isinstance(raw, dict):
+        msg = "preturn_router must be a mapping"
+        raise BotDefinitionError(msg)
+    unknown = set(raw) - _PRETURN_ROUTER_KEYS
+    if unknown:
+        msg = f"Unknown preturn_router keys: {', '.join(sorted(map(str, unknown)))}"
+        raise BotDefinitionError(msg)
+    raw_mode = raw.get("mode", "auto")
+    if raw_mode is False:
+        mode = "off"
+    elif isinstance(raw_mode, str):
+        mode = raw_mode.strip()
+    else:
+        msg = "preturn_router.mode must be auto, suggest, or off"
+        raise BotDefinitionError(msg)
+    gate_hindsight = raw.get("gate_hindsight", True)
+    if not isinstance(gate_hindsight, bool):
+        msg = "preturn_router.gate_hindsight must be a boolean"
+        raise BotDefinitionError(msg)
+    try:
+        return PreTurnRouterConfig(
+            mode=mode,
+            auto_threshold=_preturn_float(
+                raw, "auto_threshold", DEFAULT_AUTO_THRESHOLD
+            ),
+            suggest_threshold=_preturn_float(
+                raw, "suggest_threshold", DEFAULT_SUGGEST_THRESHOLD
+            ),
+            max_auto_skills_per_turn=_preturn_int(
+                raw, "max_auto_skills_per_turn", DEFAULT_MAX_AUTO_SKILLS_PER_TURN
+            ),
+            max_active_tools=_preturn_int(
+                raw, "max_active_tools", DEFAULT_MAX_ACTIVE_TOOLS
+            ),
+            max_preseed_tokens=_preturn_int(
+                raw, "max_preseed_tokens", DEFAULT_MAX_PRESEED_TOKENS
+            ),
+            idle_turns=_preturn_int(raw, "idle_turns", DEFAULT_IDLE_TURNS),
+            timeout_seconds=_preturn_float(
+                raw, "timeout_seconds", DEFAULT_ROUTER_TIMEOUT_SECONDS
+            ),
+            gate_hindsight=gate_hindsight,
+        )
+    except (ValueError, TypeError) as exc:
+        raise BotDefinitionError(str(exc)) from exc
 
 
 def _optional_int(data: dict, key: str) -> int | None:

@@ -39,6 +39,7 @@ from django_ergo.conversation.toolkit import Toolkit
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from collections.abc import Collection
 
     from django_ergo.bots.tools import ToolContext
     from django_ergo.conversation.adapters import ToolAdapter
@@ -51,6 +52,7 @@ LIST_TOOL = "ergo_skills_list"
 LOAD_TOOL = "ergo_skill_load"
 UNLOAD_TOOL = "ergo_skill_unload"
 STATE_KEY = "skills"
+AUTO_STATE_KEY = "auto_skills"
 ALWAYS = "history"
 SKILL_DESCRIPTION_CHARS = 120
 
@@ -112,9 +114,12 @@ class SkillSet(Toolkit):
         *,
         always: set[str] | None = None,
         unload_after_turns: int = 8,
+        auto_idle_turns: int = 5,
         turn: int = 0,
         save: Callable[[dict], None] | None = None,
         state: dict | None = None,
+        auto_skills: Collection[str] | None = None,
+        save_auto: Callable[[list[str]], None] | None = None,
         offered: set[str] | None = None,
         message: str = "",
     ):
@@ -124,8 +129,11 @@ class SkillSet(Toolkit):
         self.skills = {s.name: s for s in skills}
         self.turn = turn
         self.unload_after_turns = unload_after_turns
+        self.auto_idle_turns = auto_idle_turns
         self._save = save
+        self._save_auto = save_auto
         self._toolkits: dict[str, list[Toolkit]] = {}
+        self._extra_pre_seeds: list[PreSeedCall] = []
         self.always = {n for n in (always or set()) | {ALWAYS} if n in self.skills}
         self.always |= {s.name for s in skills if s.always}
         self.always = self.closure(self.always)
@@ -134,34 +142,15 @@ class SkillSet(Toolkit):
             loaded = {name: turn for name in state if name in self.skills}
         else:
             loaded = {k: int(v) for k, v in (state or {}).items() if k in self.skills}
-        referenced = set()
-        if isinstance(message, str) and message:
-            import re
-
-            for name in loaded:
-                names = [name, *self.tool_names(name)]
-                if any(
-                    re.search(
-                        r"(?<![\w-])" + re.escape(n) + r"(?![\w-])",
-                        message,
-                        re.IGNORECASE,
-                    )
-                    for n in names
-                ):
-                    referenced.add(name)
-                    loaded[name] = turn
-        if unload_after_turns > 0:
-            stale = [
-                k
-                for k, last in loaded.items()
-                if k not in self.always
-                and k not in referenced
-                and turn - last > unload_after_turns
-            ]
-            protected = self.closure(set(loaded) - set(stale) | self.always)
-            stale = [name for name in stale if name not in protected]
+        self.auto_skills: set[str] = {
+            str(name) for name in (auto_skills or ()) if str(name) in loaded
+        }
+        referenced = self._refresh_referenced_skills(loaded, message)
+        if unload_after_turns > 0 or auto_idle_turns > 0:
+            stale = self._stale_skills(loaded, referenced)
             for name in stale:
                 loaded.pop(name)
+                self.auto_skills.discard(name)
             self.loaded = loaded
             if stale or referenced or isinstance(state, list):
                 if stale:
@@ -169,6 +158,43 @@ class SkillSet(Toolkit):
                 self.persist()
         else:
             self.loaded = loaded
+
+    def _refresh_referenced_skills(
+        self, loaded: dict[str, int], message: str
+    ) -> set[str]:
+        referenced: set[str] = set()
+        if not isinstance(message, str) or not message:
+            return referenced
+        import re
+
+        for name in loaded:
+            names = [name, *self.tool_names(name)]
+            if any(
+                re.search(
+                    r"(?<![\w-])" + re.escape(n) + r"(?![\w-])",
+                    message,
+                    re.IGNORECASE,
+                )
+                for n in names
+            ):
+                referenced.add(name)
+                loaded[name] = self.turn
+        return referenced
+
+    def _stale_skills(self, loaded: dict[str, int], referenced: set[str]) -> list[str]:
+        stale: list[str] = []
+        for k, last in loaded.items():
+            if k in self.always or k in referenced:
+                continue
+            ttl = (
+                self.auto_idle_turns
+                if (k in self.auto_skills and self.auto_idle_turns > 0)
+                else self.unload_after_turns
+            )
+            if ttl > 0 and self.turn - last > ttl:
+                stale.append(k)
+        protected = self.closure(set(loaded) - set(stale) | self.always)
+        return [name for name in stale if name not in protected]
 
     # -- state -------------------------------------------------------------
 
@@ -188,10 +214,18 @@ class SkillSet(Toolkit):
 
     @property
     def active(self) -> list[str]:
-        return [n for n in self.skills if self.is_loaded(n)]
+        base = [n for n in self.skills if n in self.always]
+        dynamic = [n for n in self.loaded if n not in self.always and n in self.skills]
+        return [*base, *dynamic]
 
     def active_skill_names(self) -> list[str]:
         return self.active
+
+    def active_tool_count(self) -> int:
+        """Total number of active tool schemas currently exposed by this SkillSet."""
+        from django_ergo.conversation.adapters import ClaudeToolAdapter
+
+        return len(self.get_tools_schema(ClaudeToolAdapter()))
 
     def persist(self) -> None:
         if self._save is not None:
@@ -199,6 +233,11 @@ class SkillSet(Toolkit):
                 self._save(dict(self.loaded))
             except Exception:
                 logger.exception("Could not save loaded skills")
+        if self._save_auto is not None:
+            try:
+                self._save_auto(sorted(self.auto_skills))
+            except Exception:
+                logger.exception("Could not save auto-loaded skills")
 
     def load(self, name: str) -> list[str]:
         """Load a skill and what it requires. Returns the names newly loaded."""
@@ -212,14 +251,35 @@ class SkillSet(Toolkit):
                 added.append(each)
             if each not in self.always:
                 self.loaded[each] = self.turn
+                self.auto_skills.discard(each)
         self.persist()
         return added
+
+    def auto_load(self, name: str, *, max_active_tools: int | None = None) -> list[str]:
+        """Auto-load ``name`` (and its dependencies) at the end of active schemas."""
+        if name not in self.skills:
+            return []
+        closure_names = [
+            each for each in sorted(self.closure({name})) if each not in self.always
+        ]
+        newly_added = [each for each in closure_names if not self.is_loaded(each)]
+        if max_active_tools is not None and newly_added:
+            added_tools = sum(len(self.tool_names(each)) for each in newly_added)
+            if self.active_tool_count() + added_tools > max_active_tools:
+                return []
+        for each in closure_names:
+            if not self.is_loaded(each):
+                self.auto_skills.add(each)
+            self.loaded[each] = self.turn
+        self.persist()
+        return newly_added
 
     def unload(self, name: str) -> str:
         if name in self.always:
             return f"{name} is always loaded in this chat."
         if self.loaded.pop(name, None) is None:
             return f"{name} wasn't loaded."
+        self.auto_skills.discard(name)
         self.persist()
         return f"Unloaded {name}; load it again any time."
 
@@ -243,6 +303,7 @@ class SkillSet(Toolkit):
         if stale:
             for name in stale:
                 self.loaded.pop(name, None)
+                self.auto_skills.discard(name)
             logger.info("Auto-pruned compacted skills: %s", ", ".join(sorted(stale)))
             self.persist()
 
@@ -585,10 +646,13 @@ class SkillSet(Toolkit):
 
     def pre_seeds(self) -> list[PreSeedCall]:
         return [
-            seed
-            for name in self.active
-            for toolkit in self.toolkits_of(name)
-            for seed in toolkit.pre_seeds()
+            *self._extra_pre_seeds,
+            *(
+                seed
+                for name in self.active
+                for toolkit in self.toolkits_of(name)
+                for seed in toolkit.pre_seeds()
+            ),
         ]
 
     def get_bound_knowledgebases(self) -> list[tuple]:

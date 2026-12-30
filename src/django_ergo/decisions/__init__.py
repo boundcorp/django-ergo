@@ -70,6 +70,33 @@ from django_ergo.decisions.ranking import rank_candidates_sync
 from django_ergo.decisions.requests import compute_request_fingerprint
 from django_ergo.decisions.requests import estimate_worst_case_cost_usd
 from django_ergo.decisions.requests import estimate_worst_case_input_tokens
+from django_ergo.decisions.router import DEFAULT_AUTO_THRESHOLD
+from django_ergo.decisions.router import DEFAULT_IDLE_TURNS
+from django_ergo.decisions.router import DEFAULT_MAX_ACTIVE_TOOLS
+from django_ergo.decisions.router import DEFAULT_MAX_AUTO_SKILLS_PER_TURN
+from django_ergo.decisions.router import DEFAULT_MAX_EXACT_ENTRIES
+from django_ergo.decisions.router import DEFAULT_MAX_HINT_TOKENS
+from django_ergo.decisions.router import DEFAULT_MAX_PRESEED_TOKENS
+from django_ergo.decisions.router import DEFAULT_RERANK_MAX_KEEP
+from django_ergo.decisions.router import DEFAULT_RERANK_TRIGGER_COUNT
+from django_ergo.decisions.router import DEFAULT_ROUTER_TIMEOUT_SECONDS
+from django_ergo.decisions.router import DEFAULT_SUGGEST_THRESHOLD
+from django_ergo.decisions.router import ROUTER_MODES
+from django_ergo.decisions.router import DecisionRAGRouter
+from django_ergo.decisions.router import DecisionToolkitSelector
+from django_ergo.decisions.router import ExactEntry
+from django_ergo.decisions.router import PreTurnDecisionRouter
+from django_ergo.decisions.router import PreTurnRouterConfig
+from django_ergo.decisions.router import PreTurnRouterResult
+from django_ergo.decisions.router import QuestionGroup
+from django_ergo.decisions.router import RAGPreSeed
+from django_ergo.decisions.router import RAGRetriever
+from django_ergo.decisions.router import RAGRoutingResult
+from django_ergo.decisions.router import RAGSnippet
+from django_ergo.decisions.router import ReadOnlyRetrieverError
+from django_ergo.decisions.router import SkillDescriptor
+from django_ergo.decisions.router import SkillSelectionResult
+from django_ergo.decisions.router import StaticQuestionGroup
 from django_ergo.decisions.thread_tagger import AUTO_TAG_KEYS
 from django_ergo.decisions.thread_tagger import DEFAULT_TAG_CONFIDENCE_THRESHOLD
 from django_ergo.decisions.thread_tagger import NO_PROJECT_CHOICE
@@ -118,11 +145,22 @@ __all__ = [
     "DECISIONS_ALLOWED_PATH",
     "DECISIONS_API_URL",
     "DECISIONS_PRICE_PER_MILLION_INPUT_TOKENS_USD",
+    "DEFAULT_AUTO_THRESHOLD",
     "DEFAULT_DECISIONS_MODEL",
+    "DEFAULT_IDLE_TURNS",
+    "DEFAULT_MAX_ACTIVE_TOOLS",
+    "DEFAULT_MAX_AUTO_SKILLS_PER_TURN",
+    "DEFAULT_MAX_EXACT_ENTRIES",
+    "DEFAULT_MAX_HINT_TOKENS",
+    "DEFAULT_MAX_PRESEED_TOKENS",
     "DEFAULT_MAX_QUESTIONS_PER_BATCH",
     "DEFAULT_MESSAGE_TAGGER_TIMEOUT_SECONDS",
     "DEFAULT_MESSAGE_TAG_CONFIDENCE_THRESHOLD",
+    "DEFAULT_RERANK_MAX_KEEP",
+    "DEFAULT_RERANK_TRIGGER_COUNT",
     "DEFAULT_RETENTION_CONFIDENCE_THRESHOLD",
+    "DEFAULT_ROUTER_TIMEOUT_SECONDS",
+    "DEFAULT_SUGGEST_THRESHOLD",
     "DEFAULT_TAG_CONFIDENCE_THRESHOLD",
     "DEFAULT_TIMEOUT_SECONDS",
     "IMAGE_TOKEN_UPPER_BOUND",
@@ -139,6 +177,7 @@ __all__ = [
     "NO_PROJECT_CHOICE",
     "RETENTION_DURABLE",
     "RETENTION_NOISE",
+    "ROUTER_MODES",
     "TEXT_TOKEN_UPPER_BOUND",
     "VALID_AUDIO_MIME_TYPES",
     "VALID_IMAGE_MIME_TYPES",
@@ -165,11 +204,14 @@ __all__ = [
     "DecisionInput",
     "DecisionInputBlock",
     "DecisionQuestion",
+    "DecisionRAGRouter",
     "DecisionResult",
     "DecisionSpec",
     "DecisionTextInput",
+    "DecisionToolkitSelector",
     "DecisionURIInput",
     "DecisionVideoInput",
+    "ExactEntry",
     "FakeDecisionClient",
     "GeminiDecision2Client",
     "MemoryRetentionGateDecision",
@@ -177,14 +219,26 @@ __all__ = [
     "MessageTagPrediction",
     "NoulAnswer",
     "NoulQuestion",
+    "PreTurnDecisionRouter",
+    "PreTurnRouterConfig",
+    "PreTurnRouterResult",
+    "QuestionGroup",
+    "RAGPreSeed",
+    "RAGRetriever",
+    "RAGRoutingResult",
+    "RAGSnippet",
     "RankedCandidate",
     "RankingResult",
+    "ReadOnlyRetrieverError",
     "RetentionDecision",
     "ScoreAnswer",
     "ScoreQuestion",
+    "SkillDescriptor",
+    "SkillSelectionResult",
     "SpendContext",
     "SpendDeniedError",
     "SpendHook",
+    "StaticQuestionGroup",
     "StubDecisionClient",
     "ThreadAutoTaggerDecision",
     "ThreadTagCandidate",
