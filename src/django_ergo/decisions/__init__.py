@@ -69,6 +69,16 @@ from django_ergo.decisions.types import NoulQuestion
 from django_ergo.decisions.types import ScoreAnswer
 from django_ergo.decisions.types import ScoreQuestion
 from django_ergo.decisions.types import compute_rubric_hash
+from django_ergo.decisions.worker_liveness import WORKER_LIVENESS_DONE_UNREPORTED
+from django_ergo.decisions.worker_liveness import WORKER_LIVENESS_ENV_BROKEN
+from django_ergo.decisions.worker_liveness import WORKER_LIVENESS_PROGRESSING
+from django_ergo.decisions.worker_liveness import WORKER_LIVENESS_STATES
+from django_ergo.decisions.worker_liveness import WORKER_LIVENESS_STUCK_LOOP
+from django_ergo.decisions.worker_liveness import WORKER_LIVENESS_WAITING_PROMPT
+from django_ergo.decisions.worker_liveness import WorkerLivenessClassifierDecision
+from django_ergo.decisions.worker_liveness import WorkerLivenessResult
+from django_ergo.decisions.worker_liveness import bound_terminal_lines
+from django_ergo.decisions.worker_liveness import format_worker_liveness_input
 
 __all__ = [
     "AUDIO_TOKEN_UPPER_BOUND",
@@ -95,6 +105,12 @@ __all__ = [
     "VALID_IMAGE_RESOLUTIONS",
     "VALID_VIDEO_MIME_TYPES",
     "VIDEO_TOKEN_UPPER_BOUND",
+    "WORKER_LIVENESS_DONE_UNREPORTED",
+    "WORKER_LIVENESS_ENV_BROKEN",
+    "WORKER_LIVENESS_PROGRESSING",
+    "WORKER_LIVENESS_STATES",
+    "WORKER_LIVENESS_STUCK_LOOP",
+    "WORKER_LIVENESS_WAITING_PROMPT",
     "BinaryAnswer",
     "BinaryQuestion",
     "Candidate",
@@ -126,13 +142,17 @@ __all__ = [
     "SpendDeniedError",
     "SpendHook",
     "StubDecisionClient",
+    "WorkerLivenessClassifierDecision",
+    "WorkerLivenessResult",
     "arank_candidates",
     "arun_decision_call",
+    "bound_terminal_lines",
     "compute_request_fingerprint",
     "compute_rubric_hash",
     "estimate_decision_cost",
     "estimate_worst_case_cost_usd",
     "estimate_worst_case_input_tokens",
+    "format_worker_liveness_input",
     "rank_candidates",
     "rank_candidates_sync",
     "resolve_decisions_api_key",

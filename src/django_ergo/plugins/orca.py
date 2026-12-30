@@ -86,6 +86,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from django_ergo.bots import wakes
 from django_ergo.bots.agents import AgentCheck
 from django_ergo.bots.agents import AgentManager
 from django_ergo.bots.agents import AgentQuestion
@@ -104,6 +105,8 @@ from django_ergo.plugins._common import clip
 from django_ergo.plugins._common import is_secret
 from django_ergo.plugins._common import record_agent_usage
 from django_ergo.plugins._common import trim
+from django_ergo.plugins.orca_wake_gate import orca_pre_wake_gate
+from django_ergo.plugins.orca_wake_gate import orca_pre_wake_gate_applies
 from django_ergo.protected_env import scrubbed_env
 
 if TYPE_CHECKING:
@@ -642,6 +645,8 @@ class OrcaPlugin(BotPlugin):
                 msg = "Scoped Orca cannot be combined with bash or local_shell"
                 raise ValueError(msg)
         self.manager = OrcaAgents(self)
+        self.liveness_client = getattr(self, "liveness_client", None)
+        register_wake_liveness_gate()
 
     def argv(self, args: list[str]) -> list[str]:
         args = [str(a) for a in args]
@@ -5013,3 +5018,15 @@ class OrcaAgents(AgentManager):
             "run": args.get("run", ""),
             "task": (worker.state or {}).get("task", ""),
         }
+
+
+def register_wake_liveness_gate() -> None:
+    """Register Orca's pre-wake liveness gate with ``django_ergo.bots.wakes``."""
+    wakes.register_pre_wake_gate(
+        "orca",
+        orca_pre_wake_gate,
+        applies=orca_pre_wake_gate_applies,
+    )
+
+
+register_wake_liveness_gate()
