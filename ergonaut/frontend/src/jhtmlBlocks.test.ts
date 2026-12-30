@@ -320,7 +320,7 @@ describe('FILTER_BAR_SCRIPT', () => {
     }
 
     const r1 = makeRow('12 Oak St', 'visited')
-    const r2 = makeRow('9 Elm Ave', 'new')
+    const r2 = makeRow('9 Elm Ave', ' new ')
     const r3 = makeRow('4 Pine Rd', 'visited')
     tbody.appendChild(r1)
     tbody.appendChild(r2)
@@ -340,6 +340,11 @@ describe('FILTER_BAR_SCRIPT', () => {
 
     // Auto-populated sorted unique options
     expect(select.children.map(o => o.value)).toEqual(['', 'new', 'visited'])
+
+    select.value = 'new'
+    await doc.dispatch('change', select)
+    expect([r1.hidden, r2.hidden, r3.hidden]).toEqual([true, false, true])
+    select.value = ''
 
     // Search for "delete" should NOT match action column text
     search.value = 'delete'
@@ -364,5 +369,77 @@ describe('FILTER_BAR_SCRIPT', () => {
     expect([r1.hidden, r2.hidden, r3.hidden]).toEqual([false, false, false])
     expect(clear.disabled).toBe(true)
     expect(count.textContent).toBe('')
+  })
+
+  test('persists and restores each target independently', async () => {
+    const doc = createDoc()
+    function makeBar(id: string) {
+      const bar = new FakeElement('div')
+      bar.setAttribute('data-ergo-filter-bar', '')
+      bar.setAttribute('data-ergo-target', id)
+      const search = new FakeElement('input')
+      search.setAttribute('data-ergo-filter-search', '')
+      const select = new FakeElement('select')
+      select.setAttribute('data-ergo-filter-field', 'status')
+      select.setAttribute('data-ergo-auto-options', 'true')
+      const clear = new FakeElement('button')
+      clear.setAttribute('data-ergo-filter-clear', '')
+      bar.appendChild(search)
+      bar.appendChild(select)
+      bar.appendChild(clear)
+      doc.root.appendChild(bar)
+      const target = new FakeElement('div')
+      target.id = id
+      const tbody = new FakeElement('tbody')
+      const row = new FakeElement('tr')
+      const cell = new FakeElement('td')
+      cell.setAttribute('data-ergo-col', 'status')
+      cell.setAttribute('data-ergo-val', ' new ')
+      cell.textContent = 'new'
+      row.appendChild(cell)
+      tbody.appendChild(row)
+      target.appendChild(tbody)
+      doc.root.appendChild(target)
+      return { bar, search, select, clear, row }
+    }
+    const first = makeBar('first')
+    const second = makeBar('second')
+    const location = {
+      search: '?first__q=new&first__f_status=new&second__q=new&second__f_status=new&other=keep',
+      pathname: '/',
+      hash: '',
+    }
+    const win = {
+      location,
+      history: {
+        replaceState: (_state: unknown, _title: string, url: string) => {
+          location.search = new URL(url, 'https://example.test').search
+        },
+      },
+    }
+    new Function('window', 'document', FILTER_SCRIPT)(win, doc)
+    expect([first.search.value, first.select.value, second.search.value, second.select.value]).toEqual([
+      'new',
+      'new',
+      'new',
+      'new',
+    ])
+    expect([first.row.hidden, second.row.hidden]).toEqual([false, false])
+    first.search.value = 'missing'
+    await doc.dispatch('input', first.search)
+    expect([first.row.hidden, second.row.hidden]).toEqual([true, false])
+    let params = new URLSearchParams(location.search)
+    expect(params.get('first__q')).toBe('missing')
+    expect(params.get('second__q')).toBe('new')
+    expect(params.get('second__f_status')).toBe('new')
+    await doc.dispatch('click', first.clear)
+    params = new URLSearchParams(location.search)
+    expect(params.has('first__q')).toBe(false)
+    expect(params.has('first__f_status')).toBe(false)
+    expect(params.get('second__q')).toBe('new')
+    expect(params.get('second__f_status')).toBe('new')
+    expect(params.get('other')).toBe('keep')
+    expect([first.row.hidden, second.row.hidden]).toEqual([false, false])
+    expect([second.search.value, second.select.value]).toEqual(['new', 'new'])
   })
 })

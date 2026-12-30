@@ -416,13 +416,15 @@ FILTER_BAR_SCRIPT = r"""<script>
   function syncParams(bar) {
     try {
       var params = new URLSearchParams(window.location.search);
+      var targetId = bar.dataset.ergoTarget;
+      var prefix = targetId ? targetId + "__" : "";
       var search = bar.querySelector("[data-ergo-filter-search]");
       if (search) {
-        if (search.value) params.set("q", search.value);
-        else params.delete("q");
+        if (search.value) params.set(prefix + "q", search.value);
+        else params.delete(prefix + "q");
       }
       bar.querySelectorAll("select[data-ergo-filter-field]").forEach(function (select) {
-        var paramKey = "f_" + select.dataset.ergoFilterField;
+        var paramKey = prefix + "f_" + select.dataset.ergoFilterField;
         if (select.value) params.set(paramKey, select.value);
         else params.delete(paramKey);
       });
@@ -434,10 +436,12 @@ FILTER_BAR_SCRIPT = r"""<script>
   function restoreParams(bar) {
     try {
       var params = new URLSearchParams(window.location.search);
+      var targetId = bar.dataset.ergoTarget;
+      var prefix = targetId ? targetId + "__" : "";
       var search = bar.querySelector("[data-ergo-filter-search]");
-      if (search && params.has("q")) search.value = params.get("q") || "";
+      if (search && params.has(prefix + "q")) search.value = params.get(prefix + "q") || "";
       bar.querySelectorAll("select[data-ergo-filter-field]").forEach(function (select) {
-        var paramKey = "f_" + select.dataset.ergoFilterField;
+        var paramKey = prefix + "f_" + select.dataset.ergoFilterField;
         if (params.has(paramKey)) select.value = params.get(paramKey) || "";
       });
     } catch (_) {}
@@ -470,7 +474,7 @@ FILTER_BAR_SCRIPT = r"""<script>
       var ok = true;
       if (query && rowText(row).indexOf(query) === -1) ok = false;
       for (var i = 0; ok && i < activeFields.length; i++) {
-        if (String(cellValue(row, activeFields[i][0])) !== activeFields[i][1]) ok = false;
+        if (String(cellValue(row, activeFields[i][0]) || "").trim() !== String(activeFields[i][1] || "").trim()) ok = false;
       }
       row.hidden = !ok;
       if (ok) visible++;

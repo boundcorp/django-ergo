@@ -89,6 +89,19 @@ def test_bot_context_supports_attributes_mapping_and_alias(realty, django_user_m
     assert wrapped.result == 7
 
 
+def test_bot_context_copy_is_shallow_dict_snapshot():
+    from django_ergo.bots import BotContext
+
+    ctx = BotContext(result={"ok": True}, vars={"models": ["a", "b"]})
+    snapshot = ctx.copy()
+    assert type(snapshot) is dict
+    assert snapshot["models"] is ctx.vars["models"]
+    snapshot.pop("models")
+    snapshot["result"] = None
+    assert ctx["models"] == ["a", "b"]
+    assert ctx.result == {"ok": True}
+
+
 def test_bot_context_wired_through_tool_page_action_and_workflow(tmp_path, settings):
     from asgiref.sync import async_to_sync
 
@@ -123,6 +136,23 @@ def test_bot_context_wired_through_tool_page_action_and_workflow(tmp_path, setti
                 save_as: summary
               - if: var_from_ctx == "propagated"
               - python: tools/ops.py:step_two
+              - python: tools/ops.py:save_value
+                save_as: session
+              - python: tools/ops.py:save_value
+                save_as: params
+              - python: tools/ops.py:save_value
+                save_as: steps
+              - python: tools/ops.py:save_value
+                save_as: page
+              - python: tools/ops.py:save_value
+                save_as: chat
+              - python: tools/ops.py:save_value
+                save_as: turn
+              - python: tools/ops.py:save_value
+                save_as: request
+              - python: tools/ops.py:check_collisions
+                args: {tag: metadata}
+              - python: tools/ops.py:check_synced
         """,
         name="unified",
     )
@@ -178,6 +208,31 @@ def test_bot_context_wired_through_tool_page_action_and_workflow(tmp_path, setti
                 assert ctx["summary"] == ctx.result
                 assert ctx.vars["var_from_ctx"] == "propagated"
                 assert len(ctx.steps) >= 2
+                return {"ok": True, "count": ctx.table("Item").objects.count()}
+
+            def save_value(ctx):
+                return 23
+
+            def check_collisions(ctx, *, tag):
+                keys = ("session", "params", "steps", "page", "chat", "turn", "request")
+                snapshot = ctx.copy()
+                assert type(snapshot) is dict
+                assert len(ctx) == len(set(ctx))
+                for key in keys:
+                    assert ctx[key] == ctx.get(key) == dict(ctx)[key] == snapshot[key] == 23
+                    assert dict(ctx.items())[key] == 23
+                    ctx[key] = 99
+                assert list(ctx.values()).count(99) >= len(keys)
+                snapshot.pop("session")
+                assert ctx["session"] == 99
+                assert ctx.session is None and ctx.page is None and ctx.chat is None
+                assert ctx.turn == {} and ctx.request is None
+                assert ctx.params == {"tag": "metadata"}
+                assert isinstance(ctx.steps, list) and len(ctx.steps) >= 1
+
+            def check_synced(ctx):
+                for key in ("session", "params", "steps", "page", "chat", "turn", "request"):
+                    assert ctx[key] == 99
                 return {"ok": True, "count": ctx.table("Item").objects.count()}
             """
         )

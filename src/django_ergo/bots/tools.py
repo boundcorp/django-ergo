@@ -134,17 +134,19 @@ class BotContext(MutableMapping[str, Any]):
     steps: list[dict[str, Any]] = field(default_factory=list)
 
     def __getitem__(self, key: str) -> Any:
-        if key in _CORE_CONTEXT_KEY_SET:
-            return getattr(self, key)
         if key in self.vars:
             return self.vars[key]
+        if key in _CORE_CONTEXT_KEY_SET:
+            return getattr(self, key)
         raise KeyError(key)
 
     def __setitem__(self, key: str, value: Any) -> None:
-        if key in _CORE_CONTEXT_KEY_SET:
+        if key in self.vars:
+            self.vars[key] = value
+        elif key in _CORE_CONTEXT_KEY_SET:
             setattr(self, key, value)
-            return
-        self.vars[key] = value
+        else:
+            self.vars[key] = value
 
     def __delitem__(self, key: str) -> None:
         if key in self.vars:
@@ -165,6 +167,9 @@ class BotContext(MutableMapping[str, Any]):
 
     def __contains__(self, key: object) -> bool:
         return key in _CORE_CONTEXT_KEY_SET or key in self.vars
+
+    def copy(self) -> dict[str, Any]:
+        return dict(self)
 
     @classmethod
     def from_mapping(
