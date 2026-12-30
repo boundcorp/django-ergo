@@ -385,8 +385,18 @@ local wanted = ARGV[1]
 local batch = {}
 for _, raw in ipairs(rows) do
     local item = cjson.decode(raw)
-    local scope = item.active_tag_scope or {}
-    table.sort(scope)
+    local raw_scope = item.active_tag_scope
+    local scope = {}
+    if type(raw_scope) == 'table' then
+        local seen = {}
+        for _, tag in ipairs(raw_scope) do
+            if type(tag) == 'string' and not seen[tag] then
+                seen[tag] = true
+                table.insert(scope, tag)
+            end
+        end
+        table.sort(scope)
+    end
     local signature = table.concat(scope, ',')
     if wanted == '__first__' then wanted = signature end
     if signature ~= wanted then break end
