@@ -118,8 +118,10 @@ def save_todos(session: ConversationSession, items: list[dict]) -> list[dict]:
     metadata = {**(fresh or {}), STATE_KEY: items}
     if not items:
         metadata.pop(STATE_KEY)
-    ConversationSession.objects.filter(pk=session.pk).update(metadata=metadata)
     session.metadata = metadata
+    from django_ergo.conversation.metadata import save_other_metadata
+
+    save_other_metadata(session)
     notify_session(session)
     return items
 

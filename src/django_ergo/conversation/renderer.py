@@ -75,7 +75,11 @@ class ConversationRenderer:
             if "rendered_cache" not in session.metadata:
                 session.metadata["rendered_cache"] = {}
             session.metadata["rendered_cache"][cache_key] = result
-            await session.asave(update_fields=["metadata"])
+            from asgiref.sync import sync_to_async
+
+            from django_ergo.conversation.metadata import save_other_metadata
+
+            await sync_to_async(save_other_metadata)(session)
         return result
 
     def _get_messages_from_session(self, session: ConversationSession) -> list[dict]:

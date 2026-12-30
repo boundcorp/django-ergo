@@ -5779,8 +5779,10 @@ class TelegramPlugin(BotPlugin):
                 "telegram": link,
                 **({"always_skills": skills} if skills else {}),
             }
-            ConversationSession.objects.filter(pk=session.pk).update(metadata=metadata)
             session.metadata = metadata
+            from django_ergo.conversation.metadata import save_other_metadata
+
+            save_other_metadata(session)
 
         await sync_to_async(save)()
 

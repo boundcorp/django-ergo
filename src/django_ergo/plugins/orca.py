@@ -1058,7 +1058,6 @@ class OrcaPlugin(BotPlugin):
 
     def _create_mailbox(self, ctx: ToolContext, worktree: str) -> tuple[str, str]:
         """Create a fresh coordinator mailbox terminal and Orca Run for this chat."""
-        from django_ergo.conversation.models import ConversationSession
 
         session = ctx.session
         meta = dict(session.metadata or {})
@@ -1092,8 +1091,10 @@ class OrcaPlugin(BotPlugin):
         orca = dict(meta.get("orca") or {})
         orca[place] = {"mailbox": handle, "run": run_id}
         meta["orca"] = orca
-        ConversationSession.objects.filter(pk=session.pk).update(metadata=meta)
         session.metadata = meta
+        from django_ergo.conversation.metadata import save_other_metadata
+
+        save_other_metadata(session)
         return handle, run_id
 
     def _forget_matching_mailbox(
@@ -1122,8 +1123,10 @@ class OrcaPlugin(BotPlugin):
             return False
         orca.pop(place, None)
         meta["orca"] = orca
-        ConversationSession.objects.filter(pk=session.pk).update(metadata=meta)
         session.metadata = meta
+        from django_ergo.conversation.metadata import save_other_metadata
+
+        save_other_metadata(session)
         return True
 
     def mailbox(
@@ -1683,15 +1686,16 @@ class OrcaPlugin(BotPlugin):
 
     def forget_mailbox(self, ctx: ToolContext) -> bool:
         """Drop the chat's saved mailbox and Run; returns whether there was one."""
-        from django_ergo.conversation.models import ConversationSession
 
         meta = dict(ctx.session.metadata or {})
         orca = dict(meta.get("orca") or {})
         if orca.pop(self.environment or "local", None) is None:
             return False
         meta["orca"] = orca
-        ConversationSession.objects.filter(pk=ctx.session.pk).update(metadata=meta)
         ctx.session.metadata = meta
+        from django_ergo.conversation.metadata import save_other_metadata
+
+        save_other_metadata(ctx.session)
         return True
 
     def start_worker(  # noqa: PLR0913
