@@ -2164,3 +2164,361 @@ def test_validate_request_url_rejects_percent_encoded_traversal(
     adapter = adapter_cls(api_key="credential-sentinel")
     with pytest.raises(ProviderBatchError, match="untrusted"):
         adapter._validate_request_url(f"{adapter.base_url}{traversal_suffix}")
+
+
+# ---------------------------------------------------------------------------
+# P2: Strict Nested Status JSON Validation & Redacted Errors (All 6 Paths)
+# ---------------------------------------------------------------------------
+
+
+def _poll_malformed_status_cases():
+    secret = "secret-token-XYZ"
+    return [
+        # OpenAI: secret-bearing invalid count strings & invalid count values
+        (
+            OpenAIBatchAdapter,
+            {
+                "id": "batch_1",
+                "status": "in_progress",
+                "request_counts": {"total": secret, "completed": 0, "failed": 0},
+            },
+        ),
+        (
+            OpenAIBatchAdapter,
+            {
+                "id": "batch_1",
+                "status": "in_progress",
+                "request_counts": {"total": 2, "completed": secret, "failed": 0},
+            },
+        ),
+        (
+            OpenAIBatchAdapter,
+            {
+                "id": "batch_1",
+                "status": "in_progress",
+                "request_counts": {"total": 2, "completed": 0, "failed": secret},
+            },
+        ),
+        (
+            OpenAIBatchAdapter,
+            {
+                "id": "batch_1",
+                "status": "in_progress",
+                "request_counts": {"total": True, "completed": 0, "failed": 0},
+            },
+        ),
+        (
+            OpenAIBatchAdapter,
+            {
+                "id": "batch_1",
+                "status": "in_progress",
+                "request_counts": {"total": -1, "completed": 0, "failed": 0},
+            },
+        ),
+        (
+            OpenAIBatchAdapter,
+            {
+                "id": "batch_1",
+                "status": "in_progress",
+                "request_counts": {"total": 1.5, "completed": 0, "failed": 0},
+            },
+        ),
+        (
+            OpenAIBatchAdapter,
+            {
+                "id": "batch_1",
+                "status": "in_progress",
+                "request_counts": {"total": 10**18, "completed": 0, "failed": 0},
+            },
+        ),
+        # OpenAI: wrong nested container types for request_counts
+        (
+            OpenAIBatchAdapter,
+            {"id": "batch_1", "status": "in_progress", "request_counts": [secret]},
+        ),
+        (
+            OpenAIBatchAdapter,
+            {"id": "batch_1", "status": "in_progress", "request_counts": []},
+        ),
+        (
+            OpenAIBatchAdapter,
+            {"id": "batch_1", "status": "in_progress", "request_counts": secret},
+        ),
+        (
+            OpenAIBatchAdapter,
+            {"id": "batch_1", "status": "in_progress", "request_counts": 123},
+        ),
+        (OpenAIBatchAdapter, {"id": "batch_1", "status": {"bad": secret}}),
+        # Anthropic: secret-bearing invalid count strings & invalid count values
+        (
+            AnthropicBatchAdapter,
+            {
+                "id": "msgbatch_1",
+                "processing_status": "in_progress",
+                "request_counts": {
+                    "processing": secret,
+                    "succeeded": 0,
+                    "errored": 0,
+                    "canceled": 0,
+                    "expired": 0,
+                },
+            },
+        ),
+        (
+            AnthropicBatchAdapter,
+            {
+                "id": "msgbatch_1",
+                "processing_status": "ended",
+                "request_counts": {
+                    "processing": 0,
+                    "succeeded": secret,
+                    "errored": 0,
+                    "canceled": 0,
+                    "expired": 0,
+                },
+            },
+        ),
+        (
+            AnthropicBatchAdapter,
+            {
+                "id": "msgbatch_1",
+                "processing_status": "ended",
+                "request_counts": {
+                    "processing": 0,
+                    "succeeded": 0,
+                    "errored": False,
+                    "canceled": 0,
+                    "expired": 0,
+                },
+            },
+        ),
+        (
+            AnthropicBatchAdapter,
+            {
+                "id": "msgbatch_1",
+                "processing_status": "ended",
+                "request_counts": {
+                    "processing": 0,
+                    "succeeded": 0,
+                    "errored": -5,
+                    "canceled": 0,
+                    "expired": 0,
+                },
+            },
+        ),
+        # Anthropic: wrong nested container types for request_counts
+        (
+            AnthropicBatchAdapter,
+            {
+                "id": "msgbatch_1",
+                "processing_status": "in_progress",
+                "request_counts": [secret],
+            },
+        ),
+        (
+            AnthropicBatchAdapter,
+            {
+                "id": "msgbatch_1",
+                "processing_status": "in_progress",
+                "request_counts": [],
+            },
+        ),
+        (
+            AnthropicBatchAdapter,
+            {
+                "id": "msgbatch_1",
+                "processing_status": "in_progress",
+                "request_counts": secret,
+            },
+        ),
+        (
+            AnthropicBatchAdapter,
+            {
+                "id": "msgbatch_1",
+                "processing_status": "in_progress",
+                "request_counts": 42,
+            },
+        ),
+        (
+            AnthropicBatchAdapter,
+            {"id": "msgbatch_1", "processing_status": [secret]},
+        ),
+        # Gemini: secret-bearing invalid count strings & invalid count values
+        (
+            GeminiBatchAdapter,
+            {
+                "name": "batches/gem_1",
+                "metadata": {
+                    "state": "BATCH_STATE_RUNNING",
+                    "batchStats": {"requestCount": secret},
+                },
+            },
+        ),
+        (
+            GeminiBatchAdapter,
+            {
+                "name": "batches/gem_1",
+                "batchStats": {"requestCount": secret},
+            },
+        ),
+        (
+            GeminiBatchAdapter,
+            {
+                "name": "batches/gem_1",
+                "metadata": {
+                    "state": "BATCH_STATE_RUNNING",
+                    "batchStats": {
+                        "requestCount": "2",
+                        "successfulRequestCount": secret,
+                    },
+                },
+            },
+        ),
+        (
+            GeminiBatchAdapter,
+            {
+                "name": "batches/gem_1",
+                "metadata": {
+                    "state": "BATCH_STATE_RUNNING",
+                    "batchStats": {
+                        "requestCount": "2",
+                        "pendingRequestCount": secret,
+                    },
+                },
+            },
+        ),
+        (
+            GeminiBatchAdapter,
+            {
+                "name": "batches/gem_1",
+                "metadata": {
+                    "state": "BATCH_STATE_RUNNING",
+                    "batchStats": {"requestCount": True},
+                },
+            },
+        ),
+        (
+            GeminiBatchAdapter,
+            {
+                "name": "batches/gem_1",
+                "metadata": {
+                    "state": "BATCH_STATE_RUNNING",
+                    "batchStats": {"requestCount": "-3"},
+                },
+            },
+        ),
+        (
+            GeminiBatchAdapter,
+            {
+                "name": "batches/gem_1",
+                "metadata": {
+                    "state": "BATCH_STATE_RUNNING",
+                    "batchStats": {"requestCount": "999999999999999999999"},
+                },
+            },
+        ),
+        # Gemini: wrong nested container types for metadata, batchStats, error, done
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "metadata": [secret]},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "metadata": secret},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "metadata": {"batchStats": [secret]}},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "metadata": {"batchStats": []}},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "metadata": {"batchStats": secret}},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "metadata": {"batchStats": 123}},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "batchStats": [secret]},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "batchStats": []},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "batchStats": secret},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "batchStats": 123},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "done": True, "error": secret},
+        ),
+        (
+            GeminiBatchAdapter,
+            {"name": "batches/gem_1", "done": secret},
+        ),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("adapter_cls", "payload"), _poll_malformed_status_cases())
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_poll_batch_nested_invalid_values_and_types_raise_redacted_error(
+    adapter_cls, payload, asynchronous
+):
+    import traceback
+
+    adapter = adapter_cls(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=payload)),
+        async_transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, json=payload)
+        ),
+    )
+    batch_id = "batches/gem_1" if adapter_cls is GeminiBatchAdapter else "batch_1"
+    with pytest.raises(ProviderBatchError) as caught:  # noqa: PT012
+        if asynchronous:
+            await adapter.apoll_batch(batch_id)
+        else:
+            adapter.poll_batch(batch_id)
+
+    exc = caught.value
+    tb_text = "".join(traceback.format_exception(exc))
+    assert "secret-token-XYZ" not in str(exc)
+    assert "secret-token-XYZ" not in repr(exc)
+    assert "secret-token-XYZ" not in tb_text
+    assert exc.__cause__ is None
+    assert exc.__context__ is None
+
+
+def test_gemini_poll_batch_preserves_valid_zero_and_string_counts():
+    payload = {
+        "name": "batches/gem_ok",
+        "metadata": {
+            "state": "BATCH_STATE_RUNNING",
+            "batchStats": {
+                "requestCount": "5",
+                "successfulRequestCount": "2",
+                "failedRequestCount": 0,
+                "pendingRequestCount": "0",
+            },
+        },
+    }
+    adapter = GeminiBatchAdapter(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=payload)),
+    )
+    status = adapter.poll_batch("batches/gem_ok")
+    assert status.total_count == 5
+    assert status.completed_count == 2
+    assert status.failed_count == 0
+    assert status.pending_count == 0

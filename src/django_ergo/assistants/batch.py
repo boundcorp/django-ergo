@@ -400,16 +400,150 @@ def _request_digest(value: Any) -> str:
     ).hexdigest()
 
 
+_UNSET = object()
+
+
+def _transport_type_name(obj: Any) -> str | None:
+    if obj is None:
+        return None
+    inner = getattr(obj, "_inner", obj)
+    return f"{type(inner).__module__}.{type(inner).__qualname__}"
+
+
+def _default_decision_transport_identity(spec: Any, effective_model: str) -> str:
+    from django.conf import settings
+
+    from django_ergo.conversation.transport_identity import identity
+    from django_ergo.decisions.constants import DECISIONS_API_URL
+
+    cfg = (getattr(settings, "DJANGO_ERGO", None) or {}) if settings.configured else {}
+    key_env = str(cfg.get("GEMINI_API_KEY_ENV") or "").strip()
+    credential_resolver = getattr(spec, "credential_resolver", None)
+    inline = not key_env and (
+        credential_resolver is not None or bool(cfg.get("DECISIONS_API_KEY"))
+    )
+    return identity(
+        "google",
+        "api",
+        {"api_key": inline, "base_url": DECISIONS_API_URL.removesuffix("/decisions")},
+        key_env=key_env,
+        account="",
+        model=effective_model,
+    )
+
+
+def _decision_client_identity(
+    client: Any,
+    spec: Any,
+    *,
+    timeout_seconds: Any = None,
+) -> dict[str, Any]:
+    """Return a deterministic, secret-free outer cache identity for a decision client.
+
+    Fails closed by raising ``_UncacheableRequestError`` when the client is
+    custom/opaque or non-deterministic (e.g. ``FakeDecisionClient`` with a
+    callable ``handler`` or mutable ``results`` queue).
+    """
+    from django_ergo.decisions.client import FakeDecisionClient
+    from django_ergo.decisions.client import GeminiDecision2Client
+    from django_ergo.decisions.constants import DECISIONS_API_URL
+    from django_ergo.decisions.constants import DEFAULT_DECISIONS_MODEL
+    from django_ergo.decisions.constants import DEFAULT_TIMEOUT_SECONDS
+
+    spec_model = getattr(spec, "model", None) or DEFAULT_DECISIONS_MODEL
+    spec_timeout = getattr(spec, "timeout_seconds", None)
+    if client is None:
+        effective_timeout = (
+            timeout_seconds
+            if timeout_seconds is not None
+            else (spec_timeout or DEFAULT_TIMEOUT_SECONDS)
+        )
+        if isinstance(effective_timeout, bool):
+            msg = "Default decision client timeout is not a valid number"
+            raise _UncacheableRequestError(msg)
+        try:
+            transport_id = _default_decision_transport_identity(spec, spec_model)
+            timeout_val = float(effective_timeout)
+        except (ValueError, TypeError):
+            msg = "Default decision client configuration has no deterministic cache identity"
+            raise _UncacheableRequestError(msg) from None
+        return {
+            "mode": "live",
+            "provider": "google",
+            "client_class": (
+                f"{GeminiDecision2Client.__module__}."
+                f"{GeminiDecision2Client.__qualname__}"
+            ),
+            "model": spec_model,
+            "endpoint": DECISIONS_API_URL,
+            "account_ref": "",
+            "timeout_seconds": timeout_val,
+            "transport_identity": transport_id,
+            "transports": (None, None, None, None),
+        }
+
+    client_cls = type(client)
+    client_class_name = f"{client_cls.__module__}.{client_cls.__qualname__}"
+
+    if client_cls is FakeDecisionClient:
+        if client.handler is not None or client.results:
+            msg = "Dynamic FakeDecisionClient has no deterministic cache identity"
+            raise _UncacheableRequestError(msg)
+        return {
+            "mode": "offline",
+            "provider": "fake",
+            "client_class": client_class_name,
+            "model": client.model,
+            "answers": client.answers,
+            "input_tokens": client.input_tokens,
+            "input_tokens_by_modality": client.input_tokens_by_modality,
+            "latency_ms": client.latency_ms,
+            "error_code": client.error_code,
+            "error_message": client.error_message,
+            "http_status": client.http_status,
+        }
+
+    if client_cls is GeminiDecision2Client:
+        try:
+            transport_id = client.get_transport_identity(model=spec_model)
+        except (ValueError, TypeError):
+            msg = "GeminiDecision2Client transport identity could not be resolved"
+            raise _UncacheableRequestError(msg) from None
+        return {
+            "mode": "live",
+            "provider": "google",
+            "client_class": client_class_name,
+            "model": client.model,
+            "endpoint": client.endpoint,
+            "account_ref": client.account_ref,
+            "timeout_seconds": client.timeout_seconds,
+            "transport_identity": transport_id,
+            "transports": (
+                _transport_type_name(getattr(client, "_transport", None)),
+                _transport_type_name(getattr(client, "_async_transport", None)),
+                _transport_type_name(getattr(client, "_http_client", None)),
+                _transport_type_name(getattr(client, "_async_http_client", None)),
+            ),
+        }
+
+    msg = f"Decision client of type {client_class_name} has no deterministic cache identity"
+    raise _UncacheableRequestError(msg)
+
+
 class _RequestCache:
     """Store and validate identity even when a caller's key function collides."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         cache: Any,
         items: Sequence[BatchItem],
         runner: Any,
         context: Any,
         namespace: str | None,
+        *,
+        is_decision: bool | None = None,
+        decision_client: Any = _UNSET,
+        decision_timeout_override: Any = None,
     ):
         self.cache = cache
         self.identities: dict[str, str | None] = {}
@@ -454,6 +588,25 @@ class _RequestCache:
                 "thinking_budget",
             )
         }
+        effective_is_decision = (
+            _is_decision_assistant(runner) if is_decision is None else is_decision
+        )
+        if effective_is_decision:
+            active_client = (
+                getattr(runner, "decision_client", None)
+                if decision_client is _UNSET
+                else decision_client
+            )
+            try:
+                config["decision_client"] = _decision_client_identity(
+                    active_client,
+                    getattr(runner, "spec", None),
+                    timeout_seconds=decision_timeout_override,
+                )
+            except _UncacheableRequestError:
+                for item in items:
+                    self.identities[item.item_id] = None
+                return
         for item in items:
             try:
                 self.identities[item.item_id] = _request_digest(
@@ -741,6 +894,7 @@ async def _execute_single_item(  # noqa: PLR0913
     index: int,
     *,
     is_decision: bool,
+    active_decision_client: Any = None,
     shared_instructions: str | None,
     base_metadata: Mapping[str, Any],
     call_kwargs: dict[str, Any],
@@ -765,14 +919,11 @@ async def _execute_single_item(  # noqa: PLR0913
             from django_ergo.decisions.assistant import arun_decision_call
 
             per_call = dict(call_kwargs)
-            client_override = per_call.pop("client", None)
-            active_client = (
-                runner.decision_client if client_override is None else client_override
-            )
+            per_call.pop("client", None)
             res = await arun_decision_call(
                 runner.spec,
                 item.input,
-                client=active_client,
+                client=active_decision_client,
                 metadata=item_metadata,
                 _sync_dispatch=sync_decision_dispatch,
                 **per_call,
@@ -838,6 +989,12 @@ async def arun_batch(  # noqa: PLR0913
         return summarize_batch_results((), metadata=base_metadata)
 
     is_decision = _is_decision_assistant(assistant)
+    active_decision_client = None
+    if is_decision:
+        client_override = call_kwargs.get("client")
+        active_decision_client = (
+            assistant.decision_client if client_override is None else client_override
+        )
     shared_instructions = (
         None
         if is_decision
@@ -848,7 +1005,9 @@ async def arun_batch(  # noqa: PLR0913
         )
     )
     cache_call_kwargs = {
-        k: v for k, v in call_kwargs.items() if k not in _NON_REQUEST_KWARGS
+        k: v
+        for k, v in call_kwargs.items()
+        if k not in _NON_REQUEST_KWARGS and not (is_decision and k == "client")
     }
     result_cache = _RequestCache(
         result_cache,
@@ -856,6 +1015,11 @@ async def arun_batch(  # noqa: PLR0913
         assistant,
         (shared_instructions, base_metadata, cache_call_kwargs),
         cache_namespace,
+        is_decision=is_decision,
+        decision_client=active_decision_client,
+        decision_timeout_override=(
+            call_kwargs.get("timeout_seconds") if is_decision else None
+        ),
     )
     semaphore = asyncio.Semaphore(concurrency)
 
@@ -866,6 +1030,7 @@ async def arun_batch(  # noqa: PLR0913
                 item,
                 index,
                 is_decision=is_decision,
+                active_decision_client=active_decision_client,
                 shared_instructions=shared_instructions,
                 base_metadata=base_metadata,
                 call_kwargs=call_kwargs,
@@ -1387,12 +1552,19 @@ class TieredBatchFunnel:
     ) -> tuple[BatchRunResult, int]:
         from django_ergo.decisions.assistant import arun_decision_call
 
+        q_count = len(self.tier1.spec.questions)
+        chunk_limit = min(self.batch_size, self.tier1.spec.max_questions_per_batch)
+        active_client = (
+            self.tier1.decision_client if tier1_client is None else tier1_client
+        )
         tier1_cache = _RequestCache(
             tier1_cache,
             normalized,
             self.tier1,
-            (metadata, user, tier1_client, self.shared_prefix),
+            (metadata, user, self.shared_prefix, "packed", chunk_limit),
             metadata.get("batch_cache_namespace"),
+            is_decision=True,
+            decision_client=active_client,
         )
         results_by_index: dict[int, BatchItemResult] = {}
         pending: list[tuple[int, BatchItem]] = []
@@ -1404,12 +1576,6 @@ class TieredBatchFunnel:
                 results_by_index[idx] = cached
             else:
                 pending.append((idx, item))
-
-        q_count = len(self.tier1.spec.questions)
-        chunk_limit = min(self.batch_size, self.tier1.spec.max_questions_per_batch)
-        active_client = (
-            self.tier1.decision_client if tier1_client is None else tier1_client
-        )
 
         # If a single item has more questions than chunk_limit, run unpacked.
         if q_count > chunk_limit:
@@ -1484,11 +1650,14 @@ class TieredBatchFunnel:
         metadata: Mapping[str, Any],
         sync_decision_dispatch: bool,
     ) -> tuple[BatchRunResult, int]:
+        active_client = (
+            self.tier1.decision_client if tier1_client is None else tier1_client
+        )
         if self.pack_questions:
             return await self._run_tier1_packed(
                 normalized,
                 user=user,
-                tier1_client=tier1_client,
+                tier1_client=active_client,
                 tier1_cache=tier1_cache,
                 cache_key_fn=cache_key_fn,
                 metadata=metadata,
@@ -1499,7 +1668,7 @@ class TieredBatchFunnel:
             normalized,
             max_concurrency=self.max_concurrency,
             user=user,
-            client=tier1_client,
+            client=active_client,
             spend_hook=self.tier1_spend_hook,
             metadata=metadata,
             result_cache=tier1_cache,

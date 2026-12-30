@@ -1366,3 +1366,444 @@ def test_run_batch_chunk_and_continuation_dispatch_decision_sync():
     assert cont.ok is True
     assert cont.succeeded_count == 1
     assert client.sync_calls == 3
+
+
+# ---------------------------------------------------------------------------
+# P1: Outer Batch Cache Isolation Between Offline & Live Decision Clients
+# ---------------------------------------------------------------------------
+
+
+def _live_gemini_decision_client(  # noqa: PLR0913
+    noul: float,
+    calls: list[httpx.Request],
+    *,
+    api_key: str = "offline-sentinel",
+    model: str = "gemini-2.5-flash",
+    account_ref: str = "",
+    timeout_seconds: float = 30.0,
+    endpoint: str | None = None,
+    allow_custom_endpoint: bool = False,
+    transport_cls: type[httpx.MockTransport] = httpx.MockTransport,
+):
+    from django_ergo.decisions import GeminiDecision2Client
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        body = json.loads(request.content.decode("utf-8"))
+        answers = {q_key: {"type": "noul", "noul": noul} for q_key in body["questions"]}
+        return httpx.Response(
+            200,
+            json={"answers": answers, "usage": {"total_input_tokens": 42}},
+        )
+
+    kwargs = {
+        "api_key": api_key,
+        "model": model,
+        "account_ref": account_ref,
+        "timeout_seconds": timeout_seconds,
+        "transport": transport_cls(handler),
+        "async_transport": transport_cls(handler),
+    }
+    if endpoint is not None:
+        kwargs["endpoint"] = endpoint
+        kwargs["allow_custom_endpoint"] = allow_custom_endpoint
+    return GeminiDecision2Client(**kwargs)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("asynchronous", [True, False])
+async def test_outer_batch_cache_never_replays_fake_decisions_into_live_client(
+    asynchronous,
+):
+    shared_cache: dict = {}
+    http_calls: list[httpx.Request] = []
+
+    fake_da = DecisionAssistant(
+        kind="review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=FakeDecisionClient(answers={"ok": BinaryAnswer(0.9)}),
+    )
+    live_da = DecisionAssistant(
+        kind="review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=_live_gemini_decision_client(0.12, http_calls),
+    )
+
+    if asynchronous:
+        first = await arun_batch(
+            fake_da,
+            ["hello"],
+            result_cache=shared_cache,
+            cache_namespace="same-tenant-job",
+        )
+        second = await arun_batch(
+            live_da,
+            ["hello"],
+            result_cache=shared_cache,
+            cache_namespace="same-tenant-job",
+        )
+        reverse_fake = await arun_batch(
+            DecisionAssistant(
+                kind="review",
+                questions={"ok": BinaryQuestion("Ok?")},
+                persist=False,
+                client=FakeDecisionClient(answers={"ok": BinaryAnswer(0.33)}),
+            ),
+            ["hello"],
+            result_cache=shared_cache,
+            cache_namespace="same-tenant-job",
+        )
+    else:
+        first = run_batch(
+            fake_da,
+            ["hello"],
+            result_cache=shared_cache,
+            cache_namespace="same-tenant-job",
+        )
+        second = run_batch(
+            live_da,
+            ["hello"],
+            result_cache=shared_cache,
+            cache_namespace="same-tenant-job",
+        )
+        reverse_fake = run_batch(
+            DecisionAssistant(
+                kind="review",
+                questions={"ok": BinaryQuestion("Ok?")},
+                persist=False,
+                client=FakeDecisionClient(answers={"ok": BinaryAnswer(0.33)}),
+            ),
+            ["hello"],
+            result_cache=shared_cache,
+            cache_namespace="same-tenant-job",
+        )
+
+    assert first.ok is True
+    assert first.items[0].parsed["ok"].noul == pytest.approx(0.9)
+    assert second.ok is True
+    assert second.skipped_count == 0
+    assert len(http_calls) == 1
+    assert second.items[0].parsed["ok"].noul == pytest.approx(0.12)
+    # Distinct FakeDecisionClient answers also never collide with live or earlier fake entries.
+    assert reverse_fake.ok is True
+    assert reverse_fake.skipped_count == 0
+    assert reverse_fake.items[0].parsed["ok"].noul == pytest.approx(0.33)
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_outer_batch_cache_fails_closed_for_custom_sentinel_and_opaque_clients():
+    from django_ergo.decisions.types import DecisionResult
+
+    class SentinelOfflineClient:
+        # Exposes .model like a real client, yet lacks a verified deterministic identity.
+        model = "gemini-2.5-flash"
+
+        def __init__(self, noul: float):
+            self.noul = noul
+            self.calls = 0
+
+        def decide(self, _input_data, questions, *, model=None, timeout_seconds=None):
+            del timeout_seconds
+            self.calls += 1
+            return DecisionResult(
+                ok=True,
+                model=model or self.model,
+                rubric_hash="",
+                answers={k: BinaryAnswer(self.noul) for k in questions},
+            )
+
+        async def adecide(
+            self, input_data, questions, *, model=None, timeout_seconds=None
+        ):
+            return self.decide(
+                input_data,
+                questions,
+                model=model,
+                timeout_seconds=timeout_seconds,
+            )
+
+    shared_cache: dict = {}
+    sentinel_a = SentinelOfflineClient(0.88)
+    sentinel_b = SentinelOfflineClient(0.22)
+    http_calls: list[httpx.Request] = []
+
+    da_sentinel_a = DecisionAssistant(
+        kind="review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=sentinel_a,
+    )
+    da_sentinel_b = DecisionAssistant(
+        kind="review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=sentinel_b,
+    )
+    da_live = DecisionAssistant(
+        kind="review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=_live_gemini_decision_client(0.14, http_calls),
+    )
+
+    res_a = await arun_batch(
+        da_sentinel_a,
+        ["hello"],
+        result_cache=shared_cache,
+        cache_namespace="same-tenant-job",
+    )
+    assert res_a.ok is True
+    assert res_a.skipped_count == 0
+    assert res_a.items[0].parsed["ok"].noul == pytest.approx(0.88)
+    assert shared_cache == {}  # Opaque client skipped outer caching cleanly.
+
+    # Second opaque client with different behavior does not collide or crash.
+    res_b = await arun_batch(
+        da_sentinel_b,
+        ["hello"],
+        result_cache=shared_cache,
+        cache_namespace="same-tenant-job",
+    )
+    assert res_b.ok is True
+    assert res_b.skipped_count == 0
+    assert res_b.items[0].parsed["ok"].noul == pytest.approx(0.22)
+    assert sentinel_a.calls == 1
+    assert sentinel_b.calls == 1
+
+    # Live Gemini client executes HTTP and returns live answer, never sentinel answer.
+    res_live = await arun_batch(
+        da_live,
+        ["hello"],
+        result_cache=shared_cache,
+        cache_namespace="same-tenant-job",
+    )
+    assert res_live.ok is True
+    assert res_live.skipped_count == 0
+    assert len(http_calls) == 1
+    assert res_live.items[0].parsed["ok"].noul == pytest.approx(0.14)
+
+    # Running opaque client after live client also does not replay live cache entry.
+    res_a_again = await arun_batch(
+        da_sentinel_a,
+        ["hello"],
+        result_cache=shared_cache,
+        cache_namespace="same-tenant-job",
+    )
+    assert res_a_again.ok is True
+    assert res_a_again.skipped_count == 0
+    assert res_a_again.items[0].parsed["ok"].noul == pytest.approx(0.88)
+    assert sentinel_a.calls == 2
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("asynchronous", [True, False])
+async def test_outer_batch_cache_hits_for_fresh_equivalent_live_clients_and_isolates_configs(
+    asynchronous,
+):
+    from django_ergo.assistants.batch import _decision_client_identity
+
+    class AltMockTransport(httpx.MockTransport):
+        pass
+
+    shared_cache: dict = {}
+    http_calls: list[httpx.Request] = []
+    secret_key = "super-secret-live-key-XYZ"
+
+    client_1 = _live_gemini_decision_client(
+        0.25, http_calls, api_key=secret_key, model="gemini-2.5-flash"
+    )
+    client_2 = _live_gemini_decision_client(
+        0.99, http_calls, api_key=secret_key, model="gemini-2.5-flash"
+    )
+
+    # Secret must never appear in canonical client identity or cache keys.
+    identity_blob = json.dumps(
+        _decision_client_identity(
+            client_1,
+            DecisionAssistant(
+                kind="review",
+                questions={"ok": BinaryQuestion("Ok?")},
+                persist=False,
+            ).spec,
+        ),
+        default=str,
+    )
+    assert secret_key not in identity_blob
+
+    da_1 = DecisionAssistant(
+        kind="review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=client_1,
+    )
+    da_2 = DecisionAssistant(
+        kind="review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=client_2,
+    )
+
+    runner_fn = arun_batch if asynchronous else run_batch
+
+    async def invoke(da, **extra):
+        if asynchronous:
+            return await runner_fn(
+                da,
+                ["hello"],
+                result_cache=shared_cache,
+                cache_namespace="live-cache-job",
+                **extra,
+            )
+        return runner_fn(
+            da,
+            ["hello"],
+            result_cache=shared_cache,
+            cache_namespace="live-cache-job",
+            **extra,
+        )
+
+    first = await invoke(da_1)
+    assert first.ok is True
+    assert first.skipped_count == 0
+    assert len(http_calls) == 1
+    assert first.items[0].parsed["ok"].noul == pytest.approx(0.25)
+
+    # Fresh equivalent live client hits outer cache (0 additional HTTP calls).
+    second = await invoke(da_2)
+    assert second.ok is True
+    assert second.skipped_count == 1
+    assert len(http_calls) == 1
+    assert second.items[0].parsed["ok"].noul == pytest.approx(0.25)
+    assert all(secret_key not in str(k) for k in shared_cache)
+
+    # Different live client configs/models MUST NOT collide with cached result.
+    distinct_clients = [
+        _live_gemini_decision_client(
+            0.31, http_calls, api_key=secret_key, model="gemini-2.5-pro"
+        ),
+        _live_gemini_decision_client(
+            0.32, http_calls, api_key=secret_key, account_ref="acct-other"
+        ),
+        _live_gemini_decision_client(
+            0.33, http_calls, api_key=secret_key, timeout_seconds=12.0
+        ),
+        _live_gemini_decision_client(
+            0.34,
+            http_calls,
+            api_key=secret_key,
+            endpoint="https://custom.decisions.example/v1/decisions",
+            allow_custom_endpoint=True,
+        ),
+        _live_gemini_decision_client(
+            0.35, http_calls, api_key=secret_key, transport_cls=AltMockTransport
+        ),
+    ]
+    for expected_calls, expected_noul, client in zip(
+        range(2, 2 + len(distinct_clients)),
+        (0.31, 0.32, 0.33, 0.34, 0.35),
+        distinct_clients,
+        strict=True,
+    ):
+        da_distinct = DecisionAssistant(
+            kind="review",
+            questions={"ok": BinaryQuestion("Ok?")},
+            persist=False,
+            client=client,
+        )
+        res = await invoke(da_distinct)
+        assert res.ok is True
+        assert res.skipped_count == 0
+        assert len(http_calls) == expected_calls
+        assert res.items[0].parsed["ok"].noul == pytest.approx(expected_noul)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("packed", [True, False])
+@pytest.mark.parametrize("asynchronous", [True, False])
+async def test_tiered_funnel_resolves_default_tier1_client_before_outer_cache(
+    packed, asynchronous
+):
+    shared_tier1_cache: dict = {}
+    http_calls: list[httpx.Request] = []
+    tier2 = _OfflineBatchRunner()
+
+    # Static FakeDecisionClient writes an offline entry to shared_tier1_cache.
+    fake_answer_key = "i0__ok" if packed else "ok"
+    fake_tier1 = DecisionAssistant(
+        kind="funnel_review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=FakeDecisionClient(answers={fake_answer_key: BinaryAnswer(0.95)}),
+    )
+    live_tier1 = DecisionAssistant(
+        kind="funnel_review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=_live_gemini_decision_client(0.08, http_calls),
+    )
+    live_tier1_equivalent = DecisionAssistant(
+        kind="funnel_review",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=_live_gemini_decision_client(0.77, http_calls),
+    )
+
+    fake_funnel = TieredBatchFunnel(
+        tier1=fake_tier1, tier2=tier2, pack_questions=packed
+    )
+    live_funnel = TieredBatchFunnel(
+        tier1=live_tier1, tier2=tier2, pack_questions=packed
+    )
+    live_funnel_equiv = TieredBatchFunnel(
+        tier1=live_tier1_equivalent, tier2=tier2, pack_questions=packed
+    )
+
+    async def run_funnel(funnel, **extra):
+        if asynchronous:
+            return await funnel.arun(
+                ["hello"],
+                tier1_cache=shared_tier1_cache,
+                cache_namespace="funnel-same-tenant",
+                **extra,
+            )
+        return funnel.run(
+            ["hello"],
+            tier1_cache=shared_tier1_cache,
+            cache_namespace="funnel-same-tenant",
+            **extra,
+        )
+
+    # 1. Fake funnel omits tier1_client (uses fake_tier1.decision_client) and populates cache.
+    res_fake = await run_funnel(fake_funnel)
+    assert res_fake.ok is True
+    assert res_fake.accepted_count == 1
+    assert res_fake.items[0].output["ok"].noul == pytest.approx(0.95)
+    assert len(shared_tier1_cache) == 1
+
+    # 2. Live funnel omits tier1_client (uses live_tier1.decision_client) and MUST NOT replay fake!
+    res_live = await run_funnel(live_funnel)
+    assert res_live.ok is True
+    assert res_live.accepted_count == 1
+    assert res_live.tier1_batch.skipped_count == 0
+    assert len(http_calls) == 1
+    assert res_live.items[0].output["ok"].noul == pytest.approx(0.08)
+
+    # 3. Fresh equivalent live funnel (tier1_client omitted) hits outer cache with 0 new HTTP calls.
+    res_live_cached = await run_funnel(live_funnel_equiv)
+    assert res_live_cached.ok is True
+    assert res_live_cached.tier1_batch.skipped_count == 1
+    assert len(http_calls) == 1
+    assert res_live_cached.items[0].output["ok"].noul == pytest.approx(0.08)
+
+    # 4. Explicit tier1_client override transitioning from fake to live on same funnel also isolates.
+    override_calls: list[httpx.Request] = []
+    override_live_client = _live_gemini_decision_client(
+        0.04, override_calls, account_ref="override-live"
+    )
+    res_override = await run_funnel(fake_funnel, tier1_client=override_live_client)
+    assert res_override.ok is True
+    assert res_override.tier1_batch.skipped_count == 0
+    assert len(override_calls) == 1
+    assert res_override.items[0].output["ok"].noul == pytest.approx(0.04)

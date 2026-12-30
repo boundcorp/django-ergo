@@ -99,6 +99,8 @@ _UNCERTAIN_HTTP_STATUSES = frozenset(range(500, 600))
 _SAFE_CODE_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 _SAFE_RESOURCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _SAFE_GEMINI_FILE_RE = re.compile(r"^files/[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_MAX_BATCH_COUNT = 10**12
+_NONNEGATIVE_INT_RE = re.compile(r"^[0-9]{1,15}$")
 
 _SyncBaseTransport = httpx.BaseTransport if httpx is not None else object
 _AsyncBaseTransport = httpx.AsyncBaseTransport if httpx is not None else object
@@ -552,6 +554,64 @@ def _validate_provider_id(value: str, *, label: str, provider: str) -> str:
         msg = f"Invalid provider {label}"
         raise ProviderBatchError(msg, provider=provider)
     return value
+
+
+def _optional_mapping(
+    container: Mapping[str, Any],
+    key: str,
+    *,
+    provider: str,
+    what: str = "status response",
+) -> Mapping[str, Any]:
+    value = container.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        msg = f"{provider} batch {what} returned invalid nested object"
+        raise ProviderBatchError(msg, provider=provider) from None
+    return value
+
+
+def _optional_str(
+    value: Any,
+    *,
+    provider: str,
+    what: str = "status response",
+) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        msg = f"{provider} batch {what} returned invalid string field"
+        raise ProviderBatchError(msg, provider=provider) from None
+    return value
+
+
+def _parse_nonnegative_count(
+    value: Any,
+    *,
+    provider: str,
+    default: int = 0,
+    what: str = "status response",
+) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        msg = f"{provider} batch {what} returned invalid count"
+        raise ProviderBatchError(msg, provider=provider) from None
+    if isinstance(value, int):
+        if 0 <= value <= _MAX_BATCH_COUNT:
+            return value
+        msg = f"{provider} batch {what} returned invalid count"
+        raise ProviderBatchError(msg, provider=provider) from None
+    if isinstance(value, str):
+        if _NONNEGATIVE_INT_RE.fullmatch(value):
+            parsed = int(value)
+            if parsed <= _MAX_BATCH_COUNT:
+                return parsed
+        msg = f"{provider} batch {what} returned invalid count"
+        raise ProviderBatchError(msg, provider=provider) from None
+    msg = f"{provider} batch {what} returned invalid count"
+    raise ProviderBatchError(msg, provider=provider) from None
 
 
 class _InMemorySettlementStore:
@@ -1384,28 +1444,51 @@ def _openai_usage_counts(usage: Mapping[str, Any] | None) -> dict[str, int]:
             "cache_read_input_tokens": 0,
             "reasoning_tokens": 0,
         }
-    prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
-    output = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+    raw_prompt = (
+        usage.get("prompt_tokens")
+        if usage.get("prompt_tokens") is not None
+        else usage.get("input_tokens")
+    )
+    raw_output = (
+        usage.get("completion_tokens")
+        if usage.get("completion_tokens") is not None
+        else usage.get("output_tokens")
+    )
+    prompt = _parse_nonnegative_count(
+        raw_prompt, provider="openai", what="output response"
+    )
+    output = _parse_nonnegative_count(
+        raw_output, provider="openai", what="output response"
+    )
     details = (
-        usage.get("prompt_tokens_details") or usage.get("input_tokens_details") or {}
+        _optional_mapping(
+            usage, "prompt_tokens_details", provider="openai", what="output response"
+        )
+        if usage.get("prompt_tokens_details") is not None
+        else _optional_mapping(
+            usage, "input_tokens_details", provider="openai", what="output response"
+        )
     )
     out_details = (
-        usage.get("completion_tokens_details")
-        or usage.get("output_tokens_details")
-        or {}
+        _optional_mapping(
+            usage,
+            "completion_tokens_details",
+            provider="openai",
+            what="output response",
+        )
+        if usage.get("completion_tokens_details") is not None
+        else _optional_mapping(
+            usage, "output_tokens_details", provider="openai", what="output response"
+        )
     )
-    cached = (
-        int(details.get("cached_tokens") or 0) if isinstance(details, Mapping) else 0
+    cached = _parse_nonnegative_count(
+        details.get("cached_tokens"), provider="openai", what="output response"
     )
-    written = (
-        int(details.get("cache_write_tokens") or 0)
-        if isinstance(details, Mapping)
-        else 0
+    written = _parse_nonnegative_count(
+        details.get("cache_write_tokens"), provider="openai", what="output response"
     )
-    reasoning = (
-        int(out_details.get("reasoning_tokens") or 0)
-        if isinstance(out_details, Mapping)
-        else 0
+    reasoning = _parse_nonnegative_count(
+        out_details.get("reasoning_tokens"), provider="openai", what="output response"
     )
     return {
         "input_tokens": max(0, prompt - cached - written),
@@ -1478,13 +1561,15 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
         return ("\n".join(lines) + "\n").encode("utf-8")
 
     def _parse_status_payload(self, data: Mapping[str, Any]) -> BatchStatus:
-        raw_status = str(data.get("status") or "")
-        counts = data.get("request_counts") or {}
-        total = int(counts.get("total") or 0)
-        completed = int(counts.get("completed") or 0)
-        failed = int(counts.get("failed") or 0)
+        raw_status = _optional_str(data.get("status"), provider=self.provider)
+        counts = _optional_mapping(data, "request_counts", provider=self.provider)
+        total = _parse_nonnegative_count(counts.get("total"), provider=self.provider)
+        completed = _parse_nonnegative_count(
+            counts.get("completed"), provider=self.provider
+        )
+        failed = _parse_nonnegative_count(counts.get("failed"), provider=self.provider)
         return BatchStatus(
-            batch_id=str(data.get("id") or ""),
+            batch_id=_optional_str(data.get("id"), provider=self.provider),
             provider=self.provider,
             status=_OPENAI_STATUS_MAP.get(raw_status, BatchState.IN_PROGRESS),
             raw_status=raw_status,
@@ -1492,8 +1577,12 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
             completed_count=completed,
             failed_count=failed,
             pending_count=max(0, total - completed - failed),
-            output_file_id=str(data.get("output_file_id") or ""),
-            error_file_id=str(data.get("error_file_id") or ""),
+            output_file_id=_optional_str(
+                data.get("output_file_id"), provider=self.provider
+            ),
+            error_file_id=_optional_str(
+                data.get("error_file_id"), provider=self.provider
+            ),
             raw=MappingProxyType(dict(data)),
         )
 
@@ -1523,7 +1612,9 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
             idx = index_by_id.get(item_id, pos)
 
             err_obj = row.get("error")
-            resp_obj = row.get("response") or {}
+            resp_obj = _optional_mapping(
+                row, "response", provider=self.provider, what="output response"
+            )
             status_code = resp_obj.get("status_code")
             body = resp_obj.get("body") if isinstance(resp_obj, Mapping) else None
 
@@ -1959,14 +2050,23 @@ def _anthropic_headers(key: str) -> dict[str, str]:
     }
 
 
-def _anthropic_status_from_payload(data: Mapping[str, Any]) -> BatchState:
-    raw_status = str(data.get("processing_status") or "")
-    counts = data.get("request_counts") or {}
-    processing = int(counts.get("processing") or 0)
-    succeeded = int(counts.get("succeeded") or 0)
-    errored = int(counts.get("errored") or 0)
-    canceled = int(counts.get("canceled") or 0)
-    expired = int(counts.get("expired") or 0)
+def _anthropic_counts(
+    data: Mapping[str, Any], *, provider: str = "claude"
+) -> tuple[int, int, int, int, int]:
+    counts = _optional_mapping(data, "request_counts", provider=provider)
+    processing = _parse_nonnegative_count(counts.get("processing"), provider=provider)
+    succeeded = _parse_nonnegative_count(counts.get("succeeded"), provider=provider)
+    errored = _parse_nonnegative_count(counts.get("errored"), provider=provider)
+    canceled = _parse_nonnegative_count(counts.get("canceled"), provider=provider)
+    expired = _parse_nonnegative_count(counts.get("expired"), provider=provider)
+    return processing, succeeded, errored, canceled, expired
+
+
+def _anthropic_status_from_counts(
+    raw_status: str,
+    counts: tuple[int, int, int, int, int],
+) -> BatchState:
+    processing, succeeded, errored, canceled, expired = counts
     total = processing + succeeded + errored + canceled + expired
 
     if raw_status in {"in_progress", "canceling"}:
@@ -1980,6 +2080,11 @@ def _anthropic_status_from_payload(data: Mapping[str, Any]) -> BatchState:
     if total > 0 and errored == total:
         return BatchState.FAILED
     return BatchState.COMPLETED
+
+
+def _anthropic_status_from_payload(data: Mapping[str, Any]) -> BatchState:
+    raw_status = _optional_str(data.get("processing_status"), provider="claude")
+    return _anthropic_status_from_counts(raw_status, _anthropic_counts(data))
 
 
 class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
@@ -2038,24 +2143,22 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
         return {"requests": requests_list}
 
     def _parse_status_payload(self, data: Mapping[str, Any]) -> BatchStatus:
-        raw_status = str(data.get("processing_status") or "")
-        counts = data.get("request_counts") or {}
-        processing = int(counts.get("processing") or 0)
-        succeeded = int(counts.get("succeeded") or 0)
-        errored = int(counts.get("errored") or 0)
-        canceled = int(counts.get("canceled") or 0)
-        expired = int(counts.get("expired") or 0)
+        raw_status = _optional_str(
+            data.get("processing_status"), provider=self.provider
+        )
+        counts = _anthropic_counts(data, provider=self.provider)
+        processing, succeeded, errored, canceled, expired = counts
         total = processing + succeeded + errored + canceled + expired
         return BatchStatus(
-            batch_id=str(data.get("id") or ""),
+            batch_id=_optional_str(data.get("id"), provider=self.provider),
             provider=self.provider,
-            status=_anthropic_status_from_payload(data),
+            status=_anthropic_status_from_counts(raw_status, counts),
             raw_status=raw_status,
             total_count=total,
             completed_count=succeeded,
             failed_count=errored + canceled + expired,
             pending_count=processing,
-            results_url=str(data.get("results_url") or ""),
+            results_url=_optional_str(data.get("results_url"), provider=self.provider),
             raw=MappingProxyType(dict(data)),
         )
 
@@ -2076,7 +2179,9 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
         for pos, row in enumerate(rows):
             item_id = str(row.get("custom_id") or "")
             idx = index_by_id.get(item_id, pos)
-            res_obj = row.get("result") or {}
+            res_obj = _optional_mapping(
+                row, "result", provider=self.provider, what="output response"
+            )
             res_type = str(res_obj.get("type") or "")
             if res_type != "succeeded":
                 results.append(
@@ -2091,12 +2196,32 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
                 )
                 continue
 
-            message = res_obj.get("message") or {}
-            usage_raw = message.get("usage") or {}
-            inp = int(usage_raw.get("input_tokens") or 0)
-            out = int(usage_raw.get("output_tokens") or 0)
-            cache_write = int(usage_raw.get("cache_creation_input_tokens") or 0)
-            cache_read = int(usage_raw.get("cache_read_input_tokens") or 0)
+            message = _optional_mapping(
+                res_obj, "message", provider=self.provider, what="output response"
+            )
+            usage_raw = _optional_mapping(
+                message, "usage", provider=self.provider, what="output response"
+            )
+            inp = _parse_nonnegative_count(
+                usage_raw.get("input_tokens"),
+                provider=self.provider,
+                what="output response",
+            )
+            out = _parse_nonnegative_count(
+                usage_raw.get("output_tokens"),
+                provider=self.provider,
+                what="output response",
+            )
+            cache_write = _parse_nonnegative_count(
+                usage_raw.get("cache_creation_input_tokens"),
+                provider=self.provider,
+                what="output response",
+            )
+            cache_read = _parse_nonnegative_count(
+                usage_raw.get("cache_read_input_tokens"),
+                provider=self.provider,
+                what="output response",
+            )
             cost_usd = _price_batch_item(
                 model,
                 input_tokens=inp,
@@ -2600,24 +2725,46 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
     def _parse_status_payload(
         self, data: Mapping[str, Any], *, fallback_id: str = ""
     ) -> BatchStatus:
-        meta = data.get("metadata") if isinstance(data.get("metadata"), Mapping) else {}
-        raw_state = str(meta.get("state") or data.get("state") or "")
-        if not raw_state and data.get("done") is True:
+        meta = _optional_mapping(data, "metadata", provider=self.provider)
+        meta_state = _optional_str(meta.get("state"), provider=self.provider)
+        top_state = _optional_str(data.get("state"), provider=self.provider)
+        raw_state = meta_state or top_state
+        done = data.get("done")
+        if done is not None and not isinstance(done, bool):
+            msg = f"{self.provider} batch status response returned invalid field type"
+            raise ProviderBatchError(msg, provider=self.provider) from None
+        err = data.get("error")
+        if err is not None and not isinstance(err, Mapping):
+            msg = (
+                f"{self.provider} batch status response returned invalid nested object"
+            )
+            raise ProviderBatchError(msg, provider=self.provider) from None
+        if not raw_state and done is True:
             raw_state = (
-                "BATCH_STATE_FAILED"
-                if data.get("error") is not None
-                else "BATCH_STATE_SUCCEEDED"
+                "BATCH_STATE_FAILED" if err is not None else "BATCH_STATE_SUCCEEDED"
             )
         mapped = _GEMINI_STATE_MAP.get(raw_state, BatchState.PENDING)
-        stats = meta.get("batchStats") or data.get("batchStats") or {}
-        total = int(stats.get("requestCount") or 0)
-        completed = int(stats.get("successfulRequestCount") or 0)
-        failed = int(stats.get("failedRequestCount") or 0)
-        pending = int(
-            stats.get("pendingRequestCount") or max(0, total - completed - failed)
+        if "batchStats" in meta and meta["batchStats"] is not None:
+            stats = _optional_mapping(meta, "batchStats", provider=self.provider)
+        else:
+            stats = _optional_mapping(data, "batchStats", provider=self.provider)
+        total = _parse_nonnegative_count(
+            stats.get("requestCount"), provider=self.provider
         )
+        completed = _parse_nonnegative_count(
+            stats.get("successfulRequestCount"), provider=self.provider
+        )
+        failed = _parse_nonnegative_count(
+            stats.get("failedRequestCount"), provider=self.provider
+        )
+        pending = _parse_nonnegative_count(
+            stats.get("pendingRequestCount"),
+            provider=self.provider,
+            default=max(0, total - completed - failed),
+        )
+        name = _optional_str(data.get("name"), provider=self.provider)
         return BatchStatus(
-            batch_id=str(data.get("name") or fallback_id),
+            batch_id=name or fallback_id,
             provider=self.provider,
             status=mapped,
             raw_status=raw_state,
@@ -2685,12 +2832,30 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
                 )
                 continue
 
-            resp_data = entry.get("response") or {}
+            resp_data = _optional_mapping(
+                entry, "response", provider=self.provider, what="output response"
+            )
             usage_raw = wire.usage_parts(resp_data.get("usageMetadata"))
-            inp = int(usage_raw.get("input_tokens") or 0)
-            out = int(usage_raw.get("output_tokens") or 0)
-            cache_read = int(usage_raw.get("cache_read_input_tokens") or 0)
-            reasoning = int(usage_raw.get("reasoning_tokens") or 0)
+            inp = _parse_nonnegative_count(
+                usage_raw.get("input_tokens"),
+                provider=self.provider,
+                what="output response",
+            )
+            out = _parse_nonnegative_count(
+                usage_raw.get("output_tokens"),
+                provider=self.provider,
+                what="output response",
+            )
+            cache_read = _parse_nonnegative_count(
+                usage_raw.get("cache_read_input_tokens"),
+                provider=self.provider,
+                what="output response",
+            )
+            reasoning = _parse_nonnegative_count(
+                usage_raw.get("reasoning_tokens"),
+                provider=self.provider,
+                what="output response",
+            )
             cost_usd = _price_batch_item(
                 model,
                 input_tokens=inp,
