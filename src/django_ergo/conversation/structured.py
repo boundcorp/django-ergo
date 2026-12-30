@@ -88,6 +88,7 @@ from typing import get_args
 from typing import get_origin
 
 from asgiref.sync import sync_to_async
+from django.apps import apps
 from django.db import transaction
 from django.utils import timezone
 from pydantic import BaseModel
@@ -1869,10 +1870,11 @@ async def _run_loop(run: _Run) -> StructuredCallResult:  # noqa: C901, PLR0912, 
         call.metadata = {**(call.metadata or {}), "budget": meter.summary(call)}
     await transcript.finish()
     call.error = call.error[:MAX_ERROR_CHARS]
-    if (call.metadata or {}).get("pending_attention"):
-        # The optional bot bridge serializes persistence against item closure;
-        # structured calls never import the optional attention application.
-        from django_ergo.bots.attention import persist_attention_suspension
+    if (call.metadata or {}).get("pending_attention") and apps.is_installed(
+        "django_ergo.attention"
+    ):
+        # Serialize persistence against item closure when attention is installed.
+        from django_ergo.attention.service import persist_attention_suspension
 
         await sync_to_async(persist_attention_suspension, thread_sensitive=True)(call)
     else:
@@ -3370,7 +3372,10 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
             call.metadata["pending_attention"] = blocking_attention
             call.status = StructuredCallStatus.AWAITING_APPROVAL
             fields.append("status")
-            from django_ergo.bots.attention import persist_attention_suspension
+        if blocking_attention is not None and apps.is_installed(
+            "django_ergo.attention"
+        ):
+            from django_ergo.attention.service import persist_attention_suspension
 
             await sync_to_async(persist_attention_suspension, thread_sensitive=True)(
                 call, update_fields=fields
