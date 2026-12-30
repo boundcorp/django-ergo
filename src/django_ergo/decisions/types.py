@@ -750,3 +750,14 @@ def is_finite_float(value: Any) -> bool:
         and isinstance(value, int | float)
         and math.isfinite(value)
     )
+
+
+def extract_choice_confidence(answer: ChoiceAnswer) -> tuple[float, bool]:
+    """Return ``(confidence, is_valid)``, treating non-finite values as invalid ``0.0``."""
+    if any(not is_finite_float(v) for v in answer.probabilities.values()):
+        return 0.0, False
+    if answer.confidence is not None:
+        if is_finite_float(answer.confidence):
+            return float(answer.confidence), True
+        return 0.0, False
+    return max((float(v) for v in answer.probabilities.values()), default=0.0), True

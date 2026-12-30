@@ -40,6 +40,15 @@ from django_ergo.decisions.constants import VALID_IMAGE_MIME_TYPES
 from django_ergo.decisions.constants import VALID_IMAGE_RESOLUTIONS
 from django_ergo.decisions.constants import VALID_VIDEO_MIME_TYPES
 from django_ergo.decisions.constants import VIDEO_TOKEN_UPPER_BOUND
+from django_ergo.decisions.memory_gate import DEFAULT_RETENTION_CONFIDENCE_THRESHOLD
+from django_ergo.decisions.memory_gate import RETENTION_DURABLE
+from django_ergo.decisions.memory_gate import RETENTION_NOISE
+from django_ergo.decisions.memory_gate import MemoryRetentionGateDecision
+from django_ergo.decisions.memory_gate import RetentionDecision
+from django_ergo.decisions.memory_gate import aclassify_turn_retention
+from django_ergo.decisions.memory_gate import aclassify_turns_batch
+from django_ergo.decisions.memory_gate import classify_turn_retention
+from django_ergo.decisions.memory_gate import classify_turns_batch
 from django_ergo.decisions.ranking import Candidate
 from django_ergo.decisions.ranking import RankedCandidate
 from django_ergo.decisions.ranking import RankingResult
@@ -49,6 +58,16 @@ from django_ergo.decisions.ranking import rank_candidates_sync
 from django_ergo.decisions.requests import compute_request_fingerprint
 from django_ergo.decisions.requests import estimate_worst_case_cost_usd
 from django_ergo.decisions.requests import estimate_worst_case_input_tokens
+from django_ergo.decisions.thread_tagger import AUTO_TAG_KEYS
+from django_ergo.decisions.thread_tagger import DEFAULT_TAG_CONFIDENCE_THRESHOLD
+from django_ergo.decisions.thread_tagger import NO_PROJECT_CHOICE
+from django_ergo.decisions.thread_tagger import ThreadAutoTaggerDecision
+from django_ergo.decisions.thread_tagger import ThreadTagCandidate
+from django_ergo.decisions.thread_tagger import ThreadTagPrediction
+from django_ergo.decisions.thread_tagger import aclassify_thread_tags
+from django_ergo.decisions.thread_tagger import build_thread_tag_questions
+from django_ergo.decisions.thread_tagger import classify_thread_tags
+from django_ergo.decisions.thread_tagger import classify_threads_batch
 from django_ergo.decisions.types import BinaryAnswer
 from django_ergo.decisions.types import BinaryQuestion
 from django_ergo.decisions.types import ChoiceAnswer
@@ -72,12 +91,15 @@ from django_ergo.decisions.types import compute_rubric_hash
 
 __all__ = [
     "AUDIO_TOKEN_UPPER_BOUND",
+    "AUTO_TAG_KEYS",
     "DECISIONS_ALLOWED_HOST",
     "DECISIONS_ALLOWED_PATH",
     "DECISIONS_API_URL",
     "DECISIONS_PRICE_PER_MILLION_INPUT_TOKENS_USD",
     "DEFAULT_DECISIONS_MODEL",
     "DEFAULT_MAX_QUESTIONS_PER_BATCH",
+    "DEFAULT_RETENTION_CONFIDENCE_THRESHOLD",
+    "DEFAULT_TAG_CONFIDENCE_THRESHOLD",
     "DEFAULT_TIMEOUT_SECONDS",
     "IMAGE_TOKEN_UPPER_BOUND",
     "MAX_AUDIO_BYTES",
@@ -89,6 +111,9 @@ __all__ = [
     "MAX_TOTAL_IMAGE_BYTES",
     "MAX_VIDEO_BYTES",
     "MIN_CRITERIA_COUNT",
+    "NO_PROJECT_CHOICE",
+    "RETENTION_DURABLE",
+    "RETENTION_NOISE",
     "TEXT_TOKEN_UPPER_BOUND",
     "VALID_AUDIO_MIME_TYPES",
     "VALID_IMAGE_MIME_TYPES",
@@ -116,18 +141,31 @@ __all__ = [
     "DecisionVideoInput",
     "FakeDecisionClient",
     "GeminiDecision2Client",
+    "MemoryRetentionGateDecision",
     "NoulAnswer",
     "NoulQuestion",
     "RankedCandidate",
     "RankingResult",
+    "RetentionDecision",
     "ScoreAnswer",
     "ScoreQuestion",
     "SpendContext",
     "SpendDeniedError",
     "SpendHook",
     "StubDecisionClient",
+    "ThreadAutoTaggerDecision",
+    "ThreadTagCandidate",
+    "ThreadTagPrediction",
+    "aclassify_thread_tags",
+    "aclassify_turn_retention",
+    "aclassify_turns_batch",
     "arank_candidates",
     "arun_decision_call",
+    "build_thread_tag_questions",
+    "classify_thread_tags",
+    "classify_threads_batch",
+    "classify_turn_retention",
+    "classify_turns_batch",
     "compute_request_fingerprint",
     "compute_rubric_hash",
     "estimate_decision_cost",
