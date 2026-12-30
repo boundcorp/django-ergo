@@ -158,10 +158,10 @@ def test_0073_retry_accepts_its_built_index_after_a_stop_before_recording():
         _seed(MigrationExecutor(connection).migrate([COLUMNS]))
         record = MigrationExecutor.record_migration
 
-        def stop_before_recording(executor, app_label, name, forward=True):
-            if (app_label, name) == INDEX_MIGRATION and forward:
+        def stop_before_recording(executor, migration, forward=True):
+            if (migration.app_label, migration.name) == INDEX_MIGRATION and forward:
                 raise StoppedBeforeRecordingError
-            return record(executor, app_label, name, forward)
+            return record(executor, migration, forward)
 
         with (
             patch.object(MigrationExecutor, "record_migration", stop_before_recording),
@@ -280,10 +280,10 @@ def test_0073_retry_finds_its_index_in_the_tables_later_schema():
         _behind_a_first_schema()
         record = MigrationExecutor.record_migration
 
-        def stop_before_recording(executor, app_label, name, forward=True):
-            if (app_label, name) == INDEX_MIGRATION and forward:
+        def stop_before_recording(executor, migration, forward=True):
+            if (migration.app_label, migration.name) == INDEX_MIGRATION and forward:
                 raise StoppedBeforeRecordingError
-            return record(executor, app_label, name, forward)
+            return record(executor, migration, forward)
 
         with (
             patch.object(MigrationExecutor, "record_migration", stop_before_recording),

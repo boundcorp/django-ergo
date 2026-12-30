@@ -1,4 +1,4 @@
-"""Append-only ledger models, registered in the existing django_ergo app."""
+"""Append-only, backend-neutral ledger persistence."""
 
 import uuid
 
@@ -93,6 +93,8 @@ class CostOperation(ImmutableCostModel):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
+        app_label = "ergo_costs"
+        db_table = "django_ergo_costoperation"
         constraints = [
             models.UniqueConstraint(
                 fields=["provider", "account_ref", "operation_key"],
@@ -145,6 +147,8 @@ class CostObservation(ImmutableCostModel):
     payload_sha256 = models.CharField(max_length=64)
 
     class Meta:
+        app_label = "ergo_costs"
+        db_table = "django_ergo_costobservation"
         constraints = [
             models.UniqueConstraint(
                 fields=["provider", "account_ref", "source", "source_event_id"],

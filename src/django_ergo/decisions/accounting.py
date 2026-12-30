@@ -212,11 +212,12 @@ def begin(  # noqa: PLR0913
     if not paid and not persist:
         return reservation
 
-    from django_ergo.conversation.models import InferenceOutcome
-    from django_ergo.conversation.spend_guard import _finish
     from django_ergo.decisions.models import DecisionCall
 
     if paid:
+        from django_ergo.conversation.models import InferenceOutcome
+        from django_ergo.conversation.spend_guard import _finish
+
         assert_dispatch_outside_atomic()
         reservation.inference_id = _reserve_inference(
             spec, amount, user, guard, identity
@@ -254,12 +255,12 @@ def finish(reservation, spec, result, *, user, metadata):
     if reservation.inference_id is None and reservation.row is None:
         return
 
-    from django_ergo.conversation.models import InferenceOutcome
-    from django_ergo.conversation.spend_guard import _finish
-
     known = result.cost_usd is not None
     with transaction.atomic():
         if reservation.inference_id:
+            from django_ergo.conversation.models import InferenceOutcome
+            from django_ergo.conversation.spend_guard import _finish
+
             _finish(
                 reservation.inference_id,
                 outcome=InferenceOutcome.OK if result.ok else InferenceOutcome.ERROR,

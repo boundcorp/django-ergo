@@ -39,8 +39,10 @@ __all__ = [
     "SpendHook",
     "SpendRecord",
     "StructuredAssistant",
+    "StructuredCall",
     "ToolDef",
     "UncertainTransportError",
+    "get_structured_call_model",
     "is_zero_cash_mode",
     "make_async_assistant_mixin",
     "resolve_engine_spec",
@@ -50,6 +52,14 @@ __all__ = [
 
 
 def __getattr__(name: str):
+    if name in {"StructuredCall", "get_structured_call_model"}:
+        from django_ergo.assistants.persistence import get_structured_call_model
+
+        return (
+            get_structured_call_model()
+            if name == "StructuredCall"
+            else get_structured_call_model
+        )
     if name == "BotReplyAssistant":
         from django_ergo.assistants.bot_reply import BotReplyAssistant
 

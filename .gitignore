@@ -39,3 +39,8 @@ node_modules/
 
 # Private example bots (e.g. the kitchen bot) stay out of git
 /examples/proprietary/
+
+# Orca dispatch-local launchers and connection configuration
+/ergo-worker-chat-mcp.py
+/ergo-worker-mcp.json
+/.ergo-worker-chat-owner

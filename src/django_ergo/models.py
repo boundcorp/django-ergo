@@ -874,4 +874,17 @@ class LifecycleEvent(models.Model):
 from django_ergo.analysis.models import AnalysisDataset  # noqa: E402,F401
 from django_ergo.analysis.models import AnalysisJob  # noqa: E402,F401
 from django_ergo.analysis.models import AnalysisWorkspace  # noqa: E402,F401
+from django_ergo.costs.models import CostObservation  # noqa: E402,F401
+from django_ergo.costs.models import CostOperation  # noqa: E402,F401
 from django_ergo.decisions.models import DecisionCall  # noqa: E402,F401
+from django_ergo.telegram.models import TelegramMediaDelivery  # noqa: E402,F401
+from django_ergo.telegram.models import TelegramNotice  # noqa: E402,F401
+
+
+def __getattr__(name):
+    if name in {"StructuredCall", "StructuredCallStatus"}:
+        from django_ergo.conversation import models as conversation_models
+
+        return getattr(conversation_models, name)
+    msg = f"module {__name__!r} has no attribute {name!r}"
+    raise AttributeError(msg)

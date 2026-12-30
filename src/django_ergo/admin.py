@@ -1206,6 +1206,7 @@ try:
 
     @admin.register(DecisionCall)
     class DecisionCallAdmin(admin.ModelAdmin):
+        list_select_related = ["user"]
         list_display = [
             "kind",
             "ok",

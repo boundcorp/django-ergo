@@ -60,10 +60,13 @@ jobs:
           --ds=tests.example_app.settings -n auto --durations=25
           --junitxml=test-results.xml
 
-      - name: Check additive migration drift
+      - name: Check persistence migration drift
         run: >-
-          python -m django makemigrations django_ergo ergo_knowledge
+          python -m django makemigrations django_ergo ergo_analysis ergo_telegram ergo_decisions ergo_costs ergo_attention ergo_knowledge ergo_runpod
           --check --dry-run --settings=tests.example_app.settings
+
+      - name: Check standalone persistence migration drift
+        run: python -m django makemigrations --check --dry-run --settings=tests.embeddable_settings
 
       - name: Check provider-free shared contracts
         run: |
@@ -97,5 +100,5 @@ jobs:
           python -m venv "$RUNNER_TEMP/ergo-minimal"
           "$RUNNER_TEMP/ergo-minimal/bin/python" -m pip install dist/*.whl
           "$RUNNER_TEMP/ergo-minimal/bin/python" -m pip install pytest pytest-django packaging
-          ERGO_TEST_INSTALLED=1 "$RUNNER_TEMP/ergo-minimal/bin/python" -m pytest tests/test_knowledge_boundary.py tests/test_embeddable_core_boundary.py -o addopts= --ds=tests.knowledge_settings
+          ERGO_TEST_INSTALLED=1 "$RUNNER_TEMP/ergo-minimal/bin/python" -m pytest tests/test_knowledge_boundary.py tests/test_embeddable_core_boundary.py tests/test_migration_split.py -o addopts= --ds=tests.knowledge_settings
           "$RUNNER_TEMP/ergo-minimal/bin/python" -m pip list

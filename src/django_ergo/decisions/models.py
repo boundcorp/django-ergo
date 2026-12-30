@@ -52,11 +52,17 @@ class DecisionCall(TimeStampedMixin):
     metadata = models.JSONField(default=dict, blank=True)
 
     class Meta:
-        app_label = "django_ergo"
+        app_label = "ergo_decisions"
+        db_table = "django_ergo_decisioncall"
         ordering = ["-created_at"]
         indexes = [
-            models.Index(fields=["kind", "-created_at"]),
-            models.Index(fields=["rubric_hash", "-created_at"]),
+            models.Index(
+                fields=["kind", "-created_at"], name="django_ergo_kind_d5dc52_idx"
+            ),
+            models.Index(
+                fields=["rubric_hash", "-created_at"],
+                name="django_ergo_rubric__fb6314_idx",
+            ),
         ]
 
     def __str__(self) -> str:
