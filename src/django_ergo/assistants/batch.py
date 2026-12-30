@@ -16,10 +16,13 @@ Kept strictly inside the embeddable core: ``django_ergo.async_tasks`` and
 from __future__ import annotations
 
 import asyncio
+import datetime
+import enum
 import hashlib
 import inspect
 import json
 import logging
+import sys
 import uuid
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -31,6 +34,7 @@ from dataclasses import fields
 from dataclasses import is_dataclass
 from dataclasses import replace
 from decimal import Decimal
+from pathlib import PurePath
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
@@ -242,55 +246,150 @@ def _build_shared_instructions(
     return instructions_override
 
 
-def _canonical_request(value: Any) -> Any:  # noqa: PLR0911
-    """Typed canonical JSON; opaque call objects also retain a private scope."""
+class _UncacheableRequestError(Exception):
+    """Raised when a request component lacks a deterministic cross-process identity."""
+
+
+_NON_REQUEST_KWARGS = frozenset(
+    {"spend_hook", "replay_cache", "spend_guard", "credential_resolver"}
+)
+_IGNORED_DATACLASS_FIELDS = _NON_REQUEST_KWARGS
+_REQUEST_CONFIG_ATTRS = (
+    "engine_type",
+    "transport_type",
+    "endpoint",
+    "base_url",
+    "model",
+    "config",
+    "instructions",
+    "response_format",
+    "temperature",
+    "max_tokens",
+    "thinking_level",
+    "thinking_budget",
+)
+
+
+def _canonical_temporal(
+    value: datetime.datetime | datetime.date | datetime.time, kind: str
+) -> Any:
+    if isinstance(value, datetime.datetime):
+        tz = value.tzinfo
+        if tz is not None:
+            offset = value.utcoffset()
+            tz_info: Any = [
+                tz.tzname(value),
+                offset.total_seconds() if offset is not None else None,
+            ]
+        else:
+            tz_info = None
+        return [kind, value.isoformat(), value.fold, tz_info]
+    if isinstance(value, datetime.time):
+        tz = value.tzinfo
+        if tz is not None:
+            offset = value.utcoffset()
+            tz_info = [
+                tz.tzname(None),
+                offset.total_seconds() if offset is not None else None,
+            ]
+        else:
+            tz_info = None
+        return [kind, value.isoformat(), value.fold, tz_info]
+    return [kind, value.isoformat()]
+
+
+def _canonical_object(value: Any, kind: str) -> Any:
+    django_models = sys.modules.get("django.db.models")
+    if django_models is not None and isinstance(value, django_models.Model):
+        if value.pk is None:
+            msg = f"Unsaved Django model {kind} cannot be hashed deterministically"
+            raise _UncacheableRequestError(msg)
+        return [
+            "django_model",
+            value._meta.label_lower,  # noqa: SLF001 - Django model metadata API
+            _canonical_request(value.pk),
+        ]
+
+    request_fields: dict[str, Any] = {}
+    for name in _REQUEST_CONFIG_ATTRS:
+        if hasattr(value, name):
+            attr = getattr(value, name)
+            if not callable(attr):
+                request_fields[name] = _canonical_request(attr)
+    if request_fields:
+        return [kind, request_fields]
+
+    msg = f"Object of type {kind} has no deterministic cache identity"
+    raise _UncacheableRequestError(msg)
+
+
+def _canonical_scalar(value: Any, kind: str) -> tuple[bool, Any]:
+    result: Any = None
+    matched = True
+    if isinstance(value, enum.Enum):
+        result = [kind, value.name, _canonical_request(value.value)]
+    elif value is None or isinstance(value, str | int | float | bool):
+        result = [kind, value]
+    elif isinstance(value, bytes | bytearray | memoryview):
+        raw = value.tobytes() if isinstance(value, memoryview) else bytes(value)
+        result = ["bytes", len(raw), hashlib.sha256(raw).hexdigest()]
+    elif isinstance(value, Decimal | uuid.UUID):
+        result = [kind, str(value)]
+    elif isinstance(value, datetime.datetime | datetime.date | datetime.time):
+        result = _canonical_temporal(value, kind)
+    elif isinstance(value, PurePath):
+        result = [kind, str(value)]
+    else:
+        matched = False
+    return matched, result
+
+
+def _canonical_request(value: Any) -> Any:
+    """Typed deterministic canonical JSON without ever hashing memory addresses."""
     kind = f"{type(value).__module__}.{type(value).__qualname__}"
-    if value is None or isinstance(value, str | int | float | bool):
-        return [kind, value]
+    matched, result = _canonical_scalar(value, kind)
+    if matched:
+        return result
     if isinstance(value, Mapping):
         pairs = [
             [_canonical_request(k), _canonical_request(v)] for k, v in value.items()
         ]
-        return [
+        result = [
             "mapping",
-            sorted(pairs, key=lambda pair: json.dumps(pair[0], sort_keys=True)),
+            sorted(
+                pairs,
+                key=lambda pair: json.dumps(
+                    pair[0], sort_keys=True, separators=(",", ":")
+                ),
+            ),
         ]
-    if isinstance(value, list | tuple):
-        return [kind, [_canonical_request(v) for v in value]]
-    if isinstance(value, Decimal):
-        return [kind, str(value)]
-    if isinstance(value, type) and hasattr(value, "model_json_schema"):
-        return ["schema", _canonical_request(value.model_json_schema())]
-    if hasattr(value, "model_dump"):
-        return [kind, _canonical_request(value.model_dump(mode="json"))]
-    if is_dataclass(value) and not isinstance(value, type):
-        return [
+    elif isinstance(value, list | tuple):
+        result = [kind, [_canonical_request(v) for v in value]]
+    elif isinstance(value, set | frozenset):
+        elements = [_canonical_request(v) for v in value]
+        result = [
+            kind,
+            sorted(
+                elements,
+                key=lambda el: json.dumps(el, sort_keys=True, separators=(",", ":")),
+            ),
+        ]
+    elif isinstance(value, type) and hasattr(value, "model_json_schema"):
+        result = ["schema", _canonical_request(value.model_json_schema())]
+    elif hasattr(value, "model_dump") and callable(value.model_dump):
+        result = [kind, _canonical_request(value.model_dump())]
+    elif is_dataclass(value) and not isinstance(value, type):
+        result = [
             kind,
             {
                 f.name: _canonical_request(getattr(value, f.name))
                 for f in fields(value)
-                if f.name not in {"replay_cache", "spend_hook"}
+                if f.name not in _IGNORED_DATACLASS_FIELDS
             },
         ]
-    return [
-        kind,
-        id(value),
-        {
-            name: _canonical_request(getattr(value, name))
-            for name in (
-                "model",
-                "config",
-                "instructions",
-                "response_format",
-                "temperature",
-                "max_tokens",
-                "thinking_level",
-                "thinking_budget",
-                "pk",
-            )
-            if hasattr(value, name)
-        },
-    ]
+    else:
+        result = _canonical_object(value, kind)
+    return result
 
 
 def _request_digest(value: Any) -> str:
@@ -313,6 +412,9 @@ class _RequestCache:
         namespace: str | None,
     ):
         self.cache = cache
+        self.identities: dict[str, str | None] = {}
+        if cache is None:
+            return
         if namespace is None:
             namespace = uuid.uuid4().hex
         config = {
@@ -352,18 +454,23 @@ class _RequestCache:
                 "thinking_budget",
             )
         }
-        self.identities = {
-            item.item_id: _request_digest(
-                (namespace, config, context, item.input, item.metadata)
-            )
-            for item in items
-        }
+        for item in items:
+            try:
+                self.identities[item.item_id] = _request_digest(
+                    (namespace, config, context, item.input, item.metadata)
+                )
+            except _UncacheableRequestError:
+                self.identities[item.item_id] = None
 
-    def identity(self, item: BatchItem) -> str:
-        return self.identities[item.item_id]
+    def identity(self, item: BatchItem) -> str | None:
+        return self.identities.get(item.item_id)
 
     def read(self, key: str, item: BatchItem) -> Any:
+        if self.cache is None:
+            return None
         identity = self.identity(item)
+        if identity is None:
+            return None
         entry = _cache_get(self.cache, _request_digest((key, item.item_id, identity)))
         if (
             isinstance(entry, dict)
@@ -374,7 +481,11 @@ class _RequestCache:
         return None
 
     def write(self, key: str, item: BatchItem, result: BatchItemResult) -> None:
+        if self.cache is None:
+            return
         identity = self.identity(item)
+        if identity is None:
+            return
         _cache_set(
             self.cache,
             _request_digest((key, item.item_id, identity)),
@@ -736,11 +847,14 @@ async def arun_batch(  # noqa: PLR0913
             instructions_override=instructions,
         )
     )
+    cache_call_kwargs = {
+        k: v for k, v in call_kwargs.items() if k not in _NON_REQUEST_KWARGS
+    }
     result_cache = _RequestCache(
         result_cache,
         normalized,
         assistant,
-        (shared_instructions, base_metadata, call_kwargs),
+        (shared_instructions, base_metadata, cache_call_kwargs),
         cache_namespace,
     )
     semaphore = asyncio.Semaphore(concurrency)
@@ -848,6 +962,7 @@ def run_batch_chunk(
     **kwargs: Any,
 ) -> BatchChunkResult:
     """Synchronous wrapper for ``arun_batch_chunk``."""
+    kwargs.setdefault("_sync_decision_dispatch", True)
     return _run_coro_sync(arun_batch_chunk, assistant, items, **kwargs)
 
 
@@ -867,6 +982,7 @@ def run_batch_continuation(
     **kwargs: Any,
 ) -> Any:
     """Synchronous wrapper for ``arun_batch_continuation``."""
+    kwargs.setdefault("_sync_decision_dispatch", True)
     return _run_coro_sync(arun_batch_continuation, assistant, items, **kwargs)
 
 

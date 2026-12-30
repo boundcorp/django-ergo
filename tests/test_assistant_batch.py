@@ -1091,3 +1091,278 @@ async def test_canonical_fingerprint_distinguishes_input_types_and_ignores_mappi
     replay = await arun_batch(runner, [{"b": 2, "a": 1}], **options)
     assert len(runner.calls) == 3
     assert replay.skipped_count == 1
+
+
+@pytest.mark.asyncio
+async def test_bytes_media_and_decision_inputs_never_collide_on_buffer_reuse():
+    from django_ergo.assistants import MediaPart
+    from django_ergo.assistants.batch import _request_digest
+    from django_ergo.decisions.types import DecisionImageInput
+
+    # Exercise freed & reallocated equal-length byte buffers (pymalloc reuse hazard).
+    runner = _OfflineBatchRunner()
+    cache = {}
+    options = {"result_cache": cache, "cache_namespace": "bytes-no-collision"}
+
+    for idx in range(12):
+        raw_bytes = f"img-payload-{idx:04d}".encode()
+        part = MediaPart(mime_type="image/png", data=raw_bytes)
+        res = await arun_batch(runner, [BatchItem("same-id", part)], **options)
+        assert res.skipped_count == 0
+        assert res.items[0].parsed.data == raw_bytes
+        del raw_bytes, part
+
+    assert len(runner.calls) == 12
+
+    # DecisionImageInput with distinct same-length payloads must produce distinct digests.
+    d1 = _request_digest(DecisionImageInput(data=b"AAAA1111", mime_type="image/png"))
+    d2 = _request_digest(DecisionImageInput(data=b"BBBB2222", mime_type="image/png"))
+    d1_again = _request_digest(
+        DecisionImageInput(data=bytes(bytearray(b"AAAA1111")), mime_type="image/png")
+    )
+    assert d1 != d2
+    assert d1 == d1_again
+
+    # bytes vs str with same characters never collide.
+    assert _request_digest(b"abc") != _request_digest("abc")
+    assert _request_digest(b"abc") == _request_digest(bytearray(b"abc"))
+    assert _request_digest(b"abc") == _request_digest(memoryview(b"abc"))
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_cross_run_resume_with_fresh_models_rich_types_and_uncertain_items():
+    import datetime
+    import enum
+    import uuid
+
+    from asgiref.sync import sync_to_async
+
+    from django_ergo.assistants import MediaPart
+    from django_ergo.assistants.batch import _request_digest
+    from django_ergo.conversation.structured_types import UncertainTransportError
+
+    class Priority(enum.Enum):
+        LOW = 1
+        HIGH = 2
+
+    class Mode(enum.StrEnum):
+        FAST = "fast"
+        DEEP = "deep"
+
+    class OtherMode(enum.StrEnum):
+        FAST = "fast"
+
+    user1 = await sync_to_async(User.objects.create_user)(
+        username="resume-u1", password="pw"
+    )
+    user2 = await sync_to_async(User.objects.create_user)(
+        username="resume-u2", password="pw"
+    )
+
+    # Distinct values produce distinct digests.
+    assert _request_digest(User(pk=user1.pk)) == _request_digest(
+        await User.objects.aget(pk=user1.pk)
+    )
+    assert _request_digest(User(pk=user1.pk)) != _request_digest(User(pk=user2.pk))
+    assert _request_digest(uuid.UUID(int=1)) != _request_digest(uuid.UUID(int=2))
+    assert _request_digest({1, 2}) == _request_digest({2, 1})
+    assert _request_digest({1, 2}) != _request_digest(frozenset({1, 2}))
+    assert _request_digest({1, 2}) != _request_digest({1, 3})
+    dt_utc = datetime.datetime(2026, 1, 1, 12, 0, tzinfo=datetime.UTC)
+    dt_plus2 = datetime.datetime(
+        2026, 1, 1, 14, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=2))
+    )
+    dt_naive = datetime.datetime(2026, 1, 1, 12, 0)  # noqa: DTZ001
+    assert _request_digest(dt_utc) != _request_digest(dt_plus2)
+    assert _request_digest(dt_utc) != _request_digest(dt_naive)
+    assert _request_digest(datetime.date(2026, 1, 1)) != _request_digest(
+        datetime.date(2026, 1, 2)
+    )
+    assert _request_digest(Path("/tmp/a")) != _request_digest(Path("/tmp/b"))
+    assert _request_digest(Priority.LOW) != _request_digest(Priority.HIGH)
+    assert _request_digest(Mode.FAST) != _request_digest(OtherMode.FAST)
+    assert _request_digest(Mode.FAST) != _request_digest("fast")
+
+    calls: list[str] = []
+
+    class FreshHook:
+        def before_call(self, _ctx):
+            return None
+
+        def after_call(self, _ctx, _res):
+            return None
+
+        def on_error(self, _ctx, _err):
+            return None
+
+    class ResumeRunner:
+        instructions = "resume policy"
+        model = "offline-model"
+
+        async def arun(self, value, **_kwargs):
+            label = value["label"]
+            calls.append(label)
+            if label == "uncertain":
+                msg = "dropped after dispatch"
+                raise UncertainTransportError(msg)
+            return SimpleNamespace(
+                ok=True,
+                parsed=label,
+                call=SimpleNamespace(
+                    input_tokens=5, output_tokens=2, cost_usd=Decimal("0.01")
+                ),
+            )
+
+    def build_items():
+        return [
+            BatchItem(
+                "ok-item",
+                {
+                    "label": "ok",
+                    "media": MediaPart(
+                        mime_type="image/png",
+                        data=bytes(bytearray(b"\x89PNG-resume-ok")),
+                    ),
+                    "id": uuid.UUID("11111111-1111-1111-1111-111111111111"),
+                    "at": datetime.datetime(2026, 5, 1, 8, 30, tzinfo=datetime.UTC),
+                    "tags": {"alpha", "beta"},
+                    "path": Path("/var/data/doc.pdf"),
+                    "priority": Priority.HIGH,
+                    "mode": Mode.DEEP,
+                },
+            ),
+            BatchItem(
+                "uncertain-item",
+                {
+                    "label": "uncertain",
+                    "media": MediaPart(
+                        mime_type="image/png",
+                        data=bytes(bytearray(b"\x89PNG-resume-uncertain")),
+                    ),
+                    "id": uuid.UUID("22222222-2222-2222-2222-222222222222"),
+                },
+            ),
+        ]
+
+    shared_cache: dict = {}
+    first = await arun_batch(
+        ResumeRunner(),
+        build_items(),
+        result_cache=shared_cache,
+        cache_namespace="cross-process-resume",
+        user=await User.objects.aget(pk=user1.pk),
+        spend_hook=FreshHook(),
+        engine=SimpleNamespace(model="m1", config={"temperature": 0.0}),
+    )
+    assert first.by_id["ok-item"].ok is True
+    assert first.by_id["uncertain-item"].uncertain_transport is True
+    assert calls == ["ok", "uncertain"]
+
+    # Second run with freshly constructed runner, items, bytes, User, hook, and engine:
+    # BOTH ok-item AND uncertain-item hit cache -> zero re-execution / zero double-billing!
+    resumed = await arun_batch(
+        ResumeRunner(),
+        build_items(),
+        result_cache=shared_cache,
+        cache_namespace="cross-process-resume",
+        user=await User.objects.aget(pk=user1.pk),
+        spend_hook=FreshHook(),
+        engine=SimpleNamespace(model="m1", config={"temperature": 0.0}),
+    )
+    assert resumed.skipped_count == 2
+    assert resumed.by_id["ok-item"].skipped_from_cache is True
+    assert resumed.by_id["uncertain-item"].skipped_from_cache is True
+    assert resumed.by_id["uncertain-item"].uncertain_transport is True
+    assert calls == ["ok", "uncertain"]
+
+
+@pytest.mark.django_db(transaction=True)
+async def test_opaque_and_unsaved_objects_skip_cache_without_crashing_or_colliding():
+    from django_ergo.assistants.batch import _request_digest
+    from django_ergo.assistants.batch import _UncacheableRequestError
+
+    class OpaquePayload:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+    with pytest.raises(_UncacheableRequestError):
+        _request_digest(OpaquePayload("x"))
+    with pytest.raises(_UncacheableRequestError):
+        _request_digest(User(username="unsaved-no-pk"))
+
+    runner = _OfflineBatchRunner()
+    cache: dict = {}
+    items = [
+        BatchItem("opaque", OpaquePayload("first")),
+        BatchItem("cacheable", "stable-text"),
+    ]
+    r1 = await arun_batch(
+        runner, items, result_cache=cache, cache_namespace="opaque-test"
+    )
+    r2 = await arun_batch(
+        runner,
+        [
+            BatchItem("opaque", OpaquePayload("second")),
+            BatchItem("cacheable", "stable-text"),
+        ],
+        result_cache=cache,
+        cache_namespace="opaque-test",
+    )
+    assert r1.ok and r2.ok
+    assert r2.by_id["cacheable"].skipped_from_cache is True
+    assert r2.by_id["opaque"].skipped_from_cache is False
+    assert r2.by_id["opaque"].parsed.tag == "second"
+    assert len(runner.calls) == 3
+
+    # DecisionAssistant replay cache also skips opaque metadata cleanly without crashing.
+    replay: dict = {}
+    client = FakeDecisionClient(answers={"ok": BinaryAnswer(0.9)})
+    da = DecisionAssistant(
+        kind="opaque_meta_decision",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        replay_cache=replay,
+        client=client,
+    )
+    res_a = await da.arun("hello", metadata={"opaque": OpaquePayload("a")})
+    res_b = await da.arun("hello", metadata={"opaque": OpaquePayload("b")})
+    assert res_a.ok and res_b.ok
+    assert len(client.calls) == 2
+
+
+def test_run_batch_chunk_and_continuation_dispatch_decision_sync():
+    from django_ergo.assistants.batch import run_batch_continuation
+
+    class SyncOnlyDecisionClient(FakeDecisionClient):
+        def __init__(self):
+            super().__init__(answers={"ok": BinaryAnswer(0.92)})
+            self.sync_calls = 0
+
+        def decide(self, *args, **kwargs):
+            self.sync_calls += 1
+            return super().decide(*args, **kwargs)
+
+        async def adecide(self, *args, **kwargs):
+            msg = "Sync chunk/continuation helpers must dispatch via decide(), not adecide()"
+            raise AssertionError(msg)
+
+    client = SyncOnlyDecisionClient()
+    da = DecisionAssistant(
+        kind="sync_chunk_decision",
+        questions={"ok": BinaryQuestion("Ok?")},
+        persist=False,
+        client=client,
+    )
+    items = ["first", "second", "third"]
+
+    chunk = run_batch_chunk(da, items, offset=0, chunk_size=2)
+    assert chunk.has_more is True
+    assert chunk.batch_result.ok is True
+    assert chunk.batch_result.succeeded_count == 2
+    assert client.sync_calls == 2
+
+    cont = run_batch_continuation(da, items, offset=2, chunk_size=2)
+    assert isinstance(cont, BatchRunResult)
+    assert cont.ok is True
+    assert cont.succeeded_count == 1
+    assert client.sync_calls == 3

@@ -149,7 +149,12 @@ def _cache_get(spec, fingerprint, user, metadata, paid):
     if not spec.use_cache or spec.replay_cache is False:
         return None
     if spec.replay_cache is not None and spec.replay_cache is not True:
-        key = _cache_key(spec, fingerprint, user, metadata, paid)
+        from django_ergo.assistants.batch import _UncacheableRequestError
+
+        try:
+            key = _cache_key(spec, fingerprint, user, metadata, paid)
+        except _UncacheableRequestError:
+            return None
         payload = spec.replay_cache.get(key)
         if (
             isinstance(payload, dict)
@@ -172,7 +177,12 @@ def _cache_store(spec, fingerprint, user, metadata, result, paid):  # noqa: PLR0
         and cache is not False
         and result.ok
     ):
-        key = _cache_key(spec, fingerprint, user, metadata, paid)
+        from django_ergo.assistants.batch import _UncacheableRequestError
+
+        try:
+            key = _cache_key(spec, fingerprint, user, metadata, paid)
+        except _UncacheableRequestError:
+            return
         payload = {
             **response_payload(result),
             "_request_fingerprint": fingerprint,
@@ -243,12 +253,23 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
     fingerprint = compute_request_fingerprint(
         input_data, spec.questions, model=spec.model
     )
+    cacheable_scope = True
     if metadata.get("batch_cache_namespace"):
         from django_ergo.assistants.batch import _request_digest
+        from django_ergo.assistants.batch import _UncacheableRequestError
 
-        fingerprint = _request_digest((fingerprint, _cache_scope_metadata(metadata)))
+        try:
+            fingerprint = _request_digest(
+                (fingerprint, _cache_scope_metadata(metadata))
+            )
+        except _UncacheableRequestError:
+            cacheable_scope = False
     paid = not isinstance(client, FakeDecisionClient)
-    payload = await sync_to_async(_cache_get)(spec, fingerprint, user, metadata, paid)
+    payload = (
+        await sync_to_async(_cache_get)(spec, fingerprint, user, metadata, paid)
+        if cacheable_scope
+        else None
+    )
     if payload is not None:
         return replay_result(payload, fingerprint)
     if paid and is_zero_cash_mode():
@@ -379,7 +400,10 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
             await invoke_async_uncertain_error_hook(hook, ctx, error)
         else:
             await invoke_async_hook(hook, "after_call", ctx, result)
-    await sync_to_async(_cache_store)(spec, fingerprint, user, metadata, result, paid)
+    if cacheable_scope:
+        await sync_to_async(_cache_store)(
+            spec, fingerprint, user, metadata, result, paid
+        )
     return result
 
 

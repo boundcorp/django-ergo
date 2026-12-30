@@ -1662,3 +1662,505 @@ async def test_failed_settlement_remains_durably_uncertain_without_repeating_hoo
                     spend_hook=hook,
                 )
     assert hook.events == ["settle"]
+
+
+# ---------------------------------------------------------------------------
+# P1-2: SQLiteSettlementStore FD Leak & Concurrency Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def _open_fds_for_prefix(prefix: str) -> list[str]:
+    from pathlib import Path
+
+    proc_fd = Path("/proc/self/fd")
+    if not proc_fd.is_dir():
+        return []
+    matched: list[str] = []
+    for entry in proc_fd.iterdir():
+        try:
+            target = str(entry.readlink())
+        except OSError:
+            continue
+        if target.startswith(prefix):
+            matched.append(target)
+    return matched
+
+
+def test_sqlite_settlement_store_no_fd_leaks_sequential_and_contended(tmp_path):
+    import sqlite3
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    from django_ergo.assistants.provider_batch import SQLiteSettlementStore
+
+    db_path = tmp_path / "fd_leak_check.sqlite3"
+    store = SQLiteSettlementStore(db_path)
+
+    # 1. 60 sequential claim + mark operations must leak zero FDs without gc.collect().
+    for i in range(60):
+        key = f"seq-key-{i}"
+        assert store.claim(key) is True
+        store.mark(key, "settled")
+        assert store.claim(key) is False
+
+    assert _open_fds_for_prefix(str(db_path)) == []
+
+    # Verify WAL mode is active on the store.
+    conn = sqlite3.connect(str(db_path))
+    try:
+        mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+    finally:
+        conn.close()
+    assert str(mode).lower() == "wal"
+
+    # 2. 16 concurrent threads contending on one key (triggering spin-wait loop)
+    # must leave zero open FDs once threads join (without gc.collect()).
+    barrier = threading.Barrier(16)
+
+    def worker(_idx: int) -> bool:
+        barrier.wait()
+        claimed = store.claim("contended-key")
+        if claimed:
+            time.sleep(0.06)
+            store.mark("contended-key", "settled")
+        return claimed
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        outcomes = list(pool.map(worker, range(16)))
+
+    assert outcomes.count(True) == 1
+    assert outcomes.count(False) == 15
+    assert _open_fds_for_prefix(str(db_path)) == []
+
+
+# ---------------------------------------------------------------------------
+# P1-3: GeminiBatchAdapter Positional Fallback Misattribution Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def _gemini_entry(
+    payload: dict, *, key: str | None = None, meta_key: str | None = None
+) -> dict:
+    entry: dict = {
+        "response": {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "submit_output", "args": payload}}
+                        ]
+                    }
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 5},
+        }
+    }
+    if key is not None:
+        entry["key"] = key
+    if meta_key is not None:
+        entry["metadata"] = {"key": meta_key}
+    return entry
+
+
+def test_gemini_positional_fallback_rejects_truncated_mixed_and_file_keyless():
+    from django_ergo.assistants.provider_batch import BatchStatus
+    from django_ergo.assistants.provider_batch import BatchSubmission
+
+    assistant = Assistant(kind="gem_pos", output=Classification)
+    items = [BatchItem("alice", "in-a"), BatchItem("bob", "in-b")]
+    submission = BatchSubmission(
+        batch_id="batches/gem_pos_1",
+        provider="google",
+        model="gemini-2.5-flash",
+        item_count=2,
+        item_ids=("alice", "bob"),
+    )
+
+    # 1. Truncated 1-entry inline response with missing key -> MUST raise, never assign bob to alice
+    for truncated_entry in (
+        _gemini_entry({"category": "bob-out", "score": 9}),
+        _gemini_entry({"category": "bob-out", "score": 9}, key=""),
+        _gemini_entry({"category": "bob-out", "score": 9}, meta_key=""),
+    ):
+        adapter = GeminiBatchAdapter(api_key="gem-key")
+        status = BatchStatus(
+            batch_id=submission.batch_id,
+            provider="google",
+            status=BatchState.COMPLETED,
+            total_count=2,
+            completed_count=1,
+            raw={"inlinedResponses": [truncated_entry]},
+        )
+        with pytest.raises(ProviderBatchError):
+            adapter.collect_results(
+                submission.batch_id,
+                assistant,
+                items=items,
+                submission=submission,
+                status=status,
+            )
+
+    # 2. Mixed-key inline response (one keyed, one keyless) -> MUST raise
+    adapter = GeminiBatchAdapter(api_key="gem-key")
+    mixed_status = BatchStatus(
+        batch_id=submission.batch_id,
+        provider="google",
+        status=BatchState.COMPLETED,
+        total_count=2,
+        completed_count=2,
+        raw={
+            "inlinedResponses": [
+                _gemini_entry({"category": "a", "score": 1}, key="alice"),
+                _gemini_entry({"category": "b", "score": 2}),
+            ]
+        },
+    )
+    with pytest.raises(ProviderBatchError):
+        adapter.collect_results(
+            submission.batch_id,
+            assistant,
+            items=items,
+            submission=submission,
+            status=mixed_status,
+        )
+
+    # 3. Keyless / empty-key row in Gemini JSONL file output -> MUST raise even if count matches
+    for file_rows in (
+        [
+            _gemini_entry({"category": "a", "score": 1}),
+            _gemini_entry({"category": "b", "score": 2}),
+        ],
+        [
+            _gemini_entry({"category": "a", "score": 1}, key="alice"),
+            _gemini_entry({"category": "b", "score": 2}, key=""),
+        ],
+    ):
+        file_adapter = GeminiBatchAdapter(
+            api_key="gem-key",
+            transport=httpx.MockTransport(
+                lambda _req, rows=file_rows: httpx.Response(200, text=_jsonl(*rows))
+            ),
+        )
+        file_status = BatchStatus(
+            batch_id=submission.batch_id,
+            provider="google",
+            status=BatchState.COMPLETED,
+            total_count=2,
+            completed_count=2,
+            raw={"response": {"responsesFile": "files/out_keyless"}},
+        )
+        with pytest.raises(ProviderBatchError):
+            file_adapter.collect_results(
+                submission.batch_id,
+                assistant,
+                items=items,
+                submission=submission,
+                status=file_status,
+            )
+
+    # 4. Complete unkeyed inline response with len(entries) == len(items) and COMPLETED -> maps cleanly
+    complete_status = BatchStatus(
+        batch_id=submission.batch_id,
+        provider="google",
+        status=BatchState.COMPLETED,
+        total_count=2,
+        completed_count=2,
+        raw={
+            "inlinedResponses": [
+                _gemini_entry({"category": "alice-cat", "score": 1}),
+                _gemini_entry({"category": "bob-cat", "score": 2}),
+            ]
+        },
+    )
+    res = adapter.collect_results(
+        submission.batch_id,
+        assistant,
+        items=items,
+        submission=submission,
+        status=complete_status,
+    )
+    assert res.ok is True
+    assert res.by_id["alice"].parsed == Classification(category="alice-cat", score=1)
+    assert res.by_id["bob"].parsed == Classification(category="bob-cat", score=2)
+
+
+# ---------------------------------------------------------------------------
+# P2-1: FakeBatchClient.asubmit_batch Async SpendHook Parity
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_fake_batch_client_asubmit_batch_async_spend_hook_parity():
+    events: list[tuple] = []
+
+    class AsyncSpendHook:
+        def __init__(self, *, allow: bool = True):
+            self.allow = allow
+
+        async def before_call(self, ctx: SpendContext):
+            events.append(("before", ctx.surface, ctx.model))
+            if not self.allow:
+                return SpendCheckResult(allowed=False, reason="async cap hit")
+            return "async-res-1"
+
+        async def after_call(self, ctx: SpendContext, _result):
+            events.append(("after", ctx.reservation))
+
+        async def on_error(self, ctx: SpendContext, err: BaseException):
+            events.append(("error", ctx.reservation, type(err).__name__))
+
+        async def on_uncertain_error(self, ctx: SpendContext, err: BaseException):
+            events.append(("uncertain", ctx.reservation, type(err).__name__))
+
+    assistant = Assistant(kind="fake_async_hook", output=Classification)
+
+    # 1. Successful async submit + async collect
+    fake = FakeBatchClient(responses={"0": {"category": "ok", "score": 5}})
+    hook = AsyncSpendHook(allow=True)
+    sub = await fake.asubmit_batch(assistant, ["item-1"], spend_hook=hook)
+    assert sub.reservation == "async-res-1"
+    res = await fake.acollect_results(
+        sub.batch_id, assistant, submission=sub, spend_hook=hook
+    )
+    assert res.ok is True
+    assert events == [
+        ("before", "provider_batch", "gemini-2.5-flash"),
+        ("after", "async-res-1"),
+    ]
+
+    # 2. Denied async before_call raises SpendDeniedError
+    events.clear()
+    with pytest.raises(SpendDeniedError, match="async cap hit"):
+        await fake.asubmit_batch(
+            assistant, ["item-1"], spend_hook=AsyncSpendHook(allow=False)
+        )
+
+    # 3. Definite failure awaits on_error
+    events.clear()
+    err_fake = FakeBatchClient(fail_submit_error=RuntimeError("boom"))
+    with pytest.raises(ProviderBatchError):
+        await err_fake.asubmit_batch(
+            assistant, ["item-1"], spend_hook=AsyncSpendHook(allow=True)
+        )
+    assert events[-1] == ("error", "async-res-1", "ProviderBatchError")
+
+    # 4. Uncertain failure awaits on_uncertain_error
+    events.clear()
+    unc_fake = FakeBatchClient(fail_submit_error=UncertainTransportError("lost"))
+    with pytest.raises(UncertainTransportError):
+        await unc_fake.asubmit_batch(
+            assistant, ["item-1"], spend_hook=AsyncSpendHook(allow=True)
+        )
+    assert events[-1] == ("uncertain", "async-res-1", "UncertainTransportError")
+
+
+# ---------------------------------------------------------------------------
+# P2-2: Unconfigured Django SQLiteSettlementStore & FakeBatchClient In-Memory Default
+# ---------------------------------------------------------------------------
+
+
+def test_sqlite_settlement_store_unconfigured_django_raises_provider_batch_error(
+    tmp_path,
+):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = """
+import os
+from django_ergo.assistants.provider_batch import ProviderBatchError, SQLiteSettlementStore
+
+try:
+    SQLiteSettlementStore()
+except ProviderBatchError:
+    pass
+else:
+    raise AssertionError("Expected ProviderBatchError when Django settings unconfigured")
+
+os.environ["ERGO_PROVIDER_BATCH_SETTLEMENT_PATH"] = os.environ["TEST_SETTLEMENT_PATH"]
+store = SQLiteSettlementStore()
+assert store.path == os.environ["TEST_SETTLEMENT_PATH"]
+assert store.claim("k1") is True
+store.mark("k1", "settled")
+assert store.claim("k1") is False
+"""
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src"),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "TEST_SETTLEMENT_PATH": str(tmp_path / "env_settlements.sqlite3"),
+    }
+    env.pop("DJANGO_SETTINGS_MODULE", None)
+    env.pop("ERGO_PROVIDER_BATCH_SETTLEMENT_PATH", None)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.asyncio
+async def test_fake_batch_client_defaults_to_in_memory_store_no_stray_sqlite(
+    settings, tmp_path
+):
+    settings.ERGO_PROVIDER_BATCH_SETTLEMENT_PATH = None
+    settings.BASE_DIR = tmp_path
+    assistant = Assistant(kind="fake_in_mem", output=Classification)
+    hook = _SpendEvents()
+    fake = FakeBatchClient(default_response={"category": "ok", "score": 4})
+
+    sub = await fake.asubmit_batch(assistant, ["a"], spend_hook=hook)
+    res1 = fake.collect_results(
+        sub.batch_id, assistant, submission=sub, spend_hook=hook
+    )
+    res2 = await fake.acollect_results(
+        sub.batch_id, assistant, submission=sub, spend_hook=hook
+    )
+    assert res1.ok and res2.ok
+    assert hook.events == ["reserve", "settle"]
+    assert not (tmp_path / ".ergo-batch-settlements.sqlite3").exists()
+
+
+# ---------------------------------------------------------------------------
+# P2-3: Guarded resp.json() in poll_batch / apoll_batch Across All 3 Adapters
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "raw_body",
+    ["not-json secret-doc-leak", "[]", '"secret-doc-leak"', "123", "null"],
+)
+async def test_poll_batch_malformed_or_non_dict_json_raises_redacted_error(
+    adapter_cls, asynchronous, raw_body
+):
+    import traceback
+
+    adapter = adapter_cls(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, text=raw_body)),
+        async_transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, text=raw_body)
+        ),
+    )
+    batch_id = "batches/gem_1" if adapter_cls is GeminiBatchAdapter else "batch_1"
+    with pytest.raises(ProviderBatchError, match="invalid JSON") as caught:  # noqa: PT012
+        if asynchronous:
+            await adapter.apoll_batch(batch_id)
+        else:
+            adapter.poll_batch(batch_id)
+    tb_text = "".join(traceback.format_exception(caught.value))
+    assert "secret-doc-leak" not in str(caught.value)
+    assert "secret-doc-leak" not in tb_text
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
+
+
+# ---------------------------------------------------------------------------
+# P2-4: Strict Identifier & Percent-Encoded Path Traversal Validation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "",
+        "../secret",
+        "batch/../../secret",
+        "batch%2e%2e",
+        "batch?foo=bar",
+        "batch#frag",
+        "bad id",
+    ],
+)
+async def test_invalid_batch_ids_rejected_before_http(adapter_cls, bad_id):
+    seen = []
+    adapter = adapter_cls(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(
+            lambda req: (seen.append(req), httpx.Response(200))[1]
+        ),
+        async_transport=httpx.MockTransport(
+            lambda req: (seen.append(req), httpx.Response(200))[1]
+        ),
+    )
+    with pytest.raises(ProviderBatchError):
+        adapter.poll_batch(bad_id)
+    with pytest.raises(ProviderBatchError):
+        await adapter.apoll_batch(bad_id)
+    assert seen == []
+
+
+def test_gemini_batch_path_requires_batches_prefix_and_safe_id():
+    from django_ergo.assistants.provider_batch import _gemini_batch_path
+
+    assert _gemini_batch_path("batches/gem_1") == "batches/gem_1"
+    assert _gemini_batch_path("gem_1") == "batches/gem_1"
+    for bad in (
+        "models/gemini-2.5-flash",
+        "files/secret_1",
+        "/batches/gem_1",
+        "batches/a/b",
+        "batches/../secret",
+        "batches/",
+        "batches/%2e%2e",
+    ):
+        with pytest.raises(ProviderBatchError):
+            _gemini_batch_path(bad)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field_name", ["output_file_id", "error_file_id"])
+@pytest.mark.parametrize(
+    "bad_file_id",
+    ["../secret", "file_1/../../other", "file%2f1", "file?x=1", "file#y"],
+)
+async def test_openai_invalid_file_ids_rejected_before_http(field_name, bad_file_id):
+    from dataclasses import replace
+
+    adapter, submission, status, seen = _collection_fixture(OpenAIBatchAdapter, ["a"])
+    status = replace(
+        status,
+        output_file_id=bad_file_id if field_name == "output_file_id" else "",
+        error_file_id=bad_file_id if field_name == "error_file_id" else "",
+    )
+    assistant = Assistant(kind="bad_file_id", output=Classification)
+    with pytest.raises(ProviderBatchError):
+        adapter.collect_results(
+            submission.batch_id, assistant, submission=submission, status=status
+        )
+    with pytest.raises(ProviderBatchError):
+        await adapter.acollect_results(
+            submission.batch_id, assistant, submission=submission, status=status
+        )
+    assert seen == []
+
+
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+@pytest.mark.parametrize(
+    "traversal_suffix",
+    [
+        "/v1/batches/%2e%2e/files",
+        "/v1/batches/%2E%2E/files",
+        "/v1/batches/foo%2f..%2fbar",
+        "/v1/batches/foo%2fbar",
+        "/v1/batches/foo%5cbar",
+        "/v1/batches/%252e%252e/files",
+    ],
+)
+def test_validate_request_url_rejects_percent_encoded_traversal(
+    adapter_cls, traversal_suffix
+):
+    adapter = adapter_cls(api_key="credential-sentinel")
+    with pytest.raises(ProviderBatchError, match="untrusted"):
+        adapter._validate_request_url(f"{adapter.base_url}{traversal_suffix}")
