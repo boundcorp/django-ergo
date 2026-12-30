@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import logging
+import time
 from dataclasses import dataclass
+from dataclasses import replace
 from datetime import UTC
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -19,9 +22,10 @@ from django_ergo.conversation.models import WorkerStatus
 from django_ergo.conversation.spend_guard import is_zero_cash_mode
 from django_ergo.decisions.client import resolve_decisions_api_key
 from django_ergo.decisions.constants import DEFAULT_DECISIONS_MODEL
-from django_ergo.decisions.worker_liveness import MAX_TERMINAL_LINES
 from django_ergo.decisions.worker_liveness import WORKER_LIVENESS_PROGRESSING
 from django_ergo.decisions.worker_liveness import WorkerLivenessClassifierDecision
+from django_ergo.decisions.worker_liveness import bound_terminal_lines
+from django_ergo.decisions.worker_liveness import redact_terminal_text
 from django_ergo.plugins import orca_screen
 from django_ergo.settings import api_settings
 
@@ -35,6 +39,8 @@ SETTLED_DISPATCH_STATUSES = frozenset({"completed", "failed", "cancelled", "aban
 DEFAULT_MIN_CONFIDENCE = 0.80
 DEFAULT_MAX_EXTENSIONS = 12
 DEFAULT_MAX_WALL_CLOCK_SECONDS = 4 * 60 * 60
+DEFAULT_ORCA_READ_TIMEOUT_SECONDS = 10.0
+DEFAULT_GATE_EVALUATION_BUDGET_SECONDS = 35.0
 
 
 @dataclass(frozen=True)
@@ -66,6 +72,56 @@ def _active_orca_workers(session):
         status__in=(WorkerStatus.QUEUED, WorkerStatus.RUNNING),
         function__in=ORCA_WORKER_FUNCTIONS,
     ).order_by("created_at")
+
+
+def _has_active_non_orca(session):
+    return (
+        Worker.objects.filter(
+            session=session, status__in=(WorkerStatus.QUEUED, WorkerStatus.RUNNING)
+        )
+        .exclude(function__in=ORCA_WORKER_FUNCTIONS)
+        .exists()
+    )
+
+
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        msg = "pre-wake gate evaluation budget exceeded"
+        raise TimeoutError(msg)
+    return remaining
+
+
+def _bounded_call(fn, *args, deadline):
+    timeout = min(DEFAULT_ORCA_READ_TIMEOUT_SECONDS, _remaining(deadline))
+    try:
+        params = inspect.signature(fn).parameters.values()
+        supports_timeout = any(
+            p.name == "timeout" or p.kind == p.VAR_KEYWORD for p in params
+        )
+    except (TypeError, ValueError):
+        supports_timeout = False
+    result = fn(*args, **({"timeout": timeout} if supports_timeout else {}))
+    _remaining(deadline)
+    return result
+
+
+def orca_pre_wake_gate_recheck(ctx, decision):
+    """Check worker membership under the wake transaction without external I/O."""
+    expected = set(decision.metadata.get("orca_worker_ids", []))
+    active = {
+        str(worker_id)
+        for worker_id in _active_orca_workers(ctx.wake.session).values_list(
+            "pk", flat=True
+        )
+    }
+    if not expected or active != expected or _has_active_non_orca(ctx.wake.session):
+        return PreWakeGateDecision(
+            action="fire",
+            reason="worker_state_changed",
+            diagnosis="Worker state or active worker set changed during pre-wake evaluation; waking coordinator.",
+        )
+    return None
 
 
 def _find_orca_plugin(bot_name: str, registry: BotRegistry | None):
@@ -102,7 +158,7 @@ def _worker_handle(plugin: Any, worker: Worker) -> dict[str, Any]:
 
 
 def _read_worker_snapshot(
-    plugin: Any, worker: Worker, *, now: datetime
+    plugin: Any, worker: Worker, *, now: datetime, deadline: float
 ) -> _WorkerSnapshot:
     handle = _worker_handle(plugin, worker)
     dispatch = str(handle.get("dispatch") or "").strip()
@@ -110,7 +166,7 @@ def _read_worker_snapshot(
         msg = "missing Orca dispatch handle"
         raise ValueError(msg)
 
-    shown = plugin.worker_show_full(dispatch)
+    shown = _bounded_call(plugin.worker_show_full, dispatch, deadline=deadline)
     shown_dispatch = shown.get("dispatch") or {}
     shown_worker = shown.get("worker") or {}
     dispatch_status = str(shown_dispatch.get("status") or worker.status or "")
@@ -148,11 +204,13 @@ def _read_worker_snapshot(
         msg = "no agent terminal handle"
         raise ValueError(msg)
 
-    read = plugin.cli_json(
-        ["terminal", "read", "--terminal", terminal, "--limit", "100"]
+    read = _bounded_call(
+        plugin.cli_json,
+        ["terminal", "read", "--terminal", terminal, "--limit", "100"],
+        deadline=deadline,
     )
     raw_tail = (read.get("terminal") or {}).get("tail") or []
-    clean = orca_screen.clean_lines(raw_tail)[-MAX_TERMINAL_LINES:]
+    clean = bound_terminal_lines(orca_screen.clean_lines(raw_tail))
     fingerprint = (
         hashlib.sha256("\n".join(clean).encode("utf-8")).hexdigest() if clean else ""
     )
@@ -186,7 +244,10 @@ def orca_pre_wake_gate_applies(wake: Any, registry: BotRegistry | None = None) -
     """True when the wake's session has active Orca workers and Decisions is ready."""
     if not getattr(api_settings, "WAKE_LIVENESS_GATE_ENABLED", True):
         return False
-    if not _active_orca_workers(wake.session).exists():
+    if (
+        _has_active_non_orca(wake.session)
+        or not _active_orca_workers(wake.session).exists()
+    ):
         return False
     plugin = _find_orca_plugin(wake.bot_name, registry)
     if plugin is None:
@@ -198,24 +259,27 @@ def _worker_label(worker: Worker, agent: str = "") -> str:
     return agent or worker.title or worker.function
 
 
-def _evaluate_worker(  # noqa: PLR0911
+def _evaluate_worker(  # noqa: C901, PLR0911, PLR0913
     worker: Worker,
     plugin: Any,
     classifier: WorkerLivenessClassifierDecision,
     ctx: PreWakeGateContext,
     *,
     min_confidence: float,
+    deadline: float,
 ) -> tuple[bool, str, str, str]:
     """Evaluate one worker. Returns ``(should_fire, reason, diagnosis_line, fp)``."""
     worker_id = str(worker.pk)
     try:
-        snap = _read_worker_snapshot(plugin, worker, now=ctx.now)
+        snap = _read_worker_snapshot(plugin, worker, now=ctx.now, deadline=deadline)
+    except TimeoutError:
+        raise
     except Exception as exc:  # noqa: BLE001 — fail open on any Orca read failure
         label = _worker_label(worker)
         return (
             True,
             "orca_read_failed",
-            f"- worker {worker_id} ({label}): Orca read failed ({exc}); failing open.",
+            f"- worker {worker_id} ({label}): Orca read failed ({type(exc).__name__}); failing open.",
             "",
         )
 
@@ -246,6 +310,9 @@ def _evaluate_worker(  # noqa: PLR0911
         )
 
     try:
+        classifier._spec = replace(  # noqa: SLF001
+            classifier.spec, timeout_seconds=min(10.0, _remaining(deadline))
+        )
         result = classifier.classify(
             snap.tail_lines,
             worker_id=worker_id,
@@ -260,11 +327,14 @@ def _evaluate_worker(  # noqa: PLR0911
             user=ctx.wake.session.user,
             metadata={"wake_id": str(ctx.wake.id), "worker_id": worker_id},
         )
+        _remaining(deadline)
+    except TimeoutError:
+        raise
     except Exception as exc:  # noqa: BLE001 — fail open on classifier exception
         return (
             True,
             "classifier_error",
-            f"- worker {worker_id} ({label}): liveness classifier raised {type(exc).__name__} ({exc}); failing open.",
+            f"- worker {worker_id} ({label}): liveness classifier raised {type(exc).__name__} ({redact_terminal_text(str(exc))}); failing open.",
             snap.fingerprint,
         )
 
@@ -275,7 +345,7 @@ def _evaluate_worker(  # noqa: PLR0911
         return (
             True,
             "classifier_unavailable",
-            f"- worker {worker_id} ({label}): liveness classifier unavailable ({detail}); failing open.",
+            f"- worker {worker_id} ({label}): liveness classifier unavailable ({redact_terminal_text(str(detail))}); failing open.",
             snap.fingerprint,
         )
 
@@ -283,7 +353,7 @@ def _evaluate_worker(  # noqa: PLR0911
         return (
             True,
             f"worker_{result.state}",
-            f"- worker {worker_id} ({label}): state={result.state}, confidence={result.confidence:.2f} — {result.reason}",
+            f"- worker {worker_id} ({label}): state={result.state}, confidence={result.confidence:.2f} — {redact_terminal_text(result.reason)}",
             snap.fingerprint,
         )
 
@@ -291,14 +361,14 @@ def _evaluate_worker(  # noqa: PLR0911
         return (
             True,
             "low_confidence",
-            f"- worker {worker_id} ({label}): state={result.state}, confidence={result.confidence:.2f} (< {min_confidence:.2f}) — {result.reason}",
+            f"- worker {worker_id} ({label}): state={result.state}, confidence={result.confidence:.2f} (< {min_confidence:.2f}) — {redact_terminal_text(result.reason)}",
             snap.fingerprint,
         )
 
     return (
         False,
         "",
-        f"- worker {worker_id} ({label}): state=progressing, confidence={result.confidence:.2f} — {result.reason}",
+        f"- worker {worker_id} ({label}): state=progressing, confidence={result.confidence:.2f} — {redact_terminal_text(result.reason)}",
         snap.fingerprint,
     )
 
@@ -341,13 +411,14 @@ def _ceiling_fire_decision(ctx: PreWakeGateContext) -> PreWakeGateDecision | Non
     return None
 
 
-def _evaluate_all_workers(
+def _evaluate_all_workers(  # noqa: PLR0913
     workers: list[Worker],
     plugin: Any,
     classifier: WorkerLivenessClassifierDecision,
     ctx: PreWakeGateContext,
     *,
     min_confidence: float,
+    deadline: float,
 ) -> PreWakeGateDecision:
     should_fire = False
     fire_reason = ""
@@ -361,11 +432,12 @@ def _evaluate_all_workers(
             classifier,
             ctx,
             min_confidence=min_confidence,
+            deadline=deadline,
         )
         if fp:
             new_fingerprints[str(worker.pk)] = fp
         if line:
-            diagnoses.append(line)
+            diagnoses.append(redact_terminal_text(line))
         if worker_fire:
             should_fire = True
             fire_reason = fire_reason or reason
@@ -381,6 +453,7 @@ def _evaluate_all_workers(
         action="extend",
         reason="all_workers_progressing",
         fingerprints=new_fingerprints,
+        metadata={"orca_worker_ids": [str(worker.pk) for worker in workers]},
     )
 
 
@@ -390,7 +463,7 @@ def orca_pre_wake_gate(ctx: PreWakeGateContext) -> PreWakeGateDecision:
         return PreWakeGateDecision(action="skip")
 
     workers = list(_active_orca_workers(ctx.wake.session))
-    if not workers:
+    if not workers or _has_active_non_orca(ctx.wake.session):
         return PreWakeGateDecision(action="skip")
 
     plugin = _find_orca_plugin(ctx.wake.bot_name, ctx.registry)
@@ -415,10 +488,18 @@ def orca_pre_wake_gate(ctx: PreWakeGateContext) -> PreWakeGateDecision:
         client=getattr(plugin, "liveness_client", None),
         model=model,
     )
-    return _evaluate_all_workers(
-        workers,
-        plugin,
-        classifier,
-        ctx,
-        min_confidence=min_confidence,
-    )
+    try:
+        return _evaluate_all_workers(
+            workers,
+            plugin,
+            classifier,
+            ctx,
+            min_confidence=min_confidence,
+            deadline=time.monotonic() + DEFAULT_GATE_EVALUATION_BUDGET_SECONDS,
+        )
+    except TimeoutError:
+        return PreWakeGateDecision(
+            action="fire",
+            reason="gate_budget_exceeded",
+            diagnosis="Pre-wake gate evaluation budget exceeded; failing open.",
+        )

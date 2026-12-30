@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass
 from dataclasses import field
 from datetime import UTC
@@ -82,7 +83,7 @@ HUMAN_KINDS = ("django_user", "telegram_user")
 SOURCE = "wake"
 SOURCE_LABEL = "Self-wake"
 FIRE_BATCH = 100
-GATE_CLAIM_LEASE_SECONDS = 60
+GATE_CLAIM_LEASE_SECONDS = 90
 DEFAULT_GATE_EXTENSION_SECONDS = 5 * 60
 _GATE_METADATA_KEY = "_wake_gate"
 
@@ -107,6 +108,7 @@ class PreWakeGateDecision:
     reason: str = ""
     diagnosis: str = ""
     fingerprints: Mapping[str, str] = field(default_factory=dict)
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -114,6 +116,10 @@ class _RegisteredPreWakeGate:
     name: str
     evaluate: Callable[[PreWakeGateContext], PreWakeGateDecision]
     applies: Callable[[Wake, BotRegistry | None], bool] | None = None
+    recheck: (
+        Callable[[PreWakeGateContext, PreWakeGateDecision], PreWakeGateDecision | None]
+        | None
+    ) = None
 
 
 _PRE_WAKE_GATES: dict[str, _RegisteredPreWakeGate] = {}
@@ -124,10 +130,14 @@ def register_pre_wake_gate(
     gate: Callable[[PreWakeGateContext], PreWakeGateDecision],
     *,
     applies: Callable[[Wake, BotRegistry | None], bool] | None = None,
+    recheck: Callable[
+        [PreWakeGateContext, PreWakeGateDecision], PreWakeGateDecision | None
+    ]
+    | None = None,
 ) -> None:
     """Register a pluggable pre-wake gate evaluated before firing a due wake."""
     _PRE_WAKE_GATES[name] = _RegisteredPreWakeGate(
-        name=name, evaluate=gate, applies=applies
+        name=name, evaluate=gate, applies=applies, recheck=recheck
     )
 
 
@@ -535,8 +545,8 @@ def _evaluate_gates(
                     action="fire",
                     reason="gate_error",
                     diagnosis=(
-                        f"Pre-wake gate {entry.name!r} failed ({type(exc).__name__}: "
-                        f"{exc}); failing open to coordinator wake."
+                        f"Pre-wake gate {entry.name!r} failed ({type(exc).__name__}); "
+                        "failing open to coordinator wake."
                     ),
                 )
             )
@@ -552,14 +562,32 @@ def _evaluate_gates(
     extends = [d for d in decisions if d.action == "extend"]
     if extends:
         merged_fps: dict[str, str] = {}
+        merged_metadata: dict[str, Any] = {}
         for d in extends:
             merged_fps.update(d.fingerprints)
+            merged_metadata.update(d.metadata)
         return PreWakeGateDecision(
             action="extend",
             reason=extends[0].reason,
             fingerprints=merged_fps,
+            metadata=merged_metadata,
         )
     return PreWakeGateDecision(action="skip")
+
+
+def _prime_registry(registry):
+    from django_ergo.bots import webhooks
+
+    reg = registry if registry is not None else webhooks.get_registry()
+    current = getattr(reg, "current", None)
+    if callable(current):
+        try:
+            current()
+        except Exception:  # noqa: BLE001
+            logger.warning(
+                "Failed to initialize bot registry before wake", exc_info=True
+            )
+    return reg
 
 
 def fire_due(
@@ -567,6 +595,7 @@ def fire_due(
 ) -> list[str]:
     """Fire every pending wake that is due. Returns the ids of those fired here
     (a wake another process fired first or silently extended is skipped)."""
+    registry = _prime_registry(registry)
     now = now or timezone.now()
     due = Wake.objects.filter(status=WakeStatus.PENDING, due_at__lte=now).order_by(
         "due_at"
@@ -609,7 +638,7 @@ def _commit_fire(
     return wake
 
 
-def fire(
+def fire(  # noqa: C901, PLR0912, PLR0915
     wake_id, *, now: datetime | None = None, registry: BotRegistry | None = None
 ) -> Wake | None:
     """Send one due wake's message to its chat, once, or silently extend it when
@@ -618,6 +647,7 @@ def fire(
     Returns ``None`` when the wake isn't pending and due, was claimed
     concurrently, or was silently extended without firing.
     """
+    registry = _prime_registry(registry)
     now = now or timezone.now()
     gates = list(_PRE_WAKE_GATES.values())
     wake_snapshot: Wake | None = None
@@ -638,6 +668,20 @@ def fire(
         if wake is None:
             return None
 
+        gate_state = _read_gate_state(wake.session, wake.id)
+        if gate_state.get("claim_active"):
+            with suppress(KeyError, TypeError, ValueError):
+                wake.due_at = datetime.fromisoformat(
+                    gate_state["claim_original_due_at"]
+                )
+            _clear_gate_state(wake.session_id, [wake.id])
+            return _commit_fire(
+                wake,
+                now,
+                registry,
+                diagnosis="Previous pre-wake gate evaluation timed out; failing open.",
+            )
+
         if gates and not human_wrote_since(wake.session, wake.created_at):
             applicable = [g for g in gates if _gate_applies(g, wake, registry)]
 
@@ -654,7 +698,16 @@ def fire(
         wake.updated_at = now
         wake.save(update_fields=["due_at", "updated_at"])
         wake_snapshot = wake
-        gate_state = _read_gate_state(wake.session, wake.id)
+        _write_gate_state(
+            wake.session_id,
+            wake.id,
+            {
+                **gate_state,
+                "claim_active": True,
+                "claim_original_due_at": original_due_at.isoformat(),
+                "claim_started_at": now.isoformat(),
+            },
+        )
 
     assert wake_snapshot is not None
     assert original_due_at is not None
@@ -699,6 +752,25 @@ def fire(
                     "waking coordinator."
                 ),
             )
+
+        if decision.action == "extend":
+            for entry in applicable:
+                if entry.recheck is None:
+                    continue
+                try:
+                    checked = entry.recheck(gate_ctx, decision)
+                except Exception:  # noqa: BLE001
+                    logger.warning(
+                        "Pre-wake recheck failed; failing open", exc_info=True
+                    )
+                    checked = PreWakeGateDecision(
+                        action="fire",
+                        reason="recheck_error",
+                        diagnosis="Pre-wake recheck failed; failing open.",
+                    )
+                if checked is not None and checked.action == "fire":
+                    decision = checked
+                    break
 
         if decision.action == "extend":
             delay_seconds = _resolve_extension_delay_seconds(

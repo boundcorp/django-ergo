@@ -782,3 +782,266 @@ def test_cancel_clears_gate_metadata(tmp_path):
     assert wakes.cancel(session) == 1
     session.refresh_from_db()
     assert "_wake_gate" not in (session.metadata or {})
+
+
+def test_redacts_credentials_before_prompt_and_reason():
+    from django_ergo.decisions.worker_liveness import _concise_reason
+    from django_ergo.decisions.worker_liveness import format_worker_liveness_input
+
+    secret_lines = [
+        "pytest tests/test_safe.py passed",
+        "Authorization: Bearer abcsecret",
+        "https://user:pass@db.example/path",
+        'API_KEY="secret_value"',
+        "--password hunter2",
+        "cookie: sessionid=supersecret",
+        "sk-ant-abcdef ghp_abcdef xoxb-abcdef AKIA12345678",
+        "eyJabc.eyJdef.signature",
+        "-----BEGIN " + "PRIVATE KEY-----",
+        "verysecretprivatekey",
+        "-----END " + "PRIVATE KEY-----",
+        "-----BEGIN RSA " + "PRIVATE KEY-----",
+        "unfinishedprivatekey",
+    ]
+    prompt = format_worker_liveness_input(
+        secret_lines, extra_metadata={"access_token": "metasecret"}
+    )
+    reason = _concise_reason(
+        "progressing", 0.9, ["PASSWORD=hunter2"], output_changed=True
+    )
+    for secret in (
+        "abcsecret",
+        "user:pass",
+        "secret_value",
+        "hunter2",
+        "supersecret",
+        "sk-ant-abcdef",
+        "ghp_abcdef",
+        "xoxb-abcdef",
+        "AKIA12345678",
+        "eyJabc.eyJdef.signature",
+        "verysecretprivatekey",
+        "unfinishedprivatekey",
+        "metasecret",
+    ):
+        assert secret not in prompt
+        assert secret not in reason
+    assert "pytest tests/test_safe.py passed" in prompt
+    assert "https://[REDACTED]@db.example/path" in prompt
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("entrypoint", ["fire", "fire_due"])
+def test_cold_lazy_registry_loads_gate(tmp_path, entrypoint):
+    bot, _, session, plugin = _setup_orca_chat(tmp_path)
+    _create_orca_worker(session)
+    _stub_orca_cli(plugin, {"ctx_1": {"tail": ["working"]}})
+    plugin.liveness_client = FakeDecisionClient(
+        answers={"liveness": _choice_answer("progressing")}
+    )
+    wake = wakes.schedule(session, "watch", delay_minutes=5)
+    now = wake.due_at + timedelta(seconds=1)
+    wakes.clear_pre_wake_gates()
+
+    class LazyRegistry:
+        def current(self):
+            register_wake_liveness_gate()
+            return self
+
+        def __contains__(self, name):
+            return name == bot.name
+
+        def get(self, name):
+            return bot
+
+    registry = LazyRegistry()
+    if entrypoint == "fire":
+        assert wakes.fire(wake.id, now=now, registry=registry) is None
+    else:
+        assert wakes.fire_due(now=now, registry=registry) == []
+    assert len(plugin.liveness_client.calls) == 1
+    wake.refresh_from_db()
+    assert wake.status == "pending"
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("change", ["complete", "new_orca", "new_other"])
+def test_worker_set_changes_during_classifier_fire_wake(tmp_path, change):
+    _, _, session, plugin = _setup_orca_chat(tmp_path)
+    worker = _create_orca_worker(session)
+    _stub_orca_cli(plugin, {"ctx_1": {"tail": ["working"]}})
+
+    def handler(inp, qs, model):
+        if change == "complete":
+            Worker.objects.filter(pk=worker.pk).update(status=WorkerStatus.COMPLETED)
+        else:
+            new = _create_orca_worker(session, dispatch="ctx_new")
+            if change == "new_other":
+                Worker.objects.filter(pk=new.pk).update(function="other:worker")
+        return {"liveness": _choice_answer("progressing")}
+
+    plugin.liveness_client = FakeDecisionClient(handler=handler)
+    wake = wakes.schedule(session, "watch", delay_minutes=5)
+    assert wakes.fire_due(now=wake.due_at + timedelta(seconds=1)) == [str(wake.id)]
+    assert (
+        "Worker state or active worker set changed"
+        in ThreadMessage.objects.get(recipient_session=session).text
+    )
+
+
+@pytest.mark.django_db(transaction=True)
+def test_mixed_workers_skip_gate(tmp_path):
+    _, _, session, plugin = _setup_orca_chat(tmp_path)
+    _create_orca_worker(session)
+    other = _create_orca_worker(session, dispatch="other")
+    Worker.objects.filter(pk=other.pk).update(function="other:worker")
+    plugin.liveness_client = FakeDecisionClient(
+        answers={"liveness": _choice_answer("progressing")}
+    )
+    wake = wakes.schedule(session, "watch", delay_minutes=5)
+    assert wakes.fire_due(now=wake.due_at + timedelta(seconds=1)) == [str(wake.id)]
+    assert not plugin.liveness_client.calls
+
+
+@pytest.mark.django_db(transaction=True)
+def test_expired_claim_fires_without_reevaluation(tmp_path):
+    _, _, session, plugin = _setup_orca_chat(tmp_path)
+    _create_orca_worker(session)
+    plugin.liveness_client = FakeDecisionClient(
+        answers={"liveness": _choice_answer("progressing")}
+    )
+    wake = wakes.schedule(session, "watch", delay_minutes=5)
+    original_due = wake.due_at
+    wakes._write_gate_state(
+        session.id,
+        wake.id,
+        {"claim_active": True, "claim_original_due_at": original_due.isoformat()},
+    )
+    wake.due_at = original_due + timedelta(seconds=90)
+    wake.save(update_fields=["due_at"])
+    assert wakes.fire(wake.id, now=wake.due_at + timedelta(seconds=1)) is not None
+    wake.refresh_from_db()
+    assert wake.due_at == original_due
+    assert (
+        "timed out; failing open"
+        in ThreadMessage.objects.get(recipient_session=session).text
+    )
+    assert not plugin.liveness_client.calls
+
+
+@pytest.mark.django_db(transaction=True)
+def test_budget_exhaustion_and_timeout_passed(tmp_path, monkeypatch):
+    from django_ergo.plugins import orca_wake_gate
+
+    _, _, session, plugin = _setup_orca_chat(tmp_path)
+    _create_orca_worker(session)
+    timeouts = []
+
+    def show(dispatch, *, timeout=None):
+        timeouts.append(timeout)
+        return {
+            "dispatch": {"status": "running"},
+            "worker": {"agent_terminal_handle": "term"},
+        }
+
+    def read(args, *, timeout=None):
+        timeouts.append(timeout)
+        return {"terminal": {"tail": ["working"]}}
+
+    plugin.worker_show_full = show
+    plugin.cli_json = read
+    plugin.liveness_client = FakeDecisionClient(
+        answers={"liveness": _choice_answer("progressing")}
+    )
+    wake = wakes.schedule(session, "watch", delay_minutes=5)
+    assert wakes.fire(wake.id, now=wake.due_at + timedelta(seconds=1)) is None
+    assert len(timeouts) == 2
+    assert all(0 < timeout <= 10 for timeout in timeouts)
+    wakes.cancel(session)
+    monkeypatch.setattr(orca_wake_gate, "DEFAULT_GATE_EVALUATION_BUDGET_SECONDS", 0.0)
+    wake = wakes.schedule(session, "watch again", delay_minutes=5)
+    assert wakes.fire(wake.id, now=wake.due_at + timedelta(seconds=1)) is not None
+    assert (
+        "budget exceeded" in ThreadMessage.objects.get(recipient_session=session).text
+    )
+
+
+def test_orca_worker_show_timeout_is_forwarded(monkeypatch):
+    from types import SimpleNamespace
+
+    from django_ergo.plugins.orca import OrcaPlugin
+
+    plugin = OrcaPlugin.__new__(OrcaPlugin)
+    plugin.timeout = 120
+    plugin.argv = lambda args: args
+    calls = []
+
+    def run(args, **kwargs):
+        calls.append(kwargs["timeout"])
+        return SimpleNamespace(stdout='{"ok": true}', returncode=0)
+
+    monkeypatch.setattr("django_ergo.plugins.orca.subprocess.run", run)
+    plugin.worker_show_full("ctx", timeout=3.0)
+    plugin.worker_show_full("ctx")
+    assert calls == [3.0, 120]
+
+
+@pytest.mark.django_db(transaction=True)
+def test_terminal_secrets_never_reach_classifier_or_wake(tmp_path):
+    _, _, session, plugin = _setup_orca_chat(tmp_path)
+    _create_orca_worker(session)
+    _stub_orca_cli(
+        plugin,
+        {
+            "ctx_1": {
+                "tail": [
+                    "pytest tests/test_safe.py",
+                    "PASSWORD=verysecret",
+                    "Bearer abcdefsecret",
+                ]
+            }
+        },
+    )
+    plugin.liveness_client = FakeDecisionClient(
+        answers={"liveness": _choice_answer("waiting_prompt")}
+    )
+    wake = wakes.schedule(session, "watch", delay_minutes=5)
+    assert wakes.fire(wake.id, now=wake.due_at + timedelta(seconds=1)) is not None
+    prompt = plugin.liveness_client.calls[0]["input_data"]
+    diagnosis = ThreadMessage.objects.get(recipient_session=session).text
+    assert "pytest tests/test_safe.py" in prompt
+    for secret in ("verysecret", "abcdefsecret"):
+        assert secret not in prompt
+        assert secret not in diagnosis
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "sk-abcdef",
+        "sk-ant-abcdef",
+        "sk-proj-abcdef",
+        "AIzaabcdef",
+        "ghp_abcdef",
+        "gho_abcdef",
+        "ghu_abcdef",
+        "ghs_abcdef",
+        "ghr_abcdef",
+        "github_pat_abcdef",
+        "xoxb-abcdef",
+        "xoxp-abcdef",
+        "xapp-abcdef",
+        "AKIAABCDEFGH",
+        "ASIAABCDEFGH",
+        "hf_abcdef",
+        "npm_abcdef",
+        "pypi-abcdef",
+        "whsec_abcdef",
+        "rk_live_abcdef",
+        "sk_live_abcdef",
+        "pk_live_abcdef",
+        "eyJabc.eyJdef.signature",
+    ],
+)
+def test_known_token_prefixes_are_redacted(secret):
+    assert secret not in "\n".join(bound_terminal_lines([f"value is {secret}"]))

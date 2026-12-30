@@ -42,6 +42,48 @@ _ANSI_ESCAPE_RE = re.compile(
     r"\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()#][0-9A-Za-z]|[@-Z\\-_])"
 )
 
+_REDACTED = "[REDACTED]"
+_PEM_RE = re.compile(
+    r"-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\n]*PRIVATE KEY-----|\Z)",
+    re.I,
+)
+_PEM_TAIL_RE = re.compile(
+    r"(?m)(?:^[A-Za-z0-9+/=]{32,}\s*\n)+-----END [^-\n]*PRIVATE KEY-----"
+)
+_PEM_FRAGMENT_RE = re.compile(
+    r"(?m)^(?=[A-Za-z0-9+/=]{48,}\s*$)(?=[A-Za-z0-9+/=]*[G-Zg-z+/=])[A-Za-z0-9+/=]+\s*$"
+)
+_COOKIE_RE = re.compile(r"(?im)(\b(?:set-cookie|cookie)\s*:\s*)[^\n]*")
+_URL_CREDENTIALS_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@")
+_AUTH_RE = re.compile(
+    r"(?i)\b((?:authorization\s*:\s*)?(?:bearer|basic|token)\s+)[^\s,;\"']+"
+)
+_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:ant-|proj-|live-)?[A-Za-z0-9_-]+|(?:pk|rk|sk)_live_[A-Za-z0-9_-]+|AIza[A-Za-z0-9_-]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|xox[bp]-[A-Za-z0-9-]+|xapp-[A-Za-z0-9-]+|(?:AKIA|ASIA)[A-Z0-9]+|hf_[A-Za-z0-9]+|npm_[A-Za-z0-9]+|pypi-[A-Za-z0-9_-]+|whsec_[A-Za-z0-9_-]+|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\b"
+)
+_SENSITIVE_KEY = r"(?:[\w-]*(?:secret|password|passwd|token|api[_-]?key|private[_-]?key|credential|cookie)[\w-]*|database[_-]?url)"
+_ASSIGNMENT_RE = re.compile(
+    rf"(?i)([\"']?\b{_SENSITIVE_KEY}[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;}}]+)"
+)
+_CLI_SECRET_RE = re.compile(
+    rf"(?i)(--{_SENSITIVE_KEY}(?:=|\s+))(?:\"[^\"]*\"|'[^']*'|[^\s]+)"
+)
+
+
+def redact_terminal_text(text: str) -> str:
+    """Remove common credentials before text leaves the worker process."""
+    text = _ANSI_ESCAPE_RE.sub("", str(text))
+    text = _PEM_RE.sub(_REDACTED, text)
+    text = _PEM_TAIL_RE.sub(_REDACTED, text)
+    text = _PEM_FRAGMENT_RE.sub(_REDACTED, text)
+    text = _COOKIE_RE.sub(r"\1[REDACTED]", text)
+    text = _URL_CREDENTIALS_RE.sub(r"\1[REDACTED]@", text)
+    text = _AUTH_RE.sub(r"\1[REDACTED]", text)
+    text = _CLI_SECRET_RE.sub(r"\1[REDACTED]", text)
+    text = _ASSIGNMENT_RE.sub(r"\1[REDACTED]", text)
+    return _TOKEN_RE.sub(_REDACTED, text)
+
+
 _STATE_DESCRIPTIONS = {
     WORKER_LIVENESS_PROGRESSING: (
         "Actively making forward progress on the task: running commands, "
@@ -115,6 +157,9 @@ def bound_terminal_lines(
     else:
         raw_lines = list(lines)
 
+    raw_lines = redact_terminal_text(
+        "\n".join(str(raw) for raw in raw_lines)
+    ).splitlines()
     cleaned: list[str] = []
     for raw in raw_lines:
         line = _ANSI_ESCAPE_RE.sub("", str(raw)).rstrip()
@@ -175,7 +220,12 @@ def format_worker_liveness_input(  # noqa: PLR0913
         meta_lines.append(f"- silent_extension_count: {max(0, int(extension_count))}")
     for key, value in (extra_metadata or {}).items():
         if value not in (None, ""):
-            meta_lines.append(f"- {key}: {str(value)[:120]}")
+            safe_value = (
+                _REDACTED
+                if re.fullmatch(_SENSITIVE_KEY, str(key), re.I)
+                else redact_terminal_text(str(value))
+            )
+            meta_lines.append(f"- {redact_terminal_text(str(key))}: {safe_value[:120]}")
 
     terminal_block = "\n".join(bounded) if bounded else "(no terminal output)"
     return (
@@ -197,7 +247,8 @@ def _concise_reason(
     detail_parts = [f"confidence={confidence:.2f}"]
     if output_changed is not None:
         detail_parts.append("new output" if output_changed else "output unchanged")
-    snippet = bounded_lines[-1].strip()[:100] if bounded_lines else ""
+    safe_lines = bound_terminal_lines(bounded_lines)
+    snippet = safe_lines[-1].strip()[:100] if safe_lines else ""
     if snippet:
         return f"{base} ({', '.join(detail_parts)}; tail: {snippet!r})"
     return f"{base} ({', '.join(detail_parts)})"
