@@ -2959,7 +2959,9 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
         _, resolved_model = _assistant_model_and_provider(
             assistant, model=model, default_provider=self.provider
         )
-        resolved_model = (resolved_model or "gemini-2.5-flash").removeprefix("models/")
+        resolved_model = (resolved_model or "gemini-3.5-flash-lite").removeprefix(
+            "models/"
+        )
         meta = dict(metadata or {})
         body = self._build_batch_body(assistant, normalized, model=resolved_model)
         hook, spend_ctx = self._begin_spend_sync(
@@ -3021,7 +3023,9 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
         _, resolved_model = _assistant_model_and_provider(
             assistant, model=model, default_provider=self.provider
         )
-        resolved_model = (resolved_model or "gemini-2.5-flash").removeprefix("models/")
+        resolved_model = (resolved_model or "gemini-3.5-flash-lite").removeprefix(
+            "models/"
+        )
         meta = dict(metadata or {})
         body = self._build_batch_body(assistant, normalized, model=resolved_model)
         hook, spend_ctx = await self._begin_spend_async(
@@ -3280,7 +3284,7 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
         fail_submit_error: BaseException | None = None,
         enforce_zero_cash: bool = False,
         per_item_tokens: tuple[int, int, int, int] = (100, 20, 0, 50),
-        model: str = "gemini-2.5-flash",
+        model: str = "gemini-3.5-flash-lite",
         settlement_store: Any = None,
     ):
         super().__init__(

@@ -202,6 +202,7 @@ DEFAULT_PRICES: dict[str, dict[str, float]] = {
         "cache_read": 0.125,
     },
     "gemini-2.5-flash-lite": {"input": 0.10, "output": 0.40, "cache_read": 0.01},
+    # Historical tariff, retained for attribution of calls to the retired model.
     "gemini-2.5-flash": {"input": 0.30, "output": 2.50, "cache_read": 0.03},
     "gemini-3.1-pro-preview": {
         "long_context": {"threshold": 200_000, "input": 2, "output": 1.5},

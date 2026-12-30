@@ -66,7 +66,7 @@ if TYPE_CHECKING:
 
     from django_ergo.conversation.structured_types import MediaPart
 
-DEFAULT_MODEL = "gemini-2.5-flash"
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_CONTEXT_WINDOW = 1_000_000
 DEFAULT_TIMEOUT = 600.0
 CONNECT_TIMEOUT = 15.0

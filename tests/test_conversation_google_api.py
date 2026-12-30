@@ -298,6 +298,7 @@ def test_clean_schema_strips_empty_enum_values():
         ("gemini-3-pro-preview", "medium", {"thinkingLevel": "low"}),
         ("gemini-3-pro-preview", "high", {"thinkingLevel": "high"}),
         ("gemini-3-flash-preview", "minimal", {"thinkingLevel": "minimal"}),
+        ("gemini-3.5-flash-lite", "medium", {"thinkingLevel": "medium"}),
         ("gemini-3.1-pro-preview", "medium", {"thinkingLevel": "medium"}),
         ("gemini-4-neon", "none", {"thinkingLevel": "low"}),
         ("gemini-4-neon", "medium", {"thinkingLevel": "medium"}),
@@ -981,6 +982,7 @@ def test_price_rows_match_the_pricing_page_read_on_2026_11_25():
         "gemini-2.5-flash-lite": (0.10, 0.40, 0.01),
         "gemini-3.1-pro-preview": (2.00, 12.00, 0.20),
         "gemini-3.1-flash-lite": (0.25, 1.50, 0.025),
+        "gemini-3.5-flash-lite": (0.30, 2.50, 0.03),
         "gemini-3-flash-preview": (0.50, 3.00, 0.05),
     }
     for model, (inp, out, cached) in rows.items():
@@ -1004,3 +1006,21 @@ async def test_live_smoke():  # pragma: no cover
     engine = GoogleAPIEngine({"model": "gemini-2.5-flash-lite", "max_tokens": 32})
     result = await engine.complete([{"role": "user", "content": "Say ok."}])
     assert result.message["content"]
+
+
+def test_default_model_and_thought_signatures():
+    engine = GoogleAPIEngine({})
+    assert engine.model == "gemini-3.5-flash-lite"
+    messages = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {"id": "call_a", "function": {"name": "lookup", "arguments": "{}"}}
+            ],
+        }
+    ]
+    _, contents = wire.to_contents(messages, model=engine.model)
+    assert contents[1]["parts"][0]["thoughtSignature"] == wire.DUMMY_SIGNATURE
+    messages[0]["tool_calls"][0]["thought_signature"] = "signed"
+    _, contents = wire.to_contents(messages, model=engine.model)
+    assert contents[1]["parts"][0]["thoughtSignature"] == "signed"

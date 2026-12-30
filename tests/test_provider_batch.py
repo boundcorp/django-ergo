@@ -1070,7 +1070,7 @@ async def test_strict_output_reconciliation(adapter_cls, asynchronous, ids):
         return await result if asynchronous else result
 
     if ids in (["a", "a"], ["foreign"]):
-        with pytest.raises(ProviderBatchError, match="duplicate|unknown"):
+        with pytest.raises(ProviderBatchError, match=r"duplicate|unknown"):
             await execute()
     else:
         result = await execute()
@@ -1427,7 +1427,7 @@ async def test_fake_output_reconciliation(asynchronous, case):
         )
 
     if case in {"duplicate", "unknown"}:
-        with pytest.raises(ProviderBatchError, match="duplicate|unknown"):
+        with pytest.raises(ProviderBatchError, match=r"duplicate|unknown"):
             await execute()
     else:
         collected = await execute()
@@ -1925,7 +1925,7 @@ async def test_fake_batch_client_asubmit_batch_async_spend_hook_parity():
     )
     assert res.ok is True
     assert events == [
-        ("before", "provider_batch", "gemini-2.5-flash"),
+        ("before", "provider_batch", "gemini-3.5-flash-lite"),
         ("after", "async-res-1"),
     ]
 

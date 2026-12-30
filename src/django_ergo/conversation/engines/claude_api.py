@@ -224,7 +224,7 @@ class ClaudeAPIEngine(StoredMessagesMixin, Engine):
             config.get("context_window")
             or (1_000_000 if str(config.get("model", "")).endswith("[1m]") else 200_000)
         )
-        self.model = config.get("model", "claude-3-5-sonnet-20241022")
+        self.model = config.get("model", "claude-sonnet-5-5")
         self.api_key = config.get("api_key")
         self.api_key_env = str(config.get("api_key_env") or "").strip()
         self.base_url = effective_anthropic_base_url(

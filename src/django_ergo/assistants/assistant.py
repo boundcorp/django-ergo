@@ -62,7 +62,7 @@ DEFAULT_MAX_VALIDATION_RETRIES = 2
 DEFAULT_TIER_MODELS: Mapping[str, str] = MappingProxyType(
     {
         "small": "google/gemini-2.5-flash-lite",
-        "medium": "google/gemini-2.5-flash",
+        "medium": "google/gemini-3.5-flash-lite",
         "large": "claude/claude-sonnet-5-5",
         "xlarge": "claude/claude-opus-5-5",
     }
