@@ -7,6 +7,7 @@ from django.apps import apps
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core.management import call_command
+from django.core.management.sql import emit_post_migrate_signal
 from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 from django.utils import timezone
@@ -27,7 +28,11 @@ def _historical_database():
         if node[0] not in {*SPLITS, "django_ergo", "ergo_assistants"}
     ] + [("django_ergo", "0077_decisioncall")]
     executor.migrate(targets)
-    return executor.loader.project_state(targets).apps
+    historical = executor.loader.project_state(targets).apps
+    # A real legacy migrate also initializes sites, content types and permissions.
+    # Seed that completed state before comparing the upgrade with the old DB.
+    emit_post_migrate_signal(0, False, connection.alias, apps=historical)
+    return historical
 
 
 def _seed(historical):
@@ -103,14 +108,14 @@ def _seed(historical):
     user.groups.add(group)
     for names in SPLITS.values():
         for name in names:
-            ct = content_type.objects.create(
+            ct, _ = content_type.objects.get_or_create(
                 app_label="django_ergo", model=name.lower()
             )
             for action in ("add", "change", "delete", "view"):
-                perm = permission.objects.create(
+                perm, _ = permission.objects.get_or_create(
                     content_type=ct,
                     codename=action + "_" + name.lower(),
-                    name=action + " " + name,
+                    defaults={"name": action + " " + name},
                 )
                 if action == "view":
                     user.user_permissions.add(perm)
