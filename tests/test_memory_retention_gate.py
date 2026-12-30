@@ -463,3 +463,29 @@ def test_hindsight_plugin_privacy_skips_before_retention_gate(
         memory_events[-1]["outcome"],
         memory_events[-1]["reason"],
     ) == ("retain", "skipped", "privacy")
+
+
+def test_approved_private_bank_bypasses_decisions(monkeypatch, settings):
+    from django_ergo.bots import pools
+    from tests.test_model_pools import registry_of
+    from tests.test_model_pools_acceptance import MEMORY_POLICY
+
+    settings.HINDSIGHT_URL = "http://hindsight.test:8888"
+    _, bots = registry_of(MEMORY_POLICY)
+    client = FakeDecisionClient()
+    plugin = memory.HindsightMemoryPlugin(
+        bots["devbox"],
+        {
+            "bank": "personal-memory",
+            "retention_gate_client": client,
+            "retention_gate_persist": False,
+        },
+    )
+    plugin.on_load()
+    queued = []
+    monkeypatch.setattr(memory._pool, "submit", lambda *args: queued.append(args))
+    with pools.origin_scope(["personal"]):
+        asyncio.run(plugin.after_turn(_session(), "Private turn", _turn_result()))
+    assert not client.calls
+    assert len(queued) == 1
+    assert queued[0][1] == "personal-memory"

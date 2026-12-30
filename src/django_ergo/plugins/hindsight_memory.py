@@ -1797,9 +1797,12 @@ class HindsightMemoryPlugin(BotPlugin):
         content = f"User: {message}"
         if reply:
             content += f"\nAssistant: {reply}"
-        if self._privacy(session)[0]:
+        refusal, origin = self._privacy(session)
+        if refusal:
             self._skip_retain("privacy")
             return
-        if not await self._passes_retention_gate(session, message, content):
+        if not origin and not await self._passes_retention_gate(
+            session, message, content
+        ):
             return
         self._retain(session, content, document_id=f"ergonaut-turn-{result.call.pk}")

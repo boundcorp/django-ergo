@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 from django.core.management.base import BaseCommand
 from django.core.management.base import CommandError
@@ -11,6 +12,8 @@ from django_ergo.bots import webhooks
 from django_ergo.bots.tags import backfill_auto_tags
 from django_ergo.decisions.constants import DEFAULT_MAX_QUESTIONS_PER_BATCH
 from django_ergo.decisions.constants import MAX_QUESTIONS_PER_REQUEST
+
+logger = logging.getLogger(__name__)
 
 
 def _load_registry_hints():
@@ -23,6 +26,10 @@ def _load_registry_hints():
 
         return load_registry(find_setup())
     except Exception:  # noqa: BLE001 - standalone django-ergo projects may not have ergonaut
+        logger.warning(
+            "Could not load bot registry; private-safe backfill will skip unresolved bots",
+            exc_info=True,
+        )
         return None
 
 
@@ -92,6 +99,7 @@ class Command(BaseCommand):
             limit=limit,
             batch_size=batch_size,
             allow_private=options["allow_private"],
+            fail_closed_on_missing_bot=not options["allow_private"],
         )
         if options["json"]:
             self.stdout.write(json.dumps(summary.to_dict(), indent=2, sort_keys=True))

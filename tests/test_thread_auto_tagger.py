@@ -223,41 +223,11 @@ def test_auto_tag_session_preserves_worker_and_user_tags_and_updated_at():
         client=client,
         persist=False,
     )
-    # Only missing key ('priority') was queried and written.
-    assert seen_questions == [{"priority"}]
-    assert added == ["priority:urgent"]
+    assert seen_questions == []
+    assert added == []
     session.refresh_from_db()
-    assert session.tags == ["kind:fix", "priority:urgent", "project:storytime"]
+    assert session.tags == ["kind:fix", "project:storytime"]
     assert session.updated_at == before_updated
-
-    # Verify sources: user & worker-derived untouched, new tag has source='derived'.
-    assert (
-        ThreadTag.objects.get(
-            session=session, key="kind", removed_at__isnull=True
-        ).source
-        == "user"
-    )
-    assert (
-        ThreadTag.objects.get(
-            session=session, key="project", removed_at__isnull=True
-        ).source
-        == "derived"
-    )
-    prio_row = ThreadTag.objects.get(
-        session=session, key="priority", removed_at__isnull=True
-    )
-    assert prio_row.source == "derived"
-    assert prio_row.value == "urgent"
-
-    # Re-running when all target keys exist does zero client calls.
-    added_again = auto_tag_session(
-        session,
-        known_projects=["storytime", "django-ergo"],
-        client=client,
-        persist=False,
-    )
-    assert added_again == []
-    assert len(client.calls) == 1
 
 
 def test_auto_tag_session_fail_safe_when_unconfigured_or_error(monkeypatch):
@@ -412,11 +382,11 @@ def test_backfill_auto_tags_respects_existing_dry_run_limit_and_bot_hints():
     )
     assert dry.dry_run is True
     assert dry.scanned == 4
-    assert dry.skipped_already_tagged == 1
+    assert dry.skipped_already_tagged == 2
     assert dry.skipped_private == 1
-    assert dry.eligible == 2
-    assert dry.tagged_sessions == 2
-    assert set(dry.applied) == {str(s_worker.pk), str(s_new.pk)}
+    assert dry.eligible == 1
+    assert dry.tagged_sessions == 1
+    assert set(dry.applied) == {str(s_new.pk)}
     s_worker.refresh_from_db()
     s_new.refresh_from_db()
     assert s_worker.tags == ["project:storytime"]
@@ -432,15 +402,17 @@ def test_backfill_auto_tags_respects_existing_dry_run_limit_and_bot_hints():
         persist=False,
         replay_cache=cache,
     )
-    assert applied.tagged_sessions == 2
+    assert applied.tagged_sessions == 1
     assert len(client.calls) == 1
     s_worker.refresh_from_db()
     s_new.refresh_from_db()
-    assert s_worker.tags == ["kind:fix", "priority:high", "project:storytime"]
+    assert s_worker.tags == ["project:storytime"]
     assert s_new.tags == ["kind:fix", "priority:high", "project:pds"]
 
 
 def test_auto_tag_sessions_management_command(monkeypatch):
+    import django_ergo.management.commands.auto_tag_sessions  # noqa: F401
+
     user = User.objects.create_user(username="autotag-cli")
     s1 = _make_session(user, bot_name="cli_bot", title="Investigate slow query")
     _make_session(user, bot_name="other_bot", title="Other bot thread")
@@ -528,3 +500,139 @@ def test_schedule_auto_tag_session_lifecycle_guards(monkeypatch):
         assert schedule_auto_tag_session(bot, thread, ok_result) is True
     assert len(submitted) == 1
     assert isinstance(ThreadAutoTaggerDecision(), ThreadAutoTaggerDecision)
+
+
+@pytest.mark.parametrize("mode", ["single", "backfill"])
+def test_worker_tag_created_during_classification_blocks_all_writes(mode):
+    user = User.objects.create_user(username=f"race-{mode}")
+    session = _make_session(user)
+
+    def handler(input_data, questions, model):
+        derive_project_tag(session, "worker-project")
+        return {
+            key: ChoiceAnswer(
+                choice="fix" if key.endswith("kind") else "high",
+                probabilities={"fix" if key.endswith("kind") else "high": 0.9},
+                confidence=0.9,
+            )
+            for key in questions
+        }
+
+    client = FakeDecisionClient(handler=handler)
+    if mode == "single":
+        assert auto_tag_session(session, client=client, persist=False) == []
+    else:
+        result = backfill_auto_tags([session], client=client, persist=False)
+        assert result.tags_added == 0
+    session.refresh_from_db()
+    assert session.tags == ["project:worker-project"]
+    assert len(client.calls) == 1
+
+
+@pytest.mark.parametrize("worker_kind", ["worker", "tag"])
+def test_worker_backed_sessions_are_never_auto_tagged(worker_kind, monkeypatch):
+    from django_ergo.conversation.models import Worker
+
+    user = User.objects.create_user(username=f"eligible-{worker_kind}")
+    session = _make_session(user)
+    if worker_kind == "worker":
+        Worker.objects.create(
+            session=session, bot_name="helper", title="job", function="task:x"
+        )
+    else:
+        derive_project_tag(session, "worker-project")
+    client = FakeDecisionClient()
+    assert auto_tag_session(session, client=client, persist=False) == []
+    result = backfill_auto_tags([session], client=client, persist=False)
+    assert result.skipped_already_tagged == 1
+    assert result.tags_added == 0
+    monkeypatch.setattr(
+        tags_mod._auto_tag_pool, "submit", lambda *a: pytest.fail("scheduled")
+    )
+    turn = SimpleNamespace(
+        error="", needs_approval=False, text="done", call=SimpleNamespace(request="hi")
+    )
+    with override_settings(DJANGO_ERGO={"DECISIONS_API_KEY": "key"}):
+        assert not schedule_auto_tag_session(None, session, turn)
+    assert not client.calls
+    assert not ThreadTag.objects.filter(
+        session=session, actor=tags_mod.AUTO_TAG_ACTOR
+    ).exists()
+
+
+def test_backfill_bot_policy_and_missing_registry_fail_closed(monkeypatch):
+    from tests.test_model_pools import POOLS
+    from tests.test_model_pools import registry_of
+
+    user = User.objects.create_user(username="private-backfill")
+    session = _make_session(user, bot_name="devbox")
+    policy = POOLS.replace(
+        "private_pools:", "privacy:\n  personal:\n    bots: [devbox]\nprivate_pools:"
+    )
+    registry, _ = registry_of(policy)
+    client = FakeDecisionClient()
+    result = backfill_auto_tags(
+        [session], hints_by_bot=registry, client=client, persist=False
+    )
+    assert result.skipped_private == 1
+    assert not client.calls
+    monkeypatch.setattr(
+        "django_ergo.management.commands.auto_tag_sessions._load_registry_hints",
+        lambda: None,
+    )
+    monkeypatch.setattr(
+        "django_ergo.decisions.client.resolve_decisions_api_key", lambda: "key"
+    )
+    monkeypatch.setattr(
+        "django_ergo.decisions.thread_tagger.classify_threads_batch",
+        lambda *a, **k: pytest.fail("private session classified"),
+    )
+    out = io.StringIO()
+    call_command("auto_tag_sessions", "--bot", "devbox", "--json", stdout=out)
+    assert json.loads(out.getvalue())["skipped_private"] == 1
+    assert not ThreadTag.objects.filter(session=session).exists()
+
+
+def test_backfill_chunks_and_bounded_messages(monkeypatch):
+    user = User.objects.create_user(username="chunks")
+    sessions = [_make_session(user, user_text="opening") for _ in range(51)]
+    for session in sessions:
+        for seq in range(2, 10):
+            msg = SessionMessage.objects.create(
+                session=session, role=SessionMessageRole.USER, sequence=seq
+            )
+            MessageBlock.objects.create(
+                message=msg,
+                block_type=ContentBlockType.TEXT,
+                sequence=1,
+                text=f"message-{seq}",
+            )
+    calls = []
+    original = tags_mod._session_messages_for_tagging
+
+    def bounded(session, maximum):
+        messages = original(session, maximum)
+        assert len(messages) <= 6
+        return messages
+
+    monkeypatch.setattr(tags_mod, "_session_messages_for_tagging", bounded)
+
+    def handler(input_data, questions, model):
+        calls.append(ThreadTag.objects.filter(actor=tags_mod.AUTO_TAG_ACTOR).count())
+        return {
+            key: ChoiceAnswer(
+                choice="fix" if key.endswith("kind") else "high",
+                probabilities={"fix" if key.endswith("kind") else "high": 0.9},
+                confidence=0.9,
+            )
+            for key in questions
+        }
+
+    result = backfill_auto_tags(
+        ConversationSession.objects.filter(pk__in=[s.pk for s in sessions]),
+        client=FakeDecisionClient(handler=handler),
+        persist=False,
+        batch_size=150,
+    )
+    assert result.tagged_sessions == 51
+    assert len(calls) == 2 and calls[0] == 0 and calls[1] == 100
