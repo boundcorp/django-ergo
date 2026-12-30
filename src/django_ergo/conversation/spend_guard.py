@@ -952,6 +952,17 @@ async def check_unguarded_dispatch():
         raise SpendDenied(problem)
 
 
+async def check_private_dispatch():
+    """Honor global paid-dispatch controls for separately metered private pools."""
+    if is_zero_cash_mode():
+        raise SpendDenied(ZERO_CASH_DENY_REASON)
+    problem = await sync_to_async(paid_dispatch_problem, thread_sensitive=True)(
+        legacy=False
+    )
+    if problem:
+        raise SpendDenied(problem)
+
+
 async def check_transcription_dispatch(
     *,
     data_len: int,
