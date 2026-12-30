@@ -4,6 +4,7 @@ Tool modules only need ``bot_tool`` (and ``bot_task``, ``page_action``) from her
 stays light. The runtime lives in ``django_ergo.bots.runtime``.
 """
 
+from django_ergo.bots.tools import BotContext
 from django_ergo.bots.tools import ToolContext
 from django_ergo.bots.tools import bot_context
 from django_ergo.bots.tools import bot_task
@@ -13,6 +14,7 @@ from django_ergo.conversation.images import ToolImage
 from django_ergo.conversation.images import ToolResult
 
 __all__ = [
+    "BotContext",
     "BotTable",
     "ToolContext",
     "ToolImage",
