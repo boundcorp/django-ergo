@@ -1018,6 +1018,27 @@ def _normalize_context_sections(raw_sections: Any, *, include_text: bool) -> lis
     return normalized
 
 
+def _normalize_context_native_messages(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or (count := _non_bool_int(raw.get("count"))) is None:
+        return None
+    return {"count": count, "first_sequence": _non_bool_int(raw.get("first_sequence"))}
+
+
+def _normalize_context_compaction(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out = {
+        "id": raw.get("id") if isinstance(raw.get("id"), str) else None,
+        "upto_sequence": _non_bool_int(raw.get("upto_sequence")),
+        "message_count": _non_bool_int(raw.get("message_count")),
+        "reason": raw.get("reason") if isinstance(raw.get("reason"), str) else "",
+        "created_at": raw.get("created_at") if isinstance(raw.get("created_at"), str) else "",
+    }
+    if "summary" in raw:
+        out["summary"] = raw["summary"] if isinstance(raw["summary"], str) else ""
+    return out
+
+
 def _build_context_out(call: StructuredCall, raw_context: Any, *, include_text: bool) -> dict[str, Any] | None:
     """Normalize a call's stored context snapshot for API responses."""
     if not isinstance(raw_context, dict):
@@ -1050,6 +1071,11 @@ def _build_context_out(call: StructuredCall, raw_context: Any, *, include_text: 
             "prompt_chars",
             "tool_count",
             "compaction",
+            "native_messages",
+            "context_window",
+            "estimated_tokens",
+            "compact_at_tokens",
+            "stubbed_results",
         }
     }
     if section_tokens_by_title is not None:
@@ -1061,8 +1087,12 @@ def _build_context_out(call: StructuredCall, raw_context: Any, *, include_text: 
     if (tool_count := _non_bool_int(raw_context.get("tool_count"))) is not None:
         out["tool_count"] = tool_count
     if "compaction" in raw_context:
-        compaction = raw_context["compaction"]
-        out["compaction"] = compaction if isinstance(compaction, dict) else None
+        out["compaction"] = _normalize_context_compaction(raw_context["compaction"])
+    if "native_messages" in raw_context:
+        out["native_messages"] = _normalize_context_native_messages(raw_context["native_messages"])
+    for key in ("context_window", "estimated_tokens", "compact_at_tokens", "stubbed_results"):
+        if key in raw_context:
+            out[key] = _non_bool_int(raw_context[key])
     out["sections"] = sections
     out["section_tokens"] = section_tokens
     # The turn's total over all its requests; request_tokens is the largest single one.

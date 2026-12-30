@@ -533,3 +533,18 @@ async def test_delegated_fallback_compaction_refreshes_context_and_tools(
         s.get("title") == "Secret Skill Context"
         for s in (result.call.metadata.get("context") or {}).get("sections", [])
     )
+
+
+def test_compaction_pruning_skips_unhashable_block_type():
+    from django_ergo.conversation.structured import _prune_compacted_skills
+
+    retained = []
+    kit = SimpleNamespace(prune_compacted=retained.append)
+    engine = SimpleNamespace(
+        history_rows=lambda session, sequence: [
+            (1, {"type": ["text"], "text": "ignored"}),
+            (2, {"content": "valid retained message"}),
+        ]
+    )
+    _prune_compacted_skills([kit], SimpleNamespace(pk=1), engine, 2, "incoming")
+    assert retained == ["incoming\nvalid retained message"]

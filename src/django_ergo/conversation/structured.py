@@ -1967,7 +1967,8 @@ def _collect_nested_text_fields(
 
 
 def _collect_dict_text_values(block: dict[str, Any], parts: list[str]) -> None:
-    block_type = block.get("type")
+    raw_type = block.get("type")
+    block_type = raw_type if isinstance(raw_type, str) or raw_type is None else ""
     if block_type in _NON_TEXT_BLOCK_TYPES:
         return
     if block_type in _TOOL_CALL_BLOCK_TYPES or isinstance(block.get("function"), dict):

@@ -2559,7 +2559,63 @@ def test_malformed_context_metadata_is_normalized_in_context_endpoints(client, c
     ]
     assert mixed_json["section_tokens"] == 11
     assert mixed_json["active_skills"] == ["history", "pantry"]
-    assert mixed_json["compaction"] == {"id": "not-a-uuid", "upto_sequence": 3, "summary": ""}
+    assert mixed_json["compaction"] == {
+        "id": "not-a-uuid",
+        "upto_sequence": 3,
+        "message_count": None,
+        "reason": "",
+        "created_at": "",
+        "summary": "",
+    }
+
+
+@pytest.mark.django_db(transaction=True)
+def test_malformed_nested_context_is_safe_in_context_endpoints(client, cook, use_bots):
+    from django_ergo.conversation.models import ConversationSession, StructuredCall
+
+    use_bots(say("hi"))
+    session_id = post(client, "/api/bots/kitchen/root").json()["id"]
+    call = StructuredCall.objects.create(
+        user=cook,
+        session=ConversationSession.objects.get(pk=session_id),
+        kind="chat_reply",
+        metadata={
+            "context": {
+                "compaction": {
+                    "reason": {},
+                    "upto_sequence": {},
+                    "message_count": True,
+                    "created_at": [],
+                    "id": {},
+                    "summary": {},
+                },
+                "native_messages": {"count": {}, "first_sequence": []},
+                "context_window": {},
+                "estimated_tokens": True,
+                "compact_at_tokens": [],
+                "stubbed_results": "2",
+            }
+        },
+    )
+    session = client.get(f"/api/sessions/{session_id}").json()
+    session_context = next(c["context"] for c in session["calls"] if c["id"] == str(call.pk))
+    detail = client.get(f"/api/calls/{call.pk}").json()["context"]
+    response = client.get(f"/api/calls/{call.pk}/context")
+    assert response.status_code == 200
+    for context in (session_context, detail, response.json()):
+        assert context["native_messages"] is None
+        assert context["compaction"] == {
+            "id": None,
+            "upto_sequence": None,
+            "message_count": None,
+            "reason": "",
+            "created_at": "",
+            "summary": "",
+        }
+        assert all(
+            context[key] is None
+            for key in ("context_window", "estimated_tokens", "compact_at_tokens", "stubbed_results")
+        )
 
 
 @pytest.mark.django_db(transaction=True)

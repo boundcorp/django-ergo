@@ -65,15 +65,20 @@ export function ContextPanel({ call }: { call: Call }) {
                             : 'off'}
                         </p>
                       )}
-                      {context.native_messages != null && typeof context.native_messages === 'object' && (
-                        <p className="mt-1">
-                          {context.native_messages.count} native messages (oldest #
-                          {context.native_messages.first_sequence ?? '—'})
-                          {typeof context.stubbed_results === 'number' && (
-                            <> · {context.stubbed_results} tool results stubbed</>
-                          )}
-                        </p>
-                      )}
+                      {context.native_messages != null &&
+                        typeof context.native_messages === 'object' &&
+                        typeof context.native_messages.count === 'number' && (
+                          <p className="mt-1">
+                            {context.native_messages.count} native messages (oldest #
+                            {typeof context.native_messages.first_sequence === 'number'
+                              ? context.native_messages.first_sequence
+                              : '—'}
+                            )
+                            {typeof context.stubbed_results === 'number' && (
+                              <> · {context.stubbed_results} tool results stubbed</>
+                            )}
+                          </p>
+                        )}
                       {(typeof context.tool_count === 'number' ||
                         typeof context.prompt_chars === 'number' ||
                         activeSkills != null) && (
@@ -93,7 +98,7 @@ export function ContextPanel({ call }: { call: Call }) {
                       )}
                       {sections.map((section, i) => {
                         if (!section || typeof section !== 'object') return null
-                        const title = typeof section.title === 'string' ? section.title : (section.title ?? '')
+                        const title = typeof section.title === 'string' ? section.title : ''
                         const tokens = typeof section.tokens === 'number' ? section.tokens.toLocaleString() : '0'
                         const complete = section.complete ?? true
                         return (
@@ -110,11 +115,20 @@ export function ContextPanel({ call }: { call: Call }) {
                       {context.compaction && typeof context.compaction === 'object' && (
                         <details className="mt-2">
                           <summary className="cursor-pointer">
-                            Compaction through #{context.compaction.upto_sequence} · {context.compaction.message_count}{' '}
+                            Compaction through #
+                            {typeof context.compaction.upto_sequence === 'number'
+                              ? context.compaction.upto_sequence
+                              : '—'}{' '}
+                            ·{' '}
+                            {typeof context.compaction.message_count === 'number'
+                              ? context.compaction.message_count
+                              : 0}{' '}
                             messages
                           </summary>
                           <p className="my-1 text-muted">
-                            {context.compaction.reason} · {context.compaction.created_at}
+                            {[context.compaction.reason, context.compaction.created_at]
+                              .filter((value): value is string => typeof value === 'string' && value !== '')
+                              .join(' · ')}
                           </p>
                           <Markdown
                             text={typeof context.compaction.summary === 'string' ? context.compaction.summary : ''}
