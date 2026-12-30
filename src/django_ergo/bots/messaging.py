@@ -1359,6 +1359,12 @@ def finish_turn(bot: Bot, session: ConversationSession, result: TurnResult) -> N
             except Exception:
                 logger.exception("Could not write pending refusal notes")
             redispatch_waiting(session, registry=bot.registry)
+            try:
+                from django_ergo.bots.tags import schedule_auto_tag_session
+
+                schedule_auto_tag_session(bot, session, result)
+            except Exception:  # noqa: BLE001 - auto-tagging must never break finish_turn
+                logger.debug("Could not schedule thread auto-tagging", exc_info=True)
 
 
 def _handle_unanswered_reply(

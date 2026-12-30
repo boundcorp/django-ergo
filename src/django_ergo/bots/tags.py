@@ -13,26 +13,37 @@ Tags are open key-value by default. Optional ``tags:`` blocks in ``bot.yaml``
 
 from __future__ import annotations
 
+import logging
 import operator
 import re
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from dataclasses import field
 from functools import reduce
 from typing import TYPE_CHECKING
+from typing import Any
 
+from django.db import close_old_connections
 from django.db import transaction
 from django.db.models import BooleanField
+from django.db.models import Prefetch
 from django.db.models import Q
 from django.db.models.expressions import RawSQL
 from django.utils import timezone
 
 if TYPE_CHECKING:
     from collections.abc import Collection
+    from collections.abc import Iterable
+    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from django.db.models import QuerySet
 
     from django_ergo.conversation.models import ConversationSession
+
+logger = logging.getLogger(__name__)
+_auto_tag_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ergo-auto-tag")
 
 KEY_PATTERN = re.compile(r"\A[a-z0-9][a-z0-9._-]{0,63}\Z")
 KEY_MAX = 64
@@ -672,3 +683,529 @@ def filter_sessions(qs: QuerySet, tags: str | Sequence[str] | None = None) -> Qu
     for clause in clauses:
         qs = qs.filter(_clause_q(clause))
     return qs
+
+
+# -- Decisions-backed thread auto-tagging --------------------------------------
+
+
+@dataclass(frozen=True)
+class AutoTagBackfillResult:
+    """Summary returned by :func:`backfill_auto_tags`."""
+
+    scanned: int = 0
+    eligible: int = 0
+    tagged_sessions: int = 0
+    tags_added: int = 0
+    skipped_already_tagged: int = 0
+    skipped_empty: int = 0
+    skipped_private: int = 0
+    failed_or_fallback: int = 0
+    dry_run: bool = False
+    applied: dict[str, list[str]] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scanned": self.scanned,
+            "eligible": self.eligible,
+            "tagged_sessions": self.tagged_sessions,
+            "tags_added": self.tags_added,
+            "skipped_already_tagged": self.skipped_already_tagged,
+            "skipped_empty": self.skipped_empty,
+            "skipped_private": self.skipped_private,
+            "failed_or_fallback": self.failed_or_fallback,
+            "dry_run": self.dry_run,
+            "applied": dict(self.applied),
+        }
+
+
+def _is_privacy_restricted(session: ConversationSession, bot: Any = None) -> bool:
+    from django_ergo.bots import pools
+
+    if pools.session_origin(session):
+        return True
+    if bot is not None and getattr(bot, "providers", None) is not None:
+        return bool(pools.bot_policy_names(bot))
+    return False
+
+
+def _active_tag_keys(session: ConversationSession) -> set[str]:
+    prefetched = getattr(session, "_active_thread_tags", None)
+    if prefetched is not None:
+        return {row.key for row in prefetched}
+    from django_ergo.conversation.models import ThreadTag
+
+    return set(
+        ThreadTag.objects.filter(session=session, removed_at__isnull=True).values_list(
+            "key", flat=True
+        )
+    )
+
+
+def _session_messages_for_tagging(
+    session: ConversationSession, max_messages: int
+) -> list[Any]:
+    cache = getattr(session, "_prefetched_objects_cache", None) or {}
+    if "messages" in cache:
+        msgs = sorted(cache["messages"], key=lambda m: m.sequence)
+        return msgs[:max_messages]
+    return list(
+        session.messages.prefetch_related("content_blocks").order_by("sequence")[
+            :max_messages
+        ]
+    )
+
+
+def build_session_tag_text(
+    session: ConversationSession,
+    *,
+    initial_message: str = "",
+    assistant_reply: str = "",
+    max_messages: int = 6,
+    max_chars: int = 4000,
+) -> str:
+    """Render concise session metadata + opening transcript for auto-tagging."""
+    parts: list[str] = []
+    if getattr(session, "bot_name", ""):
+        parts.append(f"Bot: {session.bot_name}")
+    meta = getattr(session, "metadata", None) or {}
+    title = (getattr(session, "user_title", None) or meta.get("title") or "").strip()
+    if title:
+        parts.append(f"Title: {title}")
+
+    transcript_lines: list[str] = []
+    for msg in _session_messages_for_tagging(session, max_messages):
+        text_chunks = [
+            block.text.strip()
+            for block in msg.content_blocks.all()
+            if block.block_type == "text" and block.text and block.text.strip()
+        ]
+        if text_chunks:
+            transcript_lines.append(f"{msg.role}: {' '.join(text_chunks)}")
+    if not transcript_lines:
+        if initial_message.strip():
+            transcript_lines.append(f"user: {initial_message.strip()}")
+        if assistant_reply.strip():
+            transcript_lines.append(f"assistant: {assistant_reply.strip()}")
+    if not title and not transcript_lines:
+        return ""
+    parts.extend(transcript_lines)
+    combined = "\n".join(parts).strip()
+    return combined[:max_chars]
+
+
+def _resolve_session_hints(
+    session: ConversationSession,
+    *,
+    bot: Any = None,
+    hints: TagHints | None = None,
+    hints_by_bot: Mapping[str, TagHints] | Any = None,
+) -> TagHints:
+    if hints is not None:
+        return hints
+    bot_name = str(getattr(session, "bot_name", "") or "")
+    if bot is not None and getattr(bot, "name", "") == bot_name:
+        return tag_hints_for(bot)
+    if hints_by_bot is not None and bot_name:
+        if isinstance(hints_by_bot, dict):
+            found = hints_by_bot.get(bot_name)
+            return found if isinstance(found, TagHints) else TagHints()
+        if hasattr(hints_by_bot, "get"):
+            registry_bot = hints_by_bot.get(bot_name)
+            if registry_bot is not None:
+                return tag_hints_for(registry_bot)
+            reg_hints = getattr(hints_by_bot, "tag_hints", None)
+            if isinstance(reg_hints, TagHints):
+                return reg_hints
+    return tag_hints_for(bot) if bot is not None else TagHints()
+
+
+def _apply_predicted_tags(  # noqa: PLR0913
+    session: ConversationSession,
+    predicted_tags: Sequence[str],
+    *,
+    missing_keys: Collection[str],
+    hints: TagHints,
+    actor: str,
+    reason: str,
+) -> list[str]:
+    if not predicted_tags:
+        return []
+    still_missing = set(missing_keys) - _active_tag_keys(session)
+    to_add = [tag for tag in predicted_tags if parse_tag(tag)[0] in still_missing]
+    if not to_add:
+        return []
+    try:
+        set_tags(
+            session,
+            add=to_add,
+            source="derived",
+            actor=actor,
+            reason=reason,
+            hints=hints,
+            exclusive_keys=tuple(sorted(still_missing)),
+        )
+    except TagError:
+        logger.debug(
+            "Skipped auto-tags for session %s due to tag rule/precedence",
+            getattr(session, "pk", ""),
+            exc_info=True,
+        )
+        return []
+    return to_add
+
+
+def auto_tag_session(  # noqa: PLR0913
+    session: ConversationSession,
+    *,
+    bot: Any = None,
+    hints: TagHints | None = None,
+    known_projects: Sequence[str] = (),
+    client: Any = None,
+    actor: str = "decisions:thread_auto_tagger",
+    reason: str = "auto-tagged via Decisions API",
+    initial_message: str = "",
+    assistant_reply: str = "",
+    confidence_threshold: float | None = None,
+    persist: bool = True,
+    replay_cache: Any = None,
+    allow_private: bool = False,
+    timeout_seconds: float | None = None,
+) -> list[str]:
+    """Auto-assign missing ``kind``, ``priority``, and ``project`` tags on ``session``.
+
+    Never overwrites existing human, agent, or worker-derived tags, and fails
+    safe (returning ``[]``) when Decisions API is unconfigured or unavailable.
+    """
+    from django_ergo.decisions.client import resolve_decisions_api_key
+    from django_ergo.decisions.thread_tagger import AUTO_TAG_KEYS
+    from django_ergo.decisions.thread_tagger import DEFAULT_TAG_CONFIDENCE_THRESHOLD
+    from django_ergo.decisions.thread_tagger import build_thread_tag_questions
+    from django_ergo.decisions.thread_tagger import classify_thread_tags
+
+    if not allow_private and _is_privacy_restricted(session, bot):
+        return []
+    if client is None and not resolve_decisions_api_key():
+        return []
+    try:
+        effective_hints = _resolve_session_hints(session, bot=bot, hints=hints)
+        missing_keys = [k for k in AUTO_TAG_KEYS if k not in _active_tag_keys(session)]
+        questions = (
+            build_thread_tag_questions(
+                effective_hints,
+                include_keys=missing_keys,
+                known_projects=known_projects,
+            )
+            if missing_keys
+            else {}
+        )
+        text = (
+            build_session_tag_text(
+                session,
+                initial_message=initial_message,
+                assistant_reply=assistant_reply,
+            )
+            if questions
+            else ""
+        )
+        if not text:
+            return []
+        prediction = classify_thread_tags(
+            text,
+            hints=effective_hints,
+            include_keys=list(questions.keys()),
+            known_projects=known_projects,
+            client=client,
+            user=getattr(session, "user", None),
+            confidence_threshold=(
+                DEFAULT_TAG_CONFIDENCE_THRESHOLD
+                if confidence_threshold is None
+                else confidence_threshold
+            ),
+            persist=persist,
+            replay_cache=replay_cache,
+            timeout_seconds=timeout_seconds,
+            metadata={
+                "bot": getattr(session, "bot_name", ""),
+                "session_id": str(getattr(session, "pk", "")),
+            },
+        )
+        if prediction.used_fallback or not prediction.tags:
+            return []
+        return _apply_predicted_tags(
+            session,
+            prediction.tags,
+            missing_keys=missing_keys,
+            hints=effective_hints,
+            actor=actor,
+            reason=reason,
+        )
+    except Exception:  # noqa: BLE001 - auto-tagging must never break callers
+        logger.warning(
+            "auto_tag_session failed for session %s",
+            getattr(session, "pk", ""),
+            exc_info=True,
+        )
+        return []
+
+
+def backfill_auto_tags(  # noqa: C901, PLR0912, PLR0913, PLR0915
+    sessions: Iterable[ConversationSession] | QuerySet | None = None,
+    *,
+    bot: Any = None,
+    bot_name: str = "",
+    hints_by_bot: Mapping[str, TagHints] | Any = None,
+    known_projects: Sequence[str] = (),
+    client: Any = None,
+    dry_run: bool = False,
+    limit: int | None = None,
+    batch_size: int = 900,
+    actor: str = "decisions:thread_auto_tagger",
+    reason: str = "batch auto-tagged via Decisions API",
+    confidence_threshold: float | None = None,
+    persist: bool = True,
+    replay_cache: Any = None,
+    allow_private: bool = False,
+    timeout_seconds: float | None = None,
+) -> AutoTagBackfillResult:
+    """Batch-classify and apply missing auto-tags across multiple sessions."""
+    from django_ergo.conversation import roles
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import ThreadTag
+    from django_ergo.decisions.client import resolve_decisions_api_key
+    from django_ergo.decisions.thread_tagger import AUTO_TAG_KEYS
+    from django_ergo.decisions.thread_tagger import DEFAULT_TAG_CONFIDENCE_THRESHOLD
+    from django_ergo.decisions.thread_tagger import ThreadTagCandidate
+    from django_ergo.decisions.thread_tagger import build_thread_tag_questions
+    from django_ergo.decisions.thread_tagger import classify_threads_batch
+
+    if sessions is None:
+        qs = ConversationSession.objects.exclude(
+            metadata__bot_role__in=list(roles.TOP)
+        ).order_by("-created_at")
+        if bot_name:
+            qs = qs.filter(bot_name=bot_name)
+        if limit is not None:
+            qs = qs[: max(0, int(limit))]
+        session_list = list(
+            qs.select_related("user").prefetch_related(
+                "messages__content_blocks",
+                Prefetch(
+                    "thread_tags",
+                    queryset=ThreadTag.objects.filter(removed_at__isnull=True),
+                    to_attr="_active_thread_tags",
+                ),
+            )
+        )
+    elif hasattr(sessions, "select_related"):
+        qs = sessions
+        if bot_name:
+            qs = qs.filter(bot_name=bot_name)
+        if limit is not None:
+            qs = qs[: max(0, int(limit))]
+        session_list = list(
+            qs.select_related("user").prefetch_related(
+                "messages__content_blocks",
+                Prefetch(
+                    "thread_tags",
+                    queryset=ThreadTag.objects.filter(removed_at__isnull=True),
+                    to_attr="_active_thread_tags",
+                ),
+            )
+        )
+    else:
+        session_list = list(sessions)
+        if bot_name:
+            session_list = [s for s in session_list if s.bot_name == bot_name]
+        if limit is not None:
+            session_list = session_list[: max(0, int(limit))]
+
+    scanned = len(session_list)
+    if not scanned or (client is None and not resolve_decisions_api_key()):
+        return AutoTagBackfillResult(
+            scanned=scanned,
+            failed_or_fallback=scanned if scanned else 0,
+            dry_run=dry_run,
+        )
+
+    skipped_private = 0
+    skipped_already_tagged = 0
+    skipped_empty = 0
+    pending: list[
+        tuple[ConversationSession, TagHints, list[str], ThreadTagCandidate]
+    ] = []
+
+    for session in session_list:
+        if not allow_private and _is_privacy_restricted(session, bot):
+            skipped_private += 1
+            continue
+        existing_keys = _active_tag_keys(session)
+        missing_keys = [k for k in AUTO_TAG_KEYS if k not in existing_keys]
+        if not missing_keys:
+            skipped_already_tagged += 1
+            continue
+        effective_hints = _resolve_session_hints(
+            session, bot=bot, hints_by_bot=hints_by_bot
+        )
+        questions = build_thread_tag_questions(
+            effective_hints,
+            include_keys=missing_keys,
+            known_projects=known_projects,
+        )
+        if not questions:
+            skipped_empty += 1
+            continue
+        text = build_session_tag_text(session)
+        if not text:
+            skipped_empty += 1
+            continue
+        candidate = ThreadTagCandidate(
+            session_id=str(session.pk),
+            text=text,
+            hints=effective_hints,
+            include_keys=tuple(questions.keys()),
+            known_projects=tuple(known_projects),
+            user=getattr(session, "user", None),
+        )
+        pending.append((session, effective_hints, missing_keys, candidate))
+
+    eligible = len(pending)
+    if not pending:
+        return AutoTagBackfillResult(
+            scanned=scanned,
+            eligible=0,
+            skipped_already_tagged=skipped_already_tagged,
+            skipped_empty=skipped_empty,
+            skipped_private=skipped_private,
+            dry_run=dry_run,
+        )
+
+    predictions = classify_threads_batch(
+        [item[3] for item in pending],
+        client=client,
+        confidence_threshold=(
+            DEFAULT_TAG_CONFIDENCE_THRESHOLD
+            if confidence_threshold is None
+            else confidence_threshold
+        ),
+        batch_size=batch_size,
+        persist=persist,
+        replay_cache=replay_cache,
+        timeout_seconds=timeout_seconds,
+        metadata={"source": "backfill_auto_tags"},
+    )
+
+    tagged_sessions = 0
+    tags_added = 0
+    failed_or_fallback = 0
+    applied: dict[str, list[str]] = {}
+    for (session, effective_hints, missing_keys, _cand), prediction in zip(
+        pending, predictions, strict=True
+    ):
+        if prediction.used_fallback or not prediction.tags:
+            failed_or_fallback += 1
+            continue
+        if dry_run:
+            tagged_sessions += 1
+            tags_added += len(prediction.tags)
+            applied[str(session.pk)] = list(prediction.tags)
+            continue
+        added = _apply_predicted_tags(
+            session,
+            prediction.tags,
+            missing_keys=missing_keys,
+            hints=effective_hints,
+            actor=actor,
+            reason=reason,
+        )
+        if added:
+            tagged_sessions += 1
+            tags_added += len(added)
+            applied[str(session.pk)] = added
+        else:
+            skipped_already_tagged += 1
+
+    return AutoTagBackfillResult(
+        scanned=scanned,
+        eligible=eligible,
+        tagged_sessions=tagged_sessions,
+        tags_added=tags_added,
+        skipped_already_tagged=skipped_already_tagged,
+        skipped_empty=skipped_empty,
+        skipped_private=skipped_private,
+        failed_or_fallback=failed_or_fallback,
+        dry_run=dry_run,
+        applied=applied,
+    )
+
+
+def _run_auto_tag_background(
+    session_pk: Any,
+    bot: Any,
+    initial_message: str,
+    assistant_reply: str,
+) -> None:
+    try:
+        from django_ergo.conversation.models import ConversationSession
+
+        session = ConversationSession.objects.select_related("user").get(pk=session_pk)
+        auto_tag_session(
+            session,
+            bot=bot,
+            initial_message=initial_message,
+            assistant_reply=assistant_reply,
+        )
+    except Exception:  # noqa: BLE001 - background auto-tagging never breaks turns
+        logger.debug("Background auto-tagging failed for %s", session_pk, exc_info=True)
+    finally:
+        close_old_connections()
+
+
+def schedule_auto_tag_session(
+    bot: Any,
+    session: ConversationSession,
+    result: Any,
+) -> bool:
+    """Schedule non-blocking auto-tagging after a successful thread turn."""
+    from django_ergo.conversation import roles
+    from django_ergo.decisions.client import resolve_decisions_api_key
+
+    turn_ok = (
+        result is not None
+        and not getattr(result, "error", "")
+        and not getattr(result, "needs_approval", False)
+        and getattr(result, "call", None) is not None
+        and bool(str(getattr(result, "text", "") or "").strip())
+    )
+    if (
+        not turn_ok
+        or roles.is_top(session)
+        or _is_privacy_restricted(session, bot)
+        or not resolve_decisions_api_key()
+    ):
+        return False
+
+    existing_prefixes = {
+        tag.split(":", 1)[0]
+        for tag in (getattr(session, "tags", None) or ())
+        if isinstance(tag, str)
+    }
+    if {"kind", "priority"} <= existing_prefixes:
+        hints = tag_hints_for(bot) if bot is not None else TagHints()
+        proj_hint = hints.key("project")
+        if proj_hint is None or not proj_hint.values or "project" in existing_prefixes:
+            return False
+
+    initial_message = str(getattr(result.call, "request", "") or "")
+    assistant_reply = str(getattr(result, "text", "") or "")
+    try:
+        _auto_tag_pool.submit(
+            _run_auto_tag_background,
+            session.pk,
+            bot,
+            initial_message,
+            assistant_reply,
+        )
+    except Exception:  # noqa: BLE001 - thread pool failure never breaks a turn
+        logger.debug("Could not schedule auto-tagger for %s", session.pk, exc_info=True)
+        return False
+    return True
