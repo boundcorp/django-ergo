@@ -2522,3 +2522,24 @@ def test_gemini_poll_batch_preserves_valid_zero_and_string_counts():
     assert status.completed_count == 2
     assert status.failed_count == 0
     assert status.pending_count == 0
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "cachedContentTokenCount",
+        "thoughtsTokenCount",
+        "totalTokenCount",
+    ],
+)
+@pytest.mark.parametrize("value", [True, -50, "bad"])
+def test_gemini_rejects_malformed_raw_usage(field, value):
+    adapter, submission, status, _ = _collection_fixture(GeminiBatchAdapter, ["a", "b"])
+    status.raw["inlinedResponses"][0]["response"]["usageMetadata"][field] = value
+    assistant = Assistant(kind="reconciliation", output=Classification)
+    with pytest.raises(ProviderBatchError, match="invalid count"):
+        adapter.collect_results(
+            submission.batch_id, assistant, submission=submission, status=status
+        )

@@ -614,6 +614,25 @@ def _parse_nonnegative_count(
     raise ProviderBatchError(msg, provider=provider) from None
 
 
+def _validate_gemini_usage(metadata: Any, *, provider: str) -> None:
+    if metadata is None:
+        return
+    if not isinstance(metadata, Mapping):
+        msg = "Invalid output response usageMetadata"
+        raise ProviderBatchError(msg, provider=provider)
+    for count_field in (
+        "promptTokenCount",
+        "candidatesTokenCount",
+        "cachedContentTokenCount",
+        "thoughtsTokenCount",
+        "totalTokenCount",
+    ):
+        if metadata.get(count_field) is not None:
+            _parse_nonnegative_count(
+                metadata[count_field], provider=provider, what="output response"
+            )
+
+
 class _InMemorySettlementStore:
     """Thread-safe in-memory at-most-once settlement store for ``FakeBatchClient``."""
 
@@ -689,7 +708,18 @@ class SQLiteSettlementStore:
         conn = sqlite3.connect(self.path, timeout=30)
         try:
             conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA journal_mode=WAL")
+            deadline = time.monotonic() + 2.0
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if (
+                        not any(word in str(exc).lower() for word in ("locked", "busy"))
+                        or time.monotonic() >= deadline
+                    ):
+                        raise
+                    time.sleep(0.05)
         except Exception:
             conn.close()
             raise
@@ -2835,7 +2865,9 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
             resp_data = _optional_mapping(
                 entry, "response", provider=self.provider, what="output response"
             )
-            usage_raw = wire.usage_parts(resp_data.get("usageMetadata"))
+            metadata = resp_data.get("usageMetadata")
+            _validate_gemini_usage(metadata, provider=self.provider)
+            usage_raw = wire.usage_parts(metadata)
             inp = _parse_nonnegative_count(
                 usage_raw.get("input_tokens"),
                 provider=self.provider,

@@ -403,13 +403,6 @@ def _request_digest(value: Any) -> str:
 _UNSET = object()
 
 
-def _transport_type_name(obj: Any) -> str | None:
-    if obj is None:
-        return None
-    inner = getattr(obj, "_inner", obj)
-    return f"{type(inner).__module__}.{type(inner).__qualname__}"
-
-
 def _default_decision_transport_identity(spec: Any, effective_model: str) -> str:
     from django.conf import settings
 
@@ -418,10 +411,10 @@ def _default_decision_transport_identity(spec: Any, effective_model: str) -> str
 
     cfg = (getattr(settings, "DJANGO_ERGO", None) or {}) if settings.configured else {}
     key_env = str(cfg.get("GEMINI_API_KEY_ENV") or "").strip()
-    credential_resolver = getattr(spec, "credential_resolver", None)
-    inline = not key_env and (
-        credential_resolver is not None or bool(cfg.get("DECISIONS_API_KEY"))
-    )
+    if getattr(spec, "credential_resolver", None) is not None:
+        msg = "Dynamic credential resolver is not cacheable"
+        raise _UncacheableRequestError(msg)
+    inline = not key_env and bool(cfg.get("DECISIONS_API_KEY"))
     return identity(
         "google",
         "api",
@@ -430,6 +423,17 @@ def _default_decision_transport_identity(spec: Any, effective_model: str) -> str
         account="",
         model=effective_model,
     )
+
+
+def _validate_decision_transport_identity(transport_id: str) -> None:
+    try:
+        _, _, source, account, _, _ = json.loads(transport_id)
+    except (ValueError, TypeError):
+        msg = "Invalid transport identity"
+        raise _UncacheableRequestError(msg) from None
+    if source == "unidentified-inline-credential" and not str(account or "").strip():
+        msg = "Inline credential has no account identity"
+        raise _UncacheableRequestError(msg)
 
 
 def _decision_client_identity(
@@ -467,6 +471,7 @@ def _decision_client_identity(
         except (ValueError, TypeError):
             msg = "Default decision client configuration has no deterministic cache identity"
             raise _UncacheableRequestError(msg) from None
+        _validate_decision_transport_identity(transport_id)
         return {
             "mode": "live",
             "provider": "google",
@@ -504,11 +509,30 @@ def _decision_client_identity(
         }
 
     if client_cls is GeminiDecision2Client:
+        if any(
+            getattr(client, name, None) is not None
+            for name in (
+                "_transport",
+                "_async_transport",
+                "_http_client",
+                "_async_http_client",
+                "_credential_resolver",
+            )
+        ):
+            msg = "Opaque Gemini configuration is not cacheable"
+            raise _UncacheableRequestError(msg)
+        if (
+            getattr(client, "_api_key", None) is not None
+            and not str(getattr(client, "account_ref", "") or "").strip()
+        ):
+            msg = "Inline credential has no account identity"
+            raise _UncacheableRequestError(msg)
         try:
             transport_id = client.get_transport_identity(model=spec_model)
         except (ValueError, TypeError):
             msg = "GeminiDecision2Client transport identity could not be resolved"
             raise _UncacheableRequestError(msg) from None
+        _validate_decision_transport_identity(transport_id)
         return {
             "mode": "live",
             "provider": "google",
@@ -518,12 +542,7 @@ def _decision_client_identity(
             "account_ref": client.account_ref,
             "timeout_seconds": client.timeout_seconds,
             "transport_identity": transport_id,
-            "transports": (
-                _transport_type_name(getattr(client, "_transport", None)),
-                _transport_type_name(getattr(client, "_async_transport", None)),
-                _transport_type_name(getattr(client, "_http_client", None)),
-                _transport_type_name(getattr(client, "_async_http_client", None)),
-            ),
+            "transports": (None, None, None, None),
         }
 
     msg = f"Decision client of type {client_class_name} has no deterministic cache identity"

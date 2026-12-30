@@ -1597,26 +1597,49 @@ async def test_outer_batch_cache_fails_closed_for_custom_sentinel_and_opaque_cli
     assert sentinel_a.calls == 2
 
 
+def _patch_default_decision_http(monkeypatch, calls, values):
+    def post(_client, url, *, json, **_kwargs):
+        calls.append(url)
+        value = values[len(calls) - 1]
+        answers = {key: {"type": "noul", "noul": value} for key in json["questions"]}
+        return httpx.Response(
+            200,
+            json={"answers": answers, "usage": {"total_input_tokens": 42}},
+            request=httpx.Request("POST", url),
+        )
+
+    async def apost(*args, **kwargs):
+        return post(*args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, "post", post)
+    monkeypatch.setattr(httpx.AsyncClient, "post", apost)
+
+
+def _default_live_client(**kwargs):
+    from django_ergo.decisions import GeminiDecision2Client
+
+    kwargs.setdefault("api_key", "offline-sentinel")
+    kwargs.setdefault("account_ref", "acct-default")
+    return GeminiDecision2Client(**kwargs)
+
+
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("asynchronous", [True, False])
 async def test_outer_batch_cache_hits_for_fresh_equivalent_live_clients_and_isolates_configs(
     asynchronous,
+    monkeypatch,
 ):
     from django_ergo.assistants.batch import _decision_client_identity
-
-    class AltMockTransport(httpx.MockTransport):
-        pass
 
     shared_cache: dict = {}
     http_calls: list[httpx.Request] = []
     secret_key = "super-secret-live-key-XYZ"
 
-    client_1 = _live_gemini_decision_client(
-        0.25, http_calls, api_key=secret_key, model="gemini-2.5-flash"
+    _patch_default_decision_http(
+        monkeypatch, http_calls, [0.25, 0.31, 0.32, 0.33, 0.34]
     )
-    client_2 = _live_gemini_decision_client(
-        0.99, http_calls, api_key=secret_key, model="gemini-2.5-flash"
-    )
+    client_1 = _default_live_client(api_key=secret_key, model="gemini-2.5-flash")
+    client_2 = _default_live_client(api_key=secret_key, model="gemini-2.5-flash")
 
     # Secret must never appear in canonical client identity or cache keys.
     identity_blob = json.dumps(
@@ -1680,29 +1703,18 @@ async def test_outer_batch_cache_hits_for_fresh_equivalent_live_clients_and_isol
 
     # Different live client configs/models MUST NOT collide with cached result.
     distinct_clients = [
-        _live_gemini_decision_client(
-            0.31, http_calls, api_key=secret_key, model="gemini-2.5-pro"
-        ),
-        _live_gemini_decision_client(
-            0.32, http_calls, api_key=secret_key, account_ref="acct-other"
-        ),
-        _live_gemini_decision_client(
-            0.33, http_calls, api_key=secret_key, timeout_seconds=12.0
-        ),
-        _live_gemini_decision_client(
-            0.34,
-            http_calls,
+        _default_live_client(api_key=secret_key, model="gemini-2.5-pro"),
+        _default_live_client(api_key=secret_key, account_ref="acct-other"),
+        _default_live_client(api_key=secret_key, timeout_seconds=12.0),
+        _default_live_client(
             api_key=secret_key,
             endpoint="https://custom.decisions.example/v1/decisions",
             allow_custom_endpoint=True,
         ),
-        _live_gemini_decision_client(
-            0.35, http_calls, api_key=secret_key, transport_cls=AltMockTransport
-        ),
     ]
     for expected_calls, expected_noul, client in zip(
         range(2, 2 + len(distinct_clients)),
-        (0.31, 0.32, 0.33, 0.34, 0.35),
+        (0.31, 0.32, 0.33, 0.34),
         distinct_clients,
         strict=True,
     ):
@@ -1723,11 +1735,12 @@ async def test_outer_batch_cache_hits_for_fresh_equivalent_live_clients_and_isol
 @pytest.mark.parametrize("packed", [True, False])
 @pytest.mark.parametrize("asynchronous", [True, False])
 async def test_tiered_funnel_resolves_default_tier1_client_before_outer_cache(
-    packed, asynchronous
+    packed, asynchronous, monkeypatch
 ):
     shared_tier1_cache: dict = {}
     http_calls: list[httpx.Request] = []
     tier2 = _OfflineBatchRunner()
+    _patch_default_decision_http(monkeypatch, http_calls, [0.08, 0.04])
 
     # Static FakeDecisionClient writes an offline entry to shared_tier1_cache.
     fake_answer_key = "i0__ok" if packed else "ok"
@@ -1741,13 +1754,13 @@ async def test_tiered_funnel_resolves_default_tier1_client_before_outer_cache(
         kind="funnel_review",
         questions={"ok": BinaryQuestion("Ok?")},
         persist=False,
-        client=_live_gemini_decision_client(0.08, http_calls),
+        client=_default_live_client(),
     )
     live_tier1_equivalent = DecisionAssistant(
         kind="funnel_review",
         questions={"ok": BinaryQuestion("Ok?")},
         persist=False,
-        client=_live_gemini_decision_client(0.77, http_calls),
+        client=_default_live_client(),
     )
 
     fake_funnel = TieredBatchFunnel(
@@ -1798,12 +1811,97 @@ async def test_tiered_funnel_resolves_default_tier1_client_before_outer_cache(
     assert res_live_cached.items[0].output["ok"].noul == pytest.approx(0.08)
 
     # 4. Explicit tier1_client override transitioning from fake to live on same funnel also isolates.
-    override_calls: list[httpx.Request] = []
-    override_live_client = _live_gemini_decision_client(
-        0.04, override_calls, account_ref="override-live"
-    )
+    override_live_client = _default_live_client(account_ref="override-live")
     res_override = await run_funnel(fake_funnel, tier1_client=override_live_client)
     assert res_override.ok is True
     assert res_override.tier1_batch.skipped_count == 0
-    assert len(override_calls) == 1
+    assert len(http_calls) == 2
     assert res_override.items[0].output["ok"].noul == pytest.approx(0.04)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize(
+    "path", ["sync", "async", "funnel", "funnel_packed", "afunnel", "afunnel_packed"]
+)
+async def test_opaque_gemini_transports_never_replay(path):
+    cache = {}
+    calls_a, calls_b = [], []
+    assistants = [
+        DecisionAssistant(
+            kind="opaque",
+            questions={"ok": BinaryQuestion("Ok?")},
+            persist=False,
+            client=_live_gemini_decision_client(value, calls),
+        )
+        for value, calls in [(0.9, calls_a), (0.1, calls_b)]
+    ]
+    results = []
+    for assistant in assistants:
+        if path == "sync":
+            result = run_batch(
+                assistant, ["hello"], result_cache=cache, cache_namespace="same"
+            )
+        elif path == "async":
+            result = await arun_batch(
+                assistant, ["hello"], result_cache=cache, cache_namespace="same"
+            )
+        else:
+            funnel = TieredBatchFunnel(
+                tier1=assistant,
+                tier2=_OfflineBatchRunner(),
+                pack_questions=path.endswith("packed")
+                and not path.endswith("unpacked"),
+            )
+            if path.startswith("a"):
+                result = await funnel.arun(
+                    ["hello"], tier1_cache=cache, cache_namespace="same"
+                )
+            else:
+                result = funnel.run(
+                    ["hello"], tier1_cache=cache, cache_namespace="same"
+                )
+            result = result.tier1_batch
+        results.append(result)
+    assert [r.skipped_count for r in results] == [0, 0]
+    assert [
+        r.items[0].parsed[next(iter(r.items[0].parsed))].noul for r in results
+    ] == pytest.approx([0.9, 0.1])
+    assert len(calls_a) == len(calls_b) == 1
+    assert cache == {}
+
+
+def test_opaque_gemini_identity_fails_closed(settings):
+    from django_ergo.assistants.batch import _decision_client_identity
+    from django_ergo.assistants.batch import _UncacheableRequestError
+    from django_ergo.decisions import GeminiDecision2Client
+
+    spec = SimpleNamespace(
+        model="gemini-2.5-flash", timeout_seconds=30, credential_resolver=None
+    )
+    settings.DJANGO_ERGO = {"GEMINI_API_KEY_ENV": "GEMINI_API_KEY"}
+    clients = [
+        GeminiDecision2Client(http_client=httpx.Client()),
+        GeminiDecision2Client(async_http_client=httpx.AsyncClient()),
+        GeminiDecision2Client(
+            async_transport=httpx.MockTransport(lambda request: httpx.Response(200))
+        ),
+        GeminiDecision2Client(api_key="one"),
+        GeminiDecision2Client(api_key="two"),
+        GeminiDecision2Client(credential_resolver=lambda: "one", account_ref="account"),
+        GeminiDecision2Client(credential_resolver=lambda: "two"),
+    ]
+    for client in clients:
+        with pytest.raises(_UncacheableRequestError):
+            _decision_client_identity(client, spec)
+    for resolver in (lambda: "one", lambda: "two"):
+        spec.credential_resolver = resolver
+        with pytest.raises(_UncacheableRequestError):
+            _decision_client_identity(None, spec)
+    spec.credential_resolver = None
+    settings.DJANGO_ERGO = {"DECISIONS_API_KEY": "secret"}
+    with pytest.raises(_UncacheableRequestError):
+        _decision_client_identity(None, spec)
+    settings.DJANGO_ERGO = {"GEMINI_API_KEY_ENV": "GEMINI_API_KEY"}
+    assert _decision_client_identity(None, spec) == _decision_client_identity(
+        None, spec
+    )
