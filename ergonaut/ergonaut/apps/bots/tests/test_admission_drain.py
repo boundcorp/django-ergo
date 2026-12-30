@@ -610,3 +610,104 @@ def test_legacy_telegram_bootstrap_lock_preserves_active_turn_and_buffers_new_up
         assert side_effects == ["active-finished", "buffered-ran"]
 
     async_to_sync(scenario)()
+
+
+class GracefulFenced(upgrades.Upgrader):
+    supports_fenced_rollout = True
+    supports_graceful_rollout = True
+
+    def __init__(self):
+        self.calls = []
+
+    def upgrade_fenced(self, release, *, renew, log):
+        assert drain.is_draining()
+        assert renew()
+        self.calls.append(release)
+        return "rolled out"
+
+
+def test_graceful_fenced_skips_idle_for_other_active_work(monkeypatch, session):
+    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
+
+    resumed = []
+    upgrader = GracefulFenced()
+    monkeypatch.setattr(wait_idle, "running_sessions", lambda: [str(session.pk)])
+    monkeypatch.setattr(wait_idle, "active_workers", lambda **kw: ["bot: worker"])
+    monkeypatch.setattr(drain, "executions_active", lambda: True)
+    monkeypatch.setattr(wait_idle, "active_voice_sessions", lambda **kw: [])
+    monkeypatch.setattr(wait_idle, "wait_until_idle", lambda **kw: pytest.fail("must skip idle wait"))
+    monkeypatch.setattr(upgrades, "_resume_deferred_work", lambda: resumed.append(True))
+    assert (
+        upgrades.fenced_upgrade(upgrader, RELEASE, wait_timeout=0, quiet_for=20, poll=1, workers=True, log=print)
+        == "rolled out"
+    )
+    assert upgrader.calls == [RELEASE]
+    assert AdmissionDrain.objects.get(pk=1).owner is None
+    assert resumed == [True]
+
+
+def test_graceful_fenced_waits_only_for_voice(monkeypatch):
+    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
+
+    upgrader = GracefulFenced()
+    voices = iter([["one"], ["one"], [], []])
+    monkeypatch.setattr(wait_idle, "active_voice_sessions", lambda **kw: next(voices))
+    monkeypatch.setattr(wait_idle, "busy", lambda **kw: pytest.fail("global idle observed"))
+
+    def wait(**kwargs):
+        assert kwargs["observe"](workers=True) == ["voice one"]
+        assert kwargs["observe"](workers=True) == []
+        return True
+
+    monkeypatch.setattr(wait_idle, "wait_until_idle", wait)
+    assert (
+        upgrades.fenced_upgrade(upgrader, RELEASE, wait_timeout=1, quiet_for=0, poll=0, workers=True, log=print)
+        == "rolled out"
+    )
+    assert upgrader.calls == [RELEASE]
+    assert AdmissionDrain.objects.get(pk=1).owner is None
+
+
+def test_graceful_fenced_voice_timeout_releases_lease(monkeypatch):
+    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
+
+    upgrader = GracefulFenced()
+    monkeypatch.setattr(wait_idle, "active_voice_sessions", lambda **kw: ["one"])
+    result = upgrades.fenced_upgrade(upgrader, RELEASE, wait_timeout=0, quiet_for=0, poll=0, workers=True, log=print)
+    assert "timed out" in result
+    assert not upgrader.calls
+    assert AdmissionDrain.objects.get(pk=1).owner is None
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3])
+def test_graceful_fenced_lease_expiry(monkeypatch, fail_at):
+    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
+
+    upgrader = GracefulFenced()
+    original_renew = drain.renew
+    count = 0
+
+    def renew(*args):
+        nonlocal count
+        count += 1
+        return False if count == fail_at else original_renew(*args)
+
+    monkeypatch.setattr(drain, "renew", renew)
+    voices = iter([["one"], [], []])
+    monkeypatch.setattr(wait_idle, "active_voice_sessions", lambda **kw: next(voices))
+    result = upgrades.fenced_upgrade(upgrader, RELEASE, wait_timeout=1, quiet_for=0, poll=0, workers=True, log=print)
+    assert "lease expired" in result
+    assert not upgrader.calls
+    assert AdmissionDrain.objects.get(pk=1).owner is None
+
+
+def test_non_graceful_fenced_still_waits_for_global_activity(monkeypatch):
+    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
+
+    upgrader = GracefulFenced()
+    upgrader.supports_graceful_rollout = False
+    monkeypatch.setattr(wait_idle, "busy", lambda **kw: ["turn active", "worker active"])
+    result = upgrades.fenced_upgrade(upgrader, RELEASE, wait_timeout=0, quiet_for=0, poll=0, workers=True, log=print)
+    assert "timed out" in result
+    assert not upgrader.calls
+    assert AdmissionDrain.objects.get(pk=1).owner is None
