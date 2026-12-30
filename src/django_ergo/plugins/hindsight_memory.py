@@ -1066,16 +1066,25 @@ def render_memory_block(
 class MemorySource(ContextSource):
     """The prefetch block. Empty when nothing clears the floors."""
 
-    def __init__(self, plugin: HindsightMemoryPlugin, session, message: str, bot: str):
+    def __init__(
+        self,
+        plugin: HindsightMemoryPlugin,
+        session,
+        message: str,
+        bot: str,
+        *,
+        skip_prefetch: bool = False,
+    ):
         self.plugin = plugin
         self.session = session
         self.message = message
         self.bot = bot
         self.weight = 1.0
+        self.skip_prefetch = skip_prefetch
         self._prefetched: dict | None = None
 
     def render(self, budget_tokens: int) -> ContextSection | None:
-        if budget_tokens <= 0:
+        if budget_tokens <= 0 or self.skip_prefetch:
             return None
         if self._prefetched is None:
             self._prefetched = self.plugin.prefetch_block(
@@ -1658,25 +1667,34 @@ class HindsightMemoryPlugin(BotPlugin):
     def toolkits(self, ctx):
         return [self.make_toolkit(ctx)] if self.enabled else []
 
-    def always_context_sources(self, ctx, message):  # noqa: PLR0911
+    def _prefetch_skip_reason(self, ctx, message: str) -> str | None:  # noqa: PLR0911
         from django_ergo.bots.policy_review import is_restricted_actor
 
         if not self.enabled or not message.strip() or self.prefetch == "off":
-            return []
+            return ""
         if is_restricted_actor(ctx):
-            self._emit("prefetch", "skipped", reason="restricted_actor")
-            return []
+            return "restricted_actor"
         if self._delegate_bank_blocked(ctx):
-            self._emit("prefetch", "skipped", reason="delegate_shared_bank")
-            return []
+            return "delegate_shared_bank"
         if self._privacy(ctx.session)[0]:
-            self._emit("prefetch", "skipped", reason="privacy")
-            return []
+            return "privacy"
         if self.prefetch == "new_session" and ctx.session.messages.exists():
-            self._emit("prefetch", "skipped", reason="not_new_session")
-            return []
+            return "not_new_session"
         if reason := self.machine_turn(getattr(ctx, "turn", None)):
-            self._emit("prefetch", "skipped", reason=reason)
+            return reason
+        if (getattr(ctx, "turn", None) or {}).get("preturn_hindsight_skip"):
+            return "preturn_router"
+        return None
+
+    def can_prefetch(self, ctx, message: str) -> bool:
+        """Whether Hindsight prefetch would run on this turn before pre-turn gating."""
+        return self._prefetch_skip_reason(ctx, message) is None
+
+    def always_context_sources(self, ctx, message):
+        reason = self._prefetch_skip_reason(ctx, message)
+        if reason is not None:
+            if reason:
+                self._emit("prefetch", "skipped", reason=reason)
             return []
         return [MemorySource(self, ctx.session, message, self.bot.name)]
 

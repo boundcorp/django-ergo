@@ -274,6 +274,108 @@ score, wins, margin, mean confidence, candidate ID, then original input index.
 Every ranking call passes through the ordinary runner, inheriting cache,
 chunking, zero-cash checks and both ledgers.
 
+## Pre-turn cognitive routing (`PreTurnDecisionRouter`)
+
+`PreTurnDecisionRouter` (`django_ergo.decisions.router`) combines
+`DecisionToolkitSelector`, `DecisionRAGRouter`, and optional pluggable
+`QuestionGroup` rubrics into a **single batched Stage-1 `DecisionAssistant`
+request** before an LLM turn runs, with a strict fail-open budget
+(`timeout_seconds=2.0`) and zero `bots`/`pgvector` dependency in the core
+library.
+
+### 3-band confidence contract
+
+Both skill selection and RAG store/entry routing evaluate calibrated `BinaryQuestion`
+probabilities (`auto_threshold=0.78`, `suggest_threshold=0.45`):
+
+| Band | `mode: auto` (default) | `mode: suggest` | `mode: off` |
+| --- | --- | --- | --- |
+| `p >= 0.78` (High) | Auto-loads up to `max_auto_skills_per_turn=2` (capped at `max_active_tools=28`) at the **END** of the tool list with `idle_turns=5` sticky TTL; runs strictly `read_only=True` RAG retrievers (capped at `max_preseed_tokens=2500`) and injects synthetic `PreSeedCall` results in the dynamic tail. | Emits lightweight dynamic-tail pointers (`<= 120` tokens) without mutating tool schemas or running retrievers. | No-op (0 calls). |
+| `0.45 <= p < 0.78` (Medium) | Emits compact 1-line hints (`Available skills if needed: ...` / `Matching references: ...`, strictly `<= 120` tokens) in the dynamic tail; zero schema mutation and zero retriever I/O. | Same lightweight dynamic-tail hints. | No-op. |
+| `p < 0.45` (Low) | 0 tokens, 0 retriever I/O. | 0 tokens. | No-op. |
+
+### `DecisionToolkitSelector` and `DecisionRAGRouter`
+
+- **`DecisionToolkitSelector`** accepts `{name: (description, toolkit)}` or
+  `SkillDescriptor` objects, asks 1 `BinaryQuestion` per unloaded skill/toolkit,
+  and enforces `max_auto_skills_per_turn` and `max_active_tools` while
+  preserving the prompt-cache prefix (existing tool schemas keep their exact
+  order; newly auto-loaded skills are appended at the end).
+- **`DecisionRAGRouter`** accepts pluggable retrievers (`RAGRetriever`) for
+  stores such as `chat_history_tags`, `chat_history_cross_thread`, `kb_docs`,
+  `hindsight`, and `bot_table`. Every retriever **must** explicitly set
+  `read_only=True` (validated at both registration and right before execution;
+  write, mutation, spend, or approval-gated retrievers raise
+  `ReadOnlyRetrieverError`).
+  - **Stage 1** gates stores (skipping all RAG + Hindsight on trivial turns)
+    and directly picks exact `ExactEntry` doc/TOC or `BotTable` entries when a
+    store has `< 200` entries, with zero embeddings required.
+  - **Stage 2 (Precision Reranker)** runs when a retriever returns `> 5`
+    candidate hits: 1 batched `DecisionAssistant` call (`BinaryQuestion` per
+    candidate, up to `DEFAULT_MAX_QUESTIONS_PER_BATCH = 900`) prunes false
+    positives down to the top 3–5 snippets before capping to
+    `max_preseed_tokens`.
+- **`extra_question_groups`** (`QuestionGroup` / `StaticQuestionGroup`) lets
+  external rubrics (such as `message_tags`) share the exact same single Stage-1
+  `DecisionAssistant` HTTP request and receive their sliced `DecisionAnswer`s
+  via `result.extra_answers[group_id]`.
+
+### `bot.yaml` configuration and Hindsight gating
+
+Bots ship with `preturn_router` enabled in `auto` mode by default:
+
+```yaml
+preturn_router:
+  mode: auto                   # auto | suggest | off
+  auto_threshold: 0.78
+  suggest_threshold: 0.45
+  max_auto_skills_per_turn: 2
+  max_active_tools: 28
+  max_preseed_tokens: 2500
+  idle_turns: 5
+  timeout_seconds: 2.0
+  gate_hindsight: true
+```
+
+In `auto` mode with `gate_hindsight: true`, Hindsight prefetch is skipped only
+when Stage 1 affirms a greeting or acknowledgement with probability at least
+`max(0.78, auto_threshold)` and the text matches the strict acknowledgement
+allowlist (such as `"hi"`, `"thanks!"`, or `"got it"`). Multimodal inputs and
+questions do not qualify. A skip performs zero Hindsight I/O
+(`hindsight_skipped: true`); `suggest` mode never skips Hindsight. On router timeout, error,
+missing Decisions credentials, `mode: off`, or `zero_cash_mode()` cache miss,
+the router fails open cleanly to base tools, manual `ergo_skill_load`, and
+normal Hindsight prefetch. Per-turn telemetry is persisted on
+`StructuredCall.metadata["context"]["preturn_router"]`.
+
+### Standalone `Assistant` / `FunctionToolkit` usage
+
+```python
+from django_ergo.decisions import (
+    DecisionRAGRouter,
+    DecisionToolkitSelector,
+    PreTurnDecisionRouter,
+    RAGRetriever,
+)
+
+selector = DecisionToolkitSelector(
+    {"recipes": ("Search recipes and meal plans", recipes_toolkit)}
+)
+rag = DecisionRAGRouter(
+    [
+        RAGRetriever(
+            store_key="kb_docs",
+            description="Project reference docs",
+            read_only=True,
+            handler=search_docs_readonly,
+        )
+    ]
+)
+router = PreTurnDecisionRouter(skill_selector=selector, rag_router=rag)
+decision = await router.aroute("Find a pasta recipe in our docs")
+# Attach decision.to_pre_seed_calls() and decision.auto_loaded_toolkits to Assistant
+```
+
 ## Sync, async and imports
 
 Use `await assistant.arun(...)` / `await arun_decision_call(...)` in async code.

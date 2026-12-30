@@ -156,6 +156,8 @@ class ErgoKBPlugin(BotPlugin):
         # What the bot knows is in context whether or not the kb skill is loaded:
         # the root article, and articles matching the message (prefetch).
         sources = self._root_sources()
+        if (getattr(ctx, "turn", None) or {}).get("preturn_kb_handled"):
+            return sources
         if not message.strip() or not self.should_prefetch(ctx):
             return sources
 

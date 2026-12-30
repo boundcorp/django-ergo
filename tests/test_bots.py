@@ -299,8 +299,22 @@ def test_plugin_resolution():
 # ---------------------------------------------------------------------------
 
 
-def make_bot(tmp_path, *responses, yaml_text=KITCHEN_YAML, name="kitchen", tools=TOOLS):
+def make_bot(
+    tmp_path,
+    *responses,
+    yaml_text=KITCHEN_YAML,
+    name="kitchen",
+    tools=TOOLS,
+    preturn_router_client=None,
+):
     """A bot whose engines (one per turn, like production) share a fake client."""
+    from django_ergo.decisions import DecisionErrorCode
+    from django_ergo.decisions import FakeDecisionClient
+
+    if preturn_router_client is None:
+        preturn_router_client = FakeDecisionClient(
+            error_code=DecisionErrorCode.TRANSPORT_ERROR
+        )
     engine = claude_engine(*responses)
 
     def factory():
@@ -309,7 +323,9 @@ def make_bot(tmp_path, *responses, yaml_text=KITCHEN_YAML, name="kitchen", tools
         return fresh
 
     bot = Bot.load(
-        write_bot(tmp_path, yaml_text, name=name, tools=tools), engine_factory=factory
+        write_bot(tmp_path, yaml_text, name=name, tools=tools),
+        engine_factory=factory,
+        preturn_router_client=preturn_router_client,
     )
     return bot, engine
 
@@ -2381,7 +2397,8 @@ async def test_skills_load_mid_turn_require_each_other_and_unload(tmp_path):
     assert "Count the pantry first." in loaded
     assert "# Skill: pantry" in loaded  # required by planner
     await main.arefresh_from_db()
-    assert set(main.metadata["skills"]) == {"planner", "pantry"}
+    assert set(main.metadata["skills"]) == {"planner", "pantry", "_active_order"}
+    assert main.metadata["skills"]["_active_order"] == ["pantry", "planner"]
 
     # Unused for more than unload_after_turns turns: dropped again.
     for _ in range(3):
@@ -2389,7 +2406,7 @@ async def test_skills_load_mid_turn_require_each_other_and_unload(tmp_path):
         await bot.ask(main, "hi")
     assert "pantry_count" not in _tool_names(engine._client.calls[-1])
     await main.arefresh_from_db()
-    assert main.metadata["skills"] == {}
+    assert main.metadata["skills"] == {"_active_order": []}
 
     # A named chat and a thread load the skills their config lists.
     reports = await bot.chat_session(user, "reports")

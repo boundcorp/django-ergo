@@ -255,6 +255,7 @@ class PreSeedCall:
     tool_name: str
     tool_input: dict
     handler: Callable[[dict], Any]
+    per_turn: bool = False
 
 
 @dataclass
@@ -839,8 +840,17 @@ class _SessionTranscript:
             ]
         finally:
             info = self.engine.last_request_info
-            if info is not None and "context" not in (self.call.metadata or {}):
-                self.call.metadata = {**(self.call.metadata or {}), "context": info}
+            if info is not None:
+                existing_ctx = (self.call.metadata or {}).get("context")
+                if not isinstance(existing_ctx, dict) or "sections" not in existing_ctx:
+                    merged_ctx = {
+                        **(existing_ctx if isinstance(existing_ctx, dict) else {}),
+                        **info,
+                    }
+                    self.call.metadata = {
+                        **(self.call.metadata or {}),
+                        "context": merged_ctx,
+                    }
             self.engine.ephemeral_context = ""
             self.engine.context_sections = []
             # Count this request now, so a long turn's usage shows as it goes and a
@@ -2136,6 +2146,26 @@ def _should_skip_delegated_compaction(
     return bool(reason)
 
 
+async def _resolve_session_pre_seeds(
+    session: ConversationSession,
+    spec: StructuredCallSpec,
+    pre_seeds: list[PreSeedCall],
+) -> tuple[list[PreSeedCall], bool, bool]:
+    from django_ergo.conversation.compaction import latest_compaction
+
+    current = await sync_to_async(latest_compaction)(session)
+    seeded = session.structured_calls.filter(kind=spec.kind, metadata__seeded=True)
+    if current:
+        seeded = seeded.filter(first_sequence__gt=current.upto_sequence)
+    session_seeds = [s for s in pre_seeds if not getattr(s, "per_turn", False)]
+    turn_seeds = [s for s in pre_seeds if getattr(s, "per_turn", False)]
+    run_session_seeds = bool(session_seeds) and (
+        spec.pre_seed_each_turn or not await seeded.aexists()
+    )
+    resolved = [*(session_seeds if run_session_seeds else ()), *turn_seeds]
+    return resolved, bool(resolved), run_session_seeds
+
+
 @budgeted
 async def run_structured_call(  # noqa: C901, PLR0913
     spec: StructuredCallSpec,
@@ -2197,21 +2227,15 @@ async def run_structured_call(  # noqa: C901, PLR0913
                     compacted.upto_sequence,
                     message_text,
                 )
-        from django_ergo.conversation.compaction import latest_compaction
-
-        current = await sync_to_async(latest_compaction)(session)
-        seeded = session.structured_calls.filter(kind=spec.kind, metadata__seeded=True)
-        if current:
-            seeded = seeded.filter(first_sequence__gt=current.upto_sequence)
-        seed = bool(pre_seeds) and (
-            spec.pre_seed_each_turn or not await seeded.aexists()
+        pre_seeds, seed, mark_seeded = await _resolve_session_pre_seeds(
+            session, spec, pre_seeds
         )
         metadata = dict(metadata or {})
         metadata["subscription"] = (
             getattr(active, "transport_type", "") == "cli"
             or getattr(active, "engine_type", "") == "antigravity"
         )
-        if not delegated and seed:
+        if not delegated and mark_seeded:
             metadata["seeded"] = True
         call = await StructuredCall.objects.acreate(
             kind=spec.kind,
@@ -2233,7 +2257,10 @@ async def run_structured_call(  # noqa: C901, PLR0913
     else:
         active = engine or _engine(spec, engine_spec)
         history = list(parent.transcript) if parent is not None else []
-        seed = not history
+        seed = not history or any(getattr(s, "per_turn", False) for s in pre_seeds)
+        mark_seeded = False
+        if history:
+            pre_seeds = [s for s in pre_seeds if getattr(s, "per_turn", False)]
         call = await StructuredCall.objects.acreate(
             kind=spec.kind,
             user=user,
@@ -2269,6 +2296,7 @@ async def run_structured_call(  # noqa: C901, PLR0913
             attachments=attachments,
             media=normalized_media,
             seed=seed,
+            mark_seeded=mark_seeded,
             pre_seeds=pre_seeds,
             tag_catalog=getattr(context_builder, "tag_catalog", None),
         )
@@ -2295,6 +2323,7 @@ async def _seed_initial_call(  # noqa: PLR0913
     attachments: list[Attachment] | None,
     media: list[MediaPart] | None = None,
     seed: bool,
+    mark_seeded: bool = False,
     pre_seeds: list,
     tag_catalog=None,
 ) -> None:
@@ -2309,7 +2338,7 @@ async def _seed_initial_call(  # noqa: PLR0913
         if call.first_sequence is None:
             call.first_sequence = await anext_sequence(session)
             update_fields = ["first_sequence"]
-            if seed:
+            if mark_seeded:
                 call.metadata = {**(call.metadata or {}), "seeded": True}
                 update_fields.append("metadata")
             await call.asave(update_fields=update_fields)

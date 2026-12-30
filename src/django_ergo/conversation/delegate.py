@@ -1045,13 +1045,21 @@ async def run_delegated(run, *, continuation=None, initial_seed=None):  # noqa: 
         and largest_step >= 0
     ):
         delegate_usage["largest_request_tokens"] = largest_step
-    updated_meta["context"] = _delegate_context(
+    prev_ctx = (
+        updated_meta.get("context")
+        if isinstance(updated_meta.get("context"), dict)
+        else {}
+    )
+    new_ctx = _delegate_context(
         run,
         prompt,
         rules,
         delegate_usage,
         num_turns=int(getattr(outcome, "num_turns", 0) or 0),
     )
+    if "preturn_router" in prev_ctx:
+        new_ctx["preturn_router"] = prev_ctx["preturn_router"]
+    updated_meta["context"] = new_ctx
     call.metadata = {
         **updated_meta,
         "delegate_tool_call_count": previous_calls + bridge.calls,
