@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -34,6 +35,7 @@ from django_ergo.decisions import DecisionErrorCode
 from django_ergo.decisions import FakeDecisionClient
 from django_ergo.decisions import ThreadAutoTaggerDecision
 from django_ergo.decisions import ThreadTagCandidate
+from django_ergo.decisions import aclassify_thread_tags
 from django_ergo.decisions import build_thread_tag_questions
 from django_ergo.decisions import classify_thread_tags
 from django_ergo.decisions import classify_threads_batch
@@ -636,3 +638,192 @@ def test_backfill_chunks_and_bounded_messages(monkeypatch):
     )
     assert result.tagged_sessions == 51
     assert len(calls) == 2 and calls[0] == 0 and calls[1] == 100
+
+
+def test_real_bot_registry_handles_unregistered_and_empty_bot_name():
+    from tests.test_model_pools import POOLS
+    from tests.test_model_pools import registry_of
+
+    user = User.objects.create_user(username="real-registry-edge")
+    registry, _ = registry_of(POOLS)
+    s_unregistered = _make_session(
+        user, bot_name="nonexistent-bot", title="Unregistered bot thread"
+    )
+    s_empty = _make_session(user, bot_name="", title="Empty bot name thread")
+
+    assert (
+        tags_mod._resolve_session_hints(s_unregistered, hints_by_bot=registry)
+        == TagHints()
+    )
+    assert tags_mod._resolve_session_hints(s_empty, hints_by_bot=registry) == TagHints()
+
+    def handler(input_data, questions, model):
+        return {
+            key: ChoiceAnswer(
+                choice="fix" if key.endswith("kind") else "high",
+                probabilities={"fix" if key.endswith("kind") else "high": 0.9},
+                confidence=0.9,
+            )
+            for key in questions
+        }
+
+    client = FakeDecisionClient(handler=handler)
+    fail_closed = backfill_auto_tags(
+        [s_unregistered],
+        hints_by_bot=registry,
+        client=client,
+        persist=False,
+        fail_closed_on_missing_bot=True,
+    )
+    assert fail_closed.skipped_private == 1
+    assert fail_closed.tagged_sessions == 0
+    assert not client.calls
+
+    empty_closed = backfill_auto_tags(
+        [s_empty],
+        hints_by_bot=registry,
+        client=client,
+        dry_run=True,
+        persist=False,
+        fail_closed_on_missing_bot=True,
+    )
+    assert empty_closed.tagged_sessions == 1
+
+    allowed = backfill_auto_tags(
+        [s_unregistered, s_empty],
+        hints_by_bot=registry,
+        client=client,
+        persist=False,
+        allow_private=True,
+    )
+    assert allowed.skipped_private == 0
+    assert allowed.tagged_sessions == 2
+    s_unregistered.refresh_from_db()
+    s_empty.refresh_from_db()
+    assert set(s_unregistered.tags) == {"kind:fix", "priority:high"}
+    assert set(s_empty.tags) == {"kind:fix", "priority:high"}
+
+
+def test_backfill_default_queryset_includes_null_bot_role_and_excludes_top():
+    user = User.objects.create_user(username="null-bot-role")
+    s_empty_meta = ConversationSession.objects.create(
+        user=user,
+        bot_name="helper",
+        engine_type="claude",
+        transport_type="api",
+        status="active",
+        metadata={},
+    )
+    msg = SessionMessage.objects.create(
+        session=s_empty_meta, role=SessionMessageRole.USER, sequence=1
+    )
+    MessageBlock.objects.create(
+        message=msg,
+        block_type=ContentBlockType.TEXT,
+        sequence=1,
+        text="Fix null metadata role handling",
+    )
+    s_task = _make_session(user, bot_name="helper", title="Task session", role="task")
+    s_main = _make_session(user, bot_name="helper", title="Main chat", role="main")
+    s_chat = _make_session(user, bot_name="helper", title="Named chat", role="chat")
+
+    def handler(input_data, questions, model):
+        return {
+            key: ChoiceAnswer(
+                choice="fix" if key.endswith("kind") else "medium",
+                probabilities={"fix" if key.endswith("kind") else "medium": 0.9},
+                confidence=0.9,
+            )
+            for key in questions
+        }
+
+    result = backfill_auto_tags(
+        sessions=None,
+        client=FakeDecisionClient(handler=handler),
+        persist=False,
+    )
+    assert result.scanned == 2
+    assert result.tagged_sessions == 2
+    assert set(result.applied) == {str(s_empty_meta.pk), str(s_task.pk)}
+    s_empty_meta.refresh_from_db()
+    s_task.refresh_from_db()
+    s_main.refresh_from_db()
+    s_chat.refresh_from_db()
+    assert set(s_empty_meta.tags) == {"kind:fix", "priority:medium"}
+    assert set(s_task.tags) == {"kind:fix", "priority:medium"}
+    assert s_main.tags == []
+    assert s_chat.tags == []
+
+
+@pytest.mark.parametrize("bad_threshold", [float("nan"), float("inf"), float("-inf")])
+def test_thread_tagger_rejects_non_finite_thresholds(bad_threshold):
+    import asyncio
+
+    client = FakeDecisionClient()
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        classify_thread_tags(
+            "Fix bug", client=client, confidence_threshold=bad_threshold
+        )
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        asyncio.run(
+            aclassify_thread_tags(
+                "Fix bug", client=client, confidence_threshold=bad_threshold
+            )
+        )
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        classify_threads_batch(
+            [ThreadTagCandidate(session_id="1", text="Fix bug")],
+            client=client,
+            confidence_threshold=bad_threshold,
+        )
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_thread_tagger_ignores_non_finite_confidence_and_probabilities(bad_value):
+    client = FakeDecisionClient(
+        answers={
+            "kind": ChoiceAnswer(
+                choice="fix",
+                probabilities={"fix": 0.9, "feature": 0.1},
+                confidence=bad_value,
+            ),
+            "priority": ChoiceAnswer(
+                choice="high",
+                probabilities={"high": bad_value, "low": 0.1},
+                confidence=None,
+            ),
+        }
+    )
+    pred = classify_thread_tags(
+        "Fix critical crash",
+        client=client,
+        confidence_threshold=0.0,
+        persist=False,
+    )
+    assert pred.tags == ()
+    assert dict(pred.answers) == {}
+    assert all(math.isfinite(v) and v == 0.0 for v in pred.confidences.values())
+
+    batch_client = FakeDecisionClient(
+        handler=lambda input_data, questions, model: {
+            q_id: ChoiceAnswer(
+                choice="fix" if q_id.endswith("__kind") else "high",
+                probabilities={"fix": bad_value}
+                if q_id.endswith("__kind")
+                else {"high": 0.9},
+                confidence=None if q_id.endswith("__kind") else bad_value,
+            )
+            for q_id in questions
+        }
+    )
+    batch_preds = classify_threads_batch(
+        [ThreadTagCandidate(session_id="s1", text="Fix critical crash")],
+        client=batch_client,
+        confidence_threshold=0.0,
+        persist=False,
+    )
+    assert len(batch_preds) == 1
+    assert batch_preds[0].tags == ()
+    assert all(
+        math.isfinite(v) and v == 0.0 for v in batch_preds[0].confidences.values()
+    )

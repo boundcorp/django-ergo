@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -489,3 +490,93 @@ def test_approved_private_bank_bypasses_decisions(monkeypatch, settings):
     assert not client.calls
     assert len(queued) == 1
     assert queued[0][1] == "personal-memory"
+
+
+@pytest.mark.parametrize("bad_threshold", [float("nan"), float("inf"), float("-inf")])
+def test_retention_gate_rejects_non_finite_thresholds(bad_threshold):
+    client = FakeDecisionClient()
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        classify_turn_retention(
+            "User: Check CI", client=client, confidence_threshold=bad_threshold
+        )
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        asyncio.run(
+            aclassify_turn_retention(
+                "User: Check CI", client=client, confidence_threshold=bad_threshold
+            )
+        )
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        classify_turns_batch(
+            ["User: Check CI"], client=client, confidence_threshold=bad_threshold
+        )
+    with pytest.raises(ValueError, match="confidence_threshold"):
+        asyncio.run(
+            aclassify_turns_batch(
+                ["User: Check CI"], client=client, confidence_threshold=bad_threshold
+            )
+        )
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_retention_gate_fails_safe_on_non_finite_answer_confidence(bad_value):
+    client_conf = FakeDecisionClient(
+        answers={
+            "retention": ChoiceAnswer(
+                choice=RETENTION_NOISE,
+                probabilities={RETENTION_DURABLE: 0.1, RETENTION_NOISE: 0.9},
+                confidence=bad_value,
+            )
+        }
+    )
+    res_conf = classify_turn_retention(
+        "User: Poll worker",
+        client=client_conf,
+        confidence_threshold=0.0,
+        persist=False,
+    )
+    assert res_conf.retain is True
+    assert res_conf.used_fallback is True
+    assert res_conf.fallback_reason == "invalid_confidence"
+    assert res_conf.confidence == 0.0
+    assert math.isfinite(res_conf.confidence)
+
+    client_prob = FakeDecisionClient(
+        answers={
+            "retention": ChoiceAnswer(
+                choice=RETENTION_NOISE,
+                probabilities={RETENTION_DURABLE: 0.1, RETENTION_NOISE: bad_value},
+                confidence=None,
+            )
+        }
+    )
+    res_prob = classify_turn_retention(
+        "User: Poll worker",
+        client=client_prob,
+        confidence_threshold=0.0,
+        persist=False,
+    )
+    assert res_prob.retain is True
+    assert res_prob.used_fallback is True
+    assert res_prob.fallback_reason == "invalid_confidence"
+    assert res_prob.confidence == 0.0
+    assert all(math.isfinite(v) for v in (res_prob.probabilities or {}).values())
+
+    batch_res = classify_turns_batch(
+        ["User: Poll worker"],
+        client=FakeDecisionClient(
+            handler=lambda input_data, questions, model: {
+                key: ChoiceAnswer(
+                    choice=RETENTION_NOISE,
+                    probabilities={RETENTION_NOISE: bad_value},
+                    confidence=bad_value,
+                )
+                for key in questions
+            }
+        ),
+        confidence_threshold=0.0,
+        persist=False,
+    )
+    assert len(batch_res) == 1
+    assert batch_res[0].retain is True
+    assert batch_res[0].used_fallback is True
+    assert batch_res[0].confidence == 0.0

@@ -16,6 +16,7 @@ from django_ergo.decisions.types import ChoiceAnswer
 from django_ergo.decisions.types import ChoiceQuestion
 from django_ergo.decisions.types import DecisionResult
 from django_ergo.decisions.types import DecisionTextInput
+from django_ergo.decisions.types import extract_choice_confidence
 from django_ergo.decisions.types import is_finite_float
 
 if TYPE_CHECKING:
@@ -95,9 +96,8 @@ def _validate_batch_limit(batch_size: int) -> int:
 
 
 def _extract_confidence(answer: ChoiceAnswer) -> float:
-    if answer.confidence is not None:
-        return float(answer.confidence)
-    return max((float(v) for v in answer.probabilities.values()), default=0.0)
+    confidence, _ = extract_choice_confidence(answer)
+    return confidence
 
 
 def _fallback_decision(
@@ -128,8 +128,16 @@ def _interpret_answer(
 ) -> RetentionDecision:
     if not isinstance(answer, ChoiceAnswer):
         return _fallback_decision("malformed_answer", result=result)
-    confidence = _extract_confidence(answer)
-    probs = dict(answer.probabilities)
+    confidence, valid_confidence = extract_choice_confidence(answer)
+    probs = {k: float(v) for k, v in answer.probabilities.items() if is_finite_float(v)}
+    if not valid_confidence:
+        return _fallback_decision(
+            "invalid_confidence",
+            result=result,
+            choice=answer.choice,
+            confidence=0.0,
+            probabilities=probs,
+        )
     if answer.choice == RETENTION_NOISE:
         if confidence >= threshold:
             return RetentionDecision(

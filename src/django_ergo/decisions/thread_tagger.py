@@ -28,6 +28,7 @@ from django_ergo.decisions.types import ChoiceAnswer
 from django_ergo.decisions.types import ChoiceQuestion
 from django_ergo.decisions.types import DecisionResult
 from django_ergo.decisions.types import DecisionTextInput
+from django_ergo.decisions.types import extract_choice_confidence
 from django_ergo.decisions.types import is_finite_float
 
 if TYPE_CHECKING:
@@ -209,9 +210,8 @@ class ThreadAutoTaggerDecision(DecisionAssistant):
 
 
 def _extract_confidence(answer: ChoiceAnswer) -> float:
-    if answer.confidence is not None:
-        return float(answer.confidence)
-    return max((float(v) for v in answer.probabilities.values()), default=0.0)
+    confidence, _ = extract_choice_confidence(answer)
+    return confidence
 
 
 def _interpret_answers(
@@ -227,9 +227,9 @@ def _interpret_answers(
     for key, answer in answers_by_key.items():
         if not isinstance(answer, ChoiceAnswer):
             continue
-        confidence = _extract_confidence(answer)
+        confidence, valid_confidence = extract_choice_confidence(answer)
         confidences[key] = confidence
-        if confidence < threshold:
+        if not valid_confidence or confidence < threshold:
             continue
         choice = answer.choice
         if key == "project" and choice == NO_PROJECT_CHOICE:

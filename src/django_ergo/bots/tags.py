@@ -17,6 +17,7 @@ import logging
 import operator
 import re
 import unicodedata
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from dataclasses import field
@@ -37,7 +38,6 @@ from django.utils import timezone
 if TYPE_CHECKING:
     from collections.abc import Collection
     from collections.abc import Iterable
-    from collections.abc import Mapping
     from collections.abc import Sequence
 
     from django.db.models import QuerySet
@@ -812,6 +812,24 @@ def build_session_tag_text(
     return combined[:max_chars]
 
 
+def _lookup_bot_in_registry(hints_by_bot: Any, bot_name: str | None) -> Any:
+    """Look up ``bot_name`` in a mapping or ``BotRegistry`` without ``KeyError``."""
+    if hints_by_bot is None or not bot_name:
+        return None
+    if isinstance(hints_by_bot, Mapping):
+        return hints_by_bot.get(bot_name)
+    bots = getattr(hints_by_bot, "bots", None)
+    if isinstance(bots, Mapping):
+        return bots.get(bot_name)
+    getter = getattr(hints_by_bot, "get", None)
+    if callable(getter):
+        try:
+            return getter(bot_name)
+        except KeyError:
+            return None
+    return None
+
+
 def _resolve_session_hints(
     session: ConversationSession,
     *,
@@ -825,13 +843,12 @@ def _resolve_session_hints(
     if bot is not None and getattr(bot, "name", "") == bot_name:
         return tag_hints_for(bot)
     if hints_by_bot is not None and bot_name:
-        if isinstance(hints_by_bot, dict):
-            found = hints_by_bot.get(bot_name)
-            return found if isinstance(found, TagHints) else TagHints()
-        if hasattr(hints_by_bot, "get"):
-            registry_bot = hints_by_bot.get(bot_name)
-            if registry_bot is not None:
-                return tag_hints_for(registry_bot)
+        found = _lookup_bot_in_registry(hints_by_bot, bot_name)
+        if isinstance(found, TagHints):
+            return found
+        if found is not None:
+            return tag_hints_for(found)
+        if not isinstance(hints_by_bot, Mapping):
             reg_hints = getattr(hints_by_bot, "tag_hints", None)
             if isinstance(reg_hints, TagHints):
                 return reg_hints
@@ -1037,8 +1054,9 @@ def backfill_auto_tags(  # noqa: C901, PLR0912, PLR0913, PLR0915
         qs = (
             sessions
             if sessions is not None
-            else ConversationSession.objects.exclude(
-                metadata__bot_role__in=list(roles.TOP)
+            else ConversationSession.objects.filter(
+                Q(metadata__bot_role__isnull=True)
+                | ~Q(metadata__bot_role__in=list(roles.TOP))
             )
         )
         if bot_name:
@@ -1106,12 +1124,7 @@ def backfill_auto_tags(  # noqa: C901, PLR0912, PLR0913, PLR0915
                 else None
             )
             if resolved_bot is None and hints_by_bot is not None:
-                if hasattr(hints_by_bot, "get"):
-                    resolved_bot = hints_by_bot.get(session.bot_name)
-                else:
-                    resolved_bot = getattr(hints_by_bot, "bots", {}).get(
-                        session.bot_name
-                    )
+                resolved_bot = _lookup_bot_in_registry(hints_by_bot, session.bot_name)
                 if isinstance(resolved_bot, TagHints):
                     resolved_bot = None
             if not allow_private and (
