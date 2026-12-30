@@ -64,10 +64,13 @@ Or write Jinja source (sandboxed, read-only). Available in a page:
   .count(), .sum("f"), .avg("f"), .min("f"), .max("f"), .first(), .rows(), and
   .group("campaign", spend="sum", clicks="sum", n="count") for one row per value. Loop over a view
   to get rows (row.field).
-- blocks.metric(...), blocks.form(...), blocks.chart(...), blocks.table(...), blocks.button(...),
+- blocks.metric(...), blocks.form(...), blocks.chart(...), blocks.table(..., id=...),
+  blocks.filter_bar(target_id=..., fields=[...], search=True), blocks.action_button(...),
+  blocks.badge(text=..., tone=...), blocks.card_grid(items=[...]), blocks.button(...),
   blocks.markdown(text=...) take the block fields as arguments. Forms and editable
-  tables write a table; buttons invoke a page action or use ``ask=`` to send a chat
-  message through ``ergo.ask``.
+  tables write a table; action_button invokes a page action with loading/error/refresh
+  handling; filter_bar filters a table with matching id on the client; buttons invoke
+  a page action or use ``ask=`` to send a chat message through ``ergo.ask``.
 - now, today, days_ago(n), user.username, bot.name; filters money, number, percent, markdown, tojson.
 - {{% include "pages/part.jhtml" %}} loads a file from the bot folder.
 A page without an <html> tag gets a layout with styles and Chart.js; write a full document to

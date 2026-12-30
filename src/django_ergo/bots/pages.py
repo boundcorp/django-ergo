@@ -197,12 +197,21 @@ BLOCK_TYPES = {
     "markdown": "text (Markdown)",
     "metric": "label, table, aggregate (count|sum|avg|min|max), field, filters, format (number|money|percent)",
     "form": "table, fields, values, submit, title",
-    "table": "table, columns (list), filters, order_by (list), limit, title, edit, delete",
+    "table": "table, columns (list), filters, order_by (list), limit, title, edit, delete, id",
     "button": "label, action, args, confirm, ask",
+    "action_button": "action, label, args, confirm, style (primary|secondary|danger|ghost), refresh (bool), ask",
+    "filter_bar": "target_id, fields (list of keys or {key, label, options}), search (bool), placeholder",
+    "badge": "text, tone (neutral|info|success|warning|danger)",
+    "card_grid": "items (list of {title|label, value, subtitle|description, badge, tone, href, meta, actions}), columns",
     "chart": "table, x, y, kind (line|bar), group (a field: one series per value), aggregate (sum|avg|count), "
     "filters, title",
     "html": "source (raw Jinja/HTML)",
 }
+
+ACTION_BUTTON_STYLES = frozenset({"primary", "secondary", "danger", "ghost"})
+BADGE_TONES = frozenset({"neutral", "info", "success", "warning", "danger"})
+MAX_CARD_GRID_COLUMNS = 6
+_ASCII_CONTROL_LIMIT = 32
 
 
 def _fmt(value, kind: str = "number") -> str:
@@ -324,6 +333,205 @@ TABLE_FORM_SCRIPT = r"""<script>
 })();
 </script>"""
 
+ACTION_BUTTON_SCRIPT = r"""<script>
+(function () {
+  if (window.__ergoActionButtons) return;
+  window.__ergoActionButtons = true;
+  document.addEventListener("click", async function (event) {
+    var button = event.target.closest("[data-ergo-action-button]");
+    if (!button || button.disabled) return;
+    var control = button.closest(".ergo-action-control");
+    var errorNode = control ? control.querySelector("[data-ergo-action-error]") : null;
+    if (errorNode) {
+      errorNode.textContent = "";
+      errorNode.hidden = true;
+    }
+    var confirmText = button.dataset.ergoConfirm || "";
+    if (confirmText && !window.confirm(confirmText)) return;
+    var args = {};
+    try { args = JSON.parse(button.dataset.ergoArgs || "{}"); } catch (_) {}
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    button.classList.add("is-loading");
+    try {
+      var result = await ergo.call(button.dataset.ergoActionButton, args);
+      if (button.dataset.ergoRefresh === "true" && !(result && result.reload === true)) {
+        ergo.reload();
+      }
+    } catch (error) {
+      if (errorNode) {
+        errorNode.textContent = (error && error.message) ? error.message : "The action failed";
+        errorNode.hidden = false;
+      }
+    } finally {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
+      button.classList.remove("is-loading");
+    }
+  });
+})();
+</script>"""
+
+FILTER_BAR_SCRIPT = r"""<script>
+(function () {
+  if (window.__ergoFilterBars) return;
+  window.__ergoFilterBars = true;
+  function rowText(row) {
+    var cells = row.querySelectorAll("td:not([data-ergo-actions])");
+    if (!cells.length) return (row.textContent || "").toLowerCase();
+    var parts = [];
+    cells.forEach(function (td) { parts.push(td.textContent || ""); });
+    return parts.join(" ").toLowerCase();
+  }
+  function cellValue(row, key) {
+    var cells = row.querySelectorAll("td[data-ergo-col]");
+    for (var i = 0; i < cells.length; i++) {
+      if (cells[i].dataset.ergoCol === key) {
+        return cells[i].dataset.ergoVal != null ? cells[i].dataset.ergoVal : (cells[i].textContent || "").trim();
+      }
+    }
+    return "";
+  }
+  function populateSelects(bar, rows) {
+    bar.querySelectorAll('select[data-ergo-filter-field][data-ergo-auto-options="true"]').forEach(function (select) {
+      var key = select.dataset.ergoFilterField;
+      var seen = Object.create(null);
+      var values = [];
+      rows.forEach(function (row) {
+        var val = String(cellValue(row, key) || "").trim();
+        if (val && !seen[val]) {
+          seen[val] = true;
+          values.push(val);
+        }
+      });
+      values.sort(function (a, b) { return a.localeCompare(b); });
+      values.forEach(function (val) {
+        var option = document.createElement("option");
+        option.value = val;
+        option.textContent = val;
+        select.appendChild(option);
+      });
+    });
+  }
+  function syncParams(bar) {
+    try {
+      var params = new URLSearchParams(window.location.search);
+      var targetId = bar.dataset.ergoTarget;
+      var prefix = targetId ? targetId + "__" : "";
+      var search = bar.querySelector("[data-ergo-filter-search]");
+      if (search) {
+        if (search.value) params.set(prefix + "q", search.value);
+        else params.delete(prefix + "q");
+      }
+      bar.querySelectorAll("select[data-ergo-filter-field]").forEach(function (select) {
+        var paramKey = prefix + "f_" + select.dataset.ergoFilterField;
+        if (select.value) params.set(paramKey, select.value);
+        else params.delete(paramKey);
+      });
+      var qs = params.toString();
+      var next = window.location.pathname + (qs ? "?" + qs : "") + window.location.hash;
+      window.history.replaceState(null, "", next);
+    } catch (_) {}
+  }
+  function restoreParams(bar) {
+    try {
+      var params = new URLSearchParams(window.location.search);
+      var targetId = bar.dataset.ergoTarget;
+      var prefix = targetId ? targetId + "__" : "";
+      var search = bar.querySelector("[data-ergo-filter-search]");
+      if (search && params.has(prefix + "q")) search.value = params.get(prefix + "q") || "";
+      bar.querySelectorAll("select[data-ergo-filter-field]").forEach(function (select) {
+        var paramKey = prefix + "f_" + select.dataset.ergoFilterField;
+        if (params.has(paramKey)) select.value = params.get(paramKey) || "";
+      });
+    } catch (_) {}
+  }
+  function emptyNode(target) {
+    var node = target.querySelector("[data-ergo-filter-empty]");
+    if (!node) {
+      node = document.createElement("p");
+      node.className = "ergo-filter-empty";
+      node.setAttribute("data-ergo-filter-empty", "");
+      node.textContent = "No matching rows.";
+      node.hidden = true;
+      target.appendChild(node);
+    }
+    return node;
+  }
+  function apply(bar, updateUrl) {
+    var targetId = bar.dataset.ergoTarget;
+    var target = targetId ? document.getElementById(targetId) : null;
+    if (!target) return;
+    var rows = Array.prototype.slice.call(target.querySelectorAll("tbody tr"));
+    var search = bar.querySelector("[data-ergo-filter-search]");
+    var query = search ? search.value.trim().toLowerCase() : "";
+    var activeFields = [];
+    bar.querySelectorAll("select[data-ergo-filter-field]").forEach(function (select) {
+      if (select.value) activeFields.push([select.dataset.ergoFilterField, select.value]);
+    });
+    var visible = 0;
+    rows.forEach(function (row) {
+      var ok = true;
+      if (query && rowText(row).indexOf(query) === -1) ok = false;
+      for (var i = 0; ok && i < activeFields.length; i++) {
+        if (String(cellValue(row, activeFields[i][0]) || "").trim() !== String(activeFields[i][1] || "").trim()) ok = false;
+      }
+      row.hidden = !ok;
+      if (ok) visible++;
+    });
+    var isActive = Boolean(query || activeFields.length);
+    var countNode = bar.querySelector("[data-ergo-filter-count]");
+    if (countNode) {
+      countNode.textContent = isActive ? ("Showing " + visible + " of " + rows.length) : "";
+    }
+    var clearBtn = bar.querySelector("[data-ergo-filter-clear]");
+    if (clearBtn) clearBtn.disabled = !isActive;
+    emptyNode(target).hidden = !(rows.length > 0 && visible === 0);
+    if (updateUrl) syncParams(bar);
+  }
+  function initAll() {
+    document.querySelectorAll("[data-ergo-filter-bar]").forEach(function (bar) {
+      if (bar.dataset.ergoFilterInit === "true") return;
+      bar.dataset.ergoFilterInit = "true";
+      var target = bar.dataset.ergoTarget ? document.getElementById(bar.dataset.ergoTarget) : null;
+      var rows = target ? Array.prototype.slice.call(target.querySelectorAll("tbody tr")) : [];
+      populateSelects(bar, rows);
+      restoreParams(bar);
+      apply(bar, false);
+    });
+  }
+  document.addEventListener("input", function (event) {
+    var search = event.target.closest("[data-ergo-filter-search]");
+    if (!search) return;
+    var bar = search.closest("[data-ergo-filter-bar]");
+    if (bar) apply(bar, true);
+  });
+  document.addEventListener("change", function (event) {
+    var select = event.target.closest("select[data-ergo-filter-field]");
+    if (!select) return;
+    var bar = select.closest("[data-ergo-filter-bar]");
+    if (bar) apply(bar, true);
+  });
+  document.addEventListener("click", function (event) {
+    var clearBtn = event.target.closest("[data-ergo-filter-clear]");
+    if (!clearBtn) return;
+    var bar = clearBtn.closest("[data-ergo-filter-bar]");
+    if (!bar) return;
+    var search = bar.querySelector("[data-ergo-filter-search]");
+    if (search) search.value = "";
+    bar.querySelectorAll("select[data-ergo-filter-field]").forEach(function (select) {
+      select.value = "";
+    });
+    apply(bar, true);
+  });
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", initAll);
+  } else {
+    initAll();
+  }
+})();
+</script>"""
+
 
 class Blocks:
     """The block macros: ``{{ blocks.metric(...) }}`` and friends. Each returns HTML."""
@@ -372,6 +580,18 @@ class Blocks:
             return ""
         self._page.form_script_added = True
         return TABLE_FORM_SCRIPT
+
+    def _action_button_script(self) -> str:
+        if self._page.action_script_added:
+            return ""
+        self._page.action_script_added = True
+        return ACTION_BUTTON_SCRIPT
+
+    def _filter_script(self) -> str:
+        if self._page.filter_script_added:
+            return ""
+        self._page.filter_script_added = True
+        return FILTER_BAR_SCRIPT
 
     def _editable_fields(self, table: str, fields=None):
         from django_ergo.bots.tables import writable_fields
@@ -492,6 +712,7 @@ class Blocks:
         title: str = "",
         edit: bool = False,
         delete: bool = False,
+        id: str = "",  # noqa: A002 — matches HTML element id attribute
         **_,
     ):
         from markupsafe import Markup
@@ -523,7 +744,10 @@ class Blocks:
         body = ""
         for row in rows:
             cells = "".join(
-                f"<td>{escape(_cell(row.get(column)))}</td>" for column in cols
+                f'<td data-ergo-col="{escape(column)}" '
+                f'data-ergo-val="{escape(_filter_value(row.get(column)))}">'
+                f"{escape(_cell(row.get(column)))}</td>"
+                for column in cols
             )
             if can_write:
                 actions = ""
@@ -545,13 +769,236 @@ class Blocks:
                         f'<button type="button" data-ergo-delete data-ergo-table="{escape(table)}" '
                         f'data-ergo-id="{row["id"]}">Delete</button>'
                     )
-                cells += f"<td>{actions}</td>"
-            body += f"<tr>{cells}</tr>"
+                cells += f"<td data-ergo-actions>{actions}</td>"
+            body += f"<tr data-ergo-row>{cells}</tr>"
         caption = f"<h3>{escape(title)}</h3>" if title else ""
         script = self._form_script() if can_write else ""
-        return Markup(  # noqa: S704 — every value is escaped
-            f'{caption}{script}<div class="ergo-table"><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
+        id_attr = f' id="{escape(str(id))}"' if id else ""
+        empty_node = (
+            '<p class="ergo-filter-empty" data-ergo-filter-empty hidden>No matching rows.</p>'
+            if id
+            else ""
         )
+        return Markup(  # noqa: S704 — every value is escaped
+            f'{caption}{script}<div class="ergo-table"{id_attr}><table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>{empty_node}</div>'
+        )
+
+    def action_button(  # noqa: PLR0913
+        self,
+        action: str = "",
+        label: str = "",
+        args=None,
+        confirm: str = "",
+        style: str = "secondary",
+        refresh: bool | None = None,
+        ask: str = "",
+        **_,
+    ):
+        from markupsafe import Markup
+        from markupsafe import escape
+
+        if args is not None and not isinstance(args, dict):
+            msg = "action_button args must be an object"
+            raise PageError(msg)
+        if ask:
+            action = "ergo.ask"
+            args = {**(args or {}), "text": ask}
+        if not action:
+            msg = "action_button needs an action or ask"
+            raise PageError(msg)
+        normalized_style = str(style or "").strip().lower()
+        safe_style = (
+            normalized_style
+            if normalized_style in ACTION_BUTTON_STYLES
+            else "secondary"
+        )
+        do_refresh = (not ask) if refresh is None else bool(refresh)
+        confirm_attr = f' data-ergo-confirm="{escape(str(confirm))}"' if confirm else ""
+        args_attr = escape(json.dumps(args or {}, default=str))
+        button_label = escape(str(label or action))
+        return Markup(  # noqa: S704 — text, attributes and JSON are escaped
+            f"{self._action_button_script()}"
+            f'<span class="ergo-action-control">'
+            f'<button type="button" class="ergo-action-btn ergo-action-btn--{safe_style}" '
+            f'data-ergo-action-button="{escape(str(action))}" '
+            f'data-ergo-args="{args_attr}" '
+            f'data-ergo-refresh="{"true" if do_refresh else "false"}"{confirm_attr}>'
+            f'<span class="ergo-action-btn-label">{button_label}</span>'
+            f'<span class="ergo-action-btn-spinner" aria-hidden="true"></span>'
+            f"</button>"
+            f'<span class="ergo-action-error" role="status" aria-live="polite" data-ergo-action-error hidden></span>'
+            f"</span>"
+        )
+
+    def filter_bar(
+        self,
+        target_id: str = "",
+        fields=None,
+        search: bool = True,
+        placeholder: str = "Search...",
+        **_,
+    ):
+        from markupsafe import Markup
+        from markupsafe import escape
+
+        target = str(target_id or "").strip()
+        if not target:
+            msg = "filter_bar needs a target_id"
+            raise PageError(msg)
+        if fields is None:
+            fields = []
+        if not isinstance(fields, list | tuple):
+            msg = "filter_bar fields must be a list"
+            raise PageError(msg)
+        parts: list[str] = []
+        if search:
+            parts.append(
+                '<label class="ergo-filter-search">'
+                '<span class="ergo-filter-label">Search</span>'
+                f'<input type="search" data-ergo-filter-search placeholder="{escape(str(placeholder))}">'
+                "</label>"
+            )
+        parts.extend(_render_filter_field(item) for item in fields)
+        parts.append(
+            '<button type="button" class="ergo-filter-clear" data-ergo-filter-clear disabled>Clear</button>'
+        )
+        parts.append(
+            '<span class="ergo-filter-count" data-ergo-filter-count aria-live="polite"></span>'
+        )
+        return Markup(  # noqa: S704 — all attributes and labels are escaped
+            f"{self._filter_script()}"
+            f'<div class="ergo-filter-bar" data-ergo-filter-bar data-ergo-target="{escape(target)}">'
+            f"{''.join(parts)}</div>"
+        )
+
+    def badge(self, text: str = "", tone: str = "neutral", **_):
+        from markupsafe import Markup
+        from markupsafe import escape
+
+        normalized = str(tone or "").strip().lower()
+        safe_tone = normalized if normalized in BADGE_TONES else "neutral"
+        display = "" if text is None else text
+        return Markup(  # noqa: S704 — text is escaped and tone is allowlisted
+            f'<span class="ergo-badge ergo-badge--{safe_tone}">{escape(display)}</span>'
+        )
+
+    def card_grid(self, items=None, columns: int | None = None, **_):
+        from markupsafe import Markup
+
+        if items is None:
+            items = []
+        if not isinstance(items, list | tuple):
+            msg = "card_grid items must be a list"
+            raise PageError(msg)
+        grid_classes = ["ergo-card-grid"]
+        if isinstance(columns, int) and not isinstance(columns, bool):
+            clamped = min(max(columns, 1), MAX_CARD_GRID_COLUMNS)
+            grid_classes.append(f"ergo-card-grid--cols-{clamped}")
+        cards = "".join(self._render_card(item) for item in items)
+        return Markup(  # noqa: S704 — every card field is escaped
+            f'<div class="{" ".join(grid_classes)}">{cards}</div>'
+        )
+
+    def _render_card(self, item: Any) -> str:  # noqa: C901, PLR0912
+        from markupsafe import Markup
+        from markupsafe import escape
+
+        if not isinstance(item, dict):
+            msg = "each card_grid item must be an object"
+            raise PageError(msg)
+        badge_html = ""
+        raw_badge = item.get("badge")
+        if isinstance(raw_badge, Markup):
+            badge_html = str(raw_badge)
+        elif isinstance(raw_badge, dict):
+            badge_html = str(
+                self.badge(
+                    text=raw_badge.get("text", ""),
+                    tone=raw_badge.get("tone", item.get("tone", "neutral")),
+                )
+            )
+        elif raw_badge not in (None, ""):
+            badge_html = str(
+                self.badge(text=str(raw_badge), tone=item.get("tone", "neutral"))
+            )
+
+        title = item.get("title")
+        label = item.get("label")
+        href = _safe_href(item.get("href"))
+        header_parts: list[str] = []
+        if label not in (None, "") and title not in (None, ""):
+            header_parts.append(f'<div class="ergo-card-label">{escape(label)}</div>')
+        heading_text = title if title not in (None, "") else label
+        if heading_text not in (None, ""):
+            escaped_heading = escape(heading_text)
+            if href:
+                target_attr = (
+                    ' target="_blank" rel="noopener noreferrer"'
+                    if href.startswith(("http://", "https://"))
+                    else ""
+                )
+                heading_html = (
+                    f'<a class="ergo-card-link" href="{escape(href)}"{target_attr}>'
+                    f"{escaped_heading}</a>"
+                )
+            else:
+                heading_html = str(escaped_heading)
+            css_class = (
+                "ergo-card-title" if title not in (None, "") else "ergo-card-label"
+            )
+            header_parts.append(f'<div class="{css_class}">{heading_html}</div>')
+        elif href:
+            target_attr = (
+                ' target="_blank" rel="noopener noreferrer"'
+                if href.startswith(("http://", "https://"))
+                else ""
+            )
+            header_parts.append(
+                f'<div class="ergo-card-title"><a class="ergo-card-link" href="{escape(href)}"{target_attr}>{escape(href)}</a></div>'
+            )
+
+        top_html = ""
+        if header_parts or badge_html:
+            top_html = (
+                f'<div class="ergo-card-header"><div>{"".join(header_parts)}</div>'
+                f"{badge_html}</div>"
+            )
+
+        body_parts: list[str] = []
+        if item.get("value") is not None and item.get("value") != "":
+            body_parts.append(
+                f'<div class="ergo-card-value">{escape(item["value"])}</div>'
+            )
+        if item.get("subtitle") not in (None, ""):
+            body_parts.append(
+                f'<div class="ergo-card-subtitle">{escape(item["subtitle"])}</div>'
+            )
+        if item.get("description") not in (None, ""):
+            body_parts.append(
+                f'<p class="ergo-card-description">{escape(item["description"])}</p>'
+            )
+        if item.get("meta") not in (None, "", [], {}):
+            body_parts.append(_render_card_meta(item["meta"]))
+        if item.get("actions"):
+            body_parts.append(self._render_card_actions(item["actions"]))
+        return f'<article class="ergo-card">{top_html}{"".join(body_parts)}</article>'
+
+    def _render_card_actions(self, actions: Any) -> str:
+        from markupsafe import Markup
+        from markupsafe import escape
+
+        if not isinstance(actions, list | tuple):
+            msg = "card_grid actions must be a list"
+            raise PageError(msg)
+        rendered: list[str] = []
+        for act in actions:
+            if isinstance(act, Markup):
+                rendered.append(str(act))
+            elif isinstance(act, dict):
+                rendered.append(str(self.action_button(**act)))
+            else:
+                rendered.append(str(escape(act)))
+        return f'<div class="ergo-card-actions">{"".join(rendered)}</div>'
 
     def button(
         self,
@@ -650,6 +1097,108 @@ def _cell(value) -> str:
     return str(value)
 
 
+def _filter_value(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value)
+
+
+def _safe_href(url: Any) -> str | None:
+    from urllib.parse import urlsplit
+
+    if not isinstance(url, str):
+        return None
+    cleaned = url.strip()
+    if (
+        not cleaned
+        or cleaned.startswith("//")
+        or any(ord(ch) < _ASCII_CONTROL_LIMIT for ch in cleaned)
+    ):
+        return None
+    parts = urlsplit(cleaned)
+    if parts.scheme and parts.scheme.lower() not in {"http", "https"}:
+        return None
+    if parts.netloc and parts.scheme.lower() not in {"http", "https"}:
+        return None
+    return cleaned
+
+
+def _render_filter_option(option: Any) -> str:
+    from markupsafe import escape
+
+    if isinstance(option, dict):
+        val = "" if option.get("value") is None else str(option["value"])
+        label = str(option.get("label") if option.get("label") is not None else val)
+    elif isinstance(option, list | tuple) and len(option) == 2:  # noqa: PLR2004
+        val = "" if option[0] is None else str(option[0])
+        label = str(option[1])
+    else:
+        val = "" if option is None else str(option)
+        label = val
+    return f'<option value="{escape(val)}">{escape(label)}</option>'
+
+
+def _render_filter_field(item: Any) -> str:
+    from markupsafe import escape
+
+    if isinstance(item, str):
+        key = item.strip()
+        label = key.replace("_", " ").title()
+        options = None
+    elif isinstance(item, dict):
+        key = str(item.get("key") or "").strip()
+        label = str(item.get("label") or key.replace("_", " ").title())
+        options = item.get("options")
+        if options is not None and not isinstance(options, list | tuple):
+            msg = "filter_bar field options must be a list"
+            raise PageError(msg)
+    else:
+        msg = "filter_bar fields entries must be strings or objects"
+        raise PageError(msg)
+    if not key:
+        msg = "filter_bar field needs a non-empty key"
+        raise PageError(msg)
+    rendered_options = (
+        "".join(_render_filter_option(opt) for opt in options)
+        if options is not None
+        else ""
+    )
+    auto = "true" if options is None else "false"
+    return (
+        '<label class="ergo-filter-field">'
+        f'<span class="ergo-filter-label">{escape(label)}</span>'
+        f'<select data-ergo-filter-field="{escape(key)}" data-ergo-auto-options="{auto}">'
+        f'<option value="">All</option>{rendered_options}'
+        "</select></label>"
+    )
+
+
+def _render_card_meta(meta: Any) -> str:
+    from markupsafe import escape
+
+    if isinstance(meta, dict):
+        items = "".join(
+            f"<span><strong>{escape(k)}:</strong> {escape(v)}</span>"
+            for k, v in meta.items()
+        )
+        return f'<div class="ergo-card-meta">{items}</div>'
+    if isinstance(meta, list | tuple):
+        parts: list[str] = []
+        for entry in meta:
+            if isinstance(entry, dict):
+                label = entry.get("label", "")
+                val = entry.get("value", "")
+                parts.append(
+                    f"<span><strong>{escape(label)}:</strong> {escape(val)}</span>"
+                )
+            else:
+                parts.append(f"<span>{escape(entry)}</span>")
+        return f'<div class="ergo-card-meta">{"".join(parts)}</div>'
+    return f'<div class="ergo-card-meta">{escape(meta)}</div>'
+
+
 def markdown(text: str):
     from markdown_it import MarkdownIt
     from markupsafe import Markup
@@ -690,9 +1239,27 @@ LAYOUT = """<!doctype html>
 document.documentElement.dataset.theme = new URLSearchParams(location.search).get("theme") || "";</script>
 <script src="{chart_js}"></script>
 <style>
-:root {{ --bg:#fff; --fg:#1d1d1f; --muted:#6b6b70; --line:#e4e4e7; --card:#f7f7f8; }}
-@media (prefers-color-scheme: dark) {{ :root:not([data-theme=light]) {{ --bg:#18181b; --fg:#f4f4f5; --muted:#a1a1aa; --line:#3f3f46; --card:#232327; }} }}
-:root[data-theme=dark] {{ --bg:#1b2534; --fg:#f5f7fb; --muted:#b9c5d8; --line:#3b4b62; --card:#253246; color-scheme:dark; }}
+:root {{ --bg:#fff; --fg:#1d1d1f; --muted:#6b6b70; --line:#e4e4e7; --card:#f7f7f8;
+  --accent:#4f46e5; --accent-fg:#fff; --danger:#dc2626; --danger-fg:#fff;
+  --tone-neutral-bg:#f4f4f5; --tone-neutral-fg:#3f3f46;
+  --tone-info-bg:#e0f2fe; --tone-info-fg:#0369a1;
+  --tone-success-bg:#dcfce7; --tone-success-fg:#15803d;
+  --tone-warning-bg:#fef3c7; --tone-warning-fg:#b45309;
+  --tone-danger-bg:#fee2e2; --tone-danger-fg:#b91c1c; }}
+@media (prefers-color-scheme: dark) {{ :root:not([data-theme=light]) {{ --bg:#18181b; --fg:#f4f4f5; --muted:#a1a1aa; --line:#3f3f46; --card:#232327;
+  --accent:#6366f1; --accent-fg:#fff; --danger:#ef4444; --danger-fg:#fff;
+  --tone-neutral-bg:#27272a; --tone-neutral-fg:#d4d4d8;
+  --tone-info-bg:#0c4a6e; --tone-info-fg:#7dd3fc;
+  --tone-success-bg:#14532d; --tone-success-fg:#86efac;
+  --tone-warning-bg:#78350f; --tone-warning-fg:#fcd34d;
+  --tone-danger-bg:#7f1d1d; --tone-danger-fg:#fca5a5; }} }}
+:root[data-theme=dark] {{ --bg:#1b2534; --fg:#f5f7fb; --muted:#b9c5d8; --line:#3b4b62; --card:#253246; color-scheme:dark;
+  --accent:#6366f1; --accent-fg:#fff; --danger:#ef4444; --danger-fg:#fff;
+  --tone-neutral-bg:#334155; --tone-neutral-fg:#e2e8f0;
+  --tone-info-bg:#0c4a6e; --tone-info-fg:#bae6fd;
+  --tone-success-bg:#14532d; --tone-success-fg:#bbf7d0;
+  --tone-warning-bg:#78350f; --tone-warning-fg:#fde68a;
+  --tone-danger-bg:#7f1d1d; --tone-danger-fg:#fecaca; }}
 body {{ background:var(--bg); color:var(--fg); font:15px/1.5 system-ui,sans-serif; margin:0; padding:20px 16px; }}
 main {{ max-width:1100px; margin:0 auto; }}
 h1 {{ font-size:24px; }} h2 {{ font-size:19px; margin-top:28px; }} h3 {{ font-size:15px; color:var(--muted); }}
@@ -712,6 +1279,50 @@ th {{ color:var(--muted); font-weight:500; }}
 .ergo-form button, .ergo-table button, main > button {{ width:max-content; padding:6px 10px; color:var(--fg); background:var(--card); border:1px solid var(--line); border-radius:5px; font:inherit; cursor:pointer; }}
 .ergo-field-error, .ergo-form-error {{ color:#c2410c; font-size:13px; }}
 details .ergo-form {{ margin-top:8px; }}
+.ergo-action-control {{ display:inline-flex; flex-direction:column; gap:4px; vertical-align:middle; margin:0 6px 6px 0; }}
+.ergo-action-btn {{ display:inline-flex; align-items:center; gap:6px; width:max-content; padding:6px 12px; border-radius:6px; font:inherit; font-size:14px; font-weight:500; cursor:pointer; border:1px solid var(--line); background:var(--card); color:var(--fg); }}
+.ergo-action-btn--primary {{ background:var(--accent); color:var(--accent-fg); border-color:transparent; }}
+.ergo-action-btn--secondary {{ background:var(--card); color:var(--fg); border-color:var(--line); }}
+.ergo-action-btn--danger {{ background:var(--danger); color:var(--danger-fg); border-color:transparent; }}
+.ergo-action-btn--ghost {{ background:transparent; color:var(--fg); border-color:transparent; }}
+.ergo-action-btn--ghost:hover {{ background:var(--card); border-color:var(--line); }}
+.ergo-action-btn:disabled {{ opacity:0.6; cursor:not-allowed; }}
+.ergo-action-btn-spinner {{ display:none; width:12px; height:12px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:ergo-spin 0.7s linear infinite; }}
+.ergo-action-btn.is-loading .ergo-action-btn-spinner {{ display:inline-block; }}
+@keyframes ergo-spin {{ to {{ transform:rotate(360deg); }} }}
+.ergo-action-error {{ color:var(--tone-danger-fg); font-size:12px; }}
+.ergo-filter-bar {{ display:flex; flex-wrap:wrap; align-items:flex-end; gap:10px; margin:0 0 14px; padding:10px 12px; background:var(--card); border:1px solid var(--line); border-radius:8px; }}
+.ergo-filter-search, .ergo-filter-field {{ display:grid; gap:3px; font-size:12px; color:var(--muted); }}
+.ergo-filter-search {{ flex:1 1 200px; }}
+.ergo-filter-bar input, .ergo-filter-bar select {{ padding:6px 8px; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:5px; font:inherit; font-size:14px; }}
+.ergo-filter-clear {{ padding:6px 10px; color:var(--fg); background:var(--bg); border:1px solid var(--line); border-radius:5px; font:inherit; font-size:13px; cursor:pointer; }}
+.ergo-filter-clear:disabled {{ opacity:0.5; cursor:default; }}
+.ergo-filter-count {{ font-size:12px; color:var(--muted); margin-left:auto; align-self:center; }}
+.ergo-filter-empty {{ margin:8px 0 0; color:var(--muted); font-size:14px; }}
+.ergo-badge {{ display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:500; line-height:1.4; white-space:nowrap; background:var(--tone-neutral-bg); color:var(--tone-neutral-fg); }}
+.ergo-badge--neutral {{ background:var(--tone-neutral-bg); color:var(--tone-neutral-fg); }}
+.ergo-badge--info {{ background:var(--tone-info-bg); color:var(--tone-info-fg); }}
+.ergo-badge--success {{ background:var(--tone-success-bg); color:var(--tone-success-fg); }}
+.ergo-badge--warning {{ background:var(--tone-warning-bg); color:var(--tone-warning-fg); }}
+.ergo-badge--danger {{ background:var(--tone-danger-bg); color:var(--tone-danger-fg); }}
+.ergo-card-grid {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:12px; margin:0 0 16px; }}
+.ergo-card-grid--cols-1 {{ grid-template-columns:1fr; }}
+.ergo-card-grid--cols-2 {{ grid-template-columns:repeat(2, minmax(0, 1fr)); }}
+.ergo-card-grid--cols-3 {{ grid-template-columns:repeat(3, minmax(0, 1fr)); }}
+.ergo-card-grid--cols-4 {{ grid-template-columns:repeat(4, minmax(0, 1fr)); }}
+.ergo-card-grid--cols-5 {{ grid-template-columns:repeat(5, minmax(0, 1fr)); }}
+.ergo-card-grid--cols-6 {{ grid-template-columns:repeat(6, minmax(0, 1fr)); }}
+@media (max-width: 640px) {{ .ergo-card-grid {{ grid-template-columns:1fr; }} }}
+.ergo-card {{ display:flex; flex-direction:column; gap:6px; padding:14px 16px; background:var(--card); border:1px solid var(--line); border-radius:10px; min-width:0; }}
+.ergo-card-header {{ display:flex; align-items:flex-start; justify-content:space-between; gap:8px; }}
+.ergo-card-title {{ font-size:15px; font-weight:600; color:var(--fg); }}
+.ergo-card-label {{ font-size:13px; color:var(--muted); }}
+.ergo-card-value {{ font-size:24px; font-weight:600; line-height:1.2; }}
+.ergo-card-subtitle {{ font-size:13px; color:var(--muted); }}
+.ergo-card-description {{ margin:0; font-size:14px; color:var(--fg); }}
+.ergo-card-meta {{ display:flex; flex-wrap:wrap; gap:6px 12px; font-size:12px; color:var(--muted); }}
+.ergo-card-actions {{ display:flex; flex-wrap:wrap; gap:6px; margin-top:4px; }}
+.ergo-card-link {{ color:inherit; text-decoration:underline; text-underline-offset:2px; }}
 </style></head>
 <body><main>
 {body}
@@ -728,6 +1339,8 @@ class PageContext:
         self.charts = 0
         self.controls = 0
         self.form_script_added = False
+        self.action_script_added = False
+        self.filter_script_added = False
         self.tables_read: dict[str, None] = {}
         # Every table the page read, in order (live refresh watches these).
         self.env = make_environment(bot)

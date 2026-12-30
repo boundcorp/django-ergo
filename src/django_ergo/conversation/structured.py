@@ -2029,6 +2029,7 @@ async def run_structured_call(  # noqa: PLR0913
     allow_approvals: bool = False,
     control: TurnControl | None = None,
     compaction_engine_factory: Callable[[], Engine] | None = None,
+    allow_public_compaction_factory: bool = False,
 ) -> StructuredCallResult:
     """Make one structured call, standalone or as a turn of ``session``.
 
@@ -2058,7 +2059,10 @@ async def run_structured_call(  # noqa: PLR0913
             )(session, active, metadata)
         if spec.budget is None and not skip_delegated_compaction:
             await maybe_compact(
-                session, active, engine_factory=compaction_engine_factory
+                session,
+                active,
+                engine_factory=compaction_engine_factory,
+                allow_public_factory=allow_public_compaction_factory,
             )
         from django_ergo.conversation.compaction import latest_compaction
 
@@ -2070,6 +2074,10 @@ async def run_structured_call(  # noqa: PLR0913
             spec.pre_seed_each_turn or not await seeded.aexists()
         )
         metadata = dict(metadata or {})
+        metadata["subscription"] = (
+            getattr(active, "transport_type", "") == "cli"
+            or getattr(active, "engine_type", "") == "antigravity"
+        )
         if not delegated and seed:
             metadata["seeded"] = True
         call = await StructuredCall.objects.acreate(
@@ -2100,7 +2108,13 @@ async def run_structured_call(  # noqa: PLR0913
             request=message_text,
             engine_type=getattr(active, "engine_type", ""),
             system_prompt=spec.system_prompt,
-            metadata=metadata or {},
+            metadata={
+                **(metadata or {}),
+                "subscription": (
+                    getattr(active, "transport_type", "") == "cli"
+                    or getattr(active, "engine_type", "") == "antigravity"
+                ),
+            },
         )
         transcript = _MemoryTranscript(active, call, history)
 
@@ -2127,7 +2141,11 @@ async def run_structured_call(  # noqa: PLR0913
 
     if getattr(active, "delegates_turn", False):
         return await _delegated_or_fallback(
-            run, session=session, initial_seed=_seed_initial_turn
+            run,
+            session=session,
+            initial_seed=_seed_initial_turn,
+            compaction_engine_factory=compaction_engine_factory,
+            allow_public_compaction_factory=allow_public_compaction_factory,
         )
     await _seed_initial_turn()
     return await _loop(run)
@@ -2171,7 +2189,12 @@ async def _seed_initial_call(  # noqa: PLR0913
 
 
 async def _delegated_or_fallback(
-    run: _Run, *, session, initial_seed=None
+    run: _Run,
+    *,
+    session,
+    initial_seed=None,
+    compaction_engine_factory=None,
+    allow_public_compaction_factory: bool = False,
 ) -> StructuredCallResult:
     from django_ergo.conversation.delegate import DelegatePreStartFallback
 
@@ -2183,11 +2206,20 @@ async def _delegated_or_fallback(
         if session is not None:
             fb_engine = await _session_engine(run.spec, session, fb_engine)
             if run.spec.budget is None:
-                await maybe_compact(session, fb_engine, engine_factory=None)
+                await maybe_compact(
+                    session,
+                    fb_engine,
+                    engine_factory=compaction_engine_factory,
+                    allow_public_factory=allow_public_compaction_factory,
+                )
         call = run.call
         call.engine_type = getattr(fb_engine, "engine_type", "") or call.engine_type
         call.metadata = {
             **(call.metadata or {}),
+            "subscription": (
+                getattr(fb_engine, "transport_type", "") == "cli"
+                or getattr(fb_engine, "engine_type", "") == "antigravity"
+            ),
             "delegate_skipped": {
                 "reason": fb.reason,
                 "stage": fb.stage,

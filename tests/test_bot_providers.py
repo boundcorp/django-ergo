@@ -401,3 +401,42 @@ def test_chat_model_selection_cannot_switch_to_a_worker_provider(
     assert chat.model == ""
     assert (chat.engine_type, chat.transport_type) == ("openai", "api")
     assert bot.engine_spec(chat).config["model"] == "gpt-6-luna"
+
+
+def test_compaction_selector_defaults_to_cheap_and_supports_configuration():
+    data = yaml.safe_load(PROVIDERS)
+    data["default"] = "auto/medium"
+    data["tiers"] = {"medium": ["openai/gpt-6-sol"], "cheap": ["openai/gpt-6-luna"]}
+    found = Providers.from_dict(data)
+    bot = bot_with(found)
+    assert bot._compaction_ref(bot.model_ref()) == "auto/cheap"
+    assert bot._compaction_ref("openai/gpt-6-sol") == "auto/cheap"
+    data["compaction"] = "openai/gpt-6-sol"
+    found = Providers.from_dict(data)
+    assert bot_with(found)._compaction_ref("auto/medium") == "openai/gpt-6-sol"
+    del data["tiers"]["cheap"]
+    del data["compaction"]
+    found = Providers.from_dict(data)
+    assert bot_with(found)._compaction_ref("auto/medium") == "auto/medium"
+    data["compaction"] = "auto/does-not-exist"
+    with pytest.raises(ProvidersError):
+        Providers.from_dict(data)
+
+
+def test_public_compaction_factory_uses_cheap_tier(monkeypatch):
+    data = yaml.safe_load(PROVIDERS)
+    data["tiers"] = {"cheap": ["openai/gpt-6-luna"]}
+    bot = bot_with(Providers.from_dict(data))
+    session = object()
+    decision = object()
+    engine = object()
+    seen = []
+    monkeypatch.setattr(bot, "ancillary_decision", lambda sess, purpose: decision)
+    monkeypatch.setattr(
+        bot,
+        "make_ancillary_engine",
+        lambda sess, **kwargs: seen.append((sess, kwargs)) or engine,
+    )
+    assert bot._public_compaction_engine_factory(session)() is engine
+    assert seen == [(session, {"purpose": "compaction", "decision": decision})]
+    assert bot._compaction_ref("openai/gpt-6-sol") == "auto/cheap"

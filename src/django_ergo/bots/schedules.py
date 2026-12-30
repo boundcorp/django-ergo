@@ -652,14 +652,20 @@ def run_actions(run_id: int, registry=None) -> None:  # noqa: C901, PLR0912, PLR
                     stop = action.stop_if_empty and result in (None, "", [], {})
                     audit["result"] = result
                 elif action.kind == "python":
-                    context = {
-                        **deepcopy(values),
-                        "result": deepcopy(result),
-                        "bot": bot,
-                        "user": run.user,
-                        "run": run,
-                    }
+                    from django_ergo.bots.tools import BotContext
+
+                    before_vars = deepcopy(values)
+                    context = BotContext(
+                        bot=bot,
+                        user=run.user,
+                        run=run,
+                        result=deepcopy(result),
+                        vars=deepcopy(values),
+                        steps=deepcopy(run.steps),
+                        params=dict(action.args),
+                    )
                     result = _run_python(bot, action, context)
+                    _sync_workflow_vars(values, before_vars, context.vars)
                     audit["result"] = result
                     if action.save_as:
                         values[action.save_as] = result
@@ -879,7 +885,28 @@ BUILTIN_PYTHON_STEPS = {
 }
 
 
+def _sync_workflow_vars(
+    values: dict[str, Any], before: dict[str, Any], after: dict[str, Any]
+) -> None:
+    """Propagate JSON-safe workflow variables written to ``ctx`` across steps."""
+    for removed in set(before) - set(after):
+        values.pop(removed, None)
+    for key, val in after.items():
+        if key in before and val == before[key]:
+            continue
+        try:
+            values[key] = safe_json(val)
+        except WorkflowError:
+            continue
+
+
 def _run_python(bot, action, context):
+    from collections.abc import Mapping
+
+    from django_ergo.bots.tools import BotContext
+
+    if not isinstance(context, BotContext) and isinstance(context, Mapping):
+        context = BotContext.from_mapping(context, bot=bot)
     if action.function == "ergo.models.check_available" and not action.path:
         from django_ergo.bots.model_catalog import check_available
 
@@ -961,7 +988,7 @@ def run_code(bot: Bot, action: Action, user, *, name: str):
         params = list(inspect.signature(function).parameters)
         args = dict(action.args)
         if params and params[0] == "ctx":
-            value = function(ToolContext(bot=bot, user=user), **args)
+            value = function(ToolContext(bot=bot, user=user, params=dict(args)), **args)
         else:
             value = function(**args)
         value = _await_value(value)

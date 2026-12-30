@@ -134,7 +134,7 @@ def _is_framework_handle(value) -> bool:
         "django_ergo.bots.tools",
         "django_ergo.bots.registry",
         "django_ergo.bots.plugins",
-    } or cls.__name__ in {"Bot", "ToolContext", "BotRegistry"}
+    } or cls.__name__ in {"Bot", "BotContext", "ToolContext", "BotRegistry"}
 
 
 def _object_state_fingerprint(  # noqa: C901, PLR0912

@@ -266,14 +266,26 @@ def call_page_action(  # noqa: PLR0913
     """Run the bot's page action ``name`` as ``user``; see the module docstring."""
     from django.core.exceptions import ValidationError
 
-    from django_ergo.bots.tools import ToolContext
+    from django_ergo.bots.tools import BotContext
 
     action = built_in_action(name) or bot.page_actions.get(name)
     if action is None:
         msg = f"No page action {name!r}"
         raise PageActionError(404, msg)
     args = validate_args(action, args)
-    ctx = ToolContext(bot=bot, session=session, user=user, page=page)
+    chat = (
+        bot.chat_name(session)
+        if session is not None and hasattr(bot, "chat_name")
+        else None
+    )
+    ctx = BotContext(
+        bot=bot,
+        session=session,
+        user=user,
+        page=page,
+        chat=chat,
+        params=dict(args),
+    )
     approved = False
     if action.requires_approval:
         if not approval:

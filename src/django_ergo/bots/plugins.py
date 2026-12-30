@@ -24,9 +24,14 @@ other key in the plugin entry is passed as ``config``.
 
 from __future__ import annotations
 
+import importlib.util
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from typing import Any
 
+from django.apps import apps
+from django.conf import settings
+from django.core.exceptions import ImproperlyConfigured
 from django.utils.module_loading import import_string
 
 if TYPE_CHECKING:
@@ -60,6 +65,76 @@ OFFICIAL_PLUGINS = {
     "observability": "django_ergo.plugins.observability.ObservabilityPlugin",
     "service_intake": "django_ergo.plugins.service_intake.ServiceIntakePlugin",
 }
+
+
+@dataclass(frozen=True)
+class PluginRequirement:
+    """Optional extra and Django app requirements for an official plugin."""
+
+    extra: str = ""
+    installed_app: str = ""
+    packages: tuple[str, ...] = ()
+
+
+OFFICIAL_PLUGIN_REQUIREMENTS: dict[str, PluginRequirement] = {
+    "analysis": PluginRequirement(installed_app="django_ergo"),
+    "dev": PluginRequirement(extra="bots", packages=("yaml",)),
+    "hindsight_memory": PluginRequirement(extra="bots", packages=("httpx",)),
+    "telegram": PluginRequirement(extra="telegram"),
+    "orca": PluginRequirement(extra="orca"),
+    "browser": PluginRequirement(extra="browser", packages=("playwright",)),
+    "kubectl": PluginRequirement(extra="kubectl"),
+    "pages": PluginRequirement(extra="bots", packages=("jinja2", "markdown_it")),
+    "private_exports": PluginRequirement(installed_app="django_ergo"),
+    "runpod": PluginRequirement(
+        extra="runpod", installed_app="django_ergo.plugins.runpod"
+    ),
+    "observability": PluginRequirement(extra="observability", packages=("matplotlib",)),
+}
+
+
+def available_plugins() -> dict[str, str]:
+    """Return registered plugin short-name -> dotted path without importing them."""
+    from django_ergo.settings import api_settings
+
+    custom = getattr(api_settings, "BOT_PLUGINS", None) or {}
+    return {**OFFICIAL_PLUGINS, **custom}
+
+
+def _official_requirement(name: str, path: str) -> PluginRequirement | None:
+    official = OFFICIAL_PLUGINS.get(name)
+    if official and path.replace(":", ".") == official.replace(":", "."):
+        return OFFICIAL_PLUGIN_REQUIREMENTS.get(name)
+    return None
+
+
+def check_plugin_available(name: str) -> tuple[bool, str]:
+    """Check whether ``name``'s declared extra/app prerequisites are satisfied
+    without importing the plugin module."""
+    plugins = available_plugins()
+    if name not in plugins:
+        return False, f"Unknown bot plugin {name!r}"
+    req = _official_requirement(name, plugins[name])
+    if req is None:
+        return True, ""
+    if (
+        req.installed_app
+        and settings.configured
+        and not apps.is_installed(req.installed_app)
+    ):
+        return (
+            False,
+            f"Bot plugin {name!r} requires {req.installed_app!r} in INSTALLED_APPS.",
+        )
+    missing = [pkg for pkg in req.packages if importlib.util.find_spec(pkg) is None]
+    if missing:
+        extra_hint = f" (install 'django-ergo[{req.extra}]')" if req.extra else ""
+        return (
+            False,
+            f"Bot plugin {name!r} is missing optional package(s): "
+            f"{', '.join(missing)}{extra_hint}.",
+        )
+    return True, ""
 
 
 class BotPlugin:
@@ -174,17 +249,64 @@ class BotPlugin:
         return f"{base.rstrip('/')}/{self.bot.name}/{self.name}/{name}/"
 
 
+def _missing_plugin_import_error(
+    name: str, exc: ImportError, req: PluginRequirement | None
+) -> ImportError:
+    if isinstance(exc, ModuleNotFoundError):
+        missing = exc.name or "an optional dependency"
+        root = missing.split(".")[0]
+        if root in {"psycopg", "psycopg2", "pgvector"}:
+            msg = (
+                f"Bot plugin {name!r} requires legacy database dependencies "
+                f"({missing!r}); install 'django-ergo[legacy]'."
+            )
+            return ImportError(msg)
+        if req and req.extra:
+            msg = (
+                f"Bot plugin {name!r} requires optional dependency {missing!r}; "
+                f"install 'django-ergo[{req.extra}]'."
+            )
+            return ImportError(msg)
+        msg = f"Bot plugin {name!r} requires optional dependency {missing!r}."
+        return ImportError(msg)
+    if req and req.extra:
+        msg = (
+            f"Bot plugin {name!r} could not be loaded ({exc}); "
+            f"install 'django-ergo[{req.extra}]'."
+        )
+        return ImportError(msg)
+    msg = f"Bot plugin {name!r} could not be loaded: {exc}"
+    return ImportError(msg)
+
+
 def resolve_plugin_class(name: str) -> type[BotPlugin]:
     from django_ergo.settings import api_settings
 
     custom = getattr(api_settings, "BOT_PLUGINS", None) or {}
-    path = custom.get(name) or OFFICIAL_PLUGINS.get(name) or name
-    path = path.replace(":", ".")
+    is_known = name in custom or name in OFFICIAL_PLUGINS
+    path = (custom.get(name) or OFFICIAL_PLUGINS.get(name) or name).replace(":", ".")
+    req = _official_requirement(name, path)
+    if (
+        req
+        and req.installed_app
+        and settings.configured
+        and not apps.is_installed(req.installed_app)
+    ):
+        msg = f"Bot plugin {name!r} requires {req.installed_app!r} in INSTALLED_APPS."
+        raise ImproperlyConfigured(msg)
     try:
         cls = import_string(path)
     except ImportError as e:
-        msg = f"Unknown bot plugin {name!r}"
-        raise ValueError(msg) from e
+        if not is_known:
+            msg = f"Unknown bot plugin {name!r}"
+            raise ValueError(msg) from e
+        raise _missing_plugin_import_error(name, e, req) from e
+    except RuntimeError as e:
+        if "INSTALLED_APPS" in str(e):
+            app_name = req.installed_app if req and req.installed_app else "django_ergo"
+            msg = f"Bot plugin {name!r} requires {app_name!r} in INSTALLED_APPS."
+            raise ImproperlyConfigured(msg) from e
+        raise
     if not (isinstance(cls, type) and issubclass(cls, BotPlugin)):
         msg = f"{path} is not a BotPlugin"
         raise ValueError(msg)  # noqa: TRY004

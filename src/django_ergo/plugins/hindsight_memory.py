@@ -10,7 +10,6 @@ from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait
 from urllib.parse import quote
 
-import httpx
 from asgiref.sync import sync_to_async
 from django.conf import settings
 from django.utils import timezone
@@ -104,6 +103,13 @@ def _service() -> tuple[str, str] | None:
 
 
 def _request(method: str, bank: str, path: str, payload, timeout: float) -> dict:
+    try:
+        import httpx
+    except ImportError as exc:
+        msg = (
+            "The 'hindsight_memory' plugin requires httpx; install 'django-ergo[bots]'."
+        )
+        raise ImportError(msg) from exc
     url, key = _service() or ("", "")
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     target = f"{url}/v1/default/banks/{quote(bank, safe='')}/{path}"

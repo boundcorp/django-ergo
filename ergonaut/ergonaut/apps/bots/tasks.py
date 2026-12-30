@@ -84,6 +84,31 @@ ILLUSTRATION_HARD_TIMEOUT_SECONDS = 200
 _clients: dict = {}
 
 
+def _dispatch(
+    task,
+    *args,
+    countdown: float | None = None,
+    eta=None,
+    queue: str | None = None,
+    kwargs: dict | None = None,
+    defer_on_commit: bool = True,
+    **options,
+):
+    """Route a Celery task through LocalRunner in local mode, else Celery."""
+    from ergonaut.apps.bots.local_runner import dispatch_task
+
+    return dispatch_task(
+        task,
+        *args,
+        countdown=countdown,
+        eta=eta,
+        queue=queue,
+        kwargs=kwargs,
+        defer_on_commit=defer_on_commit,
+        **options,
+    )
+
+
 def redis_client():
     url = os.environ.get("REDIS_URL")
     if not url:
@@ -249,7 +274,7 @@ def stop_paused_turn(session_id) -> bool:
         close_session_attention(pending.session, reason="stopped")
         notify(session_id)
         return True
-    run_turn.delay(str(session_id), None, False, [], None, True)
+    _dispatch(run_turn, str(session_id), None, False, [], None, True)
     notify(session_id)
     return True
 
@@ -486,15 +511,28 @@ def remove_persisted_uploads(session, rows) -> None:
     remove_uploads([row for row in rows if str(row.id) in persisted_ids])
 
 
-def notify(session_id) -> None:
+def notify(session_id, *, using: str | None = None) -> None:
     """Tell SSE streams that a session changed. Never raises."""
-    client = redis_client()
-    if client is None or not session_id:
+    if not session_id:
         return
+    client = redis_client()
+    if client is not None:
+        try:
+            client.publish(CHANNEL, str(session_id))
+        except Exception:  # noqa: BLE001 — live updates are best-effort
+            logger.debug("Could not publish a session change", exc_info=True)
     try:
-        client.publish(CHANNEL, str(session_id))
+        from django.db import connections, transaction
+
+        from ergonaut.apps.bots.local_runner import notify_session
+
+        connection = connections[using or "default"]
+        if connection.connection is None and not connection.in_atomic_block:
+            notify_session(session_id)
+        else:
+            transaction.on_commit(lambda: notify_session(session_id), using=using)
     except Exception:  # noqa: BLE001 — live updates are best-effort
-        logger.debug("Could not publish a session change", exc_info=True)
+        logger.debug("Could not notify local SSE subscribers", exc_info=True)
 
 
 def notify_table(bot_name: str, table: str) -> None:
@@ -625,7 +663,7 @@ def continue_attention(call_id: str) -> bool:
         }
         call.save(update_fields=["metadata", "updated_at"])
     try:
-        run_turn.delay(str(call.session_id), attention_call_id=str(call.pk))
+        _dispatch(run_turn, str(call.session_id), kwargs={"attention_call_id": str(call.pk)}, defer_on_commit=False)
     except Exception:
         logger.exception("Attention continuation dispatch failed for %s", call.pk)
         with transaction.atomic():
@@ -942,7 +980,7 @@ def queue_inbox_turn(session_id) -> bool:
     if not _claim_dispatch(session_id, "turn"):
         return False
     try:
-        run_turn.delay(str(session_id))
+        _dispatch(run_turn, str(session_id))
     except Exception:
         _release_dispatch(session_id, "turn")
         raise
@@ -983,12 +1021,14 @@ def queue_turn(
     """Queue a turn. Returns True when a worker will run it, False when it already ran."""
     from django.conf import settings
 
-    eager = getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False)
+    from ergonaut.apps.bots.local_runner import is_local_runtime
+
+    eager = False if is_local_runtime() else getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False)
     if approve is None and not eager:
         queue_inbox_turn(session_id)  # one already queued takes this message too
         notify(session_id)
         return True
-    result = run_turn.delay(str(session_id), None, approve, [], approval_ids, False, authenticated_approval_id)
+    result = _dispatch(run_turn, str(session_id), None, approve, [], approval_ids, False, authenticated_approval_id)
     notify(session_id)
     # Eager, a message for a turn running in another request waits for that turn.
     return (not eager and result is not None) or (eager and turn_running(session_id))
@@ -1061,7 +1101,9 @@ def queue_thread_message(message_id: str) -> None:
     from django.conf import settings
     from django_ergo.conversation.models import ThreadMessage
 
-    if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
+    from ergonaut.apps.bots.local_runner import is_local_runtime
+
+    if not is_local_runtime() and getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
         start_daemon(deliver_locked, message_id)
         return
     recipient_id = ThreadMessage.objects.filter(id=message_id).values_list("recipient_session_id", flat=True).first()
@@ -1071,7 +1113,7 @@ def queue_thread_message(message_id: str) -> None:
     if not _claim_dispatch(recipient_id, "delivery"):
         return
     try:
-        deliver_thread_message.delay(message_id)
+        _dispatch(deliver_thread_message, message_id)
     except Exception:
         _release_dispatch(recipient_id, "delivery")
         raise
@@ -1163,7 +1205,7 @@ def hindsight_sync_pull_requests() -> dict:
 
 
 def queue_hindsight_retain(bank: str, item: dict) -> None:
-    hindsight_retain.delay(bank, item)
+    _dispatch(hindsight_retain, bank, item)
 
 
 class CeleryTaskHandle:
@@ -1189,7 +1231,7 @@ class CeleryTaskHandle:
 
 def celery_bot_task(bot_name: str, task_name: str, args: list, kwargs: dict) -> CeleryTaskHandle:
     """BOT_TASK_RUNNER: run @bot_task functions on Celery workers."""
-    return CeleryTaskHandle(run_bot_task.delay(bot_name, task_name, args, kwargs))
+    return CeleryTaskHandle(_dispatch(run_bot_task, bot_name, task_name, args, kwargs, defer_on_commit=False))
 
 
 @shared_task(name="ergonaut.pull_bot_repos", ignore_result=True)
@@ -1333,7 +1375,7 @@ def run_schedule(self, run_id: int) -> None:
 
 def queue_schedule_run(run_id: int) -> None:
     """SCHEDULE_RUNNER: each due run is its own task, so slow code doesn't hold up others."""
-    run_schedule.delay(run_id)
+    _dispatch(run_schedule, run_id)
 
 
 @shared_task(name="ergonaut.name_thread", ignore_result=True, bind=True, max_retries=None)
@@ -1381,10 +1423,12 @@ def queue_thread_naming(session_id: str, message: str) -> None:
     """Name it on a worker; without a broker, in a background thread (it's a model call)."""
     from django.conf import settings
 
-    if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
+    from ergonaut.apps.bots.local_runner import is_local_runtime
+
+    if not is_local_runtime() and getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
         start_daemon(name_thread, session_id, message)
         return
-    name_thread.delay(session_id, message)
+    _dispatch(name_thread, session_id, message)
 
 
 @shared_task(name="ergonaut.run_worker", ignore_result=True, queue="bot_tasks")
@@ -1400,7 +1444,9 @@ def queue_worker(worker_id: str, delay: float) -> None:
     holds a worker process, and survives restarts (see resume_workers)."""
     from django.conf import settings
 
-    if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
+    from ergonaut.apps.bots.local_runner import is_local_runtime
+
+    if not is_local_runtime() and getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
         from django.db import close_old_connections
         from django_ergo.bots import workers
 
@@ -1414,7 +1460,7 @@ def queue_worker(worker_id: str, delay: float) -> None:
         timer.daemon = True
         timer.start()
         return
-    run_worker.apply_async((worker_id,), countdown=max(0, delay))
+    _dispatch(run_worker, worker_id, countdown=max(0, delay))
 
 
 @shared_task(name="ergonaut.resume_workers", ignore_result=True)
@@ -1680,7 +1726,13 @@ def dispatch_dead_turn_retry(call_id: str, *, reconcile: bool = False) -> bool:
 
     error = ""
     try:
-        run_turn.delay(outbox["session_id"], outbox["prompt"], dead_turn_retry=retry_lineage(outbox))
+        _dispatch(
+            run_turn,
+            outbox["session_id"],
+            outbox["prompt"],
+            kwargs={"dead_turn_retry": retry_lineage(outbox)},
+            defer_on_commit=False,
+        )
     except Exception as exc:
         logger.exception("Dead-turn retry dispatch failed for %s", call.pk)
         error = f"{type(exc).__name__}: {exc}"[:1000]
@@ -1765,7 +1817,9 @@ def fail_dead_calls(
     from django_ergo.bots.service_intake import verify_call_service_envelope
     from django_ergo.conversation.models import SessionMessage, StructuredCall
 
-    if redis_client() is None:
+    from ergonaut.apps.bots.local_runner import is_local_runtime
+
+    if redis_client() is None and not is_local_runtime():
         return 0
 
     def _handle_dead_call(call) -> bool:
@@ -1850,7 +1904,7 @@ def fail_dead_calls(
                 locked.save(update_fields=update_fields)
                 failed = True
         if enqueue_recovery:
-            recover_delegate_approval.delay(str(call.session_id), str(call.pk))
+            _dispatch(recover_delegate_approval, str(call.session_id), str(call.pk))
             return True
         if failed:
             notify(call.session_id)
@@ -1979,7 +2033,9 @@ def recover_dead_deliveries(session_id=None) -> int:
     from django_ergo.bots import messaging
     from django_ergo.conversation.models import StructuredCall, ThreadMessage
 
-    if redis_client() is None:
+    from ergonaut.apps.bots.local_runner import is_local_runtime
+
+    if redis_client() is None and not is_local_runtime():
         return 0
     latest = (
         StructuredCall.objects.annotate(message_id=KT("metadata__thread_message"))
@@ -2027,6 +2083,8 @@ def recover_dead_turns() -> int:
     from django_ergo.bots.admission_drain import execution
     from django_ergo.conversation.models import StructuredCall
 
+    from ergonaut.apps.bots.local_runner import is_local_runtime
+
     with execution() as admitted:
         if not admitted:
             return 0
@@ -2040,7 +2098,7 @@ def recover_dead_turns() -> int:
         recovered += fail_dead_calls(
             StructuredCall.objects.filter(status="in_progress", updated_at__lt=old, session__isnull=False)
         )
-        if redis_client() is not None and not is_draining():
+        if (redis_client() is not None or is_local_runtime()) and not is_draining():
             from django.db.models import CharField, Exists, OuterRef, Q
             from django.db.models.fields.json import KT
             from django.db.models.functions import Cast
@@ -2086,7 +2144,7 @@ def recover_dead_turns() -> int:
                     needs = srow is not None and service_refusal_needs_settlement(call, bot=bot)
                 if needs:
                     enqueued_calls.add(str(call.pk))
-                    recover_delegate_approval.delay(str(call.session_id), str(call.pk))
+                    _dispatch(recover_delegate_approval, str(call.session_id), str(call.pk))
                     return True
                 return False
 
@@ -2160,7 +2218,7 @@ def recover_dead_turns() -> int:
                 if not integrity_ok:
                     return False
                 enqueued_calls.add(str(scall.pk))
-                recover_delegate_approval.delay(str(scall.session_id), str(scall.pk))
+                _dispatch(recover_delegate_approval, str(scall.session_id), str(scall.pk))
                 return True
 
             recovered += _scan_with_cursor(
@@ -2238,10 +2296,12 @@ def queue_service_request(request_pk: str) -> None:
     thread does, since admission dispatches from the receiver's request."""
     from django.conf import settings
 
-    if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
+    from ergonaut.apps.bots.local_runner import is_local_runtime
+
+    if not is_local_runtime() and getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
         start_daemon(_run_service_request_now, str(request_pk))
         return
-    run_service_request.delay(str(request_pk))
+    _dispatch(run_service_request, str(request_pk))
 
 
 @shared_task(name="ergonaut.sweep_service_requests", ignore_result=True)

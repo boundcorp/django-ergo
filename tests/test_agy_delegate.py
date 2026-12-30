@@ -363,6 +363,7 @@ async def test_agy_runs_the_turn_and_calls_the_bots_tools_over_mcp(tmp_path, agy
     assert replied["result"]["isError"] is False
     call = result.call
     assert call.engine_type == "antigravity"
+    assert call.metadata["subscription"] is True
     assert call.input_tokens == 120
     delegate = call.metadata["delegate"]
     assert [t["tool"] for t in delegate["tool_calls"]] == ["pantry_count", "send_reply"]
