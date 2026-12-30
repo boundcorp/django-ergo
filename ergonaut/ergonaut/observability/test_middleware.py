@@ -54,7 +54,9 @@ def test_labels_use_templates_not_request_data(metrics, route, expected):
         request(route, "PRIVATE-METHOD")
     )
     expected_labels = {"host": "all", "method": "OTHER", "route": expected}
-    metrics["http_requests_total"].labels.assert_called_once_with(**expected_labels, status_code="200")
+    metrics["http_requests_total"].labels.assert_called_once_with(
+        **expected_labels, status_code="200", status_class="2xx"
+    )
     for name in _METRICS:
         if name in {"http_requests_total", "http_request_phase_duration_seconds"}:
             continue

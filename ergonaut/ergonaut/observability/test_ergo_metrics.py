@@ -225,7 +225,7 @@ def _free_port():
 
 
 def test_exporter_serves_its_own_port_once(settings, monkeypatch):
-    monkeypatch.setattr(exporter, "_server", None)
+    monkeypatch.setattr(exporter._exporter, "_server", None)
     settings.TELEMETRY_EXPORTER_PORT = _free_port()
     settings.TELEMETRY_STATE_COLLECTOR = "off"
     try:
@@ -241,7 +241,7 @@ def test_exporter_serves_its_own_port_once(settings, monkeypatch):
 
 
 def test_exporter_skips_a_port_in_use(settings, monkeypatch):
-    monkeypatch.setattr(exporter, "_server", None)
+    monkeypatch.setattr(exporter._exporter, "_server", None)
     with socket.socket() as sock:
         sock.bind(("0.0.0.0", 0))
         sock.listen()
@@ -250,7 +250,7 @@ def test_exporter_skips_a_port_in_use(settings, monkeypatch):
 
 
 def test_exporter_off_without_port(settings, monkeypatch):
-    monkeypatch.setattr(exporter, "_server", None)
+    monkeypatch.setattr(exporter._exporter, "_server", None)
     settings.TELEMETRY_EXPORTER_PORT = 0
     assert exporter.start_exporter("web") is False
 
