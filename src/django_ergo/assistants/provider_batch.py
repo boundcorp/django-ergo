@@ -24,10 +24,13 @@ Strict invariants:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
 import re
+import sqlite3
+import time
 import uuid
 from collections.abc import Callable
 from collections.abc import Iterable
@@ -35,14 +38,17 @@ from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import replace
 from decimal import Decimal
 from enum import StrEnum
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
 from typing import Protocol
 from typing import runtime_checkable
 from urllib.parse import quote
+from urllib.parse import urlsplit
 
 try:
     import httpx
@@ -62,9 +68,7 @@ from django_ergo.assistants.spend import SpendHook
 from django_ergo.assistants.spend import SpendRecord
 from django_ergo.assistants.spend import apply_before_call_result
 from django_ergo.assistants.spend import invoke_async_hook
-from django_ergo.assistants.spend import invoke_async_uncertain_error_hook
 from django_ergo.assistants.spend import invoke_sync_hook
-from django_ergo.assistants.spend import invoke_sync_uncertain_error_hook
 from django_ergo.conversation.inference_policy import assert_public_endpoint
 from django_ergo.conversation.inference_policy import effective_anthropic_base_url
 from django_ergo.conversation.inference_policy import effective_openai_base_url
@@ -85,10 +89,11 @@ _OPENAI_DEFAULT_BASE_URL = "https://api.openai.com"
 _ANTHROPIC_DEFAULT_BASE_URL = "https://api.anthropic.com"
 _GEMINI_DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
 _GEMINI_API_VERSION = "v1beta"
+_HTTP_REDIRECT_MIN = 300
 _HTTP_ERROR_MIN = 400
 _HTTP_UNAUTHORIZED = 401
 _HTTP_FORBIDDEN = 403
-_UNCERTAIN_HTTP_STATUSES = frozenset({502, 504})
+_UNCERTAIN_HTTP_STATUSES = frozenset(range(500, 600))
 _SAFE_CODE_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 
 _SyncBaseTransport = httpx.BaseTransport if httpx is not None else object
@@ -489,17 +494,6 @@ def _check_zero_cash_before_submit(provider: str) -> None:
         raise SpendDeniedError(msg, code="zero_cash_mode")
 
 
-def _extract_error_message(response: Any) -> str:
-    with contextlib.suppress(Exception):
-        data = response.json()
-        if isinstance(data, dict):
-            err = data.get("error")
-            if isinstance(err, dict):
-                return str(err.get("message") or err.get("type") or response.text[:500])
-            return str(data.get("message") or response.text[:500])
-    return str(getattr(response, "text", "") or "")[:500]
-
-
 def _classify_http_failure(
     response: Any,
     *,
@@ -507,9 +501,8 @@ def _classify_http_failure(
     model: str,
 ) -> Exception:
     status_code = getattr(response, "status_code", None)
-    detail = _extract_error_message(response)
     if status_code in _UNCERTAIN_HTTP_STATUSES:
-        msg = f"{provider} batch HTTP {status_code} with uncertain execution: {detail}"
+        msg = f"{provider} batch HTTP {status_code} with uncertain execution"
         return UncertainTransportError(
             msg,
             provider=provider,
@@ -517,9 +510,9 @@ def _classify_http_failure(
             status_code=status_code,
         )
     if status_code in {_HTTP_UNAUTHORIZED, _HTTP_FORBIDDEN}:
-        msg = f"{provider} batch authentication failed ({status_code}): {detail}"
+        msg = f"{provider} batch authentication failed ({status_code})"
         return ProviderBatchAuthError(msg, provider=provider, status_code=status_code)
-    msg = f"{provider} batch API failed ({status_code}): {detail}"
+    msg = f"{provider} batch API failed ({status_code})"
     return ProviderBatchError(msg, provider=provider, status_code=status_code)
 
 
@@ -529,10 +522,220 @@ def _parse_jsonl(raw_text: str) -> list[dict[str, Any]]:
         stripped = line.strip()
         if not stripped:
             continue
-        parsed = json.loads(stripped)
-        if isinstance(parsed, dict):
-            rows.append(parsed)
+        try:
+            parsed = json.loads(stripped)
+        except (ValueError, TypeError):
+            parsed = None
+        if not isinstance(parsed, dict):
+            msg = "Provider output contains malformed JSONL or a non-object row"
+            raise ProviderBatchError(msg)
+        rows.append(parsed)
     return rows
+
+
+def _uploaded_file_id(response: Any) -> str:
+    identifier = None
+    with contextlib.suppress(ValueError, TypeError, AttributeError):
+        identifier = response.json().get("id")
+    if not isinstance(identifier, str) or not identifier.strip():
+        msg = "Provider returned an invalid upload receipt"
+        raise ProviderBatchError(msg)
+    return identifier
+
+
+class SQLiteSettlementStore:
+    """Durable atomic at-most-once claims, shared by threads and worker processes.
+
+    Pass a shared durable store implementing atomic ``claim(key) -> bool`` and durable
+    ``mark(key, state)`` for workers
+    on multiple hosts. The default SQLite file is rooted in Django's BASE_DIR;
+    ERGO_PROVIDER_BATCH_SETTLEMENT_PATH selects a persistent shared volume.
+    A claim is committed BEFORE invoking the external spend hook. A crash or
+    hook failure leaves a permanent hold for operator reconciliation, since an
+    external side effect cannot safely be retried without its own idempotency.
+    Never delete claims while provider jobs can still be redelivered.
+    """
+
+    def __init__(self, path: Any = None):
+        if path is None:
+            from django.conf import settings
+
+            path = getattr(
+                settings,
+                "ERGO_PROVIDER_BATCH_SETTLEMENT_PATH",
+                None,
+            )
+            if path is None:
+                base_dir = getattr(settings, "BASE_DIR", None)
+                if base_dir is None:
+                    msg = "Configure a durable provider batch settlement store or path"
+                    raise ProviderBatchError(msg)
+                path = Path(base_dir) / ".ergo-batch-settlements.sqlite3"
+        self.path = str(path)
+
+    def claim(self, key: str) -> bool:
+        with sqlite3.connect(self.path, timeout=30) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS settlements (identity TEXT PRIMARY KEY, state TEXT NOT NULL)"
+            )
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO settlements (identity, state) VALUES (?, 'pending')",
+                (key,),
+            )
+            claimed = cursor.rowcount == 1
+        if claimed:
+            return True
+        # Wait outside the write transaction, so the owner can finish its hook.
+        deadline = time.monotonic() + 5.0
+        while True:
+            with sqlite3.connect(self.path, timeout=30) as conn:
+                state = conn.execute(
+                    "SELECT state FROM settlements WHERE identity = ?", (key,)
+                ).fetchone()[0]
+            if state == "settled":
+                return False
+            if state == "uncertain" or time.monotonic() >= deadline:
+                msg = "Prior batch settlement requires reconciliation"
+                raise UncertainTransportError(msg)
+            time.sleep(0.01)
+
+    def mark(self, key: str, state: str) -> None:
+        with sqlite3.connect(self.path, timeout=30) as conn:
+            conn.execute(
+                "UPDATE settlements SET state = ? WHERE identity = ? AND state = 'pending'",
+                (state, key),
+            )
+
+
+def _expected_items(items: Any, submission: BatchSubmission | None) -> list[BatchItem]:
+    normalized = normalize_batch_items(items) if items is not None else None
+    if submission is not None:
+        expected = list(submission.item_ids)
+        if (
+            any(
+                not isinstance(item_id, str)
+                or not item_id.strip()
+                or item_id != item_id.strip()
+                for item_id in expected
+            )
+            or len(set(expected)) != len(expected)
+            or len(expected) != submission.item_count
+        ):
+            msg = "Invalid authoritative submission item IDs"
+            raise ProviderBatchError(msg)
+        if normalized is not None and [item.item_id for item in normalized] != expected:
+            msg = "Items disagree with authoritative submission item IDs"
+            raise ProviderBatchError(msg)
+        return (
+            normalized
+            if normalized is not None
+            else [BatchItem(item_id, None) for item_id in expected]
+        )
+    if normalized is None:
+        msg = "Collection requires items or authoritative submission item IDs"
+        raise ProviderBatchError(msg)
+    return normalized
+
+
+def _require_terminal(
+    status: BatchStatus,
+    batch_id: str,
+    provider: str,
+    submission: BatchSubmission | None,
+) -> None:
+    if (
+        status.batch_id != batch_id
+        or status.provider != provider
+        or not status.is_terminal
+        or (
+            submission is not None
+            and (submission.batch_id != batch_id or submission.provider != provider)
+        )
+    ):
+        msg = "Collection requires a matching terminal batch status"
+        raise ProviderBatchError(msg)
+
+
+def _reconcile_results(
+    results: Sequence[BatchItemResult], items: Sequence[BatchItem] | None, provider: str
+) -> BatchRunResult:
+    if items is None:
+        msg = "Authoritative expected item IDs are required"
+        raise ProviderBatchError(msg)
+    expected = {item.item_id: idx for idx, item in enumerate(items)}
+    by_id = {}
+    for result in results:
+        if result.item_id not in expected:
+            msg = "Provider output contains an unknown item ID"
+            raise ProviderBatchError(msg)
+        if result.item_id in by_id:
+            msg = "Provider output contains a duplicate item ID"
+            raise ProviderBatchError(msg)
+        by_id[result.item_id] = replace(result, index=expected[result.item_id])
+    ordered = [
+        by_id.get(item.item_id)
+        or BatchItemResult(
+            item_id=item.item_id,
+            index=idx,
+            ok=False,
+            status="missing",
+            error="Provider returned no output for expected item",
+            error_type="MissingProviderOutput",
+        )
+        for idx, item in enumerate(items)
+    ]
+    return summarize_batch_results(ordered, metadata={"provider": provider})
+
+
+def _execution_result(result: BatchRunResult, status: BatchStatus) -> BatchRunResult:
+    executed = any(
+        item.ok
+        or item.result is not None
+        or item.input_tokens
+        or item.output_tokens
+        or item.cache_creation_input_tokens
+        or item.cache_read_input_tokens
+        or item.reasoning_tokens
+        or item.cost_usd
+        for item in result.items
+    )
+    observed = sum(
+        bool(
+            item.ok
+            or item.result is not None
+            or item.input_tokens
+            or item.output_tokens
+            or item.cache_creation_input_tokens
+            or item.cache_read_input_tokens
+            or item.reasoning_tokens
+            or item.cost_usd
+        )
+        for item in result.items
+    )
+    ambiguous = status.completed_count > observed or (
+        not executed and not status.total_count
+    )
+    if not status.is_completed:
+        result = replace(
+            result,
+            items=tuple(
+                replace(item, status=status.status.value)
+                if item.status == "missing"
+                else item
+                for item in result.items
+            ),
+        )
+    return replace(
+        result,
+        metadata=MappingProxyType(
+            {
+                **result.metadata,
+                "batch_status": status.status.value,
+                "executed": executed,
+                "execution_ambiguous": ambiguous,
+            }
+        ),
+    )
 
 
 class _BaseHTTPBatchAdapter:
@@ -553,23 +756,87 @@ class _BaseHTTPBatchAdapter:
         async_transport: Any = None,
         timeout: float = _DEFAULT_HTTP_TIMEOUT,
         batch_discount: Decimal = DEFAULT_BATCH_DISCOUNT,
+        settlement_store: Any = None,
     ):
         self.api_key = api_key
         self.api_key_env = str(api_key_env or "").strip()
         self.base_url = str(base_url or self.default_base_url).rstrip("/")
+        self._explicit_base_url = base_url is not None
         self._http_client = http_client
         self._async_http_client = async_http_client
         self._transport = transport
         self._async_transport = async_transport
         self.timeout = float(timeout)
         self.batch_discount = batch_discount
+        self.settlement_store = settlement_store
 
     def _resolve_key(self) -> str:
         raise NotImplementedError
 
     def _validated_base_url(self) -> str:
-        assert_public_endpoint(self.base_url, what=f"{self.provider} batch adapter")
+        self._validate_request_url(self.base_url)
+        if not (
+            self._explicit_base_url
+            and urlsplit(self.base_url).hostname in {"localhost", "127.0.0.1", "::1"}
+        ):
+            assert_public_endpoint(self.base_url, what=f"{self.provider} batch adapter")
         return self.base_url
+
+    def _validate_request_url(self, url: str) -> None:
+        base = urlsplit(self.base_url)
+        target = urlsplit(url)
+        local = base.hostname in {"localhost", "127.0.0.1", "::1"}
+        if (
+            base.query
+            or base.fragment
+            or target.fragment
+            or base.username is not None
+            or base.password is not None
+            or target.username is not None
+            or target.password is not None
+            or base.scheme
+            not in (
+                {"https", "http"} if local and self._explicit_base_url else {"https"}
+            )
+            or (target.scheme, target.netloc) != (base.scheme, base.netloc)
+            or (
+                not target.path.startswith(base.path.rstrip("/") + "/")
+                and target.path != base.path
+            )
+            or any(segment in {".", ".."} for segment in target.path.split("/"))
+        ):
+            msg = "Refusing untrusted provider request URL"
+            raise ProviderBatchError(msg, provider=self.provider)
+
+    def _settlement_identity(self, batch_id: str, reservation: Any) -> tuple[Any, str]:
+        key = self._resolve_key() if self.provider != "fake" else self.default_base_url
+        identity = hashlib.sha256(
+            json.dumps(
+                (
+                    self.provider,
+                    hashlib.sha256((self.base_url + "\0" + key).encode()).hexdigest(),
+                    batch_id,
+                    json.dumps(reservation, sort_keys=True, default=str),
+                ),
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
+        store = (
+            self.settlement_store
+            if self.settlement_store is not None
+            else SQLiteSettlementStore()
+        )
+        return store, identity
+
+    def _claim_settlement(self, batch_id: str, reservation: Any) -> bool:
+        store, identity = self._settlement_identity(batch_id, reservation)
+        return store.claim(identity)
+
+    def _mark_settlement(self, batch_id: str, reservation: Any, state: str) -> None:
+        store, identity = self._settlement_identity(batch_id, reservation)
+        marker = getattr(store, "mark", None)
+        if marker is not None:
+            marker(identity, state)
 
     def _sync_request(
         self,
@@ -581,6 +848,8 @@ class _BaseHTTPBatchAdapter:
         **kwargs: Any,
     ) -> Any:
         _require_httpx()
+        self._validate_request_url(url)
+        transport_error = None
         try:
             if self._http_client is not None:
                 response = self._http_client.request(
@@ -603,26 +872,22 @@ class _BaseHTTPBatchAdapter:
                     trust_env=False,
                 ) as client:
                     response = client.request(method, url, **kwargs)
-        except Exception as exc:
-            if is_submit and isinstance(
-                exc,
-                httpx.TimeoutException
-                | httpx.TransportError
-                | TimeoutError
-                | ConnectionError,
-            ):
-                msg = f"{self.provider} batch submit transport failure: {exc}"
-                raise UncertainTransportError(
-                    msg,
-                    provider=self.provider,
-                    model=model,
-                    cause=exc,
-                ) from exc
-            if isinstance(exc, httpx.HTTPError | TimeoutError):
-                msg = f"{self.provider} batch HTTP transport error: {exc}"
-                raise ProviderBatchError(msg, provider=self.provider) from exc
-            raise
+        except Exception:  # noqa: BLE001 - discard credential-bearing transport context
+            if is_submit:
+                msg = f"{self.provider} batch submit transport failure"
+                transport_error = UncertainTransportError(
+                    msg, provider=self.provider, model=model
+                )
+            else:
+                msg = f"{self.provider} batch HTTP transport error"
+                transport_error = ProviderBatchError(msg, provider=self.provider)
+        if transport_error is not None:
+            raise transport_error from None
 
+        if _HTTP_REDIRECT_MIN <= response.status_code < _HTTP_ERROR_MIN:
+            error = UncertainTransportError if is_submit else ProviderBatchError
+            msg = "Provider batch redirect refused"
+            raise error(msg, provider=self.provider)
         if response.status_code >= _HTTP_ERROR_MIN:
             err = _classify_http_failure(response, provider=self.provider, model=model)
             if not is_submit and isinstance(err, UncertainTransportError):
@@ -632,6 +897,8 @@ class _BaseHTTPBatchAdapter:
                     status_code=err.status_code,
                 )
             raise err
+        if is_submit:
+            self._validate_submission_receipt(response, model)
         return response
 
     async def _async_request(
@@ -644,6 +911,8 @@ class _BaseHTTPBatchAdapter:
         **kwargs: Any,
     ) -> Any:
         _require_httpx()
+        self._validate_request_url(url)
+        transport_error = None
         try:
             if self._async_http_client is not None:
                 response = await self._async_http_client.request(
@@ -666,26 +935,22 @@ class _BaseHTTPBatchAdapter:
                     trust_env=False,
                 ) as client:
                     response = await client.request(method, url, **kwargs)
-        except Exception as exc:
-            if is_submit and isinstance(
-                exc,
-                httpx.TimeoutException
-                | httpx.TransportError
-                | TimeoutError
-                | ConnectionError,
-            ):
-                msg = f"{self.provider} batch submit transport failure: {exc}"
-                raise UncertainTransportError(
-                    msg,
-                    provider=self.provider,
-                    model=model,
-                    cause=exc,
-                ) from exc
-            if isinstance(exc, httpx.HTTPError | TimeoutError):
-                msg = f"{self.provider} batch HTTP transport error: {exc}"
-                raise ProviderBatchError(msg, provider=self.provider) from exc
-            raise
+        except Exception:  # noqa: BLE001 - discard credential-bearing transport context
+            if is_submit:
+                msg = f"{self.provider} batch submit transport failure"
+                transport_error = UncertainTransportError(
+                    msg, provider=self.provider, model=model
+                )
+            else:
+                msg = f"{self.provider} batch HTTP transport error"
+                transport_error = ProviderBatchError(msg, provider=self.provider)
+        if transport_error is not None:
+            raise transport_error from None
 
+        if _HTTP_REDIRECT_MIN <= response.status_code < _HTTP_ERROR_MIN:
+            error = UncertainTransportError if is_submit else ProviderBatchError
+            msg = "Provider batch redirect refused"
+            raise error(msg, provider=self.provider)
         if response.status_code >= _HTTP_ERROR_MIN:
             err = _classify_http_failure(response, provider=self.provider, model=model)
             if not is_submit and isinstance(err, UncertainTransportError):
@@ -695,7 +960,20 @@ class _BaseHTTPBatchAdapter:
                     status_code=err.status_code,
                 )
             raise err
+        if is_submit:
+            self._validate_submission_receipt(response, model)
         return response
+
+    def _validate_submission_receipt(self, response: Any, model: str) -> None:
+        identifier = None
+        try:
+            data = response.json()
+            identifier = data.get("name" if self.provider == "google" else "id")
+        except (ValueError, TypeError, AttributeError):
+            pass
+        if not isinstance(identifier, str) or not identifier.strip():
+            msg = f"{self.provider} batch submission returned an invalid receipt"
+            raise UncertainTransportError(msg, provider=self.provider, model=model)
 
     def _prepare_spend(  # noqa: PLR0913
         self,
@@ -777,7 +1055,12 @@ class _BaseHTTPBatchAdapter:
         if hook is None:
             return
         if isinstance(exc, UncertainTransportError):
-            invoke_sync_uncertain_error_hook(hook, ctx, exc)
+            if (
+                getattr(hook, "on_uncertain_error", None) is not None
+                and getattr(type(hook), "on_uncertain_error", None)
+                is not SpendHook.on_uncertain_error
+            ):
+                invoke_sync_hook(hook, "on_uncertain_error", ctx, exc)
         else:
             invoke_sync_hook(hook, "on_error", ctx, exc)
 
@@ -787,7 +1070,12 @@ class _BaseHTTPBatchAdapter:
         if hook is None:
             return
         if isinstance(exc, UncertainTransportError):
-            await invoke_async_uncertain_error_hook(hook, ctx, exc)
+            if (
+                getattr(hook, "on_uncertain_error", None) is not None
+                and getattr(type(hook), "on_uncertain_error", None)
+                is not SpendHook.on_uncertain_error
+            ):
+                await invoke_async_hook(hook, "on_uncertain_error", ctx, exc)
         else:
             await invoke_async_hook(hook, "on_error", ctx, exc)
 
@@ -813,7 +1101,10 @@ class _BaseHTTPBatchAdapter:
             if spend_hook is not None
             else getattr(assistant, "spend_hook", None)
         )
-        if hook is not None:
+        if hook is not None and result.metadata.get("execution_ambiguous"):
+            msg = "Terminal job reports execution without available output"
+            raise UncertainTransportError(msg, provider=self.provider)
+        if hook is not None and self._claim_settlement(batch_id, reservation):
             ctx = SpendContext(
                 kind=getattr(assistant, "kind", "batch"),
                 surface="provider_batch",
@@ -838,20 +1129,41 @@ class _BaseHTTPBatchAdapter:
                 reservation=reservation,
                 metadata=MappingProxyType(dict(ctx.metadata)),
             )
-            invoke_sync_hook(hook, "after_call", ctx, result)
+            settlement_failed = False
+            try:
+                if result.metadata.get("executed", True):
+                    invoke_sync_hook(hook, "after_call", ctx, result)
+                else:
+                    invoke_sync_hook(
+                        hook,
+                        "on_error",
+                        ctx,
+                        ProviderBatchError("Terminal batch confirmed zero execution"),
+                    )
+                self._mark_settlement(batch_id, reservation, "settled")
+            except Exception:  # noqa: BLE001 - a hook side effect may already have occurred
+                with contextlib.suppress(Exception):
+                    self._mark_settlement(batch_id, reservation, "uncertain")
+                settlement_failed = True
+            if settlement_failed:
+                msg = "Batch settlement requires reconciliation"
+                raise UncertainTransportError(msg, provider=self.provider) from None
 
         if record_costs or cost_actor is not None or cost_system:
-            record_provider_batch_cost(
-                result,
-                batch_id=batch_id,
-                provider=self.provider,
-                model=model,
-                actor=cost_actor if cost_actor is not None else user,
-                owner=cost_owner,
-                system=cost_system,
-                reserved_usd=reserved_usd,
-                operation_key=operation_key,
-            )
+            try:
+                record_provider_batch_cost(
+                    result,
+                    batch_id=batch_id,
+                    provider=self.provider,
+                    model=model,
+                    actor=cost_actor if cost_actor is not None else user,
+                    owner=cost_owner,
+                    system=cost_system,
+                    reserved_usd=reserved_usd,
+                    operation_key=operation_key,
+                )
+            except Exception:  # noqa: BLE001 - passive observation must preserve collected output
+                logger.warning("Provider batch passive cost observation failed")
         return result
 
     async def _finalize_collect_async(  # noqa: PLR0913
@@ -876,7 +1188,15 @@ class _BaseHTTPBatchAdapter:
             if spend_hook is not None
             else getattr(assistant, "spend_hook", None)
         )
-        if hook is not None:
+        from asgiref.sync import sync_to_async
+
+        if hook is not None and result.metadata.get("execution_ambiguous"):
+            msg = "Terminal job reports execution without available output"
+            raise UncertainTransportError(msg, provider=self.provider)
+        claimed = hook is not None and await sync_to_async(
+            self._claim_settlement, thread_sensitive=False
+        )(batch_id, reservation)
+        if claimed:
             ctx = SpendContext(
                 kind=getattr(assistant, "kind", "batch"),
                 surface="provider_batch",
@@ -901,22 +1221,47 @@ class _BaseHTTPBatchAdapter:
                 reservation=reservation,
                 metadata=MappingProxyType(dict(ctx.metadata)),
             )
-            await invoke_async_hook(hook, "after_call", ctx, result)
+            settlement_failed = False
+            try:
+                if result.metadata.get("executed", True):
+                    await invoke_async_hook(hook, "after_call", ctx, result)
+                else:
+                    await invoke_async_hook(
+                        hook,
+                        "on_error",
+                        ctx,
+                        ProviderBatchError("Terminal batch confirmed zero execution"),
+                    )
+                await sync_to_async(self._mark_settlement, thread_sensitive=False)(
+                    batch_id, reservation, "settled"
+                )
+            except Exception:  # noqa: BLE001 - a hook side effect may already have occurred
+                with contextlib.suppress(Exception):
+                    await sync_to_async(self._mark_settlement, thread_sensitive=False)(
+                        batch_id, reservation, "uncertain"
+                    )
+                settlement_failed = True
+            if settlement_failed:
+                msg = "Batch settlement requires reconciliation"
+                raise UncertainTransportError(msg, provider=self.provider) from None
 
         if record_costs or cost_actor is not None or cost_system:
             from asgiref.sync import sync_to_async
 
-            await sync_to_async(record_provider_batch_cost, thread_sensitive=True)(
-                result,
-                batch_id=batch_id,
-                provider=self.provider,
-                model=model,
-                actor=cost_actor if cost_actor is not None else user,
-                owner=cost_owner,
-                system=cost_system,
-                reserved_usd=reserved_usd,
-                operation_key=operation_key,
-            )
+            try:
+                await sync_to_async(record_provider_batch_cost, thread_sensitive=True)(
+                    result,
+                    batch_id=batch_id,
+                    provider=self.provider,
+                    model=model,
+                    actor=cost_actor if cost_actor is not None else user,
+                    owner=cost_owner,
+                    system=cost_system,
+                    reserved_usd=reserved_usd,
+                    operation_key=operation_key,
+                )
+            except Exception:  # noqa: BLE001 - passive observation must preserve collected output
+                logger.warning("Provider batch passive cost observation failed")
         return result
 
 
@@ -1076,9 +1421,10 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
         seen_ids: set[str] = set()
 
         for pos, row in enumerate(output_rows + error_rows):
-            item_id = str(row.get("custom_id") or pos)
+            item_id = str(row.get("custom_id") or "")
             if item_id in seen_ids:
-                continue
+                msg = "Provider output contains a duplicate item ID"
+                raise ProviderBatchError(msg)
             seen_ids.add(item_id)
             idx = index_by_id.get(item_id, pos)
 
@@ -1090,22 +1436,13 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
             if err_obj is not None or (
                 isinstance(status_code, int) and status_code >= _HTTP_ERROR_MIN
             ):
-                err_msg = (
-                    str(
-                        err_obj.get("message")
-                        if isinstance(err_obj, Mapping)
-                        else err_obj
-                    )
-                    if err_obj is not None
-                    else f"Item failed with HTTP {status_code}"
-                )
                 results.append(
                     BatchItemResult(
                         item_id=item_id,
                         index=idx,
                         ok=False,
                         status="failed",
-                        error=err_msg,
+                        error="Provider batch item failed",
                         error_type="ProviderItemError",
                     )
                 )
@@ -1154,13 +1491,13 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
                         ok=False,
                         status="validation_error",
                         result=body,
-                        error=str(exc),
+                        error="Provider output validation failed",
                         error_type=type(exc).__name__,
                         cost_usd=cost_usd,
                         **usage,
                     )
                 )
-        return summarize_batch_results(results, metadata={"provider": self.provider})
+        return _reconcile_results(results, items, self.provider)
 
     def submit_batch(  # noqa: PLR0913
         self,
@@ -1185,6 +1522,7 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
         )
         resolved_model = resolved_model or "gpt-6-luna"
         meta = dict(metadata or {})
+        jsonl_bytes = self._build_jsonl(assistant, normalized, model=resolved_model)
         hook, spend_ctx = self._begin_spend_sync(
             assistant,
             model=resolved_model,
@@ -1194,18 +1532,17 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
             metadata=meta,
         )
         headers = {"Authorization": f"Bearer {key}"}
-        jsonl_bytes = self._build_jsonl(assistant, normalized, model=resolved_model)
         try:
             file_resp = self._sync_request(
                 "POST",
                 f"{base}/v1/files",
-                is_submit=True,
+                is_submit=False,
                 model=resolved_model,
                 headers=headers,
                 data={"purpose": "batch"},
                 files={"file": ("batch.jsonl", jsonl_bytes, "application/jsonl")},
             )
-            input_file_id = str(file_resp.json()["id"])
+            input_file_id = _uploaded_file_id(file_resp)
             batch_body: dict[str, Any] = {
                 "input_file_id": input_file_id,
                 "endpoint": "/v1/chat/completions",
@@ -1261,6 +1598,7 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
         )
         resolved_model = resolved_model or "gpt-6-luna"
         meta = dict(metadata or {})
+        jsonl_bytes = self._build_jsonl(assistant, normalized, model=resolved_model)
         hook, spend_ctx = await self._begin_spend_async(
             assistant,
             model=resolved_model,
@@ -1270,18 +1608,17 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
             metadata=meta,
         )
         headers = {"Authorization": f"Bearer {key}"}
-        jsonl_bytes = self._build_jsonl(assistant, normalized, model=resolved_model)
         try:
             file_resp = await self._async_request(
                 "POST",
                 f"{base}/v1/files",
-                is_submit=True,
+                is_submit=False,
                 model=resolved_model,
                 headers=headers,
                 data={"purpose": "batch"},
                 files={"file": ("batch.jsonl", jsonl_bytes, "application/jsonl")},
             )
-            input_file_id = str(file_resp.json()["id"])
+            input_file_id = _uploaded_file_id(file_resp)
             batch_body: dict[str, Any] = {
                 "input_file_id": input_file_id,
                 "endpoint": "/v1/chat/completions",
@@ -1357,6 +1694,7 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
         base = self._validated_base_url()
         headers = {"Authorization": f"Bearer {key}"}
         current_status = status if status is not None else self.poll_batch(batch_id)
+        _require_terminal(current_status, batch_id, self.provider, submission)
         _, resolved_model = _assistant_model_and_provider(
             assistant,
             model=model or (submission.model if submission else None),
@@ -1379,10 +1717,11 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
             )
             error_rows = _parse_jsonl(err_resp.text)
 
-        normalized = normalize_batch_items(items) if items is not None else None
+        normalized = _expected_items(items, submission)
         result = self._parse_output_rows(
             assistant, resolved_model, output_rows, error_rows, normalized
         )
+        result = _execution_result(result, current_status)
         effective_res = (
             reservation
             if reservation is not None
@@ -1429,6 +1768,7 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
         current_status = (
             status if status is not None else await self.apoll_batch(batch_id)
         )
+        _require_terminal(current_status, batch_id, self.provider, submission)
         _, resolved_model = _assistant_model_and_provider(
             assistant,
             model=model or (submission.model if submission else None),
@@ -1451,10 +1791,11 @@ class OpenAIBatchAdapter(_BaseHTTPBatchAdapter):
             )
             error_rows = _parse_jsonl(err_resp.text)
 
-        normalized = normalize_batch_items(items) if items is not None else None
+        normalized = _expected_items(items, submission)
         result = self._parse_output_rows(
             assistant, resolved_model, output_rows, error_rows, normalized
         )
+        result = _execution_result(result, current_status)
         effective_res = (
             reservation
             if reservation is not None
@@ -1605,24 +1946,18 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
         )
         results: list[BatchItemResult] = []
         for pos, row in enumerate(rows):
-            item_id = str(row.get("custom_id") or pos)
+            item_id = str(row.get("custom_id") or "")
             idx = index_by_id.get(item_id, pos)
             res_obj = row.get("result") or {}
             res_type = str(res_obj.get("type") or "")
             if res_type != "succeeded":
-                err_detail = res_obj.get("error") or {}
-                err_msg = (
-                    str(err_detail.get("message") or err_detail.get("type") or res_type)
-                    if isinstance(err_detail, Mapping)
-                    else res_type
-                )
                 results.append(
                     BatchItemResult(
                         item_id=item_id,
                         index=idx,
                         ok=False,
-                        status=res_type or "failed",
-                        error=err_msg or f"Anthropic batch item status: {res_type}",
+                        status="failed",
+                        error="Provider batch item failed",
                         error_type="ProviderItemError",
                     )
                 )
@@ -1681,7 +2016,7 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
                         ok=False,
                         status="validation_error",
                         result=message,
-                        error=str(exc),
+                        error="Provider output validation failed",
                         error_type=type(exc).__name__,
                         input_tokens=inp,
                         output_tokens=out,
@@ -1690,7 +2025,7 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
                         cost_usd=cost_usd,
                     )
                 )
-        return summarize_batch_results(results, metadata={"provider": self.provider})
+        return _reconcile_results(results, items, self.provider)
 
     def submit_batch(  # noqa: PLR0913
         self,
@@ -1714,6 +2049,7 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
         )
         resolved_model = resolved_model or "claude-sonnet-5-5"
         meta = dict(metadata or {})
+        body = self._build_requests_payload(assistant, normalized, model=resolved_model)
         hook, spend_ctx = self._begin_spend_sync(
             assistant,
             model=resolved_model,
@@ -1722,7 +2058,6 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
             user=user,
             metadata=meta,
         )
-        body = self._build_requests_payload(assistant, normalized, model=resolved_model)
         try:
             resp = self._sync_request(
                 "POST",
@@ -1770,6 +2105,7 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
         )
         resolved_model = resolved_model or "claude-sonnet-5-5"
         meta = dict(metadata or {})
+        body = self._build_requests_payload(assistant, normalized, model=resolved_model)
         hook, spend_ctx = await self._begin_spend_async(
             assistant,
             model=resolved_model,
@@ -1778,7 +2114,6 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
             user=user,
             metadata=meta,
         )
-        body = self._build_requests_payload(assistant, normalized, model=resolved_model)
         try:
             resp = await self._async_request(
                 "POST",
@@ -1846,24 +2181,32 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
         key = self._resolve_key()
         base = self._validated_base_url()
         current_status = status if status is not None else self.poll_batch(batch_id)
+        _require_terminal(current_status, batch_id, self.provider, submission)
         _, resolved_model = _assistant_model_and_provider(
             assistant,
             model=model or (submission.model if submission else None),
             default_provider=self.provider,
         )
-        results_url = (
-            current_status.results_url
-            or f"{base}/v1/messages/batches/{quote(batch_id, safe='')}/results"
-        )
+        results_url = f"{base}/v1/messages/batches/{quote(batch_id, safe='')}/results"
+        if current_status.results_url:
+            self._validate_request_url(current_status.results_url)
+            if current_status.results_url != results_url:
+                msg = "Refusing untrusted provider results path"
+                raise ProviderBatchError(msg)
         assert_public_endpoint(results_url, what="Anthropic batch results")
-        resp = self._sync_request(
-            "GET",
-            results_url,
-            headers=_anthropic_headers(key),
-        )
-        rows = _parse_jsonl(resp.text)
-        normalized = normalize_batch_items(items) if items is not None else None
+        rows = []
+        if (
+            current_status.results_url
+            or current_status.completed_count
+            or current_status.is_completed
+        ):
+            resp = self._sync_request(
+                "GET", results_url, headers=_anthropic_headers(key)
+            )
+            rows = _parse_jsonl(resp.text)
+        normalized = _expected_items(items, submission)
         result = self._parse_results_rows(assistant, resolved_model, rows, normalized)
+        result = _execution_result(result, current_status)
         effective_res = (
             reservation
             if reservation is not None
@@ -1909,24 +2252,32 @@ class AnthropicBatchAdapter(_BaseHTTPBatchAdapter):
         current_status = (
             status if status is not None else await self.apoll_batch(batch_id)
         )
+        _require_terminal(current_status, batch_id, self.provider, submission)
         _, resolved_model = _assistant_model_and_provider(
             assistant,
             model=model or (submission.model if submission else None),
             default_provider=self.provider,
         )
-        results_url = (
-            current_status.results_url
-            or f"{base}/v1/messages/batches/{quote(batch_id, safe='')}/results"
-        )
+        results_url = f"{base}/v1/messages/batches/{quote(batch_id, safe='')}/results"
+        if current_status.results_url:
+            self._validate_request_url(current_status.results_url)
+            if current_status.results_url != results_url:
+                msg = "Refusing untrusted provider results path"
+                raise ProviderBatchError(msg)
         assert_public_endpoint(results_url, what="Anthropic batch results")
-        resp = await self._async_request(
-            "GET",
-            results_url,
-            headers=_anthropic_headers(key),
-        )
-        rows = _parse_jsonl(resp.text)
-        normalized = normalize_batch_items(items) if items is not None else None
+        rows = []
+        if (
+            current_status.results_url
+            or current_status.completed_count
+            or current_status.is_completed
+        ):
+            resp = await self._async_request(
+                "GET", results_url, headers=_anthropic_headers(key)
+            )
+            rows = _parse_jsonl(resp.text)
+        normalized = _expected_items(items, submission)
         result = self._parse_results_rows(assistant, resolved_model, rows, normalized)
+        result = _execution_result(result, current_status)
         effective_res = (
             reservation
             if reservation is not None
@@ -2144,18 +2495,13 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
 
             err_obj = entry.get("error")
             if err_obj is not None:
-                err_msg = (
-                    str(err_obj.get("message") or err_obj)
-                    if isinstance(err_obj, Mapping)
-                    else str(err_obj)
-                )
                 results.append(
                     BatchItemResult(
                         item_id=item_id,
                         index=idx,
                         ok=False,
                         status="failed",
-                        error=err_msg,
+                        error="Provider batch item failed",
                         error_type="ProviderItemError",
                     )
                 )
@@ -2207,7 +2553,7 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
                         ok=False,
                         status="validation_error",
                         result=resp_data,
-                        error=str(exc),
+                        error="Provider output validation failed",
                         error_type=type(exc).__name__,
                         input_tokens=inp,
                         output_tokens=out,
@@ -2216,7 +2562,7 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
                         cost_usd=cost_usd,
                     )
                 )
-        return summarize_batch_results(results, metadata={"provider": self.provider})
+        return _reconcile_results(results, items, self.provider)
 
     def submit_batch(  # noqa: PLR0913
         self,
@@ -2240,6 +2586,7 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
         )
         resolved_model = (resolved_model or "gemini-2.5-flash").removeprefix("models/")
         meta = dict(metadata or {})
+        body = self._build_batch_body(assistant, normalized, model=resolved_model)
         hook, spend_ctx = self._begin_spend_sync(
             assistant,
             model=resolved_model,
@@ -2248,7 +2595,6 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
             user=user,
             metadata=meta,
         )
-        body = self._build_batch_body(assistant, normalized, model=resolved_model)
         url = (
             f"{base}/{_GEMINI_API_VERSION}/models/"
             f"{quote(resolved_model, safe='')}:batchGenerateContent"
@@ -2302,6 +2648,7 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
         )
         resolved_model = (resolved_model or "gemini-2.5-flash").removeprefix("models/")
         meta = dict(metadata or {})
+        body = self._build_batch_body(assistant, normalized, model=resolved_model)
         hook, spend_ctx = await self._begin_spend_async(
             assistant,
             model=resolved_model,
@@ -2310,7 +2657,6 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
             user=user,
             metadata=meta,
         )
-        body = self._build_batch_body(assistant, normalized, model=resolved_model)
         url = (
             f"{base}/{_GEMINI_API_VERSION}/models/"
             f"{quote(resolved_model, safe='')}:batchGenerateContent"
@@ -2386,6 +2732,7 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
         key = self._resolve_key()
         base = self._validated_base_url()
         current_status = status if status is not None else self.poll_batch(batch_id)
+        _require_terminal(current_status, batch_id, self.provider, submission)
         _, resolved_model = _assistant_model_and_provider(
             assistant,
             model=model or (submission.model if submission else None),
@@ -2394,6 +2741,9 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
         raw_data = current_status.raw
         entries = _gemini_inline_responses(raw_data)
         if not entries and (file_ref := _gemini_responses_file(raw_data)):
+            if not re.fullmatch(r"files/[A-Za-z0-9_-]+", file_ref):
+                msg = "Invalid provider output file reference"
+                raise ProviderBatchError(msg)
             file_path = "/".join(
                 quote(seg, safe="") for seg in file_ref.lstrip("/").split("/")
             )
@@ -2404,10 +2754,11 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
             )
             entries = _parse_jsonl(dl_resp.text)
 
-        normalized = normalize_batch_items(items) if items is not None else None
+        normalized = _expected_items(items, submission)
         result = self._parse_response_items(
             assistant, resolved_model, entries, normalized
         )
+        result = _execution_result(result, current_status)
         effective_res = (
             reservation
             if reservation is not None
@@ -2453,6 +2804,7 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
         current_status = (
             status if status is not None else await self.apoll_batch(batch_id)
         )
+        _require_terminal(current_status, batch_id, self.provider, submission)
         _, resolved_model = _assistant_model_and_provider(
             assistant,
             model=model or (submission.model if submission else None),
@@ -2461,6 +2813,9 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
         raw_data = current_status.raw
         entries = _gemini_inline_responses(raw_data)
         if not entries and (file_ref := _gemini_responses_file(raw_data)):
+            if not re.fullmatch(r"files/[A-Za-z0-9_-]+", file_ref):
+                msg = "Invalid provider output file reference"
+                raise ProviderBatchError(msg)
             file_path = "/".join(
                 quote(seg, safe="") for seg in file_ref.lstrip("/").split("/")
             )
@@ -2471,10 +2826,11 @@ class GeminiBatchAdapter(_BaseHTTPBatchAdapter):
             )
             entries = _parse_jsonl(dl_resp.text)
 
-        normalized = normalize_batch_items(items) if items is not None else None
+        normalized = _expected_items(items, submission)
         result = self._parse_response_items(
             assistant, resolved_model, entries, normalized
         )
+        result = _execution_result(result, current_status)
         effective_res = (
             reservation
             if reservation is not None
@@ -2532,8 +2888,9 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
         enforce_zero_cash: bool = False,
         per_item_tokens: tuple[int, int, int, int] = (100, 20, 0, 50),
         model: str = "gemini-2.5-flash",
+        settlement_store: Any = None,
     ):
-        super().__init__()
+        super().__init__(settlement_store=settlement_store)
         self.responses = dict(responses or {})
         self.handler = handler
         self.default_response = default_response
@@ -2578,8 +2935,14 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
             metadata=meta,
         )
         if self.fail_submit_error is not None:
-            self._finish_submit_error_sync(hook, spend_ctx, self.fail_submit_error)
-            raise self.fail_submit_error
+            msg = "Fake provider batch submission failed"
+            error = (
+                UncertainTransportError(msg, provider=self.provider)
+                if isinstance(self.fail_submit_error, UncertainTransportError)
+                else ProviderBatchError(msg, provider=self.provider)
+            )
+            self._finish_submit_error_sync(hook, spend_ctx, error)
+            raise error from None
 
         batch_id = f"fakebatch_{uuid.uuid4().hex[:12]}"
         self._batches[batch_id] = _FakeBatchRecord(
@@ -2617,7 +2980,7 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
         self.poll_calls.append(batch_id)
         record = self._batches.get(batch_id)
         if record is None:
-            msg = f"Unknown fake batch_id: {batch_id!r}"
+            msg = "Unknown fake batch ID"
             raise ProviderBatchError(msg, provider=self.provider, status_code=404)
 
         total = len(record.items)
@@ -2653,7 +3016,7 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
     async def apoll_batch(self, batch_id: str) -> BatchStatus:
         return self.poll_batch(batch_id)
 
-    def collect_results(  # noqa: PLR0913
+    def collect_results(  # noqa: PLR0913, C901, PLR0912
         self,
         batch_id: str,
         assistant: Assistant,
@@ -2671,20 +3034,38 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
         cost_system: bool = False,
         operation_key: str = "",
         reserved_usd: Decimal | None = None,
+        _defer_finalize: bool = False,
     ) -> BatchRunResult:
         record = self._batches.get(batch_id)
         if record is None:
-            msg = f"Unknown fake batch_id: {batch_id!r}"
+            msg = "Unknown fake batch ID"
             raise ProviderBatchError(msg, provider=self.provider, status_code=404)
 
+        current_status = status if status is not None else self.poll_batch(batch_id)
+        _require_terminal(current_status, batch_id, self.provider, submission)
+        if submission is not None:
+            _expected_items(items, submission)
+        if set(self.responses) - {item.item_id for item in record.items}:
+            msg = "Provider output contains an unknown item ID"
+            raise ProviderBatchError(msg)
         active_items = (
             normalize_batch_items(items) if items is not None else record.items
         )
+        if [item.item_id for item in active_items] != [
+            item.item_id for item in record.items
+        ]:
+            msg = "Items disagree with authoritative submission item IDs"
+            raise ProviderBatchError(msg)
         resolved_model = model or record.model
         inp, out, cache_write, cache_read = self.per_item_tokens
 
         results: list[BatchItemResult] = []
         for idx, item in enumerate(active_items):
+            if item.item_id not in self.responses and (
+                not current_status.is_completed
+                or (self.handler is None and self.default_response is None)
+            ):
+                continue
             cost_usd = _price_batch_item(
                 resolved_model,
                 input_tokens=inp,
@@ -2710,7 +3091,7 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
                         index=idx,
                         ok=False,
                         status="failed",
-                        error=str(raw),
+                        error="Fake provider item failed",
                         error_type=type(raw).__name__,
                         input_tokens=inp,
                         output_tokens=out,
@@ -2754,7 +3135,7 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
                         status="validation_error"
                         if "ValidationError" in type(exc).__name__
                         else "failed",
-                        error=str(exc),
+                        error="Provider output validation failed",
                         error_type=type(exc).__name__,
                         input_tokens=inp,
                         output_tokens=out,
@@ -2765,8 +3146,8 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
                     )
                 )
 
-        batch_result = summarize_batch_results(
-            results, metadata={"provider": self.provider}
+        batch_result = _execution_result(
+            _reconcile_results(results, active_items, self.provider), current_status
         )
         effective_res = (
             reservation
@@ -2775,6 +3156,8 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
                 submission.reservation if submission is not None else record.reservation
             )
         )
+        if _defer_finalize:
+            return batch_result
         return self._finalize_collect_sync(
             batch_result,
             batch_id=batch_id,
@@ -2797,7 +3180,31 @@ class FakeBatchClient(_BaseHTTPBatchAdapter):
         assistant: Assistant,
         **kwargs: Any,
     ) -> BatchRunResult:
-        return self.collect_results(batch_id, assistant, **kwargs)
+        result = self.collect_results(
+            batch_id, assistant, _defer_finalize=True, **kwargs
+        )
+        record = self._batches[batch_id]
+        submission = kwargs.get("submission")
+        reservation = kwargs.get("reservation")
+        if reservation is None:
+            reservation = (
+                submission.reservation if submission is not None else record.reservation
+            )
+        return await self._finalize_collect_async(
+            result,
+            batch_id=batch_id,
+            assistant=assistant,
+            model=kwargs.get("model") or record.model,
+            reservation=reservation,
+            spend_hook=kwargs.get("spend_hook"),
+            user=kwargs.get("user"),
+            record_costs=kwargs.get("record_costs", False),
+            cost_actor=kwargs.get("cost_actor"),
+            cost_owner=kwargs.get("cost_owner"),
+            cost_system=kwargs.get("cost_system", False),
+            operation_key=kwargs.get("operation_key", ""),
+            reserved_usd=kwargs.get("reserved_usd"),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -2833,10 +3240,7 @@ def get_provider_batch_client(
         return GeminiBatchAdapter(**kwargs)
     if provider_key == "fake":
         return FakeBatchClient(**kwargs)
-    msg = (
-        f"Unsupported batch provider {provider_or_assistant!r}; "
-        "expected openai, claude/anthropic, google/gemini, or fake"
-    )
+    msg = "Unsupported batch provider; expected openai, claude/anthropic, google/gemini, or fake"
     raise ValueError(msg)
 
 
@@ -2897,7 +3301,7 @@ class ProviderBatchRouter:
     ) -> BatchStatus:
         resolved = provider or self._batch_providers.get(batch_id)
         if not resolved:
-            msg = f"Cannot infer provider for batch_id {batch_id!r}; pass provider=..."
+            msg = "Cannot infer provider for batch ID; pass provider=..."
             raise ValueError(msg)
         return self.adapter_for(resolved).poll_batch(batch_id, **kwargs)
 
@@ -2918,47 +3322,6 @@ class ProviderBatchRouter:
 # ---------------------------------------------------------------------------
 # Celery AsyncTaskContinuation Polling Helper (24h SLA, non-blocking)
 # ---------------------------------------------------------------------------
-
-
-def _terminal_failure_batch_result(
-    status: BatchStatus,
-    *,
-    items: Sequence[Any] | Mapping[str, Any] | None = None,
-) -> BatchRunResult:
-    err_msg = (
-        f"Provider batch {status.batch_id} ended in terminal state "
-        f"{status.status.value!r} (raw={status.raw_status!r})"
-    )
-    meta = {
-        "batch_id": status.batch_id,
-        "provider": status.provider,
-        "batch_status": status.status.value,
-        "raw_status": status.raw_status,
-    }
-    if items is not None:
-        normalized = normalize_batch_items(items)
-        failed_items = [
-            BatchItemResult(
-                item_id=item.item_id,
-                index=idx,
-                ok=False,
-                status=status.status.value,
-                error=err_msg,
-                error_type="ProviderBatchError",
-                metadata=item.metadata,
-            )
-            for idx, item in enumerate(normalized)
-        ]
-        return summarize_batch_results(failed_items, metadata=meta)
-
-    failed_count = max(1, status.failed_count or status.total_count)
-    return BatchRunResult(
-        items=(),
-        total_count=status.total_count or failed_count,
-        succeeded_count=status.completed_count,
-        failed_count=failed_count,
-        metadata=MappingProxyType(meta),
-    )
 
 
 def poll_provider_batch_step(  # noqa: PLR0913
@@ -2992,15 +3355,9 @@ def poll_provider_batch_step(  # noqa: PLR0913
             countdown=countdown,
             apply_options=apply_options,
         )
-    if status.is_completed:
-        return client.collect_results(
-            batch_id,
-            assistant,
-            status=status,
-            **dict(collect_kwargs or {}),
-        )
-    collect_kw = dict(collect_kwargs or {})
-    return _terminal_failure_batch_result(status, items=collect_kw.get("items"))
+    return client.collect_results(
+        batch_id, assistant, status=status, **dict(collect_kwargs or {})
+    )
 
 
 async def apoll_provider_batch_step(  # noqa: PLR0913
@@ -3033,23 +3390,14 @@ async def apoll_provider_batch_step(  # noqa: PLR0913
             countdown=countdown,
             apply_options=apply_options,
         )
-    if status.is_completed:
-        acollect = getattr(client, "acollect_results", None)
-        if callable(acollect):
-            return await acollect(
-                batch_id,
-                assistant,
-                status=status,
-                **dict(collect_kwargs or {}),
-            )
-        return client.collect_results(
-            batch_id,
-            assistant,
-            status=status,
-            **dict(collect_kwargs or {}),
+    acollect = getattr(client, "acollect_results", None)
+    if callable(acollect):
+        return await acollect(
+            batch_id, assistant, status=status, **dict(collect_kwargs or {})
         )
-    collect_kw = dict(collect_kwargs or {})
-    return _terminal_failure_batch_result(status, items=collect_kw.get("items"))
+    return client.collect_results(
+        batch_id, assistant, status=status, **dict(collect_kwargs or {})
+    )
 
 
 def run_provider_batch_poll_sync(

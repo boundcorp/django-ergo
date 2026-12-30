@@ -16,14 +16,19 @@ Kept strictly inside the embeddable core: ``django_ergo.async_tasks`` and
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import logging
+import uuid
 from collections.abc import Callable
 from collections.abc import Iterable
 from collections.abc import Mapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 from dataclasses import field
+from dataclasses import fields
+from dataclasses import is_dataclass
 from dataclasses import replace
 from decimal import Decimal
 from types import MappingProxyType
@@ -237,6 +242,146 @@ def _build_shared_instructions(
     return instructions_override
 
 
+def _canonical_request(value: Any) -> Any:  # noqa: PLR0911
+    """Typed canonical JSON; opaque call objects also retain a private scope."""
+    kind = f"{type(value).__module__}.{type(value).__qualname__}"
+    if value is None or isinstance(value, str | int | float | bool):
+        return [kind, value]
+    if isinstance(value, Mapping):
+        pairs = [
+            [_canonical_request(k), _canonical_request(v)] for k, v in value.items()
+        ]
+        return [
+            "mapping",
+            sorted(pairs, key=lambda pair: json.dumps(pair[0], sort_keys=True)),
+        ]
+    if isinstance(value, list | tuple):
+        return [kind, [_canonical_request(v) for v in value]]
+    if isinstance(value, Decimal):
+        return [kind, str(value)]
+    if isinstance(value, type) and hasattr(value, "model_json_schema"):
+        return ["schema", _canonical_request(value.model_json_schema())]
+    if hasattr(value, "model_dump"):
+        return [kind, _canonical_request(value.model_dump(mode="json"))]
+    if is_dataclass(value) and not isinstance(value, type):
+        return [
+            kind,
+            {
+                f.name: _canonical_request(getattr(value, f.name))
+                for f in fields(value)
+                if f.name not in {"replay_cache", "spend_hook"}
+            },
+        ]
+    return [
+        kind,
+        id(value),
+        {
+            name: _canonical_request(getattr(value, name))
+            for name in (
+                "model",
+                "config",
+                "instructions",
+                "response_format",
+                "temperature",
+                "max_tokens",
+                "thinking_level",
+                "thinking_budget",
+                "pk",
+            )
+            if hasattr(value, name)
+        },
+    ]
+
+
+def _request_digest(value: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            _canonical_request(value), sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+
+
+class _RequestCache:
+    """Store and validate identity even when a caller's key function collides."""
+
+    def __init__(
+        self,
+        cache: Any,
+        items: Sequence[BatchItem],
+        runner: Any,
+        context: Any,
+        namespace: str | None,
+    ):
+        self.cache = cache
+        if namespace is None:
+            namespace = uuid.uuid4().hex
+        config = {
+            name: getattr(runner, name, None)
+            for name in (
+                "model",
+                "tier",
+                "instructions",
+                "output",
+                "output_parser",
+                "output_check",
+                "text_output",
+                "output_tool_name",
+                "engine",
+                "spec",
+                "params",
+                "temperature",
+                "engine_spec",
+                "thinking_level",
+                "thinking_budget",
+                "toolkits",
+                "pre_seeds",
+                "budget",
+                "metadata",
+                "max_tokens",
+            )
+        }
+        engine = getattr(runner, "engine", None)
+        config["engine_request"] = {
+            name: getattr(engine, name, None)
+            for name in (
+                "model",
+                "config",
+                "temperature",
+                "max_tokens",
+                "thinking_level",
+                "thinking_budget",
+            )
+        }
+        self.identities = {
+            item.item_id: _request_digest(
+                (namespace, config, context, item.input, item.metadata)
+            )
+            for item in items
+        }
+
+    def identity(self, item: BatchItem) -> str:
+        return self.identities[item.item_id]
+
+    def read(self, key: str, item: BatchItem) -> Any:
+        identity = self.identity(item)
+        entry = _cache_get(self.cache, _request_digest((key, item.item_id, identity)))
+        if (
+            isinstance(entry, dict)
+            and entry.get("identity") == identity
+            and entry.get("item_id") == item.item_id
+        ):
+            return entry.get("result")
+        return None
+
+    def write(self, key: str, item: BatchItem, result: BatchItemResult) -> None:
+        identity = self.identity(item)
+        _cache_set(
+            self.cache,
+            _request_digest((key, item.item_id, identity)),
+            {"identity": identity, "item_id": item.item_id, "result": result},
+        )
+
+
 def _cache_key(item: BatchItem, cache_key_fn: Callable[[BatchItem], str] | None) -> str:
     if cache_key_fn is not None:
         return str(cache_key_fn(item))
@@ -255,7 +400,7 @@ def _cache_get(result_cache: Any, key: str) -> Any:
         return None
 
 
-def _cache_set(result_cache: Any, key: str, value: BatchItemResult) -> None:
+def _cache_set(result_cache: Any, key: str, value: Any) -> None:
     if result_cache is None:
         return
     setter = getattr(result_cache, "set", None)
@@ -436,7 +581,7 @@ def _item_result_from_exception(
             index=index,
             ok=False,
             status="spend_denied",
-            error=str(exc),
+            error="Batch item execution failed",
             error_type=type(exc).__name__,
             spend_denied=True,
             metadata=item.metadata,
@@ -447,7 +592,7 @@ def _item_result_from_exception(
             index=index,
             ok=False,
             status="uncertain_transport",
-            error=str(exc),
+            error="Batch item execution failed",
             error_type=type(exc).__name__,
             uncertain_transport=True,
             metadata=item.metadata,
@@ -457,7 +602,7 @@ def _item_result_from_exception(
         index=index,
         ok=False,
         status="failed",
-        error=str(exc),
+        error="Batch item execution failed",
         error_type=type(exc).__name__,
         metadata=item.metadata,
     )
@@ -475,9 +620,7 @@ async def _emit_item_callback(
             await outcome
     except Exception:  # noqa: BLE001 - callback failure must never abort sibling items
         logger.warning(
-            "on_item_result callback failed for item %s",
-            item_result.item_id,
-            exc_info=True,
+            "on_item_result callback failed",
         )
 
 
@@ -496,7 +639,7 @@ async def _execute_single_item(  # noqa: PLR0913
     sync_decision_dispatch: bool,
 ) -> BatchItemResult:
     key = _cache_key(item, cache_key_fn)
-    cached = _cached_item_result(_cache_get(result_cache, key), item, index)
+    cached = _cached_item_result(result_cache.read(key, item), item, index)
     if cached is not None:
         await _emit_item_callback(on_item_result, cached)
         return cached
@@ -538,7 +681,7 @@ async def _execute_single_item(  # noqa: PLR0913
         item_result = _item_result_from_exception(item, index, exc)
 
     if item_result.ok or item_result.uncertain_transport:
-        _cache_set(result_cache, key, item_result)
+        result_cache.write(key, item, item_result)
     await _emit_item_callback(on_item_result, item_result)
     return item_result
 
@@ -554,6 +697,8 @@ async def arun_batch(  # noqa: PLR0913
     result_cache: Any = None,
     cache_key_fn: Callable[[BatchItem], str] | None = None,
     on_item_result: Callable[[BatchItemResult], Any] | None = None,
+    cache_namespace: str | None = None,
+    warm_prefix: bool = True,
     _sync_decision_dispatch: bool = False,
     **call_kwargs: Any,
 ) -> BatchRunResult:
@@ -564,11 +709,20 @@ async def arun_batch(  # noqa: PLR0913
     bounds concurrency with ``asyncio.Semaphore(max_concurrency)``, isolates
     per-item failures (never aborting siblings and never retrying
     ``UncertainTransportError``), and supports idempotent resume via
-    ``result_cache``.
+    ``result_cache``. ``cache_namespace`` should identify the tenant/run; the
+    default scope is fresh for each run; pass a stable namespace for resume. Identity includes the
+    input, instructions, schema, model, metadata and effective call parameters.
+    ``warm_prefix=True`` completes item zero before starting the concurrent window.
     """
     concurrency = _validate_max_concurrency(max_concurrency)
     normalized = normalize_batch_items(items)
     base_metadata = dict(metadata or {})
+    cache_namespace = (
+        cache_namespace
+        or base_metadata.get("batch_cache_namespace")
+        or uuid.uuid4().hex
+    )
+    base_metadata["batch_cache_namespace"] = cache_namespace
     if not normalized:
         return summarize_batch_results((), metadata=base_metadata)
 
@@ -581,6 +735,13 @@ async def arun_batch(  # noqa: PLR0913
             shared_prefix=shared_prefix,
             instructions_override=instructions,
         )
+    )
+    result_cache = _RequestCache(
+        result_cache,
+        normalized,
+        assistant,
+        (shared_instructions, base_metadata, call_kwargs),
+        cache_namespace,
     )
     semaphore = asyncio.Semaphore(concurrency)
 
@@ -600,8 +761,19 @@ async def arun_batch(  # noqa: PLR0913
                 sync_decision_dispatch=_sync_decision_dispatch,
             )
 
-    results = await asyncio.gather(
-        *(_bounded(idx, item) for idx, item in enumerate(normalized))
+    primed = (
+        [await _bounded(0, normalized[0])]
+        if warm_prefix and len(normalized) > 1
+        else []
+    )
+    results = primed + list(
+        await asyncio.gather(
+            *(
+                _bounded(idx, item)
+                for idx, item in enumerate(normalized)
+                if not primed or idx > 0
+            )
+        )
     )
     return summarize_batch_results(results, metadata=base_metadata)
 
@@ -924,7 +1096,7 @@ def _split_packed_chunk_results(
             )
         item_res = _item_result_from_decision(item, idx, sub_res)
         if item_res.ok or item_res.uncertain_transport:
-            _cache_set(result_cache, _cache_key(item, cache_key_fn), item_res)
+            result_cache.write(_cache_key(item, cache_key_fn), item, item_res)
         out.append(item_res)
     return out
 
@@ -1099,11 +1271,18 @@ class TieredBatchFunnel:
     ) -> tuple[BatchRunResult, int]:
         from django_ergo.decisions.assistant import arun_decision_call
 
+        tier1_cache = _RequestCache(
+            tier1_cache,
+            normalized,
+            self.tier1,
+            (metadata, user, tier1_client, self.shared_prefix),
+            metadata.get("batch_cache_namespace"),
+        )
         results_by_index: dict[int, BatchItemResult] = {}
         pending: list[tuple[int, BatchItem]] = []
         for idx, item in enumerate(normalized):
             cached = _cached_item_result(
-                _cache_get(tier1_cache, _cache_key(item, cache_key_fn)), item, idx
+                tier1_cache.read(_cache_key(item, cache_key_fn), item), item, idx
             )
             if cached is not None:
                 results_by_index[idx] = cached
@@ -1126,7 +1305,7 @@ class TieredBatchFunnel:
                 client=active_client,
                 spend_hook=self.tier1_spend_hook,
                 metadata=metadata,
-                result_cache=tier1_cache,
+                result_cache=tier1_cache.cache,
                 cache_key_fn=cache_key_fn,
                 _sync_decision_dispatch=sync_decision_dispatch,
             )
@@ -1168,7 +1347,7 @@ class TieredBatchFunnel:
                 for idx, item, _ in key_map:
                     err_res = _item_result_from_exception(item, idx, exc)
                     if err_res.uncertain_transport:
-                        _cache_set(tier1_cache, _cache_key(item, cache_key_fn), err_res)
+                        tier1_cache.write(_cache_key(item, cache_key_fn), item, err_res)
                     split_items.append(err_res)
 
             for item_res in split_items:
@@ -1297,12 +1476,14 @@ class TieredBatchFunnel:
         tier2_cache: Any = None,
         cache_key_fn: Callable[[BatchItem], str] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        cache_namespace: str | None = None,
         _sync_decision_dispatch: bool = False,
         **tier2_kwargs: Any,
     ) -> TieredFunnelResult:
         """Asynchronously execute the 2-stage funnel across ``items``."""
         normalized = normalize_batch_items(items)
         merged_meta = {**dict(self.metadata), **dict(metadata or {})}
+        merged_meta["batch_cache_namespace"] = cache_namespace or uuid.uuid4().hex
         if not normalized:
             return TieredFunnelResult(
                 items=(),

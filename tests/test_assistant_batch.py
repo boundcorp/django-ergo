@@ -42,6 +42,11 @@ from django_ergo.decisions import DecisionErrorCode
 from django_ergo.decisions import FakeDecisionClient
 from django_ergo.decisions import ScoreAnswer
 from django_ergo.decisions import ScoreQuestion
+from tests.test_async_tasks import celery_eager as _celery_eager
+from tests.test_async_tasks import job_models as _job_models
+
+celery_eager = _celery_eager
+job_models = _job_models
 
 User = get_user_model()
 
@@ -349,6 +354,7 @@ async def test_per_item_isolation_no_retry_uncertain_and_idempotent_resume():
         max_concurrency=2,
         engine=engine,
         result_cache=checkpoint_cache,
+        cache_namespace="isolation-resume",
         on_item_result=lambda r: seen_callbacks.append(r.item_id),
     )
 
@@ -388,6 +394,7 @@ async def test_per_item_isolation_no_retry_uncertain_and_idempotent_resume():
         max_concurrency=2,
         engine=engine,
         result_cache=checkpoint_cache,
+        cache_namespace="isolation-resume",
     )
     assert resumed.by_id["ok-1"].skipped_from_cache is True
     assert resumed.by_id["ok-1"].cost_usd == Decimal(0)
@@ -580,7 +587,7 @@ async def test_tiered_batch_funnel_packing_auto_accept_and_escalation():
         BatchItem("a3", "clear-ham another"),
         BatchItem("critical-1", "critical-edge message"),
     ]
-    summary = await funnel.arun(items)
+    summary = await funnel.arun(items, cache_namespace="packing-replay")
 
     assert summary.ok is True
     assert summary.total_count == 5
@@ -611,7 +618,7 @@ async def test_tiered_batch_funnel_packing_auto_accept_and_escalation():
 
     # Running the exact same items again hits Tier-1 replay cache (0 new Tier-1 client calls!).
     assert len(replay_cache) == 2
-    summary2 = funnel.run(items)
+    summary2 = funnel.run(items, cache_namespace="packing-replay")
     assert summary2.accepted_count == 3
     assert len(t1_client.calls) == 2  # unchanged due to replay_cache!
 
@@ -720,3 +727,367 @@ async def test_tiered_batch_funnel_zero_cash_and_spend_denied_isolation():
     ).arun(["x"], tier2_engine=t2_engine)
     assert err_res.escalated_count == 0
     assert err_res.get("0").spend_denied is True
+
+
+class _OfflineBatchRunner:
+    def __init__(self):
+        self.instructions = "initial policy"
+        self.model = "offline-model-a"
+        self.calls = []
+
+    async def arun(self, value, **_kwargs):
+        self.calls.append(value)
+        return SimpleNamespace(
+            ok=True,
+            parsed=value,
+            call=SimpleNamespace(
+                input_tokens=7, output_tokens=2, cost_usd=Decimal("0.01")
+            ),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_key", [False, True])
+async def test_batch_cache_request_identity_prevents_cross_tenant_and_request_leaks(
+    custom_key,
+):
+    runner = _OfflineBatchRunner()
+    cache = {}
+    options = {
+        "result_cache": cache,
+        "cache_key_fn": (lambda _item: "colliding-key") if custom_key else None,
+    }
+    first = await arun_batch(
+        runner, ["tenant-A-secret"], cache_namespace="tenant-A", **options
+    )
+    second = await arun_batch(
+        runner, ["tenant-B-secret"], cache_namespace="tenant-B", **options
+    )
+    assert first.items[0].parsed == "tenant-A-secret"
+    assert second.items[0].parsed == "tenant-B-secret"
+    assert len(runner.calls) == 2
+    replay = await arun_batch(
+        runner, ["tenant-B-secret"], cache_namespace="tenant-B", **options
+    )
+    assert replay.skipped_count == 1
+    assert len(runner.calls) == 2
+    # Every request-affecting field invalidates an otherwise identical item/custom key.
+    await arun_batch(runner, ["changed input"], cache_namespace="tenant-B", **options)
+    runner.instructions = "changed policy"
+    await arun_batch(runner, ["changed input"], cache_namespace="tenant-B", **options)
+    runner.model = "offline-model-b"
+    await arun_batch(runner, ["changed input"], cache_namespace="tenant-B", **options)
+    await arun_batch(
+        runner,
+        ["changed input"],
+        cache_namespace="tenant-B",
+        temperature=0.25,
+        **options,
+    )
+    await arun_batch(
+        runner,
+        ["changed input"],
+        cache_namespace="tenant-B",
+        instructions="override",
+        **options,
+    )
+    await arun_batch(
+        runner,
+        ["changed input"],
+        cache_namespace="tenant-B",
+        response_format={"type": "json_object"},
+        **options,
+    )
+    assert len(runner.calls) == 8
+    # Corrupted/misfiled cache envelopes fail identity validation.
+    for key in list(cache):
+        cache[key] = {"identity": "wrong", "item_id": "0", "result": first.items[0]}
+    checked = await arun_batch(
+        runner, ["tenant-B-secret"], cache_namespace="tenant-B", **options
+    )
+    assert not checked.skipped_count
+    assert checked.items[0].parsed == "tenant-B-secret"
+
+
+@pytest.mark.asyncio
+async def test_cache_default_scope_isolates_runner_instances_and_item_ids():
+    cache = {}
+    first = _OfflineBatchRunner()
+    second = _OfflineBatchRunner()
+    options = {"result_cache": cache, "cache_key_fn": lambda _item: "same"}
+    await arun_batch(first, ["secret"], **options)
+    result = await arun_batch(second, ["different"], **options)
+    assert result.items[0].parsed == "different"
+    await arun_batch(
+        first,
+        [BatchItem("a", "one"), BatchItem("b", "two")],
+        cache_namespace="explicit-resume",
+        **options,
+    )
+    replay = await arun_batch(
+        first,
+        [BatchItem("a", "one"), BatchItem("b", "two")],
+        cache_namespace="explicit-resume",
+        **options,
+    )
+    assert [item.parsed for item in replay.items] == ["one", "two"]
+    assert replay.skipped_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("packed", [False, True])
+async def test_funnel_shared_cache_isolates_tenants_and_tiers(packed):
+    calls = []
+
+    def handler(inp, questions, _model):
+        calls.append(str(inp))
+        return {key: BinaryAnswer(0.55) for key in questions}
+
+    client = FakeDecisionClient(handler=handler)
+    # Share both item caches and the underlying decision replay cache.
+    cache = {}
+    replay = {}
+    tier1 = DecisionAssistant(
+        kind="isolated-t1",
+        questions={"safe": BinaryQuestion("Safe?")},
+        persist=False,
+        replay_cache=replay,
+        client=client,
+    )
+    tier2 = _OfflineBatchRunner()
+    funnel = TieredBatchFunnel(tier1=tier1, tier2=tier2, pack_questions=packed)
+    kwargs = {
+        "tier1_cache": cache,
+        "tier2_cache": cache,
+        "cache_key_fn": lambda _item: "collision",
+    }
+    first = await funnel.arun(["tenant-A"], cache_namespace="A", **kwargs)
+    second = await funnel.arun(["tenant-B"], cache_namespace="B", **kwargs)
+    assert first.items[0].output == "tenant-A"
+    assert second.items[0].output == "tenant-B"
+    assert len(calls) == 2
+    assert tier2.calls == ["tenant-A", "tenant-B"]
+    replayed = await funnel.arun(["tenant-B"], cache_namespace="B", **kwargs)
+    assert replayed.items[0].skipped_from_cache
+    assert len(calls) == 2
+    assert tier2.calls == ["tenant-A", "tenant-B"]
+    # Same input, distinct tenant still makes an isolated Tier-1 decision call.
+    await funnel.arun(["tenant-B"], cache_namespace="C", **kwargs)
+    assert len(calls) == 3
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_warm_prefix_finishes_first_item_before_parallel_dispatch(asynchronous):
+    events = []
+
+    class Runner:
+        async def arun(self, value, **_kwargs):
+            events.append(("start", value))
+            if value != 0:
+                assert ("finish", 0) in events
+            await asyncio.sleep(0.01)
+            events.append(("finish", value))
+            return SimpleNamespace(ok=True, parsed=value)
+
+    if asynchronous:
+        result = asyncio.run(
+            arun_batch(Runner(), list(range(5)), warm_prefix=True, max_concurrency=4)
+        )
+    else:
+        result = run_batch(
+            Runner(), list(range(5)), warm_prefix=True, max_concurrency=4
+        )
+    assert result.ok
+    assert events[:2] == [("start", 0), ("finish", 0)]
+    assert set(events[2:6]) == {("start", value) for value in range(1, 5)}
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("cancel_after_first", [False, True])
+def test_serialized_continuations_redelivery_cancellation_and_full_aggregation(
+    job_models, celery_eager, cancel_after_first
+):
+    from django_ergo.assistants.batch import summarize_batch_results
+    from django_ergo.async_tasks import AsyncTaskStatus
+
+    job_cls, events, behavior = job_models
+    runner = _OfflineBatchRunner()
+    checkpoint = {}
+    offsets = []
+    payload = [f"item-{idx}" for idx in range(5)]
+
+    def execute(instance, payload, offset=0, state=None):
+        offsets.append(offset)
+        state = json.loads(json.dumps(state or {}))
+        options = {
+            "offset": offset,
+            "chunk_size": 2,
+            "result_cache": checkpoint,
+            "cache_namespace": f"job-{instance.pk}",
+            "kwargs": {"payload": payload},
+        }
+        chunk = run_batch_chunk(runner, payload, **options)
+        # Redeliver the identical JSON task payload before advancing its continuation.
+        duplicate = run_batch_chunk(runner, json.loads(json.dumps(payload)), **options)
+        assert duplicate.batch_result.skipped_count == len(chunk.batch_result.items)
+        assert duplicate.batch_result.input_tokens == 0
+        for result in (*chunk.batch_result.items, *duplicate.batch_result.items):
+            state.setdefault(
+                result.item_id,
+                {
+                    "item_id": result.item_id,
+                    "index": int(result.item_id),
+                    "ok": result.ok,
+                    "status": result.status,
+                    "parsed": result.parsed,
+                    "input_tokens": result.input_tokens,
+                    "output_tokens": result.output_tokens,
+                    "cost_usd": str(result.cost_usd),
+                },
+            )
+        instance.output = json.dumps(state)
+        instance.save(update_fields=["output"])
+        if chunk.has_more:
+            continuation = chunk.continuation
+            wire = json.loads(
+                json.dumps(
+                    {
+                        "args": continuation.args,
+                        "kwargs": {**continuation.kwargs, "state": state},
+                        "countdown": continuation.countdown,
+                        "apply_options": continuation.apply_options,
+                    }
+                )
+            )
+            restored = AsyncTaskContinuation(
+                args=tuple(wire["args"]),
+                kwargs=wire["kwargs"],
+                countdown=wire["countdown"],
+                apply_options=wire["apply_options"],
+            )
+            if cancel_after_first:
+                instance.async_work_cancel(revoker=lambda *_args, **_kwargs: None)
+            return restored
+        return chunk.batch_result
+
+    behavior["on_impl"] = execute
+    job = job_cls.objects.create(title="serialized-assistant-batch")
+    job.async_work_start(payload=json.loads(json.dumps(payload)))
+    job.refresh_from_db()
+    saved = json.loads(job.output)
+    aggregated = summarize_batch_results(
+        [
+            BatchItemResult(**{**row, "cost_usd": Decimal(row["cost_usd"])})
+            for row in saved.values()
+        ]
+    )
+    count = 2 if cancel_after_first else 5
+    assert len(runner.calls) == count
+    assert aggregated.total_count == count
+    assert aggregated.input_tokens == count * 7
+    assert aggregated.output_tokens == count * 2
+    assert aggregated.cost_usd == count * Decimal("0.01")
+    assert offsets == ([0] if cancel_after_first else [0, 2, 4])
+    assert job.async_work_status == (
+        AsyncTaskStatus.CANCELLED if cancel_after_first else AsyncTaskStatus.COMPLETED
+    )
+    assert events["completed"] == ([] if cancel_after_first else [job.pk])
+
+
+@pytest.mark.asyncio
+async def test_cache_identity_tracks_schema_metadata_and_mutable_engine_parameters():
+    runner = _OfflineBatchRunner()
+    cache = {}
+    options = {"result_cache": cache, "cache_namespace": "explicit-scope"}
+    engine = SimpleNamespace(model="model-a", config={"temperature": 0.1})
+    await arun_batch(runner, ["same input"], engine=engine, **options)
+    engine.model = "model-b"
+    await arun_batch(runner, ["same input"], engine=engine, **options)
+    engine.config["temperature"] = 0.2
+    await arun_batch(runner, ["same input"], engine=engine, **options)
+    runner.output = Verdict
+    await arun_batch(runner, ["same input"], engine=engine, **options)
+    await arun_batch(
+        runner, ["same input"], engine=engine, metadata={"tenant": "A"}, **options
+    )
+    await arun_batch(
+        runner, ["same input"], engine=engine, metadata={"tenant": "B"}, **options
+    )
+    assert len(runner.calls) == 6
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("packed", [False, True])
+async def test_funnel_persisted_decision_replay_is_tenant_scoped(packed):
+    client = FakeDecisionClient(
+        handler=lambda _inp, questions, _model: {
+            key: BinaryAnswer(0.99) for key in questions
+        }
+    )
+    tier1 = DecisionAssistant(
+        kind="persisted-scope",
+        questions={"safe": BinaryQuestion("Safe?")},
+        persist=True,
+        client=client,
+    )
+    funnel = TieredBatchFunnel(
+        tier1=tier1, tier2=_OfflineBatchRunner(), pack_questions=packed
+    )
+    await funnel.arun(["identical input"], cache_namespace="tenant-A")
+    await funnel.arun(["identical input"], cache_namespace="tenant-B")
+    assert len(client.calls) == 2
+    replay = await funnel.arun(["identical input"], cache_namespace="tenant-A")
+    assert replay.ok
+    assert len(client.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_funnel_rejects_misfiled_decision_replay_payload():
+    class MisfiledCache:
+        def __init__(self):
+            self.payload = None
+
+        def get(self, _key):
+            return self.payload
+
+        def __setitem__(self, _key, value):
+            self.payload = value
+
+    client = FakeDecisionClient(
+        handler=lambda _inp, questions, _model: {
+            key: BinaryAnswer(0.99) for key in questions
+        }
+    )
+    tier1 = DecisionAssistant(
+        kind="misfiled-replay",
+        questions={"safe": BinaryQuestion("Safe?")},
+        persist=False,
+        replay_cache=MisfiledCache(),
+        client=client,
+    )
+    funnel = TieredBatchFunnel(tier1=tier1, tier2=_OfflineBatchRunner())
+    await funnel.arun(["secret-A"], cache_namespace="tenant-A")
+    await funnel.arun(["secret-B"], cache_namespace="tenant-B")
+    assert len(client.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_default_run_scope_prevents_cross_run_reuse_even_for_one_runner():
+    runner = _OfflineBatchRunner()
+    cache = {}
+    await arun_batch(runner, ["same input"], result_cache=cache)
+    result = await arun_batch(runner, ["same input"], result_cache=cache)
+    assert not result.skipped_count
+    assert len(runner.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_canonical_fingerprint_distinguishes_input_types_and_ignores_mapping_order():
+    runner = _OfflineBatchRunner()
+    options = {"result_cache": {}, "cache_namespace": "typed"}
+    await arun_batch(runner, [{1: "value"}], **options)
+    await arun_batch(runner, [{"1": "value"}], **options)
+    await arun_batch(runner, [{"a": 1, "b": 2}], **options)
+    replay = await arun_batch(runner, [{"b": 2, "a": 1}], **options)
+    assert len(runner.calls) == 3
+    assert replay.skipped_count == 1

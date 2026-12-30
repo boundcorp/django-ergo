@@ -120,7 +120,18 @@ def _build_default_client(spec):
     )
 
 
+def _cache_scope_metadata(metadata):
+    # Match the persisted replay contract: absent/null/empty refs share a scope.
+    return {
+        key: value
+        for key, value in metadata.items()
+        if not (key in {"project_ref", "job_ref"} and (value is None or value == ""))
+    }
+
+
 def _cache_key(spec, fingerprint, user, metadata, paid):
+    from django_ergo.assistants.batch import _request_digest
+
     parts = (
         spec.kind,
         "live" if paid else "offline",
@@ -128,6 +139,7 @@ def _cache_key(spec, fingerprint, user, metadata, paid):
         accounting.reference(metadata, "project_ref"),
         accounting.reference(metadata, "job_ref"),
         fingerprint,
+        _request_digest(_cache_scope_metadata(metadata)),
     )
     digest = sha256(json.dumps(parts, ensure_ascii=True).encode()).hexdigest()
     return f"ergo:decisions:{digest}"
@@ -137,9 +149,15 @@ def _cache_get(spec, fingerprint, user, metadata, paid):
     if not spec.use_cache or spec.replay_cache is False:
         return None
     if spec.replay_cache is not None and spec.replay_cache is not True:
-        return spec.replay_cache.get(
-            _cache_key(spec, fingerprint, user, metadata, paid)
-        )
+        key = _cache_key(spec, fingerprint, user, metadata, paid)
+        payload = spec.replay_cache.get(key)
+        if (
+            isinstance(payload, dict)
+            and payload.get("_request_fingerprint") == fingerprint
+            and payload.get("_cache_scope") == key
+        ):
+            return payload
+        return None
     if spec.persist:
         return accounting.lookup(spec, fingerprint, user, metadata, paid)
     return None
@@ -155,10 +173,15 @@ def _cache_store(spec, fingerprint, user, metadata, result, paid):  # noqa: PLR0
         and result.ok
     ):
         key = _cache_key(spec, fingerprint, user, metadata, paid)
+        payload = {
+            **response_payload(result),
+            "_request_fingerprint": fingerprint,
+            "_cache_scope": key,
+        }
         if hasattr(cache, "set"):
-            cache.set(key, response_payload(result))
+            cache.set(key, payload)
         else:
-            cache[key] = response_payload(result)
+            cache[key] = payload
 
 
 def _record(ctx, result):
@@ -220,6 +243,10 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
     fingerprint = compute_request_fingerprint(
         input_data, spec.questions, model=spec.model
     )
+    if metadata.get("batch_cache_namespace"):
+        from django_ergo.assistants.batch import _request_digest
+
+        fingerprint = _request_digest((fingerprint, _cache_scope_metadata(metadata)))
     paid = not isinstance(client, FakeDecisionClient)
     payload = await sync_to_async(_cache_get)(spec, fingerprint, user, metadata, paid)
     if payload is not None:

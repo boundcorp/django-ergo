@@ -206,7 +206,7 @@ def test_openai_batch_adapter_full_lifecycle_and_per_item_isolation(monkeypatch)
     assert result.by_id["item-1"].output_tokens == 100
     assert result.by_id["item-2"].status == "validation_error"
     assert result.by_id["item-3"].status == "failed"
-    assert "Item failed" in result.by_id["item-3"].error
+    assert "item failed" in result.by_id["item-3"].error
 
     # Verify 50%-off pricing on gpt-6-luna ($0.10/1M in, $0.01/1M cached, $0.50/1M out):
     # item-1 standard = 800*0.10/1e6 + 200*0.01/1e6 + 100*0.50/1e6 = 0.000132 -> 50% off = 0.000066
@@ -323,7 +323,7 @@ async def test_anthropic_batch_adapter_lifecycle_and_injected_client(monkeypatch
         assert res.by_id["c1"].cache_creation_input_tokens == 50
         assert res.by_id["c1"].cache_read_input_tokens == 200
         assert res.by_id["c2"].ok is False
-        assert "Too large" in res.by_id["c2"].error
+        assert "item failed" in res.by_id["c2"].error
 
 
 # ---------------------------------------------------------------------------
@@ -490,10 +490,12 @@ def test_gemini_batch_adapter_inline_and_file_responses(monkeypatch):
         assert res.by_id["g1"].cache_read_input_tokens == 100
         assert res.by_id["g1"].output_tokens == 30
         assert res.by_id["g1"].reasoning_tokens == 5
-        assert "Invalid item" in res.by_id["g2"].error
+        assert "item failed" in res.by_id["g2"].error
 
         # Also verify file-based Gemini response collection
-        file_res = adapter.collect_results("batches/gem_file", assistant)
+        file_res = adapter.collect_results(
+            "batches/gem_file", assistant, items={"gf1": "file-input"}
+        )
         assert file_res.ok is True
         assert file_res.by_id["gf1"].parsed == Classification(category="docs", score=5)
 
@@ -711,7 +713,7 @@ def test_spend_hook_and_uncertain_transport_protection_no_retries(monkeypatch):
             lambda _r: httpx.Response(400, json={"error": {"message": "bad payload"}})
         )
     )
-    with pytest.raises(ProviderBatchError, match="bad payload"):
+    with pytest.raises(ProviderBatchError, match="API failed"):
         bad_adapter.submit_batch(assistant, ["a"], spend_hook=RecordingHook(allow=True))
     assert ("error", "batch_res_1", "ProviderBatchError") in events
 
@@ -784,3 +786,879 @@ def test_passive_django_ergo_costs_observation_for_completed_batch():
     )
     assert any(created for _, created in first)
     assert not any(created for _, created in second)
+
+
+@pytest.mark.parametrize("status", [500, 503, 599])
+@pytest.mark.parametrize(
+    "adapter_cls", [OpenAIBatchAdapter, AnthropicBatchAdapter, GeminiBatchAdapter]
+)
+def test_submission_server_errors_are_uncertain_but_upload_errors_are_definite(
+    status, adapter_cls
+):
+    adapter = adapter_cls(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(status))
+    )
+    with pytest.raises(UncertainTransportError):
+        adapter._sync_request("POST", adapter.base_url, is_submit=True)
+    with pytest.raises(ProviderBatchError):
+        adapter._sync_request("POST", adapter.base_url)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{}, {"id": ""}, "invalid json"])
+async def test_invalid_submission_receipt_is_uncertain_sync_and_async(payload):
+    def respond(_request):
+        if isinstance(payload, str):
+            return httpx.Response(200, text=payload)
+        return httpx.Response(200, json=payload)
+
+    adapter = AnthropicBatchAdapter(
+        transport=httpx.MockTransport(respond),
+        async_transport=httpx.MockTransport(respond),
+    )
+    with pytest.raises(UncertainTransportError):
+        adapter._sync_request("POST", adapter.base_url, is_submit=True)
+    with pytest.raises(UncertainTransportError):
+        await adapter._async_request("POST", adapter.base_url, is_submit=True)
+
+
+@pytest.mark.asyncio
+async def test_provider_errors_do_not_echo_transport_or_response_secrets():
+    import traceback
+
+    secret = "offline-secret"
+
+    def fail(_request):
+        message = f"Authorization: Bearer {secret}"
+        raise httpx.ReadTimeout(message)
+
+    adapter = AnthropicBatchAdapter(transport=httpx.MockTransport(fail))
+    with pytest.raises(UncertainTransportError) as caught:
+        adapter._sync_request("POST", adapter.base_url, is_submit=True)
+    assert secret not in "".join(traceback.format_exception(caught.value))
+    adapter = AnthropicBatchAdapter(
+        async_transport=httpx.MockTransport(
+            lambda _request: httpx.Response(401, text=secret)
+        )
+    )
+    with pytest.raises(ProviderBatchAuthError) as caught:
+        await adapter._async_request("GET", adapter.base_url)
+    assert secret not in "".join(traceback.format_exception(caught.value))
+
+
+@pytest.fixture(autouse=True)
+def _isolated_settlement_ledger(settings, tmp_path):
+    settings.ERGO_PROVIDER_BATCH_SETTLEMENT_PATH = tmp_path / "settlements.sqlite3"
+
+
+class _SpendEvents:
+    def __init__(self):
+        self.events = []
+
+    def before_call(self, _ctx):
+        self.events.append("reserve")
+        return "reservation-1"
+
+    def after_call(self, ctx, result):
+        assert ctx.record.input_tokens == result.input_tokens
+        self.events.append("settle")
+
+    def on_error(self, _ctx, _error):
+        self.events.append("release")
+
+    def on_uncertain_error(self, _ctx, _error):
+        self.events.append("hold")
+
+
+_ADAPTERS = (OpenAIBatchAdapter, AnthropicBatchAdapter, GeminiBatchAdapter)
+
+
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "failure", [500, 501, 503, 599, {}, {"id": "", "name": ""}, "bad-json"]
+)
+@pytest.mark.asyncio
+async def test_paid_submission_ambiguity_holds_reservation(
+    adapter_cls, asynchronous, failure
+):
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        if request.url.path == "/v1/files":
+            return httpx.Response(200, json={"id": "file-input"})
+        if isinstance(failure, int):
+            return httpx.Response(failure, text="echoed-secret")
+        if isinstance(failure, str):
+            return httpx.Response(200, text=failure)
+        return httpx.Response(200, json=failure)
+
+    adapter = adapter_cls(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(respond),
+        async_transport=httpx.MockTransport(respond),
+    )
+    hook = _SpendEvents()
+    assistant = Assistant(kind="ambiguous-submit", output=Classification)
+    with pytest.raises(UncertainTransportError):  # noqa: PT012
+        if asynchronous:
+            await adapter.asubmit_batch(assistant, ["one"], spend_hook=hook)
+        else:
+            adapter.submit_batch(assistant, ["one"], spend_hook=hook)
+    assert hook.events == ["reserve", "hold"]
+    assert len(seen) == (2 if adapter_cls is OpenAIBatchAdapter else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("failure", [400, 500, "timeout"])
+async def test_openai_upload_failure_releases_reservation(asynchronous, failure):
+    def respond(request):
+        assert request.url.path == "/v1/files"
+        if failure == "timeout":
+            msg = "credential-sentinel"
+            raise httpx.ReadTimeout(msg)
+        return httpx.Response(failure, text="credential-sentinel")
+
+    adapter = OpenAIBatchAdapter(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(respond),
+        async_transport=httpx.MockTransport(respond),
+    )
+    hook = _SpendEvents()
+    assistant = Assistant(kind="upload-failure", output=Classification)
+    with pytest.raises(ProviderBatchError):  # noqa: PT012
+        if asynchronous:
+            await adapter.asubmit_batch(assistant, ["one"], spend_hook=hook)
+        else:
+            adapter.submit_batch(assistant, ["one"], spend_hook=hook)
+    assert hook.events == ["reserve", "release"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+async def test_uncertain_submission_without_optional_hook_never_releases(adapter_cls):
+    class Hook:
+        def __init__(self):
+            self.events = []
+
+        def before_call(self, _ctx):
+            self.events.append("reserve")
+            return "reservation"
+
+        def on_error(self, _ctx, _error):
+            self.events.append("release")
+
+    def respond(request):
+        if request.url.path == "/v1/files":
+            return httpx.Response(200, json={"id": "input"})
+        return httpx.Response(503)
+
+    adapter = adapter_cls(
+        api_key="sentinel",
+        transport=httpx.MockTransport(respond),
+        async_transport=httpx.MockTransport(respond),
+    )
+    assistant = Assistant(kind="hold-without-hook")
+    for asynchronous in (False, True):
+        hook = Hook()
+        with pytest.raises(UncertainTransportError):  # noqa: PT012
+            if asynchronous:
+                await adapter.asubmit_batch(assistant, ["one"], spend_hook=hook)
+            else:
+                adapter.submit_batch(assistant, ["one"], spend_hook=hook)
+        assert hook.events == ["reserve"]
+
+
+def _output_row(adapter_cls, item_id):
+    payload = {"category": item_id, "score": 7}
+    if adapter_cls is OpenAIBatchAdapter:
+        return {
+            "custom_id": item_id,
+            "response": {
+                "status_code": 200,
+                "body": {
+                    "choices": [{"message": {"content": json.dumps(payload)}}],
+                    "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+                },
+            },
+        }
+    if adapter_cls is AnthropicBatchAdapter:
+        return {
+            "custom_id": item_id,
+            "result": {
+                "type": "succeeded",
+                "message": {
+                    "content": [
+                        {"type": "tool_use", "name": "submit_output", "input": payload}
+                    ],
+                    "usage": {"input_tokens": 11, "output_tokens": 3},
+                },
+            },
+        }
+    return {
+        "key": item_id,
+        "response": {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "submit_output", "args": payload}}
+                        ]
+                    }
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 3},
+        },
+    }
+
+
+def _collection_fixture(adapter_cls, ids, state=BatchState.COMPLETED, completed=None):
+    from django_ergo.assistants.provider_batch import BatchStatus
+    from django_ergo.assistants.provider_batch import BatchSubmission
+
+    rows = [_output_row(adapter_cls, item_id) for item_id in ids]
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        return httpx.Response(200, text=_jsonl(*rows))
+
+    adapter = adapter_cls(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(respond),
+        async_transport=httpx.MockTransport(respond),
+    )
+    submission = BatchSubmission(
+        batch_id="batch-reconcile",
+        provider=adapter.provider,
+        model="gemini-2.5-flash",
+        item_count=2,
+        item_ids=("a", "b"),
+        reservation="reservation-1",
+    )
+    status = BatchStatus(
+        batch_id=submission.batch_id,
+        provider=adapter.provider,
+        status=state,
+        total_count=2,
+        completed_count=len(ids) if completed is None else completed,
+        failed_count=max(0, 2 - len(ids)),
+        output_file_id="output" if rows else "",
+        results_url=f"{adapter.base_url}/v1/messages/batches/batch-reconcile/results"
+        if rows
+        else "",
+        raw={"inlinedResponses": rows} if adapter_cls is GeminiBatchAdapter else {},
+    )
+    return adapter, submission, status, seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("ids", [[], ["b"], ["b", "a"], ["a", "a"], ["foreign"]])
+async def test_strict_output_reconciliation(adapter_cls, asynchronous, ids):
+    adapter, submission, status, _seen = _collection_fixture(adapter_cls, ids)
+    assistant = Assistant(kind="reconciliation", output=Classification)
+    collect = adapter.acollect_results if asynchronous else adapter.collect_results
+
+    async def execute():
+        result = collect(
+            submission.batch_id, assistant, submission=submission, status=status
+        )
+        return await result if asynchronous else result
+
+    if ids in (["a", "a"], ["foreign"]):
+        with pytest.raises(ProviderBatchError, match="duplicate|unknown"):
+            await execute()
+    else:
+        result = await execute()
+        assert [item.item_id for item in result.items] == ["a", "b"]
+        assert result.total_count == 2
+        assert result.failed_count == 2 - len(ids)
+        assert result.input_tokens == 11 * len(ids)
+        assert result.ok is (len(ids) == 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", [*_ADAPTERS, FakeBatchClient])
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_collect_refuses_nonterminal_status(adapter_cls, asynchronous):
+    from django_ergo.assistants.provider_batch import BatchStatus
+
+    assistant = Assistant(kind="nonterminal", output=Classification)
+    if adapter_cls is FakeBatchClient:
+        adapter = FakeBatchClient()
+        submission = adapter.submit_batch(assistant, ["a", "b"])
+    else:
+        adapter, submission, _status, _seen = _collection_fixture(adapter_cls, [])
+    status = BatchStatus(
+        batch_id=submission.batch_id,
+        provider=adapter.provider,
+        status=BatchState.IN_PROGRESS,
+    )
+    with pytest.raises(ProviderBatchError, match="terminal"):  # noqa: PT012
+        if asynchronous:
+            await adapter.acollect_results(
+                submission.batch_id, assistant, submission=submission, status=status
+            )
+        else:
+            adapter.collect_results(
+                submission.batch_id, assistant, submission=submission, status=status
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", [*_ADAPTERS, FakeBatchClient])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize(
+    "state", [BatchState.CANCELLED, BatchState.EXPIRED, BatchState.FAILED]
+)
+@pytest.mark.parametrize("partial", [False, True])
+async def test_terminal_failure_reconciles_usage_and_reservation(
+    adapter_cls, asynchronous, state, partial
+):
+    assistant = Assistant(kind="terminal-reconciliation", output=Classification)
+    hook = _SpendEvents()
+    if adapter_cls is FakeBatchClient:
+        adapter = FakeBatchClient(
+            terminal_state=state,
+            responses={"a": {"category": "a", "score": 7}} if partial else {},
+        )
+        submission = adapter.submit_batch(
+            assistant, {"a": "input-a", "b": "input-b"}, spend_hook=hook
+        )
+        status = adapter.poll_batch(submission.batch_id)
+    else:
+        adapter, submission, status, _seen = _collection_fixture(
+            adapter_cls, ["a"] if partial else [], state
+        )
+        hook.events.append("reserve")
+    for _ in range(2):
+        if asynchronous:
+            result = await adapter.acollect_results(
+                submission.batch_id,
+                assistant,
+                submission=submission,
+                status=status,
+                spend_hook=hook,
+            )
+        else:
+            result = adapter.collect_results(
+                submission.batch_id,
+                assistant,
+                submission=submission,
+                status=status,
+                spend_hook=hook,
+            )
+        assert result.total_count == 2
+        assert result.succeeded_count == int(partial)
+        assert result.failed_count == 2 - int(partial)
+        assert result.input_tokens > 0 if partial else result.input_tokens == 0
+    assert hook.events == ["reserve", "settle" if partial else "release"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_terminal_poller_collects_partial_cancellation(asynchronous):
+    assistant = Assistant(kind="poll-cancelled", output=Classification)
+    hook = _SpendEvents()
+    adapter = FakeBatchClient(
+        terminal_state=BatchState.CANCELLED,
+        responses={"0": {"category": "partial", "score": 5}},
+    )
+    submission = adapter.submit_batch(assistant, ["a", "b"], spend_hook=hook)
+    kwargs = {"submission": submission, "spend_hook": hook}
+    if asynchronous:
+        result = await apoll_provider_batch_step(
+            adapter, submission.batch_id, assistant, collect_kwargs=kwargs
+        )
+    else:
+        result = poll_provider_batch_step(
+            adapter, submission.batch_id, assistant, collect_kwargs=kwargs
+        )
+    assert result.succeeded_count == 1
+    assert result.failed_count == 1
+    assert hook.events == ["reserve", "settle"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", [*_ADAPTERS, FakeBatchClient])
+async def test_concurrent_collect_and_acollect_settle_once(adapter_cls):
+    import asyncio
+    from concurrent.futures import ThreadPoolExecutor
+
+    assistant = Assistant(kind="concurrent-settlement", output=Classification)
+    hook = _SpendEvents()
+    if adapter_cls is FakeBatchClient:
+        adapter = FakeBatchClient(default_response={"category": "a", "score": 7})
+        submission = adapter.submit_batch(assistant, ["a", "b"], spend_hook=hook)
+        status = adapter.poll_batch(submission.batch_id)
+    else:
+        adapter, submission, status, _seen = _collection_fixture(
+            adapter_cls, ["a", "b"]
+        )
+        hook.events.append("reserve")
+
+    def collect():
+        return adapter.collect_results(
+            submission.batch_id,
+            assistant,
+            submission=submission,
+            status=status,
+            spend_hook=hook,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _i: collect(), range(16)))
+    results.extend(
+        await asyncio.gather(
+            *(
+                adapter.acollect_results(
+                    submission.batch_id,
+                    assistant,
+                    submission=submission,
+                    status=status,
+                    spend_hook=hook,
+                )
+                for _ in range(16)
+            )
+        )
+    )
+    assert all(result.succeeded_count == 2 for result in results)
+    assert hook.events == ["reserve", "settle"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_passive_cost_failure_preserves_result_without_resettlement(
+    monkeypatch, caplog, asynchronous
+):
+    import django_ergo.assistants.provider_batch as module
+
+    assistant = Assistant(kind="passive-failure", output=Classification)
+    adapter, submission, status, _seen = _collection_fixture(
+        OpenAIBatchAdapter, ["a", "b"]
+    )
+    hook = _SpendEvents()
+    hook.events.append("reserve")
+
+    attempts = []
+
+    def fail(*_args, **_kwargs):
+        attempts.append(True)
+        if len(attempts) == 1:
+            msg = "credential-sentinel"
+            raise RuntimeError(msg)
+
+    monkeypatch.setattr(module, "record_provider_batch_cost", fail)
+    for _ in range(2):
+        if asynchronous:
+            result = await adapter.acollect_results(
+                submission.batch_id,
+                assistant,
+                submission=submission,
+                status=status,
+                spend_hook=hook,
+                record_costs=True,
+            )
+        else:
+            result = adapter.collect_results(
+                submission.batch_id,
+                assistant,
+                submission=submission,
+                status=status,
+                spend_hook=hook,
+                record_costs=True,
+            )
+        assert result.succeeded_count == 2
+    assert hook.events == ["reserve", "settle"]
+    assert len(attempts) == 2
+    assert "credential-sentinel" not in caplog.text
+
+
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://attacker.example/results",
+        "http://api.anthropic.com/results",
+        "https://user:pass@api.anthropic.com/results",
+    ],
+)
+@pytest.mark.asyncio
+async def test_credentials_never_sent_to_untrusted_urls(adapter_cls, url):
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        return httpx.Response(200, json={})
+
+    adapter = adapter_cls(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(respond),
+        async_transport=httpx.MockTransport(respond),
+    )
+    headers = {
+        "Authorization": "Bearer credential-sentinel",
+        "x-api-key": "credential-sentinel",
+        "x-goog-api-key": "credential-sentinel",
+    }
+    with pytest.raises(ProviderBatchError, match="untrusted"):
+        adapter._sync_request("GET", url, headers=headers)
+    with pytest.raises(ProviderBatchError, match="untrusted"):
+        await adapter._async_request("GET", url, headers=headers)
+    assert seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", [AnthropicBatchAdapter, GeminiBatchAdapter])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://attacker.example/results",
+        "http://api.anthropic.com/results",
+        "https://user:pass@api.anthropic.com/results",
+    ],
+)
+async def test_provider_returned_download_urls_are_not_trusted(adapter_cls, url):
+    from dataclasses import replace
+
+    adapter, submission, status, seen = _collection_fixture(adapter_cls, [])
+    status = replace(status, results_url=url, raw={"response": {"responsesFile": url}})
+    assistant = Assistant(kind="untrusted-download")
+    with pytest.raises(ProviderBatchError):
+        adapter.collect_results(
+            submission.batch_id, assistant, submission=submission, status=status
+        )
+    with pytest.raises(ProviderBatchError):
+        await adapter.acollect_results(
+            submission.batch_id, assistant, submission=submission, status=status
+        )
+    assert seen == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+@pytest.mark.parametrize("failure", [400, 401, 403, 500, "transport"])
+async def test_error_tracebacks_and_logs_redact_credentials(
+    adapter_cls, failure, caplog
+):
+    import traceback
+
+    def respond(_request):
+        if failure == "transport":
+            msg = "Authorization: Bearer credential-sentinel"
+            raise httpx.ReadTimeout(msg)
+        return httpx.Response(
+            failure, json={"error": {"message": "x-api-key credential-sentinel"}}
+        )
+
+    adapter = adapter_cls(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(respond),
+        async_transport=httpx.MockTransport(respond),
+    )
+    for asynchronous in (False, True):
+        with pytest.raises((ProviderBatchError, UncertainTransportError)) as caught:  # noqa: PT012
+            if asynchronous:
+                await adapter._async_request("POST", adapter.base_url, is_submit=True)
+            else:
+                adapter._sync_request("POST", adapter.base_url, is_submit=True)
+        assert "credential-sentinel" not in str(caught.value)
+        assert "credential-sentinel" not in "".join(
+            traceback.format_exception(caught.value)
+        )
+        assert caught.value.__cause__ is None
+        assert caught.value.__context__ is None
+    assert "credential-sentinel" not in caplog.text
+
+
+def test_durable_settlement_claim_survives_new_store_and_adapter(tmp_path):
+    from django_ergo.assistants.provider_batch import SQLiteSettlementStore
+
+    assistant = Assistant(kind="durable-settle", output=Classification)
+    hook = _SpendEvents()
+    path = tmp_path / "durable.sqlite3"
+    for _ in range(2):
+        adapter, submission, status, _seen = _collection_fixture(
+            OpenAIBatchAdapter, ["a", "b"]
+        )
+        adapter.settlement_store = SQLiteSettlementStore(path)
+        result = adapter.collect_results(
+            submission.batch_id,
+            assistant,
+            submission=submission,
+            status=status,
+            spend_hook=hook,
+        )
+        assert result.ok
+    assert hook.events == ["settle"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("case", ["empty", "duplicate", "unknown", "shuffled"])
+async def test_fake_output_reconciliation(asynchronous, case):
+    from django_ergo.assistants import BatchItemResult
+
+    def result(item_id):
+        return BatchItemResult(
+            item_id=item_id, index=99, ok=True, status="completed", input_tokens=7
+        )
+
+    responses = {"a": result("b"), "b": result("a")} if case == "shuffled" else {}
+    if case == "duplicate":
+        responses = {"a": result("a"), "b": result("a")}
+    if case == "unknown":
+        responses = {"a": result("foreign")}
+    adapter = FakeBatchClient(responses=responses)
+    assistant = Assistant(kind="fake-strict")
+    submission = adapter.submit_batch(assistant, {"a": "a", "b": "b"})
+
+    async def execute():
+        if asynchronous:
+            return await adapter.acollect_results(
+                submission.batch_id, assistant, submission=submission
+            )
+        return adapter.collect_results(
+            submission.batch_id, assistant, submission=submission
+        )
+
+    if case in {"duplicate", "unknown"}:
+        with pytest.raises(ProviderBatchError, match="duplicate|unknown"):
+            await execute()
+    else:
+        collected = await execute()
+        assert [item.item_id for item in collected.items] == ["a", "b"]
+        assert [item.index for item in collected.items] == [0, 1]
+        assert collected.total_count == 2
+        assert collected.failed_count == (2 if case == "empty" else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+async def test_missing_billed_output_holds_reservation(adapter_cls):
+    adapter, submission, status, _seen = _collection_fixture(
+        adapter_cls, [], BatchState.CANCELLED, completed=1
+    )
+    assistant = Assistant(kind="ambiguous-output")
+    hook = _SpendEvents()
+    hook.events.append("reserve")
+    with pytest.raises(UncertainTransportError):
+        adapter.collect_results(
+            submission.batch_id,
+            assistant,
+            submission=submission,
+            status=status,
+            spend_hook=hook,
+        )
+    with pytest.raises(UncertainTransportError):
+        await adapter.acollect_results(
+            submission.batch_id,
+            assistant,
+            submission=submission,
+            status=status,
+            spend_hook=hook,
+        )
+    assert hook.events == ["reserve"]
+
+
+@pytest.mark.asyncio
+async def test_inherited_protocol_uncertainty_hook_does_not_release():
+    from django_ergo.assistants.spend import SpendHook
+
+    events = []
+
+    class Hook(SpendHook):
+        def before_call(self, _ctx):
+            events.append("reserve")
+            return "reservation"
+
+        def on_error(self, _ctx, _error):
+            events.append("release")
+
+    adapter = AnthropicBatchAdapter(
+        api_key="sentinel",
+        transport=httpx.MockTransport(lambda _r: httpx.Response(500)),
+        async_transport=httpx.MockTransport(lambda _r: httpx.Response(500)),
+    )
+    assistant = Assistant(kind="inherited-hook")
+    with pytest.raises(UncertainTransportError):
+        adapter.submit_batch(assistant, ["a"], spend_hook=Hook())
+    with pytest.raises(UncertainTransportError):
+        await adapter.asubmit_batch(assistant, ["a"], spend_hook=Hook())
+    assert events == ["reserve", "reserve"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+async def test_item_errors_and_validation_failures_never_echo_credentials(adapter_cls):
+    adapter, submission, status, _seen = _collection_fixture(adapter_cls, ["a", "b"])
+    rows = [_output_row(adapter_cls, "a"), _output_row(adapter_cls, "b")]
+    if adapter_cls is OpenAIBatchAdapter:
+        rows[0]["error"] = {"message": "credential-sentinel"}
+        rows[1]["response"]["body"]["choices"][0]["message"]["content"] = (
+            '{"category": "credential-sentinel"}'
+        )
+    elif adapter_cls is AnthropicBatchAdapter:
+        rows[0]["result"] = {
+            "type": "credential-sentinel",
+            "error": {"message": "credential-sentinel"},
+        }
+        rows[1]["result"]["message"]["content"][0]["input"] = {
+            "score": "credential-sentinel"
+        }
+    else:
+        rows[0]["error"] = {"message": "credential-sentinel"}
+        rows[1]["response"]["candidates"][0]["content"]["parts"][0]["functionCall"][
+            "args"
+        ] = {"score": "credential-sentinel"}
+    from dataclasses import replace
+
+    transport = httpx.MockTransport(lambda _r: httpx.Response(200, text=_jsonl(*rows)))
+    adapter._transport = transport
+    adapter._async_transport = transport
+    if adapter_cls is GeminiBatchAdapter:
+        status = replace(status, raw={"inlinedResponses": rows})
+    assistant = Assistant(kind="error-redaction", output=Classification)
+    for result in (
+        adapter.collect_results(
+            submission.batch_id, assistant, submission=submission, status=status
+        ),
+        await adapter.acollect_results(
+            submission.batch_id, assistant, submission=submission, status=status
+        ),
+    ):
+        assert result.failed_count == 2
+        assert all(
+            "credential-sentinel" not in item.error + item.error_type + item.status
+            for item in result.items
+        )
+
+
+def test_atomic_settlement_identity_includes_account_and_reservation():
+    from dataclasses import replace
+
+    assistant = Assistant(kind="settlement-identity", output=Classification)
+    hook = _SpendEvents()
+    adapter, submission, status, _seen = _collection_fixture(
+        OpenAIBatchAdapter, ["a", "b"]
+    )
+    for api_key, reservation in [
+        ("key-a", "reservation-a"),
+        ("key-b", "reservation-a"),
+        ("key-a", "reservation-b"),
+        ("key-a", "reservation-a"),
+    ]:
+        adapter.api_key = api_key
+        adapter.collect_results(
+            submission.batch_id,
+            assistant,
+            submission=replace(submission, reservation=reservation),
+            status=status,
+            spend_hook=hook,
+        )
+    assert hook.events == ["settle", "settle", "settle"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("payload", [{}, {"id": ""}, {"id": None}, "bad-json"])
+async def test_invalid_upload_receipt_releases_without_job_submission(payload):
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        assert request.url.path == "/v1/files"
+        return (
+            httpx.Response(200, text=payload)
+            if isinstance(payload, str)
+            else httpx.Response(200, json=payload)
+        )
+
+    adapter = OpenAIBatchAdapter(
+        api_key="sentinel",
+        transport=httpx.MockTransport(respond),
+        async_transport=httpx.MockTransport(respond),
+    )
+    assistant = Assistant(kind="invalid-upload")
+    for asynchronous in (False, True):
+        hook = _SpendEvents()
+        with pytest.raises(ProviderBatchError, match="upload receipt"):  # noqa: PT012
+            if asynchronous:
+                await adapter.asubmit_batch(assistant, ["a"], spend_hook=hook)
+            else:
+                adapter.submit_batch(assistant, ["a"], spend_hook=hook)
+        assert hook.events == ["reserve", "release"]
+    assert len(seen) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("adapter_cls", _ADAPTERS)
+@pytest.mark.parametrize("kind", ["downgrade", "userinfo"])
+async def test_each_provider_rejects_downgrade_and_userinfo_on_its_own_origin(
+    adapter_cls, kind
+):
+    seen = []
+
+    def respond(request):
+        seen.append(request)
+        return httpx.Response(200, json={})
+
+    adapter = adapter_cls(
+        api_key="credential-sentinel",
+        transport=httpx.MockTransport(respond),
+        async_transport=httpx.MockTransport(respond),
+    )
+    url = adapter.base_url.replace(
+        "https://",
+        "http://" if kind == "downgrade" else "https://user:credential-sentinel@",
+    )
+    headers = {"Authorization": "Bearer credential-sentinel"}
+    with pytest.raises(ProviderBatchError, match="untrusted"):
+        adapter._sync_request("GET", url, headers=headers)
+    with pytest.raises(ProviderBatchError, match="untrusted"):
+        await adapter._async_request("GET", url, headers=headers)
+    assert not seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_failed_settlement_remains_durably_uncertain_without_repeating_hook(
+    asynchronous, tmp_path
+):
+    from django_ergo.assistants import SQLiteSettlementStore
+
+    class Hook(_SpendEvents):
+        def after_call(self, ctx, result):
+            super().after_call(ctx, result)
+            msg = "credential-sentinel"
+            raise RuntimeError(msg)
+
+    hook = Hook()
+    assistant = Assistant(kind="settlement-failure", output=Classification)
+    path = tmp_path / "failed-settlement.sqlite3"
+    for _ in range(2):
+        adapter, submission, status, _seen = _collection_fixture(
+            OpenAIBatchAdapter, ["a", "b"]
+        )
+        adapter.settlement_store = SQLiteSettlementStore(path)
+        with pytest.raises(UncertainTransportError, match="reconciliation"):  # noqa: PT012
+            if asynchronous:
+                await adapter.acollect_results(
+                    submission.batch_id,
+                    assistant,
+                    submission=submission,
+                    status=status,
+                    spend_hook=hook,
+                )
+            else:
+                adapter.collect_results(
+                    submission.batch_id,
+                    assistant,
+                    submission=submission,
+                    status=status,
+                    spend_hook=hook,
+                )
+    assert hook.events == ["settle"]
