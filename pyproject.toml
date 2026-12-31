@@ -48,6 +48,7 @@ attention = []
 decisions = ["httpx", "idna"]
 async-tasks = ["celery>=5.3"]
 celery = ["celery>=5.3"]
+prometheus = ["prometheus-client>=0.20"]
 
 # --- Model provider & storage extras ---
 openai = ["openai<3", "httpx"]
@@ -79,6 +80,7 @@ telemetry = [
 ]
 # Ergonaut host runtime; analysis-runner and telemetry remain separate extras.
 factory = [
+    "prometheus-client>=0.20",
     "pyyaml>=6.0",
     "jinja2>=3.1",
     "markdown-it-py>=3.0",
@@ -96,6 +98,7 @@ factory = [
     "anthropic",
 ]
 dev = [
+    "prometheus-client>=0.20",
     # Offline analysis/controller regressions run in the repository's [dev] CI job.
     "pandas>=2.2,<3",
     "duckdb==1.4.4",

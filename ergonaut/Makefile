@@ -25,7 +25,7 @@ format:
 
 venv:
 	uv venv .venv
-	uv pip install -e "..[legacy,bots,browser,images,observability,telegram]" -e ".[distributed]"
+	uv pip install -e "..[legacy,bots,browser,images,observability,telegram,prometheus]" -e ".[distributed]"
 
 precommit:
 	make format
