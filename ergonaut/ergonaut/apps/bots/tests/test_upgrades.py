@@ -208,19 +208,9 @@ def test_version_endpoint_shows_admins_the_last_check(env, client, django_user_m
     assert body["upgrader"].endswith(":Recorder")
 
 
-def test_graceful_upgrade_without_drain_skips_idle_when_voice_empty(env, settings):
+def test_graceful_upgrade_without_drain_skips_idle(env, settings):
     settings.DJANGO_ERGO = {**settings.DJANGO_ERGO, "ADMISSION_DRAIN_ENABLED": False}
     env.setattr(Recorder, "supports_graceful_rollout", True)
-    env.setattr(wait_idle, "active_voice_sessions", lambda **kw: [])
     env.setattr(wait_idle, "wait_until_idle", lambda **kw: pytest.fail("must skip idle wait"))
     assert upgrades.run(quiet_for=20) == "rolled out v1.2.0"
     assert Recorder.calls == [RELEASE]
-
-
-def test_graceful_upgrade_without_drain_waits_only_for_voice(env, settings):
-    settings.DJANGO_ERGO = {**settings.DJANGO_ERGO, "ADMISSION_DRAIN_ENABLED": False}
-    env.setattr(Recorder, "supports_graceful_rollout", True)
-    env.setattr(wait_idle, "active_voice_sessions", lambda **kw: ["one"])
-    env.setattr(wait_idle, "busy", lambda **kw: pytest.fail("global idle observed"))
-    assert "voice sessions" in upgrades.run(wait_timeout=0, quiet_for=0, poll=0)
-    assert Recorder.calls == []

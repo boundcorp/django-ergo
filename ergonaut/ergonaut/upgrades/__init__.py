@@ -345,19 +345,9 @@ def _run(
                 workers=workers,
                 log=log,
             )
-        if getattr(upgrader, "supports_graceful_rollout", False):
-            from ergonaut.apps.bots.management.commands.wait_idle import active_voice_sessions
-
-            if active_voice_sessions(draining=False) and not wait_until_idle(
-                timeout=wait_timeout,
-                quiet_for=quiet_for,
-                poll=poll,
-                workers=workers,
-                log=log,
-                observe=lambda *, workers=True: [f"voice {vid}" for vid in active_voice_sessions(draining=False)],
-            ):
-                return f"{release.tag} is waiting: voice sessions are still running"
-        elif not wait_until_idle(timeout=wait_timeout, quiet_for=quiet_for, poll=poll, workers=workers, log=log):
+        if not getattr(upgrader, "supports_graceful_rollout", False) and not wait_until_idle(
+            timeout=wait_timeout, quiet_for=quiet_for, poll=poll, workers=workers, log=log
+        ):
             return f"{release.tag} is waiting: {'turns or workers are' if workers else 'turns are'} still running"
         save_state(status="upgrading", at=time.time(), error="", release=asdict(release), sha=release.sha)
         try:
@@ -558,50 +548,34 @@ def fenced_upgrade(
         return "another admission drain is active"
     try:
         graceful = bool(getattr(upgrader, "supports_graceful_rollout", False))
-        if graceful:
-            from ergonaut.apps.bots.management.commands.wait_idle import active_voice_sessions
-
-            if not drain.renew(token, ttl):
-                return "admission drain lease expired; upgrade deferred"
-            voice = active_voice_sessions(draining=True)
+        if graceful and not drain.renew(token, ttl):
+            return "admission drain lease expired; upgrade deferred"
 
         def renew_and_observe(*, workers=True):
             if not drain.renew(token, ttl):
                 raise NotReady("admission drain lease expired")
-            if graceful:
-                return [f"voice {vid}" for vid in active_voice_sessions(draining=True)]
             return busy(workers=workers, draining=True)
 
         try:
-            idle = (
-                graceful
-                and not voice
-                or wait_until_idle(
-                    timeout=min(wait_timeout, maximum - 1),
-                    quiet_for=quiet_for,
-                    poll=min(max(poll, 0.01), 5),
-                    workers=workers,
-                    log=log,
-                    observe=renew_and_observe,
-                )
+            idle = graceful or wait_until_idle(
+                timeout=min(wait_timeout, maximum - 1),
+                quiet_for=quiet_for,
+                poll=min(max(poll, 0.01), 5),
+                workers=workers,
+                log=log,
+                observe=renew_and_observe,
             )
         except NotReady as exc:
             save_state(status="waiting", at=time.time(), error=str(exc)[:500])
             return f"admission drain lease expired; upgrade deferred ({exc})"
         if not idle:
             return "admission drain timed out; queued work retained"
-        if not graceful or voice:
+        if not graceful:
             if not drain.renew(token, ttl):
                 return "admission drain lease expired; upgrade deferred"
-            remaining = (
-                [f"voice {vid}" for vid in active_voice_sessions(draining=True)]
-                if graceful
-                else busy(workers=workers, draining=True)
-            )
-        else:
-            remaining = []
-        if remaining:
-            return f"{release.tag} is waiting: {', '.join(remaining)}"
+            remaining = busy(workers=workers, draining=True)
+            if remaining:
+                return f"{release.tag} is waiting: {', '.join(remaining)}"
         save_state(status="upgrading", at=time.time(), error="", release=asdict(release), sha=release.sha)
         try:
             with _LeaseRenewer(token, ttl) as renewer:
