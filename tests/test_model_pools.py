@@ -1351,3 +1351,75 @@ def test_coding_fallback_to_rolled_from_respects_disabled_and_exhausted_origin(
     set_state("subs", bot.providers, enabled=False)
     with pytest.raises(pools.PoolRefusal):
         pools.select_agent(bot, session, tier="medium")
+
+
+@pytest.mark.django_db(transaction=True)
+def test_compaction_rolls_from_exhausted_subscription_to_funded_google(
+    user, monkeypatch
+):
+    import httpx
+    from asgiref.sync import async_to_sync
+
+    from django_ergo.conversation.compaction import structured_summarizer
+    from django_ergo.conversation.engines import google_api
+
+    monkeypatch.setenv("TEST_POOL_GOOGLE_KEY", "test-key")
+    _, found = registry_of(GEMINI_ROLLOVER_POOLS)
+    bot = found["devbox"]
+    fund(bot.providers, user, pool="paid-gemini")
+    session = chat(bot, user)
+    exhaust(monkeypatch, "claude")
+    requests = []
+
+    def send(request):
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "role": "model",
+                            "parts": [
+                                {
+                                    "functionCall": {
+                                        "name": "submit_output",
+                                        "args": {
+                                            "summary": "summary",
+                                            "decisions": [],
+                                            "open_items": [],
+                                        },
+                                    }
+                                }
+                            ],
+                        },
+                        "finishReason": "STOP",
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 20,
+                    "candidatesTokenCount": 10,
+                    "totalTokenCount": 30,
+                },
+            },
+        )
+
+    monkeypatch.setattr(google_api, "_transport", lambda: httpx.MockTransport(send))
+    source = SimpleNamespace(engine_type="claude", delegates_turn=False)
+    result = async_to_sync(
+        structured_summarizer(
+            source,
+            session,
+            bot._public_compaction_engine_factory(session),
+            allow_public_factory=True,
+        )
+    )("", "previous messages")
+    assert result.ok, result.error
+    assert result.call.model_name == "gemini-4-neon"
+    assert result.call.metadata["bot_name"] == bot.name
+    assert len(requests) == 1
+    assert b"inlineData" not in requests[0].content
+    assert InferenceRequest.objects.filter(
+        billing_mode="metered", model="gemini-4-neon"
+    ).exists()
+    assert pools.preference(user.pk).active_pool == "paid-gemini"

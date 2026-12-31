@@ -1342,7 +1342,9 @@ _TOKEN_FIELDS = {
 
 def _call_bot_name(call: StructuredCall) -> str:
     """The session's bot, without a query (this runs on the event loop)."""
-    if call.session_id is None or not StructuredCall.session.is_cached(call):
+    if call.session_id is None:
+        return (call.metadata or {}).get("bot_name") or ""
+    if not StructuredCall.session.is_cached(call):
         return ""
     return call.session.bot_name or ""
 
@@ -2244,6 +2246,7 @@ async def run_structured_call(  # noqa: C901, PLR0913
             parent=parent,
             request=message_text,
             engine_type=session.engine_type,
+            model_name=(getattr(active, "model", "") or "")[:100],
             first_sequence=None if delegated else await anext_sequence(session),
             metadata=metadata,
         )
@@ -2267,6 +2270,7 @@ async def run_structured_call(  # noqa: C901, PLR0913
             parent=parent,
             request=message_text,
             engine_type=getattr(active, "engine_type", ""),
+            model_name=(getattr(active, "model", "") or "")[:100],
             system_prompt=spec.system_prompt,
             metadata={
                 **(metadata or {}),
@@ -2408,6 +2412,7 @@ async def _delegated_or_fallback(  # noqa: PLR0913
                     )
         call = run.call
         call.engine_type = getattr(fb_engine, "engine_type", "") or call.engine_type
+        call.model_name = (getattr(fb_engine, "model", "") or "")[:100]
         call.metadata = {
             **(call.metadata or {}),
             "subscription": (
@@ -2420,7 +2425,7 @@ async def _delegated_or_fallback(  # noqa: PLR0913
                 "fallback_engine": f"{fb_spec.engine_type}/{fb_spec.transport_type}",
             },
         }
-        await call.asave(update_fields=["engine_type", "metadata"])
+        await call.asave(update_fields=["engine_type", "model_name", "metadata"])
         run.transcript.engine = fb_engine
         if compacted is not None:
             run.transcript.extra_system, run.transcript.sections = await _extra_system(
@@ -3119,6 +3124,11 @@ async def resume_structured_call(  # noqa: C901, PLR0912, PLR0913, PLR0915
         active = engine or _engine(spec, engine_spec)
         transcript = _MemoryTranscript(active, call, call.transcript)
         user = await sync_to_async(lambda: call.user, thread_sensitive=True)()
+
+    active_model = (getattr(active, "model", "") or "")[:100]
+    if active_model and active_model != call.model_name:
+        call.model_name = active_model
+        await call.asave(update_fields=["model_name"])
 
     run = _Run(
         active,

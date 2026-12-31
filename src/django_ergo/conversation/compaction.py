@@ -490,7 +490,10 @@ def structured_summarizer(
             prompt,
             user=await sync_to_async(lambda: session.user)(),
             engine=active,
-            metadata={"compacted_session": str(session.pk)},
+            metadata={
+                "compacted_session": str(session.pk),
+                "bot_name": session.bot_name,
+            },
         )
 
     return summarize
