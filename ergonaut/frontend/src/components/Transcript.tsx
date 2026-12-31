@@ -563,23 +563,60 @@ function placeFiles(messages: Message[], files: AttachmentFile[], complete: bool
     }
     placed.set(line, [...(placed.get(line) ?? []), file])
   }
+  // Collect PRs across the whole turn while leaving other files in place.
+  const turns = messages.filter(isHumanTurnMessage).map(m => m.line)
+  const groups = new Map<number, { line: number; files: AttachmentFile[] }>()
+  for (const [line, list] of placed) {
+    const prs = list.filter(file => file.link)
+    if (!prs.length) continue
+    const turn = [...turns].reverse().find(start => start <= line) ?? -1
+    const group = groups.get(turn) ?? { line, files: [] }
+    group.line = Math.max(group.line, line)
+    group.files.push(...prs)
+    groups.set(turn, group)
+    const rest = list.filter(file => !file.link)
+    if (rest.length) placed.set(line, rest)
+    else placed.delete(line)
+  }
+  for (const group of groups.values()) placed.set(group.line, [...(placed.get(group.line) ?? []), ...group.files])
   for (const list of placed.values()) list.sort((a, b) => a.created_at.localeCompare(b.created_at))
   return placed
 }
 
-function BotFiles({ files }: { files: AttachmentFile[] }) {
+export function BotFiles({ files }: { files: AttachmentFile[] }) {
+  const [expanded, setExpanded] = useState(false)
+  const prs = files.filter(file => file.link)
+  const other = files.filter(file => !file.link)
+  const openCount = prs.filter(file => file.link?.state === 'open' || file.link?.state === 'draft').length
   return (
-    <div className="mt-2">
-      <MediaGallery
-        items={files.map(file => ({
-          id: file.id,
-          label: file.filename,
-          kind: file.kind,
-          media_type: file.media_type,
-          note: 'made by the bot',
-          link: file.link,
-        }))}
-      />
+    <div className="mt-2 space-y-2">
+      {!!other.length && (
+        <MediaGallery
+          items={other.map(file => ({
+            id: file.id,
+            label: file.filename,
+            kind: file.kind,
+            media_type: file.media_type,
+            note: 'made by the bot',
+          }))}
+        />
+      )}
+      {!!prs.length && (
+        <div>
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded(v => !v)}
+            className="rounded-full border border-stroke px-2 py-1 text-xs text-muted"
+          >
+            ⑂ {prs.length} {prs.length === 1 ? 'PR' : 'PRs'}
+            {openCount ? ` · ${openCount} open` : ''} {expanded ? '▾' : '▸'}
+          </button>
+          {expanded && (
+            <MediaGallery items={prs.map(file => ({ id: file.id, label: file.filename, link: file.link }))} />
+          )}
+        </div>
+      )}
     </div>
   )
 }

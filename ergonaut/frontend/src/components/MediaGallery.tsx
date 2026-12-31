@@ -75,8 +75,11 @@ export function resolveFiles(refs: string[], files: AttachmentFile[]): MediaItem
  */
 export function MediaGallery({ items }: { items: MediaItem[] }) {
   const [open, setOpen] = useState<number | null>(null)
+  const [showAll, setShowAll] = useState(false)
   const visual = items.filter(item => item.id && (kindOf(item) === 'image' || kindOf(item) === 'video'))
   const rest = items.filter(item => !visual.includes(item))
+  const docs = rest.filter(item => !item.link && kindOf(item) !== 'audio')
+  const visibleRest = rest.filter(item => showAll || !docs.includes(item) || docs.indexOf(item) < 3)
   const shown = visual.length > 6 ? visual.slice(0, 6) : visual
   return (
     <div className="flex min-w-0 max-w-full flex-col items-start gap-2">
@@ -119,9 +122,19 @@ export function MediaGallery({ items }: { items: MediaItem[] }) {
       )}
       {!!rest.length && (
         <div className="flex min-w-0 max-w-full flex-wrap gap-2">
-          {rest.map((item, i) => (
+          {visibleRest.map((item, i) => (
             <AttachmentView key={item.id ?? `${item.label}-${i}`} {...item} />
           ))}
+          {docs.length > 3 && (
+            <button
+              type="button"
+              aria-expanded={showAll}
+              onClick={() => setShowAll(v => !v)}
+              className="text-xs text-indigo-600"
+            >
+              {showAll ? 'Show less' : `+${docs.length - 3} more`}
+            </button>
+          )}
         </div>
       )}
       {open != null && <Lightbox items={visual} start={open} onClose={() => setOpen(null)} />}

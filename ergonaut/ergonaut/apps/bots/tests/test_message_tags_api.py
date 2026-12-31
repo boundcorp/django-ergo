@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import textwrap
+from datetime import timedelta
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -216,6 +217,26 @@ def test_bot_and_session_message_tags_api_and_toggling(client, creator, use_stud
     assert [m["line"] for m in msg_list] == [human_msgs[1].sequence]
     assert msg_list[0]["tags"] == ["audiographic"]
 
+    # Files directly attached to a message follow the same tag scope.
+    from django_ergo.conversation.attachments import save_session_file
+
+    session = ConversationSession.objects.get(pk=root["id"])
+    untagged = save_session_file(session, "untagged.txt", b"old")
+    tagged = save_session_file(session, "tagged.txt", b"new")
+    untagged.message_sequence = human_msgs[0].sequence
+    untagged.save(update_fields=["message_sequence"])
+    tagged.message_sequence = human_msgs[1].sequence
+    tagged.save(update_fields=["message_sequence"])
+    off_topic = save_session_file(session, "off-topic.txt", b"other", source="bot")
+    off_topic.created_at = human_msgs[0].created_at + timedelta(microseconds=1)
+    off_topic.save(update_fields=["created_at"])
+    bot_file = save_session_file(session, "bot.txt", b"generated", source="bot")
+    bot_file.created_at = human_msgs[1].created_at + timedelta(microseconds=1)
+    bot_file.save(update_fields=["created_at"])
+    files = client.get(f"/api/sessions/{root['id']}/attachments?tag=audio-viz")
+    assert files.status_code == 200
+    assert {row["id"] for row in files.json()} == {str(tagged.id), str(bot_file.id)}
+
     # Patch & delete message tags as user (via ApiKey or session cookie)
     first_line = human_msgs[0].sequence
     patched = _patch(
@@ -411,3 +432,174 @@ def test_sparse_tag_queries_and_inventory(client, creator, use_studio, django_as
     expected = messages[299].created_at
     assert parse_datetime(item["last_used"]) == expected.replace(microsecond=expected.microsecond // 1000 * 1000)
     assert not any('SELECT "django_ergo_messageblock".' in q["sql"] for q in queries.captured_queries)
+
+
+@pytest.mark.django_db
+def test_shared_files_follow_delivery_turn_and_uploads_follow_next_turn(client, creator, use_studio):
+    from asgiref.sync import async_to_sync
+    from django.utils import timezone
+    from django_ergo.conversation.attachments import save_session_file
+    from django_ergo.conversation.messages import add_message
+    from django_ergo.conversation.models import ThreadMessage
+
+    use_studio()
+    recipient = ConversationSession.objects.create(user=creator, bot_name="studio", engine_type="claude")
+    source = ConversationSession.objects.create(user=creator, bot_name="studio", engine_type="claude")
+    base = timezone.now() - timedelta(minutes=5)
+
+    def turn(text, tags, seconds, provenance=None):
+        row = async_to_sync(add_message)(
+            recipient, "user", [{"block_type": "text", "text": text}], tags=tags, provenance=provenance or {}
+        )
+        SessionMessage.objects.filter(pk=row.pk).update(created_at=base + timedelta(seconds=seconds))
+        return row
+
+    first = turn("Earlier", ["storyboard"], 1)
+    collision = save_session_file(source, "collision.txt", b"one")
+    collision.message_sequence = first.sequence
+    collision.save(update_fields=["message_sequence"])
+    missing = save_session_file(source, "missing.txt", b"two")
+    missing.message_sequence = 9999
+    missing.save(update_fields=["message_sequence"])
+    share = ThreadMessage.objects.create(
+        sender_session=source,
+        recipient_session=recipient,
+        text="Share",
+        metadata={"attachments": [{"id": str(collision.id)}, {"id": str(missing.id)}]},
+    )
+    ThreadMessage.objects.filter(pk=share.pk).update(created_at=base + timedelta(seconds=2))
+    intervening = turn("Intervening", ["storyboard"], 2.5)
+    delivery = turn(
+        "Delivered",
+        ["audiographic"],
+        3,
+        {"kind": "forwarded", "attachments": [{"id": str(collision.id)}, {"id": str(missing.id)}]},
+    )
+    upload = save_session_file(recipient, "upload.txt", b"upload", source="upload")
+    type(upload).objects.filter(pk=upload.pk).update(created_at=base + timedelta(seconds=2.75))
+    url = f"/api/sessions/{recipient.id}/attachments"
+
+    def ids(tag):
+        response = client.get(f"{url}?tag={tag}")
+        assert response.status_code == 200
+        return {row["id"] for row in response.json()}
+
+    assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
+    assert ids("storyboard") == set()
+    # A later delivery of the same files belongs to both tagged turns.
+    second_share = ThreadMessage.objects.create(
+        sender_session=source,
+        recipient_session=recipient,
+        text="Share again",
+        metadata={"attachments": [{"id": str(collision.id)}, {"id": str(missing.id)}]},
+    )
+    ThreadMessage.objects.filter(pk=second_share.pk).update(created_at=base + timedelta(seconds=3.5))
+    reshared = turn(
+        "Shared again", ["storyboard"], 4, {"attachments": [{"id": str(collision.id)}, {"id": str(missing.id)}]}
+    )
+    assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
+    assert ids("storyboard") == {str(collision.id), str(missing.id)}
+    reshared.delete()
+    second_share.delete()
+    # Recorded deliveries may carry only the thread message ID.
+    SessionMessage.objects.filter(pk=delivery.pk).update(provenance={"thread_message_id": str(share.id)})
+    assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
+    assert ids("storyboard") == set()
+    # Legacy rows without an explicit delivery ID still select the following turn.
+    SessionMessage.objects.filter(pk=delivery.pk).update(provenance={})
+    assert ids("storyboard") == {str(collision.id), str(missing.id)}
+    intervening.delete()
+    assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
+    SessionMessage.objects.filter(pk=delivery.pk).update(tags=["storyboard"])
+    assert ids("audiographic") == set()
+    assert ids("storyboard") == {str(collision.id), str(missing.id), str(upload.id)}
+
+
+@pytest.mark.django_db
+def test_sparse_attachment_tags_do_not_load_history(client, creator, use_studio, django_assert_max_num_queries):
+    from unittest.mock import patch
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from django.utils import timezone
+    from django_ergo.conversation.models import ConversationAttachment, MessageBlock, ThreadMessage
+
+    use_studio()
+    session = ConversationSession.objects.create(user=creator, bot_name="studio", engine_type="claude")
+    source = ConversationSession.objects.create(user=creator, bot_name="studio", engine_type="claude")
+    base = timezone.now() - timedelta(minutes=10)
+    messages = [
+        SessionMessage(session=session, role="user", sequence=i, tags=["audiographic"] if i in (5, 299) else [])
+        for i in range(305)
+    ]
+    for i in (300, 301, 302, 304):
+        messages[i].role = "assistant" if i in (302, 304) else "user"
+    SessionMessage.objects.bulk_create(messages)
+    MessageBlock.objects.bulk_create(
+        [
+            MessageBlock(
+                message=m,
+                sequence=0,
+                block_type="tool_result" if m.sequence == 300 else "text",
+                text="<system-reminder>internal" if m.sequence == 301 else "message",
+                tool_result_for="x" if m.sequence == 300 else "",
+            )
+            for m in messages
+        ]
+    )
+    for m in messages:
+        SessionMessage.objects.filter(pk=m.pk).update(created_at=base + timedelta(seconds=m.sequence))
+    inherited = ConversationAttachment.objects.create(
+        session=session, message_sequence=302, kind="image", filename="inherited.png"
+    )
+    excluded = ConversationAttachment.objects.create(
+        session=session, message_sequence=304, kind="image", filename="excluded.png"
+    )
+    upload = ConversationAttachment.objects.create(session=session, source="upload", kind="file", filename="upload.txt")
+    ConversationAttachment.objects.filter(pk=upload.pk).update(
+        created_at=base + timedelta(seconds=298, milliseconds=500)
+    )
+    shared = ConversationAttachment.objects.create(session=source, kind="file", filename="shared.txt")
+    share = ThreadMessage.objects.create(
+        sender_session=source,
+        recipient_session=session,
+        text="Share",
+        metadata={"attachments": [{"id": str(shared.id)}]},
+    )
+    SessionMessage.objects.filter(pk=messages[302].pk).update(provenance={"thread_message_id": str(share.id)})
+    # Compile the nested correlation for both supported SQL dialects. The
+    # scalar subquery must select only the sequence column on each backend.
+    from django.db.backends.sqlite3.base import DatabaseWrapper
+    from django.db.models import Exists, OuterRef, Subquery
+
+    from ergonaut.api.bots import _message_visibility_predicates
+
+    attachments, _, user_text = _message_visibility_predicates()
+    conv = session.messages.filter(role="user").filter(Exists(attachments) | Exists(user_text))
+    previous = conv.filter(sequence__lte=OuterRef("sequence")).order_by("-sequence").values("sequence")[:1]
+    query = (
+        session.messages.filter(sequence__in=[302])
+        .annotate(turn_user_seq=Subquery(previous))
+        .values("sequence", "turn_user_seq")
+    )
+    sqlite = DatabaseWrapper({"NAME": ":memory:", "ENGINE": "django.db.backends.sqlite3"}, alias="sql_compile")
+    for db in (connection, sqlite):
+        sql, params = query.query.get_compiler(connection=db).as_sql()
+        assert "SELECT" in sql and "EXISTS" in sql and params
+
+    url = f"/api/sessions/{session.id}/attachments"
+    with (
+        django_assert_max_num_queries(25),
+        CaptureQueriesContext(connection) as queries,
+        patch("ergonaut.api.bots.SessionSource") as history,
+    ):
+        response = client.get(url + "?tag=audiographic")
+    assert response.status_code == 200
+    assert {row["id"] for row in response.json()} == {str(inherited.id), str(upload.id), str(shared.id)}
+    assert str(excluded.id) not in {row["id"] for row in response.json()}
+    history.assert_not_called()
+    assert not any('SELECT "django_ergo_messageblock".' in q["sql"] for q in queries.captured_queries)
+    with django_assert_max_num_queries(15), CaptureQueriesContext(connection) as queries:
+        response = client.get(url + "?tag=storyboard")
+    assert response.json() == []
+    assert not any("django_ergo_messageblock" in q["sql"] for q in queries.captured_queries)

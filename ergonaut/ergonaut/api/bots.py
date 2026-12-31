@@ -1912,16 +1912,8 @@ def list_session_messages(
     ]
 
 
-@router.get("/sessions/{session_id}/message-tags", response=list[SessionMessageTagInventoryOut])
-def session_message_tag_inventory(request, session_id: str):
-    """Catalog tags + active conversational message counts and last-used timestamps for ``session_id``."""
-    session = visible_sessions(request.auth).filter(id=uuid_or_404(session_id)).first()
-    if session is None:
-        raise HttpError(404, "No such session")
-    catalog = _session_message_catalog(session, request.auth)
-    counts: dict[str, int] = {}
-    last_used: dict[str, datetime | None] = {}
-    # Match Python whitespace and context-prefix visibility without loading blocks.
+def _message_visibility_predicates():
+    """SQL predicates for conversational text and attachments on a message."""
     whitespace = _PYTHON_WHITESPACE
     ws = "[" + re.escape(whitespace) + "]"
     visible_text = MessageBlock.objects.filter(message_id=OuterRef("pk"), block_type="text").filter(
@@ -1932,6 +1924,20 @@ def session_message_tag_inventory(request, session_id: str):
     attachments = ConversationAttachment.objects.filter(
         session_id=OuterRef("session_id"), message_sequence=OuterRef("sequence")
     )
+    return attachments, visible_text, user_text
+
+
+@router.get("/sessions/{session_id}/message-tags", response=list[SessionMessageTagInventoryOut])
+def session_message_tag_inventory(request, session_id: str):
+    """Catalog tags + active conversational message counts and last-used timestamps for ``session_id``."""
+    session = visible_sessions(request.auth).filter(id=uuid_or_404(session_id)).first()
+    if session is None:
+        raise HttpError(404, "No such session")
+    catalog = _session_message_catalog(session, request.auth)
+    counts: dict[str, int] = {}
+    last_used: dict[str, datetime | None] = {}
+    whitespace = _PYTHON_WHITESPACE
+    attachments, visible_text, user_text = _message_visibility_predicates()
     tagged_condition = "cardinality(tags) > 0" if connection.vendor == "postgresql" else "json_array_length(tags) > 0"
     rows = (
         session.messages.extra(where=[tagged_condition])
@@ -3150,12 +3156,105 @@ def visible_attachment(user, attachment_id: str) -> ConversationAttachment:
 
 
 @router.get("/sessions/{session_id}/attachments", response=list[AttachmentOut])
-def list_attachments(request, session_id: str):
+def list_attachments(request, session_id: str, tag: list[str] = Query(default=[])):  # noqa: B008
     session = visible_sessions(request.auth).filter(id=uuid_or_404(session_id)).first()
     if session is None:
         raise HttpError(404, "No such session")
     own = [attachment_out(r) for r in session.attachments.order_by("-updated_at")]
-    return own + shared_attachments(request.auth, session)
+    files = own + shared_attachments(request.auth, session)
+    if isinstance(tag, Param) or not tag:
+        return files
+    wanted = set(_normalize_message_tag_query(tag, _session_message_catalog(session, request.auth)))
+    if not wanted:
+        return files
+    if not files or not session.messages.filter(tags__overlap=list(wanted)).exists():
+        return []
+
+    attachments, _, user_text = _message_visibility_predicates()
+    conv_users = session.messages.filter(role="user").filter(Exists(attachments) | Exists(user_text))
+    shared = [file for file in files if file.get("shared_from")]
+    share_file_ids = {str(file["id"]) for file in shared}
+    share_msg_ids = {str(file["shared_from"]["message_id"]) for file in shared}
+    delivered_by_file: dict[str, list[dict]] = {}
+    delivered_by_message: dict[str, list[dict]] = {}
+    if shared:
+        delivery_filter = Q(provenance__thread_message_id__in=share_msg_ids)
+        if share_file_ids:
+            delivery_filter |= Q(provenance__has_key="attachments")
+        for row in session.messages.filter(delivery_filter).values("sequence", "tags", "provenance"):
+            provenance = row["provenance"] or {}
+            message_id = str(provenance.get("thread_message_id") or "")
+            if message_id in share_msg_ids:
+                delivered_by_message.setdefault(message_id, []).append(row)
+            for ref in provenance.get("attachments") or ():
+                if isinstance(ref, dict) and str(ref.get("id")) in share_file_ids:
+                    delivered_by_file.setdefault(str(ref["id"]), []).append(row)
+
+    own_seqs = {
+        file["message_sequence"]
+        for file in files
+        if not file.get("shared_from") and file["message_sequence"] is not None
+    }
+    own_messages = {
+        row["sequence"]: row for row in session.messages.filter(sequence__in=own_seqs).values("sequence", "tags")
+    }
+    candidates = []
+    for file in files:
+        share = file.get("shared_from")
+        if share:
+            matched = delivered_by_file.get(str(file["id"]), []) + delivered_by_message.get(
+                str(share["message_id"]), []
+            )
+            if not matched:
+                row = (
+                    conv_users.filter(created_at__gte=share["shared_at"])
+                    .order_by("created_at", "sequence")
+                    .values("sequence", "tags")
+                    .first()
+                )
+                matched = [row] if row else []
+        elif file["message_sequence"] is not None:
+            row = own_messages.get(file["message_sequence"])
+            matched = [row] if row else []
+        elif file["source"] == "upload":
+            row = (
+                conv_users.filter(created_at__gte=file["created_at"])
+                .order_by("created_at", "sequence")
+                .values("sequence", "tags")
+                .first()
+            )
+            matched = [row] if row else []
+        else:
+            row = (
+                session.messages.filter(created_at__lte=file["created_at"])
+                .order_by("-created_at", "-sequence")
+                .values("sequence", "tags")
+                .first()
+            )
+            matched = [row] if row else []
+        candidates.append(matched)
+
+    unresolved = {
+        row["sequence"] for matched in candidates for row in matched if not wanted.intersection(row["tags"] or [])
+    }
+    preceding = conv_users.filter(sequence__lte=OuterRef("sequence")).order_by("-sequence").values("sequence")[:1]
+    turn_users = dict(
+        session.messages.filter(sequence__in=unresolved)
+        .annotate(turn_user_seq=Subquery(preceding))
+        .values_list("sequence", "turn_user_seq")
+    )
+    tagged_users = set(
+        session.messages.filter(sequence__in=set(turn_users.values()) - {None}, tags__overlap=list(wanted)).values_list(
+            "sequence", flat=True
+        )
+    )
+    return [
+        file
+        for file, matched in zip(files, candidates, strict=True)
+        if any(
+            wanted.intersection(row["tags"] or []) or turn_users.get(row["sequence"]) in tagged_users for row in matched
+        )
+    ]
 
 
 @router.post("/sessions/{session_id}/attachments", response=AttachmentOut)
