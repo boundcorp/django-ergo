@@ -1,8 +1,11 @@
 """Permission-scoped, aggregate-only self-health observations over seven UTC days."""
 
+from __future__ import annotations
+
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 from django.db.models import Count
@@ -11,31 +14,22 @@ from django.db.models import OuterRef
 from django.db.models import Sum
 from django.utils import timezone
 
-from django_ergo.bots.registry import may_use
-from django_ergo.bots.snapshot import scope_bots
-from django_ergo.conversation.models import AgentUsageEvent
-from django_ergo.conversation.models import ConversationSession
-from django_ergo.conversation.models import MessageBlock
-from django_ergo.conversation.models import RecurringWakeOccurrence
-from django_ergo.conversation.models import RoutingDenial
-from django_ergo.conversation.models import RoutingDenialKind
-from django_ergo.conversation.models import SessionMessage
-from django_ergo.conversation.models import Wake
-from django_ergo.conversation.models import Worker
+if TYPE_CHECKING:
+    from django_ergo.bots.definition import BotDefinition
 
 MAX_SESSIONS = 200
 
 
-def classify(bot, session_id) -> tuple[bool, str]:
+def classify_definition(definition: BotDefinition, session_id=None) -> tuple[bool, str]:
     """Whether a session may be counted, and why. Only owner declarations count.
 
     Order: private bot, per-session deny, personal bot, non-personal bot,
     per-session allow; anything else is ``unclassified`` and excluded. Names of
     bots or chats are never consulted.
     """
-    declared = bot.definition.self_health
+    declared = definition.self_health
     sid = str(session_id)
-    if bot.definition.private:
+    if definition.private:
         return False, "private_bot"
     if sid in declared.exclude_sessions:
         return False, "denied_session"
@@ -48,7 +42,14 @@ def classify(bot, session_id) -> tuple[bool, str]:
     return False, "unclassified"
 
 
+def classify(bot, session_id) -> tuple[bool, str]:
+    """Classify a runtime bot using the same pure declaration rules."""
+    return classify_definition(bot.definition, session_id)
+
+
 def _explicit(ctx, bots, session_ids, end) -> set[UUID]:
+    from django_ergo.conversation.models import ConversationSession
+
     try:
         selected = {UUID(str(value)) for value in session_ids}
     except (ValueError, TypeError, AttributeError) as exc:
@@ -73,6 +74,12 @@ def _discover(ctx, bots, start, end) -> tuple[set[UUID], dict]:
     Existence checks only; no message content is read. Ordered by creation then id so
     a capped list is stable.
     """
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import RecurringWakeOccurrence
+    from django_ergo.conversation.models import SessionMessage
+    from django_ergo.conversation.models import Wake
+    from django_ergo.conversation.models import Worker
+
     in_window = {"created_at__gte": start, "created_at__lt": end}
     active = ConversationSession.objects.filter(
         user_id=ctx.session.user_id, created_at__lt=end
@@ -175,6 +182,8 @@ def _recording_since():
 def _routing_denials(sessions, start, end) -> dict:
     """Refused thread sends and forwards by kind; never message or refusal text."""
     from django_ergo.bots.routing_denials import MIGRATION
+    from django_ergo.conversation.models import RoutingDenial
+    from django_ergo.conversation.models import RoutingDenialKind
 
     by_kind = dict.fromkeys(RoutingDenialKind.values, 0)
     rows = (
@@ -211,6 +220,15 @@ def _routing_denials(sessions, start, end) -> dict:
 
 def report(ctx, end_utc: str, session_ids: list[str] | None = None) -> dict:
     """Aggregate counts for explicitly selected or automatically discovered non-personal sessions; never read payloads."""
+    from django_ergo.bots.registry import may_use
+    from django_ergo.bots.snapshot import scope_bots
+    from django_ergo.conversation.models import AgentUsageEvent
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import MessageBlock
+    from django_ergo.conversation.models import RecurringWakeOccurrence
+    from django_ergo.conversation.models import Wake
+    from django_ergo.conversation.models import Worker
+
     try:
         end = datetime.fromisoformat(end_utc.replace("Z", "+00:00"))
     except (ValueError, AttributeError) as exc:

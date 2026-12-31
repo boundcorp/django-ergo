@@ -66,3 +66,45 @@ See the [assistant](assistants.md), [decision](decisions.md) and [embedding](emb
 Use the [attention](attention.md), [embedding](embedding-django-ergo.md),
 [decisions](decisions.md), [assistants](assistants.md), [async tasks](async-tasks.md)
 and [cost ledger](cost-ledger.md) references for API details and installation.
+
+## Read-only usage reports
+
+Run `python manage.py ergo_usage_report --days 30` for an aggregate summary,
+using `--json` for a versioned machine-readable report. Optional `--bot NAME`
+restricts the scope; `--max-bytes 98304` bounds the UTF-8 JSON output including
+its trailing newline (clamped to 4–512 KiB). Trimming is deterministic and marked
+with `truncated` and `truncation_notes`; inspect `coverage` and
+`scope.unavailable_modules` before interpreting empty data as zero activity.
+The command is available with either the legacy `django_ergo` app or standalone
+`django_ergo.knowledge` installed, including SQLite hosts.
+
+The report reads existing tables inside an atomic transaction, enforcing
+`SET TRANSACTION READ ONLY` and a 15-second statement timeout on PostgreSQL.
+It does not load runtime bots/plugins, synchronize permanent chats, call model
+APIs, or make network requests. Run it outside an existing write transaction.
+Bot declarations come from `ERGO_BOTS_DIRS` or colon-separated `ERGONAUT_BOTS`,
+including `ergonaut.yaml` manifests. Only bots declaring
+`self_health: {scope: non_personal}` qualify; private, personal, undeclared, and
+unclassified bots are excluded even when selected with `--bot`. Session denials
+always win. Blank-bot, session-less inference remains visible to embedded hosts.
+
+Reports contain counts, model/provider identifiers, known token/cost totals,
+missing-value counts, and bounded telemetry groups. They never contain message
+text, chat titles, user identities, tool inputs/results, or free-form errors.
+USD values are decimal strings; null totals mean no known measurements.
+Native agent events are reported separately from inference requests; cumulative
+agent snapshots are excluded to avoid counting the same activity twice. Native
+event totals are ledger contributions, with cross-session duplication caveats.
+Latency and tool-size percentiles use bounded samples, marked when truncated.
+Attention covers only items explicitly attributed to included conversation
+sessions; unrecorded context sizes, retry/escalation counters, and wake-cap hits
+are explicitly unknown. Pre-turn routing covers only persisted decisions with
+matching bot/session metadata; unattributed decisions remain excluded.
+
+Host applications can use
+`from django_ergo.observability import build_usage_report, serialize_usage_report`.
+`build_usage_report(days=30, bot=None, max_bytes=98304,
+bot_definitions=None, bots_dirs=None)` accepts already parsed `BotDefinition`
+objects or filesystem paths. Use `serialize_usage_report(report)` for the
+canonical bounded JSON encoding; use the same permission checks as your host's
+administrative tools if exposing these aggregates over HTTP.
