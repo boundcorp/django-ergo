@@ -1,4 +1,5 @@
 import { TurnStepper } from '../components/TurnStepper'
+import { ExpandedVoice } from '../components/ExpandedVoice'
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useLocation, useParams, useSearchParams } from 'react-router-dom'
 import type {
@@ -139,6 +140,7 @@ export function PinnedDashboard({
 
 export function Chat({ onChange }: { onChange: () => void }) {
   const { id = '' } = useParams()
+  const [expandedVoice, setExpandedVoice] = useState(false)
   const [detail, setDetail] = useState<SessionDetail | null>(null)
   const [text, saveText] = useDraft(id)
   const [busy, setBusy] = useState(false)
@@ -938,6 +940,19 @@ export function Chat({ onChange }: { onChange: () => void }) {
         <h3>Conversation</h3>
         <button
           type="button"
+          onClick={() => {
+            closeOptions()
+            setExpandedVoice(true)
+          }}
+          className="thread-option-action"
+        >
+          <OptionIcon path="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0V5Zm-3 6a6 6 0 0 0 12 0M12 17v5m-4 0h8" />
+          <span>
+            Expanded voice<small>Transcribe and send messages hands-free.</small>
+          </span>
+        </button>
+        <button
+          type="button"
           className="thread-option-action"
           aria-expanded={showFiles}
           aria-controls={showFiles ? 'chat-files' : undefined}
@@ -1571,7 +1586,20 @@ export function Chat({ onChange }: { onChange: () => void }) {
               </button>
             </span>
           )}
-          afterInput={<ComposerVoice sessionId={id} disabled={closed || !!waiting.length} {...voice} />}
+          afterInput={
+            <>
+              <ComposerVoice sessionId={id} disabled={closed || !!waiting.length} {...voice} />
+              <button
+                type="button"
+                aria-label="Open expanded voice"
+                disabled={closed || !!waiting.length}
+                onClick={() => setExpandedVoice(true)}
+                className="h-8 w-8 text-mint"
+              >
+                ⛶
+              </button>
+            </>
+          }
           inputOverlay={
             <ComposerDictationOverlay dictation={dictation} textarea={composer} className="px-1 py-1.5 leading-snug" />
           }
@@ -1597,6 +1625,32 @@ export function Chat({ onChange }: { onChange: () => void }) {
           }
         />
       </div>
+      {expandedVoice && (
+        <ExpandedVoice
+          disabled={closed || !!waiting.length}
+          sessionId={id}
+          bot={detail.session.bot}
+          title={detail.session.title}
+          tags={activeTags}
+          working={running}
+          reply={detail.messages
+            .filter(message => message.role === 'assistant')
+            .slice(-1)
+            .flatMap(message =>
+              message.blocks
+                .filter(block => block.type === 'text')
+                .map(block => (block.type === 'text' ? block.text : '')),
+            )
+            .join(' ')}
+          onClose={() => setExpandedVoice(false)}
+          onSend={async message => {
+            const turn = await api.send(id, message, [], 'send', activeTags)
+            if (turn.error) throw new Error(turn.error)
+            void load().catch(() => {})
+            onChange()
+          }}
+        />
+      )}
       {showFiles && (
         <Files
           sessionId={id}

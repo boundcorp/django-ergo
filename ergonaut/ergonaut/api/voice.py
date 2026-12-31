@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 from decimal import Decimal
+from difflib import SequenceMatcher
 
 import openai
 from asgiref.sync import async_to_sync
@@ -460,7 +461,10 @@ def voice_config(request, session_id: str):
 
 @router.post("/sessions/{session_id}/voice")
 def voice_transcribe(request, session_id: str):
-    session = _authorize(request, session_id)
+    return _transcribe_voice(request, _authorize(request, session_id))
+
+
+def _transcribe_voice(request, session):
     if not _enabled():
         raise HttpError(404, "Voice transcription is unavailable")
     try:
@@ -497,12 +501,26 @@ def voice_transcribe(request, session_id: str):
         else:
             chunks = _chunks(data, demuxer, duration)
 
+        draft = request.POST.get("valid_draft")
+        if draft is not None and len(draft) > 12000:
+            raise HttpError(400, "Draft is too large")
         raw_scope = (request.POST.get("context_scope") or "session").strip().lower()
         try:
             prompt = build_voice_transcription_prompt(session, include_session_context=(raw_scope == "session"))
+            if draft:
+                hint = sanitize_transcription_prompt(draft, max_chars=500)
+                suffix = f"Draft: {hint}"
+                context = sanitize_transcription_prompt(
+                    prompt or "", max_chars=MAX_TRANSCRIPTION_PROMPT_CHARS - len(suffix) - 3
+                )
+                prompt = " | ".join(part for part in (context, suffix) if part)
         except Exception:  # Optional context must never prevent transcription.
             logger.warning("Could not build voice transcription context", exc_info=True)
             prompt = None
+
+        transcription_timeout = (
+            min(settings.VOICE_TRANSCRIPTION_TIMEOUT, 8) if draft is not None else settings.VOICE_TRANSCRIPTION_TIMEOUT
+        )
 
         async def transcribe():
             semaphore = asyncio.Semaphore(CHUNK_CONCURRENCY)
@@ -511,13 +529,13 @@ def voice_transcribe(request, session_id: str):
                 async with semaphore:
                     kwargs = {
                         "model": settings.VOICE_TRANSCRIPTION_MODEL,
-                        "request_timeout": settings.VOICE_TRANSCRIPTION_TIMEOUT,
+                        "request_timeout": transcription_timeout,
                     }
                     if prompt:
                         kwargs["prompt"] = prompt
                     return await asyncio.wait_for(
                         openai_transcription(*chunk[:3], **kwargs),
-                        timeout=settings.VOICE_TRANSCRIPTION_TIMEOUT,
+                        timeout=transcription_timeout,
                     )
 
             return await asyncio.gather(*(one(chunk) for chunk in chunks), return_exceptions=True)
@@ -535,6 +553,171 @@ def voice_transcribe(request, session_id: str):
         ):
             # Never log provider exceptions: they may contain request details.
             raise HttpError(502, "Voice transcription failed")
-        return {"text": _join_transcripts([response.text for response in responses])}
+        transcript = _join_transcripts([response.text for response in responses])
+        if draft is not None:
+            transcript = _corrected_text(
+                transcript, draft, request.POST.get("trailing_hotword", ""), request.POST.get("excluded_phrases", "[]")
+            )
+        return {"text": transcript}
     finally:
         audio.close()
+
+
+def _corrected_text(transcript, draft, trailing_hotword="", excluded_phrases="[]"):
+    words = lambda text: re.findall(r"\w+", text.casefold())  # noqa: E731
+    matches = list(re.finditer(r"\w+", transcript))
+    trailing = words(trailing_hotword)
+    if trailing and [m.group().casefold() for m in matches[-len(trailing) :]] == trailing:
+        transcript = transcript[: matches[-len(trailing)].start()].rstrip(" ,.!?;:")
+    try:
+        excluded = json.loads(excluded_phrases)
+    except (ValueError, TypeError):
+        return draft
+    if not isinstance(excluded, list) or any(not isinstance(phrase, str) for phrase in excluded):
+        return draft
+    t_words, d_words = words(transcript), words(draft)
+    normalized = " " + " ".join(t_words) + " "
+    if any(words(phrase) and " " + " ".join(words(phrase)) + " " in normalized for phrase in excluded):
+        return draft
+    ratio = len(t_words) / max(len(d_words), 1)
+    similarity = SequenceMatcher(None, " ".join(d_words), " ".join(t_words), autojunk=False).ratio()
+    if not t_words or not d_words or not 0.5 <= ratio <= 1.6 or similarity < 0.55:
+        return draft
+    return transcript
+
+
+DEFAULT_VOICE_HOTWORDS = [
+    {"phrase": "send it", "action": "send"},
+    {"phrase": "send message", "action": "send"},
+    {"phrase": "scratch that", "action": "clear"},
+    {"phrase": "clear buffer", "action": "clear"},
+    {"phrase": "undo last", "action": "undo"},
+    {"phrase": "stop listening", "action": "stop"},
+    {"phrase": "new line", "action": "newline"},
+]
+
+
+def _voice_preferences(user):
+    value = user.voice_preferences or {}
+    return {
+        "corrective_pass_enabled": value.get("corrective_pass_enabled", True),
+        "hotwords": value.get("hotwords", DEFAULT_VOICE_HOTWORDS),
+    }
+
+
+def _validate_hotwords(items):
+    if not isinstance(items, list) or len(items) > 30:
+        raise HttpError(400, "Invalid hotwords")
+    result, seen = [], set()
+    for item in items:
+        if not isinstance(item, dict) or set(item) - {"phrase", "action", "text"}:
+            raise HttpError(400, "Invalid hotword")
+        phrase, action, text = item.get("phrase"), item.get("action"), item.get("text", "")
+        if (
+            not isinstance(phrase, str)
+            or not 1 <= len(phrase.strip()) <= 80
+            or not isinstance(action, str)
+            or action not in {"send", "clear", "undo", "stop", "newline", "text", "prefix"}
+            or not isinstance(text, str)
+            or len(text) > 300
+        ):
+            raise HttpError(400, "Invalid hotword")
+        key = re.sub(r"[^\w\s]", "", phrase.casefold()).strip()
+        if not key or key in seen or (action in {"text", "prefix"} and not text.strip()):
+            raise HttpError(400, "Invalid or duplicate hotword")
+        seen.add(key)
+        result.append(
+            {"phrase": phrase.strip(), "action": action, **({"text": text} if action in {"text", "prefix"} else {})}
+        )
+    return result
+
+
+def _json_body(request):
+    try:
+        length = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        raise HttpError(400, "Invalid request size") from None
+    if length > 16000:
+        raise HttpError(413, "Request too large")
+    if len(request.body) > 16000:
+        raise HttpError(413, "Request too large")
+    try:
+        data = json.loads(request.body)
+    except (ValueError, UnicodeDecodeError):
+        raise HttpError(400, "Invalid JSON") from None
+    if not isinstance(data, dict):
+        raise HttpError(400, "Invalid request")
+    return data
+
+
+@router.get("/voice/preferences")
+def get_voice_preferences(request):
+    return _voice_preferences(request.auth)
+
+
+@router.put("/voice/preferences")
+def put_voice_preferences(request):
+    data = _json_body(request)
+    if set(data) != {"corrective_pass_enabled", "hotwords"} or not isinstance(data["corrective_pass_enabled"], bool):
+        raise HttpError(400, "Invalid preferences")
+    value = {
+        "corrective_pass_enabled": data["corrective_pass_enabled"],
+        "hotwords": _validate_hotwords(data["hotwords"]),
+    }
+    request.auth.voice_preferences = value
+    request.auth.save(update_fields=["voice_preferences"])
+    return value
+
+
+@router.post("/voice/classify-phrase")
+def classify_phrase(request):
+    from django_ergo.decisions import TranscriptPhraseClassifierDecision
+
+    data = _json_body(request)
+    session_id, phrase, recent = data.get("session_id"), data.get("phrase"), data.get("recent_phrases", [])
+    if not isinstance(session_id, str) or not isinstance(phrase, str) or not phrase.strip() or len(phrase) > 2000:
+        raise HttpError(400, "Invalid phrase or session")
+    if not isinstance(recent, list) or len(recent) > 4 or any(not isinstance(p, str) or len(p) > 500 for p in recent):
+        raise HttpError(400, "Invalid recent phrases")
+    session = _authorize(request, session_id)
+    try:
+        with transaction.atomic():
+            get_user_model().objects.select_for_update().get(pk=request.auth.pk)
+            row, _ = VoiceRateLimit.objects.get_or_create(user=request.auth)
+            minute = int(time.time()) // 60
+            if row.classify_minute != minute:
+                row.classify_minute, row.classify_count = minute, 0
+            if row.classify_count >= 60:
+                raise HttpError(429, "Voice classification rate limit exceeded")
+            row.classify_count += 1
+            row.save(update_fields=["classify_minute", "classify_count"])
+    except DatabaseError:
+        raise HttpError(503, "Voice classification rate limiting is unavailable") from None
+    configured = _voice_preferences(request.auth)["hotwords"]
+    # Client-provided commands cannot introduce actions that the user has not saved.
+    if "hotwords" in data:
+        supplied = _validate_hotwords(data["hotwords"])
+        configured = [item for item in configured if item in supplied]
+    # Context is optional and read-only; do not make a context failure block dictation.
+    try:
+        rows = list(
+            SessionMessage.objects.filter(session_id=session.pk, role__in=("user", "assistant"))
+            .prefetch_related(
+                Prefetch(
+                    "content_blocks",
+                    queryset=MessageBlock.objects.filter(block_type=ContentBlockType.TEXT).order_by("sequence"),
+                    to_attr="voice_text_blocks",
+                )
+            )
+            .order_by("-sequence")[:2]
+        )
+        parts = ["Bot: " + sanitize_transcription_prompt(session.bot_name or "", max_chars=80)]
+        for row in reversed(rows):
+            excerpt = " ".join(block.text for block in row.voice_text_blocks if isinstance(block.text, str))
+            parts.append(row.role + ": " + sanitize_transcription_prompt(excerpt, max_chars=160))
+        context = " | ".join(parts)
+    except Exception:
+        context = ""
+    return TranscriptPhraseClassifierDecision().classify(
+        phrase, recent_phrases=recent, hotwords=configured, context=context[:600], user=request.auth
+    )

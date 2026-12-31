@@ -1,0 +1,539 @@
+import { afterEach, beforeEach, expect, test } from 'bun:test'
+import { act } from 'react'
+import type { Root } from 'react-dom/client'
+import { Window } from 'happy-dom'
+import { api } from '../api'
+import { ExpandedVoice } from './ExpandedVoice'
+
+let win: Window, root: Root, container: HTMLDivElement, engine: FakeSpeech, tracksStopped: number
+let recorders: FakeRecorder[]
+const original = {
+  me: api.me,
+  preferences: api.voicePreferences,
+  save: api.saveVoicePreferences,
+  classify: api.classifyVoicePhrase,
+  transcribe: api.transcribeVoice,
+}
+const prefs = { corrective_pass_enabled: true, hotwords: [{ phrase: 'send it', action: 'send' as const }] }
+class FakeRecorder {
+  state = 'inactive'
+  mimeType = 'audio/webm'
+  ondataavailable: ((e: { data: Blob }) => void) | null = null
+  onstop: (() => void) | null = null
+  constructor() {
+    recorders.push(this)
+  }
+  start() {
+    this.state = 'recording'
+  }
+  stop() {
+    this.state = 'inactive'
+    this.ondataavailable?.({ data: new Blob(['audio']) })
+    this.onstop?.()
+  }
+}
+class FakeSpeech {
+  continuous = false
+  interimResults = false
+  onresult: ((e: any) => void) | null = null
+  onerror = null
+  onend: (() => void) | null = null
+  aborted = false
+  constructor() {
+    engine = this
+  }
+  start() {}
+  stop() {}
+  abort() {
+    this.aborted = true
+    this.onend?.()
+  }
+  emit(text: string) {
+    this.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: text } }] })
+  }
+}
+const button = (label: string) => container.querySelector(`button[aria-label="${label}"]`) as HTMLButtonElement
+const flush = async () => {
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
+}
+beforeEach(async () => {
+  win = new Window({ url: 'https://localhost' })
+  tracksStopped = 0
+  recorders = []
+  Object.assign(globalThis, {
+    window: win,
+    document: win.document,
+    navigator: win.navigator,
+    HTMLElement: win.HTMLElement,
+    Event: win.Event,
+    MediaRecorder: FakeRecorder,
+    requestAnimationFrame: () => 1,
+    cancelAnimationFrame: () => {},
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  Object.defineProperty(win, 'SpeechRecognition', { value: FakeSpeech, configurable: true })
+  Object.defineProperty(win.navigator, 'mediaDevices', {
+    value: { getUserMedia: async () => ({ getTracks: () => [{ stop: () => tracksStopped++ }] }) },
+    configurable: true,
+  })
+  api.me = async () => ({ id: 'user', username: 'user', email: '', first_name: '', last_name: '' })
+  api.voicePreferences = async () => prefs
+  api.saveVoicePreferences = async value => value
+  api.classifyVoicePhrase = async (_id, phrase) => ({
+    category: phrase === 'aside' ? 'interruption' : 'valid',
+    cleaned_text: phrase,
+    confidence: 1,
+    matched_hotword: null,
+    action: null,
+    reason: '',
+  })
+  api.transcribeVoice = async () => {
+    throw new Error('offline')
+  }
+  container = win.document.createElement('div')
+  win.document.body.append(container)
+  const { createRoot } = await import('react-dom/client')
+  root = createRoot(container)
+})
+afterEach(() => {
+  act(() => root.unmount())
+  api.me = original.me
+  api.voicePreferences = original.preferences
+  api.saveVoicePreferences = original.save
+  api.classifyVoicePhrase = original.classify
+  api.transcribeVoice = original.transcribe
+})
+
+test('classifies and overrides excluded speech, sends filtered fallback while recording continues, then cleans up', async () => {
+  const sent: string[] = []
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('hello')
+    engine.emit('aside')
+    await flush()
+  })
+  const aside = [...container.querySelectorAll('button')].find(el => el.textContent === 'aside')!
+  expect(aside.className).toContain('text-amber-300')
+  await act(async () => {
+    aside.click()
+    await flush()
+  })
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+  })
+  expect(sent).toEqual(['hello aside'])
+  expect(recorders.length).toBe(2)
+  expect(recorders[1].state).toBe('recording')
+  expect(engine.aborted).toBe(false)
+  expect(container.textContent).toContain('✓ Sent')
+  act(() => root.unmount())
+  expect(engine.aborted).toBe(true)
+  expect(tracksStopped).toBe(1)
+})
+
+test('executes a configured send hotword after preceding classifications', async () => {
+  const sent: string[] = []
+  api.classifyVoicePhrase = async (_id, phrase) =>
+    phrase === 'send it'
+      ? {
+          category: 'hotword_command',
+          cleaned_text: '',
+          confidence: 1,
+          matched_hotword: 'send it',
+          action: 'send',
+          reason: '',
+        }
+      : { category: 'valid', cleaned_text: phrase, confidence: 1, matched_hotword: null, action: null, reason: '' }
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('hello')
+    engine.emit('send it')
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello'])
+  expect(recorders[1].state).toBe('recording')
+  expect(engine.aborted).toBe(false)
+})
+
+test('restores a failed send instead of marking it sent', async () => {
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async () => {
+          throw new Error('offline')
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('hello')
+    await flush()
+  })
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  expect(container.textContent).toContain('Send failed')
+  expect(container.textContent).not.toContain('✓ Sent')
+  expect([...container.querySelectorAll('button')].some(el => el.textContent === 'hello')).toBe(true)
+})
+
+test('loads and saves per-user settings and removes a hotword', async () => {
+  const saved: (typeof prefs)[] = []
+  api.saveVoicePreferences = async value => {
+    saved.push(value as typeof prefs)
+    return value
+  }
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async () => {}}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    button('Voice settings').click()
+    await flush()
+  })
+  const toggle = container.querySelector<HTMLInputElement>('input[type=checkbox]')!
+  await act(async () => {
+    toggle.click()
+    await flush()
+  })
+  expect(saved[0].corrective_pass_enabled).toBe(false)
+  await act(async () => {
+    button('Delete send it').click()
+    await flush()
+  })
+  expect(saved[1].hotwords).toEqual([])
+})
+
+test('adds and edits custom hotwords', async () => {
+  const saved: any[] = []
+  api.saveVoicePreferences = async value => {
+    saved.push(value)
+    return value
+  }
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async () => {}}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    button('Voice settings').click()
+    await flush()
+  })
+  const input = container.querySelector<HTMLInputElement>('input[aria-label="Hotword phrase"]')!
+  const setValue = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value')!.set!
+  await act(async () => {
+    setValue.call(input, 'clear please')
+    input.dispatchEvent(new win.Event('input', { bubbles: true }))
+    await flush()
+  })
+  await act(async () => {
+    ;[...container.querySelectorAll('button')].find(el => el.textContent === 'Add')!.click()
+    await flush()
+  })
+  expect(saved[0].hotwords.map((item: any) => item.phrase)).toEqual(['send it', 'clear please'])
+  await act(async () => {
+    button('Edit clear please').click()
+    await flush()
+  })
+  await act(async () => {
+    setValue.call(input, 'go now')
+    input.dispatchEvent(new win.Event('input', { bubbles: true }))
+    await flush()
+  })
+  await act(async () => {
+    ;[...container.querySelectorAll('button')].find(el => el.textContent === 'Save')!.click()
+    await flush()
+  })
+  expect(saved[1].hotwords.map((item: any) => item.phrase)).toEqual(['send it', 'go now'])
+})
+
+test('does not send a recording after the signed-in account changes', async () => {
+  const sent: string[] = []
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('hello')
+    await flush()
+  })
+  api.me = async () => ({ id: 'other', username: 'other', email: '', first_name: '', last_name: '' })
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual([])
+  expect(container.textContent).toContain('Send failed')
+})
+
+test('snapshots only classified included lines and does not rotate empty sends', async () => {
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.classifyVoicePhrase>>>()
+  const sent: string[] = []
+  api.classifyVoicePhrase = () => pending.promise
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('hello')
+    await flush()
+  })
+  await act(async () => {
+    button('Send voice message').click()
+    button('Send voice message').click()
+    await flush()
+  })
+  expect(sent).toEqual([])
+  await act(async () => {
+    pending.resolve({
+      category: 'valid',
+      cleaned_text: 'hello',
+      confidence: 1,
+      matched_hotword: null,
+      action: null,
+      reason: '',
+    })
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual([])
+  expect(recorders.length).toBe(1)
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello'])
+})
+
+test('offline defaults split trailing hotwords before classification and commands cannot be included', async () => {
+  const sent: string[] = [],
+    classified: string[] = []
+  api.voicePreferences = () => new Promise(() => {})
+  api.classifyVoicePhrase = async (_id, text) => {
+    classified.push(text)
+    throw new Error('offline')
+  }
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('deploy the fix SEND IT!')
+    await flush()
+    await flush()
+  })
+  expect(classified).toEqual(['deploy the fix'])
+  expect(sent).toEqual(['deploy the fix'])
+  const command = [...container.querySelectorAll('button')].find(el => el.textContent?.includes('ϟ'))!
+  expect(command.disabled).toBe(true)
+})
+
+test('clears private audio and skips corrective upload for excluded speech', async () => {
+  let uploads = 0
+  const sent: string[] = []
+  api.voicePreferences = async () => {
+    throw new Error('offline')
+  }
+  api.transcribeVoice = async () => {
+    uploads++
+    return { text: 'wrong' }
+  }
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('private')
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('clear buffer')
+    await flush()
+  })
+  expect(recorders.length).toBe(2)
+  await act(async () => {
+    engine.emit('hello')
+    engine.emit('aside')
+    engine.emit('send it')
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello'])
+  expect(uploads).toBe(0)
+})
+
+test('serializes consecutive sends while recording and preserves newer lines on failure', async () => {
+  const first = Promise.withResolvers<void>()
+  const sent: string[] = []
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+          if (text === 'first') await first.promise
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('first')
+    await flush()
+  })
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('second')
+    await flush()
+  })
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('third')
+    await flush()
+  })
+  expect(sent).toEqual(['first'])
+  expect(recorders.length).toBe(3)
+  await act(async () => {
+    first.reject(new Error('offline'))
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['first', 'second'])
+  expect(
+    [...container.querySelectorAll('button')].filter(el => ['first', 'third'].includes(el.textContent || '')).length,
+  ).toBe(2)
+})
