@@ -24,9 +24,6 @@ from django.conf import settings
 from django.db import connection
 from django.db import transaction
 from django.db.models import Count
-from django.db.models import Exists
-from django.db.models import IntegerField
-from django.db.models import OuterRef
 from django.db.models import Q
 from django.db.models import Sum
 from django.db.models import TextField
@@ -45,6 +42,7 @@ if TYPE_CHECKING:
 DEFAULT_MAX_BYTES = 98304
 TOP_N = 25
 SAMPLE_CAP = 2000
+TOOL_SIZE_SAMPLE_CAP = 500
 MODULES = (
     "conversation",
     "bots",
@@ -154,6 +152,123 @@ def _rank(query, fields, notes, label):
     return rows[:TOP_N]
 
 
+def _tool_metrics(ranked, sessions, block_model, window, notes):
+    """Aggregate matched results and sample lengths without fetching payloads."""
+    if not ranked:
+        return
+    q = connection.ops.quote_name
+    start, end = window
+    block = q(block_model._meta.db_table)  # noqa: SLF001
+    message_model = block_model._meta.get_field("message").related_model  # noqa: SLF001
+    message = q(message_model._meta.db_table)  # noqa: SLF001
+    bc = lambda name: q(block_model._meta.get_field(name).column)  # noqa: E731, SLF001
+    mc = lambda name: q(message_model._meta.get_field(name).column)  # noqa: E731, SLF001
+    session_sql, session_params = (
+        sessions.order_by().values("pk").query.sql_with_params()
+    )
+    names = [row["tool_name"] for row in ranked]
+    placeholders = ", ".join(["%s"] * len(names))
+    # Select only narrow keys until after the window-function sample is capped.
+    common = f"""
+        WITH scoped AS (
+            SELECT b.{bc("id")} AS id, b.{bc("created_at")} AS created_at,
+                   b.{bc("block_type")} AS block_type, b.{bc("tool_name")} AS tool_name,
+                   b.{bc("tool_use_id")} AS tool_use_id,
+                   b.{bc("tool_result_for")} AS tool_result_for,
+                   b.{bc("is_error")} AS is_error, m.{mc("session")} AS session_id
+            FROM {block} b JOIN {message} m ON b.{bc("message")} = m.{mc("id")}
+            WHERE m.{mc("session")} IN ({session_sql})
+              AND b.{bc("created_at")} >= %s AND b.{bc("created_at")} < %s
+              AND b.{bc("block_type")} IN (%s, %s)
+        ), uses AS (
+            SELECT DISTINCT tool_name, tool_use_id, session_id FROM scoped
+            WHERE block_type = %s AND tool_name IN ({placeholders})
+              AND tool_use_id IS NOT NULL AND tool_use_id <> %s
+        ), matched AS (
+            SELECT u.tool_name, r.id, r.created_at, r.is_error
+            FROM scoped r JOIN uses u ON r.tool_result_for = u.tool_use_id
+                AND r.session_id = u.session_id
+            WHERE r.block_type = %s
+        )
+    """  # noqa: S608
+    params = [
+        *session_params,
+        start,
+        end,
+        "tool_use",
+        "tool_result",
+        "tool_use",
+        *names,
+        "",
+        "tool_result",
+    ]
+    metrics = {row["tool_name"]: row for row in ranked}
+    with connection.cursor() as cursor:
+        cursor.execute(
+            common  # noqa: S608
+            + "SELECT tool_name, COUNT(*), SUM(CASE WHEN is_error THEN 1 ELSE 0 END) FROM matched GROUP BY tool_name",
+            params,
+        )
+        counts = {
+            name: (count, failures) for name, count, failures in cursor.fetchall()
+        }
+        for row in ranked:
+            row["result_blocks"], row["failures"] = counts.get(row["tool_name"], (0, 0))
+            row["failure_rate"] = (
+                row["failures"] / row["result_blocks"] if row["result_blocks"] else None
+            )
+            row["error_classes"] = {
+                "available": False,
+                "reason": "no dedicated structured error code/class field",
+            }
+        for key, source, field in (
+            (
+                "payload_bytes",
+                f"SELECT tool_name, id, created_at FROM scoped WHERE block_type = %s AND tool_name IN ({placeholders})",  # noqa: S608
+                "tool_input",
+            ),
+            (
+                "result_payload_bytes",
+                "SELECT tool_name, id, created_at FROM matched",
+                "tool_result_content",
+            ),
+        ):
+            extra = ["tool_use", *names] if key == "payload_bytes" else []
+            length = (
+                f"OCTET_LENGTH(CAST(b.{bc(field)} AS TEXT))"
+                if connection.vendor == "postgresql"
+                else f"LENGTH(CAST(b.{bc(field)} AS BLOB))"
+            )
+            cursor.execute(
+                common  # noqa: S608
+                + f""", sampled AS (
+                SELECT tool_name, id, COUNT(*) OVER (PARTITION BY tool_name) AS total, ROW_NUMBER() OVER
+                    (PARTITION BY tool_name ORDER BY created_at DESC, id DESC) AS rn
+                FROM ({source}) candidates
+            ) SELECT s.tool_name, s.total, {length} FROM sampled s
+              JOIN {block} b ON b.{bc("id")} = s.id WHERE s.rn <= %s""",  # noqa: S608
+                [*params, *extra, TOOL_SIZE_SAMPLE_CAP],
+            )
+            sizes = {name: [] for name in names}
+            capped = set()
+            for name, total, size in cursor.fetchall():
+                if total > TOOL_SIZE_SAMPLE_CAP:
+                    capped.add(name)
+                if size is not None:
+                    sizes[name].append(size)
+            for name, row in metrics.items():
+                values = sizes[name]
+                if name in capped:
+                    notes.append(
+                        f"tool {key}: most recent {TOOL_SIZE_SAMPLE_CAP} rows only"
+                    )
+                row[key] = {
+                    "avg": sum(values) / len(values) if values else None,
+                    **_percentiles(values),
+                    "basis": "stored JSON encoding bytes; never payload values",
+                }
+
+
 def _percentiles(values):
     values = sorted(v for v in values if v is not None)
     if not values:
@@ -164,7 +279,7 @@ def _percentiles(values):
     }
 
 
-def _usage(query, fields, groups, notes, label, latency=False):
+def _usage(query, fields, groups, notes, label, *, latency=False):
     counts = query.aggregate(
         calls=Count("pk"),
         **{f"{key}_sum": Sum(field) for key, field in fields.items()},
@@ -200,12 +315,12 @@ def _usage(query, fields, groups, notes, label, latency=False):
     if latency:
         samples = list(
             query.filter(finished_at__isnull=False)
-            .order_by("created_at", "pk")
+            .order_by("-created_at", "-pk")
             .values_list("created_at", "finished_at")[: SAMPLE_CAP + 1]
         )
         if len(samples) > SAMPLE_CAP:
             notes.append(
-                f"{label}: latency sampled from first {SAMPLE_CAP} completed rows"
+                f"{label}: latency sampled from most recent {SAMPLE_CAP} completed rows"
             )
         result["latency_ms"] = _percentiles(
             [
@@ -605,85 +720,33 @@ def build_usage_report(
         }
         if sessions is not None:
             per_bot = _rank(sessions, ["bot_name"], notes, "bots")
+            messages = scoped("SessionMessage")
+            turns = (
+                {
+                    item["session__bot_name"]: item["turns"]
+                    for item in messages.filter(role="assistant")
+                    .order_by()
+                    .values("session__bot_name")
+                    .annotate(turns=Count("pk"))
+                }
+                if messages is not None
+                else None
+            )
             for row in per_bot:
                 row["sessions"] = row.pop("calls")
-                messages = scoped("SessionMessage")
                 row["turns"] = (
-                    messages.filter(
-                        session__bot_name=row["bot_name"], role="assistant"
-                    ).count()
-                    if messages is not None
-                    else None
+                    turns.get(row["bot_name"], 0) if turns is not None else None
                 )
             report["bots_efficiency"]["bots"] = per_bot
             tools = scoped("MessageBlock", "message__session")
             if tools is not None:
-                # SQL computes payload byte lengths; values never enter Python.
-                from django.db.models import Func
-
-                class ByteLength(Func):
-                    function = "OCTET_LENGTH"
-                    output_field = IntegerField()
-
-                    def as_sqlite(self, compiler, connection, **extra_context):
-                        return self.as_sql(
-                            compiler,
-                            connection,
-                            template="LENGTH(CAST(%(expressions)s AS BLOB))",
-                            **extra_context,
-                        )
-
                 tools = tools.filter(block_type__in=["tool_use", "tool_result"])
                 ranked = _rank(
                     tools.filter(block_type="tool_use"), ["tool_name"], notes, "tools"
                 )
-                for row in ranked:
-                    uses = tools.filter(
-                        block_type="tool_use", tool_name=row["tool_name"]
-                    )
-                    results = tools.filter(block_type="tool_result").filter(
-                        Exists(
-                            uses.filter(
-                                tool_use_id=OuterRef("tool_result_for"),
-                                message__session_id=OuterRef("message__session_id"),
-                            )
-                        )
-                    )
-                    # No stable error-code field exists; never mine free-form errors.
-                    row["result_blocks"] = results.count()
-                    row["failures"] = results.filter(is_error=True).count()
-                    row["failure_rate"] = (
-                        row["failures"] / row["result_blocks"]
-                        if row["result_blocks"]
-                        else None
-                    )
-                    for output_key, payload_query, field in (
-                        ("payload_bytes", uses, "tool_input"),
-                        ("result_payload_bytes", results, "tool_result_content"),
-                    ):
-                        sizes = list(
-                            payload_query.annotate(
-                                size=ByteLength(Cast(field, TextField()))
-                            )
-                            .order_by("created_at", "pk")
-                            .values_list("size", flat=True)[: SAMPLE_CAP + 1]
-                        )
-                        if len(sizes) > SAMPLE_CAP:
-                            notes.append(
-                                f"tool {output_key}: first {SAMPLE_CAP} rows only"
-                            )
-                        sizes = [
-                            size for size in sizes[:SAMPLE_CAP] if size is not None
-                        ]
-                        row[output_key] = {
-                            "avg": sum(sizes) / len(sizes) if sizes else None,
-                            **_percentiles(sizes),
-                            "basis": "stored JSON encoding bytes; never payload values",
-                        }
-                    row["error_classes"] = {
-                        "available": False,
-                        "reason": "no dedicated structured error code/class field",
-                    }
+                _tool_metrics(
+                    ranked, sessions, available["MessageBlock"], (start, end), notes
+                )
                 report["bots_efficiency"]["tools"] = ranked
                 report["bots_efficiency"]["skill_load_calls"] = tools.filter(
                     block_type="tool_use", tool_name="ergo_skill_load"
@@ -812,7 +875,9 @@ def build_usage_report(
         report["runtime"]["deprecated_model_flags"] = sorted(
             model
             for model in all_models
-            if any(
+            if model == "gpt-4o"
+            or model.endswith("/gpt-4o")
+            or any(
                 marker in model
                 for marker in (
                     "gemini-2.5-flash",
