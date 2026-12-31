@@ -469,7 +469,12 @@ def test_shared_files_follow_delivery_turn_and_uploads_follow_next_turn(client, 
     )
     ThreadMessage.objects.filter(pk=share.pk).update(created_at=base + timedelta(seconds=2))
     intervening = turn("Intervening", ["storyboard"], 2.5)
-    delivery = turn("Delivered", ["audiographic"], 3, {"thread_message_id": str(share.id)})
+    delivery = turn(
+        "Delivered",
+        ["audiographic"],
+        3,
+        {"kind": "forwarded", "attachments": [{"id": str(collision.id)}, {"id": str(missing.id)}]},
+    )
     upload = save_session_file(recipient, "upload.txt", b"upload", source="upload")
     type(upload).objects.filter(pk=upload.pk).update(created_at=base + timedelta(seconds=2.75))
     url = f"/api/sessions/{recipient.id}/attachments"
@@ -481,9 +486,29 @@ def test_shared_files_follow_delivery_turn_and_uploads_follow_next_turn(client, 
 
     assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
     assert ids("storyboard") == set()
+    # A later delivery of the same files belongs to both tagged turns.
+    second_share = ThreadMessage.objects.create(
+        sender_session=source,
+        recipient_session=recipient,
+        text="Share again",
+        metadata={"attachments": [{"id": str(collision.id)}, {"id": str(missing.id)}]},
+    )
+    ThreadMessage.objects.filter(pk=second_share.pk).update(created_at=base + timedelta(seconds=3.5))
+    reshared = turn(
+        "Shared again", ["storyboard"], 4, {"attachments": [{"id": str(collision.id)}, {"id": str(missing.id)}]}
+    )
+    assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
+    assert ids("storyboard") == {str(collision.id), str(missing.id)}
+    reshared.delete()
+    second_share.delete()
+    # Recorded deliveries may carry only the thread message ID.
+    SessionMessage.objects.filter(pk=delivery.pk).update(provenance={"thread_message_id": str(share.id)})
+    assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
+    assert ids("storyboard") == set()
     # Legacy rows without an explicit delivery ID still select the following turn.
-    intervening.delete()
     SessionMessage.objects.filter(pk=delivery.pk).update(provenance={})
+    assert ids("storyboard") == {str(collision.id), str(missing.id)}
+    intervening.delete()
     assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
     SessionMessage.objects.filter(pk=delivery.pk).update(tags=["storyboard"])
     assert ids("audiographic") == set()

@@ -3159,6 +3159,8 @@ def list_attachments(request, session_id: str, tag: list[str] = Query(default=[]
     if isinstance(tag, Param) or not tag:
         return files
     wanted = set(_normalize_message_tag_query(tag, _session_message_catalog(session, request.auth)))
+    if not wanted:
+        return files
     messages = list(SessionSource(session, include_attribution=False).messages())
     by_sequence = {m.line: m for m in messages}
     stamped = sorted((m for m in messages if m.timestamp), key=lambda m: m.timestamp)
@@ -3175,13 +3177,22 @@ def list_attachments(request, session_id: str, tag: list[str] = Query(default=[]
     deliveries = {
         str(m.provenance["thread_message_id"]): m for m in messages if (m.provenance or {}).get("thread_message_id")
     }
+    delivered_attachments: dict[str, list] = {}
+    for message in messages:
+        for ref in (message.provenance or {}).get("attachments") or ():
+            if isinstance(ref, dict) and ref.get("id"):
+                delivered_attachments.setdefault(str(ref["id"]), []).append(message)
 
     def belongs(file):
         share = file.get("shared_from")
         if share:
-            message = deliveries.get(share["message_id"])
-            if message is None:
-                message = next((m for m in conversational if m.timestamp >= share["shared_at"]), None)
+            matched = list(delivered_attachments.get(file["id"], ()))
+            delivery = deliveries.get(share["message_id"])
+            if delivery is not None:
+                matched.append(delivery)
+            if matched:
+                return any(wanted.intersection(turn_tags[m.line]) for m in matched)
+            message = next((m for m in conversational if m.timestamp >= share["shared_at"]), None)
         elif file["message_sequence"] is not None:
             message = by_sequence.get(file["message_sequence"])
         elif file["source"] == "upload":
