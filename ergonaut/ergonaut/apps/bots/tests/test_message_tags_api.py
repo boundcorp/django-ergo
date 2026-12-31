@@ -346,3 +346,68 @@ def test_scoped_midturn_message_keeps_lens_stamp(client, creator, use_studio):
     assert len(human) == 1
     assert human[0].tags == ["audiographic"]
     assert MessageTag.objects.get(message=human[0], removed_at__isnull=True).source == "lens"
+
+
+@pytest.mark.django_db(transaction=True)
+def test_sparse_tag_queries_and_inventory(client, creator, use_studio, django_assert_max_num_queries):
+    from unittest.mock import patch
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from django_ergo.conversation.models import ConversationAttachment, MessageBlock, StructuredCall
+
+    use_studio()
+    root = _post(client, "/api/bots/studio/root").json()
+    session = ConversationSession.objects.get(pk=root["id"])
+    messages = [
+        SessionMessage(session=session, role="user", sequence=i, tags=["audiographic"] if i in (5, 299) else [])
+        for i in range(300)
+    ]
+    SessionMessage.objects.bulk_create(messages)
+    MessageBlock.objects.bulk_create(
+        [MessageBlock(message=m, sequence=0, block_type="text", text=f"message {m.sequence}") for m in messages]
+    )
+    StructuredCall.objects.bulk_create(
+        [StructuredCall(session=session, kind="test", first_sequence=i, last_sequence=i) for i in range(300)]
+        + [StructuredCall(session=session, kind="span", first_sequence=4, last_sequence=5)]
+    )
+    ConversationAttachment.objects.create(
+        session=session, message_sequence=5, kind="image", media_type="image/png", filename="selected.png"
+    )
+    tool = SessionMessage.objects.create(session=session, role="user", sequence=301, tags=["audiographic"])
+    MessageBlock.objects.create(message=tool, sequence=0, block_type="tool_result", tool_result_for="x")
+    context = SessionMessage.objects.create(session=session, role="user", sequence=302, tags=["audiographic"])
+    MessageBlock.objects.create(message=context, sequence=0, block_type="text", text="  <system-reminder>internal")
+    url = f"/api/sessions/{session.id}"
+    with django_assert_max_num_queries(40), CaptureQueriesContext(connection) as queries:
+        response = client.get(url + "?tag=audiographic")
+    assert response.status_code == 200
+    result = response.json()
+    assert [m["line"] for m in result["messages"]] == [5, 299, 301, 302]
+    assert {c["first_sequence"] for c in result["calls"]} == {4, 5, 299}
+    assert any("message_sequence" in q["sql"] and " IN (" in q["sql"] for q in queries.captured_queries)
+    with django_assert_max_num_queries(20), CaptureQueriesContext(connection) as empty_queries:
+        result = client.get(url + "/messages?tag=storyboard").json()
+    assert result == []
+    assert not any(
+        "django_ergo_messageblock" in q["sql"] or "django_ergo_conversationattachment" in q["sql"]
+        for q in empty_queries.captured_queries
+    )
+    with (
+        django_assert_max_num_queries(40),
+        patch("ergonaut.api.bots.calls_in") as calls_in,
+        patch("ergonaut.api.bots.calls_at_sequences") as calls_at_sequences,
+    ):
+        empty_detail = client.get(url + "?tag=storyboard").json()
+    assert empty_detail["messages"] == [] and empty_detail["calls"] == []
+    calls_in.assert_not_called()
+    calls_at_sequences.assert_not_called()
+    with django_assert_max_num_queries(20), CaptureQueriesContext(connection) as queries:
+        inventory = client.get(url + "/message-tags").json()
+    item = next(item for item in inventory if item["slug"] == "audiographic")
+    assert item["count"] == 2
+    from django.utils.dateparse import parse_datetime
+
+    expected = messages[299].created_at
+    assert parse_datetime(item["last_used"]) == expected.replace(microsecond=expected.microsecond // 1000 * 1000)
+    assert not any('SELECT "django_ergo_messageblock".' in q["sql"] for q in queries.captured_queries)

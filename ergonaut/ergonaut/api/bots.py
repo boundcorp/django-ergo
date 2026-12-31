@@ -18,13 +18,14 @@ from typing import Any, Literal
 
 from asgiref.sync import async_to_sync, sync_to_async
 from django.conf import settings
-from django.db import transaction
-from django.db.models import Case, CharField, Count, OuterRef, Q, Subquery, Value, When
+from django.db import connection, transaction
+from django.db.models import Case, CharField, Count, Exists, OuterRef, Q, Subquery, Value, When
 from django.db.models.fields.json import KeyTextTransform
 from django.db.models.functions import Coalesce, Greatest, Lower, NullIf, StrIndex, Substr
 from django.http import FileResponse, HttpResponse
 from django.shortcuts import aget_object_or_404
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 from django_ergo.bots import archival, messaging, recurring_wakes, webhooks
 from django_ergo.bots.message_tags import (
     active_message_tag_entries,
@@ -46,7 +47,7 @@ from django_ergo.bots.todos import get_todos
 from django_ergo.bots.wakes import pending_wakes
 from django_ergo.conversation import roles
 from django_ergo.conversation.attachments import save_session_file
-from django_ergo.conversation.history import Granularity, SessionSource, is_visible
+from django_ergo.conversation.history import _CONTEXT_PREFIXES, SessionSource, as_aware
 from django_ergo.conversation.inference_policy import FIREWORKS_KEY_ENV, PolicyError
 from django_ergo.conversation.links import GITHUB_PR, pull_request_out, pull_request_urls
 from django_ergo.conversation.models import (
@@ -80,6 +81,8 @@ from ergonaut.apps.bots.tasks import (
 from ergonaut.observability.middleware import request_phase
 
 logger = logging.getLogger(__name__)
+
+_PYTHON_WHITESPACE = "".join(chr(i) for i in range(0x110000) if chr(i).isspace())
 
 router = Router(tags=["bots"], auth=user_auth)
 
@@ -390,6 +393,14 @@ def calls_in(session: ConversationSession, first_line: int | None, before: int |
             span |= Q(last_sequence__isnull=True)
         calls = calls.filter(span)
     return calls
+
+
+def calls_at_sequences(session: ConversationSession, sequences: set[int]):
+    """Calls whose inclusive span overlaps at least one selected message."""
+    spans = Q(pk__in=[])
+    for sequence in sorted(sequences):
+        spans |= Q(first_sequence__lte=sequence) & (Q(last_sequence__gte=sequence) | Q(last_sequence__isnull=True))
+    return session.structured_calls.filter(spans).order_by("created_at")
 
 
 def workers_out(session: ConversationSession) -> list[dict]:
@@ -1801,11 +1812,14 @@ def session_detail(
             has_more_filtered = len(seqs) > limit
             selected_seqs = set(seqs[:limit])
             first_line = min(selected_seqs) if selected_seqs else None
-            messages = [
-                _serialize_history_message(m)
-                for m in SessionSource(session, include_attribution=False).messages()
-                if m.line in selected_seqs
-            ]
+            messages = (
+                [
+                    _serialize_history_message(m)
+                    for m in SessionSource(session, sequences=selected_seqs, include_attribution=False).messages()
+                ]
+                if selected_seqs
+                else []
+            )
         else:
             if around is not None and before is None:
                 before = page_end_around(session, around, limit)
@@ -1818,7 +1832,10 @@ def session_detail(
                 ).messages()
             ]
     with request_phase("serialization"):
-        calls = [call_out(c) for c in calls_in(session, first_line, before)]
+        if wanted_tags:
+            calls = [call_out(c) for c in calls_at_sequences(session, selected_seqs)] if selected_seqs else []
+        else:
+            calls = [call_out(c) for c in calls_in(session, first_line, before)]
     with request_phase("session_lookup"):
         if session.user_id == request.auth.pk:
             ConversationSession.objects.filter(id=session.id).update(read_at=timezone.now())
@@ -1882,10 +1899,11 @@ def list_session_messages(
         if before is not None:
             rows = rows.filter(sequence__lt=before)
         selected_seqs = set(rows.order_by("-sequence").values_list("sequence", flat=True)[:limit])
+        if not selected_seqs:
+            return []
         return [
             _serialize_history_message(m)
-            for m in SessionSource(session, include_attribution=False).messages()
-            if m.line in selected_seqs
+            for m in SessionSource(session, sequences=selected_seqs, include_attribution=False).messages()
         ]
     first_line = page_start(session, before, limit)
     return [
@@ -1903,17 +1921,40 @@ def session_message_tag_inventory(request, session_id: str):
     catalog = _session_message_catalog(session, request.auth)
     counts: dict[str, int] = {}
     last_used: dict[str, datetime | None] = {}
-    for m in SessionSource(session, include_attribution=False).messages():
-        if not is_visible(m, Granularity.CONVERSATION):
-            continue
-        for raw_tag in getattr(m, "tags", None) or ():
-            slug = str(raw_tag).strip()
-            if not slug:
-                continue
-            counts[slug] = counts.get(slug, 0) + 1
-            ts = m.timestamp
-            if ts is not None and (last_used.get(slug) is None or ts > last_used[slug]):
-                last_used[slug] = ts
+    # Match Python whitespace and context-prefix visibility without loading blocks.
+    whitespace = _PYTHON_WHITESPACE
+    ws = "[" + re.escape(whitespace) + "]"
+    visible_text = MessageBlock.objects.filter(message_id=OuterRef("pk"), block_type="text").filter(
+        text__regex=rf"[^{re.escape(whitespace)}]"
+    )
+    context = "|".join(re.escape(prefix) for prefix in _CONTEXT_PREFIXES)
+    user_text = visible_text.exclude(text__regex=rf"^{ws}*({context})")
+    attachments = ConversationAttachment.objects.filter(
+        session_id=OuterRef("session_id"), message_sequence=OuterRef("sequence")
+    )
+    tagged_condition = "cardinality(tags) > 0" if connection.vendor == "postgresql" else "json_array_length(tags) > 0"
+    rows = (
+        session.messages.extra(where=[tagged_condition])
+        .annotate(has_attachment=Exists(attachments), has_text=Exists(visible_text), has_user_text=Exists(user_text))
+        .filter(Q(has_attachment=True) | Q(role="user", has_user_text=True) | (~Q(role="user") & Q(has_text=True)))
+    )
+    tagged_sql, params = rows.order_by().values("tags", "created_at").query.sql_with_params()
+    if connection.vendor == "postgresql":
+        expand = "CROSS JOIN LATERAL unnest(tagged.tags) AS tag(value)"
+        trim = "btrim(tag.value, %s)"
+    else:
+        expand = "CROSS JOIN json_each(tagged.tags) AS tag"
+        trim = "trim(tag.value, %s)"
+    # The inner query is generated by Django; only the backend-specific array
+    # expansion and trim expressions are added here.
+    sql = f"SELECT slug, COUNT(*), MAX(created_at) FROM (SELECT {trim} AS slug, tagged.created_at FROM ({tagged_sql}) tagged {expand}) expanded WHERE slug <> '' GROUP BY slug"  # noqa: S608
+    with connection.cursor() as cursor:
+        cursor.execute(sql, [whitespace, *params])
+        for slug, count, created_at in cursor.fetchall():
+            counts[slug] = count
+            if isinstance(created_at, str):
+                created_at = parse_datetime(created_at)
+            last_used[slug] = as_aware(created_at)
     out: list[dict] = []
     seen: set[str] = set()
     for item in catalog:

@@ -262,14 +262,19 @@ async def save_attachments(
     return saved
 
 
-def attachments_by_sequence(session) -> dict[int, list[ConversationAttachment]]:
+def attachments_by_sequence(
+    session, *, sequences=None
+) -> dict[int, list[ConversationAttachment]]:
     """Map message sequence -> attachments, for sessions that have any."""
     from django_ergo.conversation.models import ConversationSession
 
     if not isinstance(session, ConversationSession):
         return {}
     grouped: dict[int, list] = {}
-    for row in session.attachments.all():
+    rows = session.attachments.all()
+    if sequences is not None:
+        rows = rows.filter(message_sequence__in=sequences)
+    for row in rows:
         grouped.setdefault(row.message_sequence, []).append(row)
     return grouped
 
