@@ -387,6 +387,7 @@ async def test_turn_compacts_with_a_structured_call_before_sending(user):
     assert call.session_id is None
     assert call.metadata == {
         "compacted_session": str(session.pk),
+        "bot_name": session.bot_name,
         "subscription": False,
     }
     assert call.response["decisions"] == ["use postgres"]
@@ -773,3 +774,104 @@ async def test_old_prompt_usage_does_not_retrigger_after_compaction(user):
         summary="summary",
     )
     assert await decide_compaction(session) is None
+
+
+@pytest.mark.parametrize("failure", [False, True])
+async def test_compaction_metrics_attribution_and_isolated_transcript(
+    user, monkeypatch, failure
+):
+    from prometheus_client import CollectorRegistry
+
+    from django_ergo.prometheus import ergo
+    from django_ergo.prometheus.metrics import get_metrics
+    from django_ergo.signals import structured_call_finished
+
+    session = await sync_to_async(make_session)(user)
+    session.bot_name = "summary-bot"
+    await session.asave(update_fields=["bot_name"])
+    await sync_to_async(chat)(session, 1)
+    engine = claude_engine(
+        claude_tool(
+            "submit_output", {"summary": "done", "decisions": [], "open_items": []}
+        )
+    )
+    if failure:
+        engine.complete = AsyncMock(side_effect=PolicyError("denied"))
+    monkeypatch.setattr(
+        "django_ergo.conversation.structured.maybe_compact",
+        AsyncMock(side_effect=AssertionError("recursive compaction")),
+    )
+    metrics = get_metrics("compaction_attribution", CollectorRegistry())
+    token = ergo._metric_context.set(metrics)
+    structured_call_finished.connect(ergo.call_finished, weak=False)
+    try:
+        result = await structured_summarizer(engine, session)("", "history")
+    finally:
+        structured_call_finished.disconnect(ergo.call_finished)
+        ergo._metric_context.reset(token)
+    call = result.call
+    assert call.session_id is None
+    assert call.model_name == "claude-test"
+    assert await session.messages.acount() == 2
+    status = "failed" if failure else "completed"
+    assert call.status == status
+    assert (
+        metrics.llm_calls_total.labels(
+            bot="summary-bot",
+            kind="compaction",
+            engine="claude",
+            model="claude-test",
+            status=status,
+        )._value.get()
+        == 1
+    )
+
+
+@pytest.mark.parametrize("session_call", [False, True])
+@pytest.mark.parametrize("error_type", [PolicyError, RuntimeError, "spend"])
+async def test_pre_response_failure_records_configured_model(
+    user, session_call, error_type
+):
+    from prometheus_client import CollectorRegistry
+
+    from django_ergo.conversation.spend_guard import SpendDenied
+    from django_ergo.conversation.structured import StructuredCallSpec
+    from django_ergo.conversation.structured import run_structured_call
+    from django_ergo.prometheus import ergo
+    from django_ergo.prometheus.metrics import get_metrics
+    from django_ergo.signals import structured_call_finished
+
+    session = await sync_to_async(make_session)(user) if session_call else None
+    if session:
+        session.bot_name = "failure-bot"
+        await session.asave(update_fields=["bot_name"])
+    engine = claude_engine()
+    error_type = SpendDenied if error_type == "spend" else error_type
+    engine.complete = AsyncMock(side_effect=error_type("denied"))
+    metrics = get_metrics("pre_response", CollectorRegistry())
+    token = ergo._metric_context.set(metrics)
+    structured_call_finished.connect(ergo.call_finished, weak=False)
+    try:
+        result = await run_structured_call(
+            StructuredCallSpec(kind="test"),
+            "hello",
+            user=user,
+            session=session,
+            engine=engine,
+        )
+    finally:
+        structured_call_finished.disconnect(ergo.call_finished)
+        ergo._metric_context.reset(token)
+    assert result.call.model_name == "claude-test"
+    await result.call.arefresh_from_db()
+    assert result.call.model_name == "claude-test"
+    assert (
+        metrics.llm_calls_total.labels(
+            bot="failure-bot" if session else "unknown",
+            kind="test",
+            engine="claude",
+            model="claude-test",
+            status="failed",
+        )._value.get()
+        == 1
+    )

@@ -1385,3 +1385,23 @@ async def test_soft_budget_warning_not_duplicated_across_pause_resume(user):
     assert done.ok
     assert "tool calls remaining" not in engine._client.calls[8]["system"]
     assert "last step" in engine._client.calls[9]["system"]
+
+
+async def test_resume_records_new_engine_model_before_failed_request(user):
+    from unittest.mock import AsyncMock
+
+    toolkit = ApprovalToolkit()
+    initial = claude_engine(claude_tool("delete_all", {"scope": "tmp"}, tool_id="d1"))
+    spec = StructuredCallSpec(kind="planner", response_model=Plan, toolkits=[toolkit])
+    paused = await run_structured_call(
+        spec, "Clean up", user=user, engine=initial, allow_approvals=True
+    )
+    resumed = claude_engine()
+    resumed.model = "replacement-model"
+    resumed.complete = AsyncMock(side_effect=RuntimeError("request failed"))
+    result = await structured.resume_structured_call(
+        spec, paused.call, {"d1": False}, engine=resumed
+    )
+    assert result.status == StructuredCallStatus.FAILED
+    await result.call.arefresh_from_db()
+    assert result.call.model_name == "replacement-model"
