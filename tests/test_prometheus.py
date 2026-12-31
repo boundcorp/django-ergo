@@ -197,6 +197,8 @@ def test_scrape_permissions_and_kill_switch(settings):
     request.user = SimpleNamespace(
         is_authenticated=True, is_staff=True, is_superuser=False
     )
+    assert metrics_view(request).status_code == 404
+    request.user.is_superuser = True
     assert metrics_view(request).status_code == 200
     settings.TELEMETRY_METRICS_ENABLED = False
     assert metrics_view(request).status_code == 404
@@ -295,3 +297,43 @@ def test_receivers_make_no_queries_and_do_not_export_message_text(
         'zero_query_llm_cost_usd_total{bot="bot",engine="engine",model="model"} 0.25'
         in output
     )
+
+
+def test_connect_ergo_registers_model_receivers():
+    from django.db.models.signals import post_save
+    from prometheus_client import REGISTRY
+
+    from django_ergo.conversation.models import RecurringWakeOccurrence
+    from django_ergo.conversation.models import ScheduleRun
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.conversation.models import Wake
+    from django_ergo.conversation.models import Worker
+    from django_ergo.prometheus.ergo import connect_ergo
+
+    prefix = "model_receiver_test"
+    connect_ergo(prefix=prefix)
+    connect_ergo(prefix=prefix)
+    cases = (
+        (
+            Worker(bot_name="bot", function="task", state={}),
+            "workers_started_total",
+            {"bot": "bot", "function": "task", "agent": "", "model": ""},
+        ),
+        (ThreadMessage(metadata={}), "thread_messages_total", {"source": "person"}),
+        (Wake(bot_name="bot"), "wakes_scheduled_total", {"bot": "bot"}),
+        (
+            RecurringWakeOccurrence(),
+            "recurring_wake_occurrences_total",
+            {"bot": "unknown"},
+        ),
+        (
+            ScheduleRun(bot_name="bot", schedule="daily"),
+            "schedule_runs_total",
+            {"bot": "bot", "schedule": "daily"},
+        ),
+    )
+    for instance, metric, labels in cases:
+        name = f"{prefix}_{metric}"
+        before = REGISTRY.get_sample_value(name, labels) or 0
+        post_save.send(sender=type(instance), instance=instance, created=True)
+        assert REGISTRY.get_sample_value(name, labels) == before + 1

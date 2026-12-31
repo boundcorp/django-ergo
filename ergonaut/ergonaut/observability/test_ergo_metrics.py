@@ -353,3 +353,28 @@ def test_pr_sync_events_are_counted():
     for outcome, reason, count in (("written", "", 3), ("skipped", "unchanged", 2), ("failed", "write", 1)):
         after = sample("ergonaut_memory_pr_sync_total", **labels, outcome=outcome, reason=reason)
         assert after - before[outcome] == count
+
+
+def test_connect_registers_all_model_receivers(settings):
+    from django.db.models.signals import post_save
+    from django_ergo.conversation.models import RecurringWakeOccurrence, ScheduleRun, ThreadMessage, Wake, Worker
+
+    settings.TELEMETRY_NAMESPACE = "ergonaut_connect_test"
+    ergo.connect()
+    ergo.connect()
+    cases = (
+        (
+            Worker(bot_name="bot", function="task", state={}),
+            "workers_started_total",
+            {"bot": "bot", "function": "task", "agent": "", "model": ""},
+        ),
+        (ThreadMessage(metadata={}), "thread_messages_total", {"source": "person"}),
+        (Wake(bot_name="bot"), "wakes_scheduled_total", {"bot": "bot"}),
+        (RecurringWakeOccurrence(), "recurring_wake_occurrences_total", {"bot": "unknown"}),
+        (ScheduleRun(bot_name="bot", schedule="daily"), "schedule_runs_total", {"bot": "bot", "schedule": "daily"}),
+    )
+    for instance, metric, labels in cases:
+        name = f"ergonaut_connect_test_{metric}"
+        before = sample(name, **labels)
+        post_save.send(sender=type(instance), instance=instance, created=True)
+        assert sample(name, **labels) == before + 1

@@ -21,11 +21,7 @@ def may_scrape(request) -> bool:
     if token and given and hmac.compare_digest(given, token):
         return True
     user = getattr(request, "user", None)
-    return bool(
-        user is not None
-        and user.is_authenticated
-        and (user.is_staff or user.is_superuser)
-    )
+    return bool(user is not None and user.is_authenticated and user.is_superuser)
 
 
 def metrics_view(request, *, extra_collectors=None):

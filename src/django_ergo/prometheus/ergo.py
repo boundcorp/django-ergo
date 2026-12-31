@@ -264,7 +264,7 @@ def connect_ergo(*, prefix=None):
             weak=False,
             dispatch_uid=f"prometheus-{bundle.prefix}-{receiver.__name__}",
         )
-    if apps.is_installed("django_ergo.conversation"):
+    if apps.is_installed("django_ergo"):
         from django_ergo.conversation import models
 
         for name, receiver in (
