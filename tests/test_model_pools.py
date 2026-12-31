@@ -1281,6 +1281,51 @@ pools:
 
 
 @pytest.mark.django_db
+@pytest.mark.parametrize("explicit", [False, True])
+def test_coding_rollover_reports_origin_and_missing_target_route(
+    user, monkeypatch, explicit
+):
+    fresh_coding_usage(monkeypatch)
+    monkeypatch.setenv("TEST_POOL_GOOGLE_KEY", "test-key")
+    _, found = registry_of(GEMINI_ROLLOVER_POOLS)
+    bot = found["devbox"]
+    fund(bot.providers, user, pool="paid-gemini")
+    set_pref(user.pk, bot.providers, auto_rollover=True)
+    monkeypatch.setattr(
+        routing, "coding_usage_block", lambda *a: "quota timing unavailable"
+    )
+    kwargs = (
+        {"agent": "claude", "model": "claude-opus-5-5"}
+        if explicit
+        else {"tier": "medium"}
+    )
+    with pytest.raises(pools.PoolRefusal) as refused:
+        pools.select_agent(bot, chat(bot, user), **kwargs)
+    assert "quota timing unavailable" in str(refused.value)
+    assert "paid" in str(refused.value).lower()
+
+
+@pytest.mark.django_db
+def test_coding_rolled_from_refusal_reports_origin_reason(user, monkeypatch):
+    fresh_coding_usage(monkeypatch)
+    monkeypatch.setenv("TEST_POOL_GOOGLE_KEY", "test-key")
+    _, found = registry_of(GEMINI_ROLLOVER_POOLS)
+    bot = found["devbox"]
+    fund(bot.providers, user, pool="paid-gemini")
+    set_pref(user.pk, bot.providers, active_pool="paid-gemini")
+    pref = pools.preference(user.pk)
+    pref.rolled_from = "subs"
+    pref.save(update_fields=["rolled_from"])
+    monkeypatch.setattr(
+        routing, "coding_usage_block", lambda *a: "quota timing unavailable"
+    )
+    with pytest.raises(pools.PoolRefusal) as refused:
+        pools.select_agent(bot, chat(bot, user), tier="medium")
+    assert "quota timing unavailable" in str(refused.value)
+    assert "paid" in str(refused.value).lower()
+
+
+@pytest.mark.django_db
 def test_coding_uses_free_rolled_from_pool_when_chat_rolled_to_chat_only_paid_pool(
     user, monkeypatch
 ):

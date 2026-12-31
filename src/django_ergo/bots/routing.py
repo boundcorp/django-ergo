@@ -949,7 +949,7 @@ def gemini_coding_block(provider: str, usage: dict) -> str:
     return block
 
 
-def coding_usage_block(  # noqa: PLR0911
+def coding_usage_block(  # noqa: C901, PLR0911
     candidate: AgentChoice, providers: Providers, usage: dict
 ) -> str:
     """Coding launches need fresh subscription evidence, including explicit pins."""
@@ -971,7 +971,15 @@ def coding_usage_block(  # noqa: PLR0911
     now = time.time()
     for name in applicable_usage(candidate.provider, usage, candidate.model):
         window = details.get(name) or {}
-        values = [window.get(key) for key in ("used", "resets_at")]
+        used, resets = (window.get(key) for key in ("used", "resets_at"))
+        if (
+            isinstance(used, int | float)
+            and math.isfinite(used)
+            and used == 0
+            and resets is None
+        ):
+            continue  # An idle rolling window has not acquired a reset time yet.
+        values = (used, resets)
         if not all(
             isinstance(value, int | float) and math.isfinite(value) for value in values
         ):

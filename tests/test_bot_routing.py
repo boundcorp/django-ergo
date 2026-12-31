@@ -92,6 +92,44 @@ def soon(hours=1.0) -> float:
     return time.time() + hours * 3600
 
 
+@pytest.mark.parametrize("name", ["five_hour", "five_hour_3p"])
+def test_idle_rolling_window_is_eligible_and_safe_to_score(name):
+    providers = found()
+    choice = providers.routing.agents["large"][0]
+    now = time.time()
+    usage = {"claude": {name: {"used": 0.0, "resets_at": None, "observed_at": now}}}
+    assert routing.coding_usage_block(choice, providers, usage) == ""
+    assert routing.pace_block("claude", usage, choice.model) == ""
+    assert (
+        routing.pace_score("claude", usage, providers.routing.rules, choice.model) == 0
+    )
+    assert "pace unavailable" in routing.pick_reason(
+        "claude", usage, providers.routing.rules, choice.model
+    )
+
+
+@pytest.mark.parametrize(
+    ("used", "reset", "reason"),
+    [
+        (1, None, "timing unavailable"),
+        (float("nan"), None, "timing unavailable"),
+        (-1, 1, "invalid or expired"),
+        (101, 1, "exhausted"),
+        (0, 0, "invalid or expired"),
+        (0, float("inf"), "timing unavailable"),
+    ],
+)
+def test_coding_window_invalid_evidence_is_rejected(used, reset, reason):
+    providers = found()
+    choice = providers.routing.agents["large"][0]
+    usage = {
+        "claude": {
+            "five_hour": {"used": used, "resets_at": reset, "observed_at": time.time()}
+        }
+    }
+    assert reason in routing.coding_usage_block(choice, providers, usage)
+
+
 def test_tiers_agents_and_rules_parse():
     providers = found()
     assert providers.knows("auto/medium") and providers.knows("auto/large")
