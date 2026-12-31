@@ -138,7 +138,7 @@ def test_read_only_enforced(full):
         pytest.skip("PostgreSQL enforcement; SELECT-only fallback tested separately")
     from django.contrib.auth import get_user_model
 
-    with pytest.raises(DatabaseError, match="read.only"), read_only_transaction():
+    with pytest.raises(DatabaseError, match=r"read.only"), read_only_transaction():
         get_user_model().objects.create(username="write-must-fail")
     assert not get_user_model().objects.filter(username="write-must-fail").exists()
 
@@ -563,3 +563,123 @@ def test_ranked_groups_are_capped_with_complete_totals(full):
     assert usage["groups"][0]["model"] == "gpt-4o-000"
     assert report["truncated"] is True
     assert any("top 25" in note for note in report["truncation_notes"])
+
+
+def test_tool_metrics_are_scoped_deduplicated_and_bounded(seeded, monkeypatch):
+    from django_ergo.conversation.models import ConversationSession
+    from django_ergo.conversation.models import MessageBlock
+    from django_ergo.conversation.models import SessionMessage
+    from django_ergo.observability import usage_report
+
+    sessions, defs = seeded
+    monkeypatch.setattr(usage_report, "TOOL_SIZE_SAMPLE_CAP", 2)
+    message = SessionMessage.objects.get(session=sessions["shop"])
+    other = ConversationSession.objects.create(
+        user=sessions["shop"].user,
+        bot_name="shop",
+        engine_type="openai",
+        transport_type="api",
+        status="active",
+    )
+    other_message = SessionMessage.objects.create(
+        session=other, role="assistant", sequence=1
+    )
+    now = timezone.now()
+
+    def block(msg, sequence, kind, **kwargs):
+        item = MessageBlock.objects.create(
+            message=msg, sequence=sequence, block_type=kind, **kwargs
+        )
+        MessageBlock.objects.filter(pk=item.pk).update(
+            created_at=now + timedelta(seconds=sequence - 100)
+        )
+        return item
+
+    # Duplicate identifiers in one session must not multiply matching results.
+    block(
+        message,
+        4,
+        "tool_use",
+        tool_name="other",
+        tool_use_id="same",
+        tool_input={"x": "old and longer"},
+    )
+    block(
+        message,
+        5,
+        "tool_use",
+        tool_name="other",
+        tool_use_id="same",
+        tool_input={"x": "a"},
+    )
+    block(
+        message,
+        6,
+        "tool_use",
+        tool_name="other",
+        tool_use_id="same",
+        tool_input={"x": "bb"},
+    )
+    block(
+        message,
+        7,
+        "tool_result",
+        tool_result_for="same",
+        is_error=True,
+        tool_result_content="old and longer",
+    )
+    block(message, 8, "tool_result", tool_result_for="same", tool_result_content="a")
+    block(message, 9, "tool_result", tool_result_for="same", tool_result_content="bb")
+    # Same identifier in another session cannot match this tool's results.
+    block(other_message, 1, "tool_result", tool_result_for="same", is_error=True)
+    for name in ("private", "personal", "denied"):
+        msg = SessionMessage.objects.get(session=sessions[name])
+        block(msg, 4, "tool_use", tool_name="other", tool_use_id="same")
+        block(msg, 5, "tool_result", tool_result_for="same", is_error=True)
+    with CaptureQueriesContext(connection) as captured:
+        report = build_usage_report(bot_definitions=defs)
+    initial_count = len(captured)
+    tools = {row["tool_name"]: row for row in report["bots_efficiency"]["tools"]}
+    assert tools["example_tool"]["result_blocks"] == 1
+    assert tools["other"]["result_blocks"] == 3
+    assert tools["other"]["failures"] == 1
+    assert tools["other"]["failure_rate"] == 1 / 3
+    assert tools["other"]["payload_bytes"]["p95"] < len('{"x": "old and longer"}')
+    assert tools["other"]["result_payload_bytes"]["p95"] < len('"old and longer"')
+    assert (
+        sum("most recent 2 rows only" in note for note in report["truncation_notes"])
+        >= 2
+    )
+    for i in range(10):
+        block(message, 20 + i, "tool_use", tool_name=f"tool-{i}", tool_use_id=f"id-{i}")
+    with CaptureQueriesContext(connection) as captured:
+        build_usage_report(bot_definitions=defs)
+    assert len(captured) == initial_count
+
+
+def test_latency_samples_most_recent_and_bare_gpt4o(seeded, monkeypatch):
+    from django_ergo.conversation.models import InferenceRequest
+    from django_ergo.observability import usage_report
+
+    sessions, defs = seeded
+    monkeypatch.setattr(usage_report, "SAMPLE_CAP", 2)
+    existing = InferenceRequest.objects.get(session=sessions["shop"])
+    existing.delete()
+    now = timezone.now()
+    for i, duration in enumerate((100, 2, 4)):
+        request = InferenceRequest.objects.create(
+            session=sessions["shop"],
+            bot_name="shop",
+            selector="x",
+            pool="x",
+            provider="openai",
+            model="gpt-4o",
+            outcome="ok",
+        )
+        created = now - timedelta(minutes=3 - i)
+        InferenceRequest.objects.filter(pk=request.pk).update(
+            created_at=created, finished_at=created + timedelta(seconds=duration)
+        )
+    report = build_usage_report(bot_definitions=defs)
+    assert report["llm_usage"]["inference_requests"]["latency_ms"]["p95"] == 4000
+    assert "gpt-4o" in report["runtime"]["deprecated_model_flags"]
