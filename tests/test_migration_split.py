@@ -159,6 +159,10 @@ run_probe({topology!r})
     assert expected in _run(script, tmp_path)
 
 
+@pytest.mark.skipif(
+    os.environ.get("ERGO_TEST_INSTALLED") == "1",
+    reason="Legacy host needs legacy extras",
+)
 @pytest.mark.parametrize("decisions_installed", [False, True])
 def test_decision_admin_registration(tmp_path, decisions_installed):
     script = f"""
@@ -189,6 +193,27 @@ if {decisions_installed!r}:
     _run(script, tmp_path)
 
 
+def test_standalone_decision_admin_registration(tmp_path):
+    script = f"""
+from django.conf import settings
+settings.configure(INSTALLED_APPS={(["django.contrib.admin", "django.contrib.sessions", "django.contrib.messages"] + CORE_APPS)!r},
+    SECRET_KEY='test',
+    DATABASES={{'default': {{'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}}},
+    DEFAULT_AUTO_FIELD='django.db.models.AutoField')
+import django
+django.setup()
+from django.contrib import admin
+from django_ergo.decisions.admin import DecisionCallAdmin
+from django_ergo.decisions.models import DecisionCall
+assert isinstance(admin.site._registry[DecisionCall], DecisionCallAdmin)
+"""
+    _run(script, tmp_path)
+
+
+@pytest.mark.skipif(
+    os.environ.get("ERGO_TEST_INSTALLED") == "1",
+    reason="Legacy host needs legacy extras",
+)
 def test_moved_model_reexports_are_lazy(tmp_path):
     script = """
 import sys
