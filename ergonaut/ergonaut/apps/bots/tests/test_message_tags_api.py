@@ -513,3 +513,93 @@ def test_shared_files_follow_delivery_turn_and_uploads_follow_next_turn(client, 
     SessionMessage.objects.filter(pk=delivery.pk).update(tags=["storyboard"])
     assert ids("audiographic") == set()
     assert ids("storyboard") == {str(collision.id), str(missing.id), str(upload.id)}
+
+
+@pytest.mark.django_db
+def test_sparse_attachment_tags_do_not_load_history(client, creator, use_studio, django_assert_max_num_queries):
+    from unittest.mock import patch
+
+    from django.db import connection
+    from django.test.utils import CaptureQueriesContext
+    from django.utils import timezone
+    from django_ergo.conversation.models import ConversationAttachment, MessageBlock, ThreadMessage
+
+    use_studio()
+    session = ConversationSession.objects.create(user=creator, bot_name="studio", engine_type="claude")
+    source = ConversationSession.objects.create(user=creator, bot_name="studio", engine_type="claude")
+    base = timezone.now() - timedelta(minutes=10)
+    messages = [
+        SessionMessage(session=session, role="user", sequence=i, tags=["audiographic"] if i in (5, 299) else [])
+        for i in range(305)
+    ]
+    for i in (300, 301, 302, 304):
+        messages[i].role = "assistant" if i in (302, 304) else "user"
+    SessionMessage.objects.bulk_create(messages)
+    MessageBlock.objects.bulk_create(
+        [
+            MessageBlock(
+                message=m,
+                sequence=0,
+                block_type="tool_result" if m.sequence == 300 else "text",
+                text="<system-reminder>internal" if m.sequence == 301 else "message",
+                tool_result_for="x" if m.sequence == 300 else "",
+            )
+            for m in messages
+        ]
+    )
+    for m in messages:
+        SessionMessage.objects.filter(pk=m.pk).update(created_at=base + timedelta(seconds=m.sequence))
+    inherited = ConversationAttachment.objects.create(
+        session=session, message_sequence=302, kind="image", filename="inherited.png"
+    )
+    excluded = ConversationAttachment.objects.create(
+        session=session, message_sequence=304, kind="image", filename="excluded.png"
+    )
+    upload = ConversationAttachment.objects.create(session=session, source="upload", kind="file", filename="upload.txt")
+    ConversationAttachment.objects.filter(pk=upload.pk).update(
+        created_at=base + timedelta(seconds=298, milliseconds=500)
+    )
+    shared = ConversationAttachment.objects.create(session=source, kind="file", filename="shared.txt")
+    share = ThreadMessage.objects.create(
+        sender_session=source,
+        recipient_session=session,
+        text="Share",
+        metadata={"attachments": [{"id": str(shared.id)}]},
+    )
+    SessionMessage.objects.filter(pk=messages[302].pk).update(provenance={"thread_message_id": str(share.id)})
+    # Compile the nested correlation for both supported SQL dialects. The
+    # scalar subquery must select only the sequence column on each backend.
+    from django.db.backends.sqlite3.base import DatabaseWrapper
+    from django.db.models import Exists, OuterRef, Subquery
+
+    from ergonaut.api.bots import _message_visibility_predicates
+
+    attachments, _, user_text = _message_visibility_predicates()
+    conv = session.messages.filter(role="user").filter(Exists(attachments) | Exists(user_text))
+    previous = conv.filter(sequence__lte=OuterRef("sequence")).order_by("-sequence").values("sequence")[:1]
+    query = (
+        session.messages.filter(sequence__in=[302])
+        .annotate(turn_user_seq=Subquery(previous))
+        .values("sequence", "turn_user_seq")
+    )
+    sqlite = DatabaseWrapper({"NAME": ":memory:", "ENGINE": "django.db.backends.sqlite3"}, alias="sql_compile")
+    for db in (connection, sqlite):
+        sql, params = query.query.get_compiler(connection=db).as_sql()
+        assert "SELECT" in sql and "EXISTS" in sql and params
+
+    url = f"/api/sessions/{session.id}/attachments"
+    with (
+        django_assert_max_num_queries(25),
+        CaptureQueriesContext(connection) as queries,
+        patch("ergonaut.api.bots.SessionSource") as history,
+    ):
+        response = client.get(url + "?tag=audiographic")
+    assert response.status_code == 200
+    assert {row["id"] for row in response.json()} == {str(inherited.id), str(upload.id), str(shared.id)}
+    assert str(excluded.id) not in {row["id"] for row in response.json()}
+    history.assert_not_called()
+    assert not any('SELECT "django_ergo_messageblock".' in q["sql"] for q in queries.captured_queries)
+    with django_assert_max_num_queries(15), CaptureQueriesContext(connection) as queries:
+        response = client.get(url + "?tag=storyboard")
+    assert response.json() == []
+    assert not any("django_ergo_messageblock" in q["sql"] for q in queries.captured_queries)
