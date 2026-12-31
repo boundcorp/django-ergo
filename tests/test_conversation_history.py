@@ -595,3 +595,39 @@ def test_search_and_by_date_say_source_id_is_optional_for_all_sources():
         "only one source"
         in params["ergo_chat_history_read"]["source_id"]["description"]
     )
+
+
+@pytest.mark.django_db
+def test_session_source_sequences_bound_queries(django_assert_num_queries):
+    user = User.objects.create_user(username="bounded-history")
+    session = ConversationSession.objects.create(
+        user=user, engine_type="claude", transport_type="api", status="active"
+    )
+    for sequence in range(3):
+        message = SessionMessage.objects.create(
+            session=session, role="user", sequence=sequence
+        )
+        if sequence == 1:
+            selected_id = message.pk
+        MessageBlock.objects.create(
+            message=message, block_type="text", sequence=0, text=str(sequence)
+        )
+        ConversationAttachment.objects.create(
+            session=session,
+            message_sequence=sequence,
+            kind="image",
+            media_type="image/png",
+            filename=f"{sequence}.png",
+        )
+    with django_assert_num_queries(0):
+        assert SessionSource(session, sequences=[]).messages() == []
+    with django_assert_num_queries(3) as queries:
+        messages = SessionSource(
+            session, sequences=[1], include_attribution=False
+        ).messages()
+    assert [m.line for m in messages] == [1]
+    assert "1.png" in render_messages(messages, Granularity.CONVERSATION)
+    sql = [query["sql"] for query in queries.captured_queries]
+    assert " IN (1)" in sql[0]
+    assert " IN (1)" in sql[1]
+    assert str(selected_id).replace("-", "") in sql[2].replace("-", "")

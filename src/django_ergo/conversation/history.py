@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 if TYPE_CHECKING:
+    from collections.abc import Collection
     from collections.abc import Iterable
 
     from django_ergo.conversation.models import ConversationSession
@@ -369,11 +370,12 @@ class SessionSource(MessageSource):
 
     kind = "session"
 
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         session: ConversationSession,
         *,
         first_line: int | None = None,
+        sequences: Collection[int] | None = None,
         before_line: int | None = None,
         last_rows: int | None = None,
         include_attribution: bool = True,
@@ -381,11 +383,14 @@ class SessionSource(MessageSource):
         super().__init__()
         self.session = session
         self.first_line = first_line
+        self.sequences = frozenset(sequences) if sequences is not None else None
         self.before_line = before_line
         self.last_rows = last_rows  # read only the latest rows (cheap previews)
         self.include_attribution = include_attribution
 
     def _window(self, rows):
+        if self.sequences is not None:
+            rows = rows.filter(sequence__in=self.sequences)
         if self.first_line is not None:
             rows = rows.filter(sequence__gte=self.first_line)
         if self.before_line is not None:
@@ -412,7 +417,9 @@ class SessionSource(MessageSource):
         from django_ergo.conversation.attachments import attachments_by_sequence
         from django_ergo.conversation.attachments import describe
 
-        attachments = attachments_by_sequence(self.session)
+        if self.sequences is not None and not self.sequences:
+            return []
+        attachments = attachments_by_sequence(self.session, sequences=self.sequences)
         messages = self._rows()
         for message in messages:
             for row in attachments.get(message.line, []):
