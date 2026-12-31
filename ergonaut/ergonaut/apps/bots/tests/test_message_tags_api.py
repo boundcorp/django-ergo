@@ -432,3 +432,59 @@ def test_sparse_tag_queries_and_inventory(client, creator, use_studio, django_as
     expected = messages[299].created_at
     assert parse_datetime(item["last_used"]) == expected.replace(microsecond=expected.microsecond // 1000 * 1000)
     assert not any('SELECT "django_ergo_messageblock".' in q["sql"] for q in queries.captured_queries)
+
+
+@pytest.mark.django_db
+def test_shared_files_follow_delivery_turn_and_uploads_follow_next_turn(client, creator, use_studio):
+    from asgiref.sync import async_to_sync
+    from django.utils import timezone
+    from django_ergo.conversation.attachments import save_session_file
+    from django_ergo.conversation.messages import add_message
+    from django_ergo.conversation.models import ThreadMessage
+
+    use_studio()
+    recipient = ConversationSession.objects.create(user=creator, bot_name="studio", engine_type="claude")
+    source = ConversationSession.objects.create(user=creator, bot_name="studio", engine_type="claude")
+    base = timezone.now() - timedelta(minutes=5)
+
+    def turn(text, tags, seconds, provenance=None):
+        row = async_to_sync(add_message)(
+            recipient, "user", [{"block_type": "text", "text": text}], tags=tags, provenance=provenance or {}
+        )
+        SessionMessage.objects.filter(pk=row.pk).update(created_at=base + timedelta(seconds=seconds))
+        return row
+
+    first = turn("Earlier", ["storyboard"], 1)
+    collision = save_session_file(source, "collision.txt", b"one")
+    collision.message_sequence = first.sequence
+    collision.save(update_fields=["message_sequence"])
+    missing = save_session_file(source, "missing.txt", b"two")
+    missing.message_sequence = 9999
+    missing.save(update_fields=["message_sequence"])
+    share = ThreadMessage.objects.create(
+        sender_session=source,
+        recipient_session=recipient,
+        text="Share",
+        metadata={"attachments": [{"id": str(collision.id)}, {"id": str(missing.id)}]},
+    )
+    ThreadMessage.objects.filter(pk=share.pk).update(created_at=base + timedelta(seconds=2))
+    intervening = turn("Intervening", ["storyboard"], 2.5)
+    delivery = turn("Delivered", ["audiographic"], 3, {"thread_message_id": str(share.id)})
+    upload = save_session_file(recipient, "upload.txt", b"upload", source="upload")
+    type(upload).objects.filter(pk=upload.pk).update(created_at=base + timedelta(seconds=2.75))
+    url = f"/api/sessions/{recipient.id}/attachments"
+
+    def ids(tag):
+        response = client.get(f"{url}?tag={tag}")
+        assert response.status_code == 200
+        return {row["id"] for row in response.json()}
+
+    assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
+    assert ids("storyboard") == set()
+    # Legacy rows without an explicit delivery ID still select the following turn.
+    intervening.delete()
+    SessionMessage.objects.filter(pk=delivery.pk).update(provenance={})
+    assert ids("audiographic") == {str(collision.id), str(missing.id), str(upload.id)}
+    SessionMessage.objects.filter(pk=delivery.pk).update(tags=["storyboard"])
+    assert ids("audiographic") == set()
+    assert ids("storyboard") == {str(collision.id), str(missing.id), str(upload.id)}

@@ -47,7 +47,7 @@ from django_ergo.bots.todos import get_todos
 from django_ergo.bots.wakes import pending_wakes
 from django_ergo.conversation import roles
 from django_ergo.conversation.attachments import save_session_file
-from django_ergo.conversation.history import _CONTEXT_PREFIXES, SessionSource, as_aware
+from django_ergo.conversation.history import _CONTEXT_PREFIXES, Granularity, SessionSource, as_aware, is_visible
 from django_ergo.conversation.inference_policy import FIREWORKS_KEY_ENV, PolicyError
 from django_ergo.conversation.links import GITHUB_PR, pull_request_out, pull_request_urls
 from django_ergo.conversation.models import (
@@ -3171,11 +3171,23 @@ def list_attachments(request, session_id: str, tag: list[str] = Query(default=[]
             current_tags = set(message.tags or [])
         turn_tags[message.line] = current_tags | set(message.tags or [])
 
+    conversational = [m for m in stamped if m.role == "user" and is_visible(m, Granularity.CONVERSATION)]
+    deliveries = {
+        str(m.provenance["thread_message_id"]): m for m in messages if (m.provenance or {}).get("thread_message_id")
+    }
+
     def belongs(file):
-        message = by_sequence.get(file["message_sequence"])
-        if message is None and file["message_sequence"] is None:
-            when = (file.get("shared_from") or {}).get("shared_at") or file["created_at"]
-            message = next((m for m in reversed(stamped) if m.timestamp <= when), None)
+        share = file.get("shared_from")
+        if share:
+            message = deliveries.get(share["message_id"])
+            if message is None:
+                message = next((m for m in conversational if m.timestamp >= share["shared_at"]), None)
+        elif file["message_sequence"] is not None:
+            message = by_sequence.get(file["message_sequence"])
+        elif file["source"] == "upload":
+            message = next((m for m in conversational if m.timestamp >= file["created_at"]), None)
+        else:
+            message = next((m for m in reversed(stamped) if m.timestamp <= file["created_at"]), None)
         return message is not None and bool(wanted.intersection(turn_tags[message.line]))
 
     return [file for file in files if belongs(file)]
