@@ -521,7 +521,7 @@ def test_forwarded_snapshot_refused_before_creating_destination(world, monkeypat
 def test_explicit_share_grants_only_recipient_access(world, monkeypatch):
     w = world
     plugin = w.worker.plugin("attachments")
-    plugin.other_sessions = False
+    assert plugin.other_sessions is True
     ctx = w.worker.tool_context(w.destination)
     shared = save_session_file(
         w.public, "brief.txt", b"shared brief", media_type="text/plain"
@@ -560,6 +560,10 @@ def test_explicit_share_grants_only_recipient_access(world, monkeypatch):
         plugin.file_for(ctx, str(w.artifact.id))
     with pytest.raises(ValueError, match="No file"):
         plugin.file_for(w.worker.tool_context(w.sibling), str(shared.id))
+    plugin.other_sessions = False
+    with pytest.raises(ValueError, match="only read files in its own session"):
+        plugin.file_for(ctx, str(shared.id))
+    plugin.other_sessions = True
     monkeypatch.setattr(
         "django_ergo.bots.policy_review.is_restricted_actor", lambda ctx: True
     )

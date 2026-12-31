@@ -357,7 +357,7 @@ class AttachmentsPlugin(BotPlugin):
         ):
             msg = f"No file {attachment_id}"
             raise ValueError(msg)
-        if row.session_id != ctx.session.id and not self.other_sessions and not shared:
+        if row.session_id != ctx.session.id and not self.other_sessions:
             msg = "This bot can only read files in its own session."
             raise ValueError(msg)
         return row
