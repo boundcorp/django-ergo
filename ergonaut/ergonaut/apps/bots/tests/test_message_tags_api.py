@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import textwrap
+from datetime import timedelta
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -215,6 +216,26 @@ def test_bot_and_session_message_tags_api_and_toggling(client, creator, use_stud
     msg_list = client.get(f"/api/sessions/{root['id']}/messages?tag=audiographic").json()
     assert [m["line"] for m in msg_list] == [human_msgs[1].sequence]
     assert msg_list[0]["tags"] == ["audiographic"]
+
+    # Files directly attached to a message follow the same tag scope.
+    from django_ergo.conversation.attachments import save_session_file
+
+    session = ConversationSession.objects.get(pk=root["id"])
+    untagged = save_session_file(session, "untagged.txt", b"old")
+    tagged = save_session_file(session, "tagged.txt", b"new")
+    untagged.message_sequence = human_msgs[0].sequence
+    untagged.save(update_fields=["message_sequence"])
+    tagged.message_sequence = human_msgs[1].sequence
+    tagged.save(update_fields=["message_sequence"])
+    off_topic = save_session_file(session, "off-topic.txt", b"other", source="bot")
+    off_topic.created_at = human_msgs[0].created_at + timedelta(microseconds=1)
+    off_topic.save(update_fields=["created_at"])
+    bot_file = save_session_file(session, "bot.txt", b"generated", source="bot")
+    bot_file.created_at = human_msgs[1].created_at + timedelta(microseconds=1)
+    bot_file.save(update_fields=["created_at"])
+    files = client.get(f"/api/sessions/{root['id']}/attachments?tag=audio-viz")
+    assert files.status_code == 200
+    assert {row["id"] for row in files.json()} == {str(tagged.id), str(bot_file.id)}
 
     # Patch & delete message tags as user (via ApiKey or session cookie)
     first_line = human_msgs[0].sequence

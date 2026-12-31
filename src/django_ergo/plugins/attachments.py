@@ -321,6 +321,7 @@ class AttachmentsPlugin(BotPlugin):
         from django_ergo.bots.policy_review import is_restricted_actor
         from django_ergo.conversation.attachments import find_session_file
         from django_ergo.conversation.models import ConversationAttachment
+        from django_ergo.conversation.models import ThreadMessage
 
         try:
             uuid.UUID(str(attachment_id))
@@ -332,17 +333,31 @@ class AttachmentsPlugin(BotPlugin):
                 .filter(id=attachment_id, session__user_id=ctx.session.user_id)
                 .first()
             )
+        # A specific share grants access to that file, not to the source session.
+        # Check sender ownership too: ThreadMessage has no user constraint.
+        shared = False
+        if row is not None and row.session_id != ctx.session.id:
+            messages = ThreadMessage.objects.filter(
+                recipient_session=ctx.session,
+                sender_session__user_id=ctx.session.user_id,
+                metadata__has_key="attachments",
+            ).values_list("metadata", flat=True)
+            shared = any(
+                isinstance(ref, dict) and str(ref.get("id", "")) == str(row.id)
+                for metadata in messages
+                for ref in (metadata or {}).get("attachments", []) or []
+            )
         # Private source IDs never grant access; approved exports are local copies.
         if (
             row is None
             or closed_to(ctx.bot, row.session)
-            or not self._delegate_session_allowed(ctx, row.session)
+            or (not shared and not self._delegate_session_allowed(ctx, row.session))
             or (row.private_export_id and row.session_id != ctx.session.id)
             or (row.session_id != ctx.session.id and is_restricted_actor(ctx))
         ):
             msg = f"No file {attachment_id}"
             raise ValueError(msg)
-        if row.session_id != ctx.session.id and not self.other_sessions:
+        if row.session_id != ctx.session.id and not self.other_sessions and not shared:
             msg = "This bot can only read files in its own session."
             raise ValueError(msg)
         return row

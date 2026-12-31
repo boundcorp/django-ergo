@@ -3150,12 +3150,35 @@ def visible_attachment(user, attachment_id: str) -> ConversationAttachment:
 
 
 @router.get("/sessions/{session_id}/attachments", response=list[AttachmentOut])
-def list_attachments(request, session_id: str):
+def list_attachments(request, session_id: str, tag: list[str] = Query(default=[])):  # noqa: B008
     session = visible_sessions(request.auth).filter(id=uuid_or_404(session_id)).first()
     if session is None:
         raise HttpError(404, "No such session")
     own = [attachment_out(r) for r in session.attachments.order_by("-updated_at")]
-    return own + shared_attachments(request.auth, session)
+    files = own + shared_attachments(request.auth, session)
+    if isinstance(tag, Param) or not tag:
+        return files
+    wanted = set(_normalize_message_tag_query(tag, _session_message_catalog(session, request.auth)))
+    messages = list(SessionSource(session, include_attribution=False).messages())
+    by_sequence = {m.line: m for m in messages}
+    stamped = sorted((m for m in messages if m.timestamp), key=lambda m: m.timestamp)
+    # Tags on a human turn apply to the work and files that follow it until
+    # the next conversational user message, including tool-result rows.
+    turn_tags = {}
+    current_tags = set()
+    for message in messages:
+        if message.role == "user" and is_visible(message, Granularity.CONVERSATION):
+            current_tags = set(message.tags or [])
+        turn_tags[message.line] = current_tags | set(message.tags or [])
+
+    def belongs(file):
+        message = by_sequence.get(file["message_sequence"])
+        if message is None and file["message_sequence"] is None:
+            when = (file.get("shared_from") or {}).get("shared_at") or file["created_at"]
+            message = next((m for m in reversed(stamped) if m.timestamp <= when), None)
+        return message is not None and bool(wanted.intersection(turn_tags[message.line]))
+
+    return [file for file in files if belongs(file)]
 
 
 @router.post("/sessions/{session_id}/attachments", response=AttachmentOut)

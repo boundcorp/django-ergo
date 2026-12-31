@@ -1522,7 +1522,11 @@ export const api = {
   mergeChange: (bot: string, n: number) => request<{ result: string }>('POST', `/bots/${bot}/changes/${n}/merge`),
   closeChange: (bot: string, n: number) => request<{ result: string }>('POST', `/bots/${bot}/changes/${n}/close`),
   discardDraft: (bot: string) => request<{ result: string }>('POST', `/bots/${bot}/changes/draft/discard`),
-  attachments: (id: string) => request<AttachmentFile[]>('GET', `/sessions/${id}/attachments`),
+  attachments: (id: string, tags: string[] = []) =>
+    request<AttachmentFile[]>(
+      'GET',
+      `/sessions/${id}/attachments${tags.length ? `?${new URLSearchParams(tags.map(tag => ['tag', tag])).toString()}` : ''}`,
+    ),
   uploadAttachment: (id: string, file: File) => upload<AttachmentFile>(`/sessions/${id}/attachments`, file),
   deleteAttachment: (id: string) => request<{ ok: boolean }>('DELETE', `/attachments/${id}`),
   downloadUrl: (id: string) => `/api/attachments/${id}/download`,

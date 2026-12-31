@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { AttachmentFile } from '../api'
-import { mediaKind, resolveFiles } from './MediaGallery'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { MediaGallery, mediaKind, resolveFiles } from './MediaGallery'
 
 const file = (over: Partial<AttachmentFile>): AttachmentFile => ({
   id: 'f',
@@ -18,6 +19,15 @@ const file = (over: Partial<AttachmentFile>): AttachmentFile => ({
 })
 
 describe('files in the chat', () => {
+  test('collapses documents beyond the first three', () => {
+    const html = renderToStaticMarkup(
+      <MediaGallery items={[1, 2, 3, 4].map(n => ({ id: String(n), label: `file${n}.txt` }))} />,
+    )
+    expect(html).toContain('file3.txt')
+    expect(html).not.toContain('file4.txt')
+    expect(html).toContain('+1 more')
+  })
+
   test('play as images, videos or audio', () => {
     expect(mediaKind({ kind: 'image', media_type: 'image/png' })).toBe('image')
     expect(mediaKind({ kind: 'document', media_type: 'video/mp4' })).toBe('video')

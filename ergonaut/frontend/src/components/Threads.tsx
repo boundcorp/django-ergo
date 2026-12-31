@@ -100,9 +100,10 @@ export function ThreadCard({ card }: { card: SentCard }) {
       )}
       {!!card.prs.length && (
         <div className="mt-1.5 flex flex-wrap gap-1.5">
-          {card.prs.map(pr => (
+          {card.prs.slice(0, 2).map(pr => (
             <PrChip key={pr.url} pr={pr} />
           ))}
+          {card.prs.length > 2 && <span className="text-xs text-muted">+{card.prs.length - 2} more</span>}
         </div>
       )}
     </Link>

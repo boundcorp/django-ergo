@@ -170,7 +170,7 @@ def test_prepare_and_unauthenticated_export_have_no_effects(world):
     assert effects() == before
 
 
-def test_authenticated_export_is_exact_immutable_destination_owned_copy(world):
+def test_authenticated_export_is_exact_immutable_destination_owned_copy(world):  # noqa: PLR0915
     w = world
     args = prepared(w)
     _, decision = authorize(w, args)
@@ -227,6 +227,14 @@ def test_authenticated_export_is_exact_immutable_destination_owned_copy(world):
     )
     with pytest.raises(ValueError, match="No file"):
         files.file_for(recipient, str(w.artifact.pk))
+    ThreadMessage.objects.create(
+        sender_session=w.destination,
+        recipient_session=w.sibling,
+        text="forged snapshot share",
+        metadata={"attachments": [messaging.shared_file(copy)]},
+    )
+    with pytest.raises(ValueError, match="No file"):
+        files.file_for(sibling, str(copy.pk))
     before = effects()
     with pytest.raises(ValueError, match="cannot be forwarded"):
         messaging.send(
@@ -508,3 +516,52 @@ def test_forwarded_snapshot_refused_before_creating_destination(world, monkeypat
             title="Refused",
         )
     assert effects() == before
+
+
+def test_explicit_share_grants_only_recipient_access(world, monkeypatch):
+    w = world
+    plugin = w.worker.plugin("attachments")
+    plugin.other_sessions = False
+    ctx = w.worker.tool_context(w.destination)
+    shared = save_session_file(
+        w.public, "brief.txt", b"shared brief", media_type="text/plain"
+    )
+    unshared = save_session_file(
+        w.public, "hidden.txt", b"hidden", media_type="text/plain"
+    )
+    ThreadMessage.objects.create(
+        sender_session=w.public,
+        recipient_session=w.destination,
+        text="Shared",
+        metadata={
+            "attachments": [
+                messaging.shared_file(shared),
+                messaging.shared_file(w.artifact),
+            ]
+        },
+    )
+    monkeypatch.setattr(plugin, "_delegate_session_allowed", lambda ctx, session: False)
+    assert plugin.file_for(ctx, str(shared.id)).id == shared.id
+    assert "shared brief" in plugin.read(ctx, str(shared.id))
+    assert "shared brief" in plugin.look(ctx, str(shared.id))
+    with pytest.raises(ValueError, match="No file"):
+        plugin.file_for(ctx, str(unshared.id))
+    other_user = get_user_model().objects.create_user(username="other-share-user")
+    other_session = async_to_sync(w.hub.root_session)(other_user)
+    ThreadMessage.objects.create(
+        sender_session=other_session,
+        recipient_session=w.destination,
+        text="Forged reference",
+        metadata={"attachments": [messaging.shared_file(unshared)]},
+    )
+    with pytest.raises(ValueError, match="No file"):
+        plugin.file_for(ctx, str(unshared.id))
+    with pytest.raises(ValueError, match="No file"):
+        plugin.file_for(ctx, str(w.artifact.id))
+    with pytest.raises(ValueError, match="No file"):
+        plugin.file_for(w.worker.tool_context(w.sibling), str(shared.id))
+    monkeypatch.setattr(
+        "django_ergo.bots.policy_review.is_restricted_actor", lambda ctx: True
+    )
+    with pytest.raises(ValueError, match="No file"):
+        plugin.file_for(ctx, str(shared.id))

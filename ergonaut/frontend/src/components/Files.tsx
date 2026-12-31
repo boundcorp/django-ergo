@@ -83,41 +83,71 @@ function name(file: AttachmentFile) {
 export default function Files({
   sessionId,
   refreshKey,
+  activeTags,
+  tagLabels,
   onPinsChanged,
   onView,
   onClose,
 }: {
   sessionId: string
   refreshKey: unknown
+  activeTags: string[]
+  tagLabels: { slug: string; label: string }[]
   onPinsChanged: () => void
   onView: (pin: Pin) => void
   onClose: () => void
 }) {
-  const [files, setFiles] = useState<AttachmentFile[] | null>(null)
+  const [loaded, setLoaded] = useState<{ scope: string; files: AttachmentFile[] } | null>(null)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const [showArchived, setShowArchived] = useState(false)
   const [filter, setFilter] = useState<FileFilter>('all')
   const [query, setQuery] = useState('')
+  const [tab, setTab] = useState<'files' | 'prs'>('files')
+  const [allFiles, setAllFiles] = useState(false)
+  const [sharedOpen, setSharedOpen] = useState(false)
+  const [closedOpen, setClosedOpen] = useState(false)
+  const [allChat, setAllChat] = useState(false)
+  const tagsKey = activeTags.join(',')
+  const scope = JSON.stringify([sessionId, tagsKey, allChat])
+  const files = loaded?.scope === scope ? loaded.files : null
   const input = useRef<HTMLInputElement>(null)
+  const requestId = useRef(0)
+  const available = (files ?? []).filter(f => showArchived || !f.archived_at)
+  const fileList = available.filter(f => fileCategory(f) !== 'link')
+  const prList = available.filter(f => fileCategory(f) === 'link')
   const archivedCount = files?.filter(f => f.archived_at).length ?? 0
-  const shown = files ? filterFiles(files, filter, query, showArchived) : []
+  const shown = filterFiles(tab === 'files' ? fileList : prList, tab === 'files' ? filter : 'all', query, true)
   const own = shown.filter(f => !f.shared_from)
   const shared = shown.filter(f => f.shared_from)
-  const counts = (key: FileFilter) =>
-    (files ?? []).filter(f => (showArchived || !f.archived_at) && (key === 'all' || fileCategory(f) === key)).length
+  const recent = allFiles || query ? own : own.filter((f, i) => f.pinned || i < 10)
+  const openPrs = shown.filter(f => f.link?.state !== 'merged' && f.link?.state !== 'closed')
+  const closedPrs = shown.filter(f => f.link?.state === 'merged' || f.link?.state === 'closed')
+  const openCount = prList.filter(f => f.link?.state === 'open' || f.link?.state === 'draft').length
+  const counts = (key: FileFilter) => fileList.filter(f => key === 'all' || fileCategory(f) === key).length
 
-  const load = useCallback(
-    () =>
-      api
-        .attachments(sessionId)
-        .then(setFiles)
-        .catch(e => setError(String(e.message ?? e))),
-    [sessionId],
-  )
+  const load = useCallback(() => {
+    const request = ++requestId.current
+    return api
+      .attachments(sessionId, allChat || !tagsKey ? [] : tagsKey.split(','))
+      .then(list => {
+        if (request === requestId.current) setLoaded({ scope, files: list })
+      })
+      .catch(e => {
+        if (request === requestId.current) setError(String(e.message ?? e))
+      })
+  }, [sessionId, tagsKey, allChat])
   useEffect(() => {
     load()
+    return () => {
+      requestId.current++
+    }
   }, [load, refreshKey])
+  useEffect(() => {
+    setAllChat(false)
+    setAllFiles(false)
+    setSharedOpen(false)
+  }, [tagsKey, sessionId])
   useEffect(() => {
     setFilter('all')
     setQuery('')
@@ -211,9 +241,28 @@ export default function Files({
         </button>
         <input ref={input} type="file" multiple hidden onChange={e => uploadFiles(e.target.files)} />
       </div>
+      {tagsKey && (
+        <button
+          type="button"
+          className="px-3 py-2 text-left text-xs text-indigo-600"
+          onClick={() => setAllChat(v => !v)}
+        >
+          {allChat
+            ? `All in chat · In ${activeTags.map(t => tagLabels.find(x => x.slug === t)?.label || t).join(', ')}`
+            : `In ${activeTags.map(t => tagLabels.find(x => x.slug === t)?.label || t).join(', ')} · All in chat`}
+        </button>
+      )}
+      <div role="tablist" aria-label="Files and PRs" className="flex gap-2 px-3 py-2 text-sm">
+        <button type="button" role="tab" aria-selected={tab === 'files'} onClick={() => setTab('files')}>
+          Files · {fileList.length}
+        </button>
+        <button type="button" role="tab" aria-selected={tab === 'prs'} onClick={() => setTab('prs')}>
+          PRs · {openCount ? `${openCount} open` : prList.length}
+        </button>
+      </div>
       {!!files?.length && (
         <div className="space-y-2 border-b border-zinc-200 px-3 py-2 dark:border-zinc-800">
-          {files.length > 5 && (
+          {
             <input
               type="search"
               value={query}
@@ -222,21 +271,23 @@ export default function Files({
               aria-label="Search files"
               className="w-full rounded-md border border-zinc-300 bg-transparent px-2 py-1 text-sm dark:border-zinc-700"
             />
+          }
+          {tab === 'files' && (
+            <div role="tablist" aria-label="File types" className="flex flex-wrap gap-1">
+              {FILTERS.filter(f => f.key === 'all' || counts(f.key) > 0).map(f => (
+                <button
+                  key={f.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={filter === f.key}
+                  className={`rounded-full border px-2 py-0.5 text-xs ${filter === f.key ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'border-zinc-300 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-900'}`}
+                  onClick={() => setFilter(f.key)}
+                >
+                  {f.label} <span className="opacity-60">{counts(f.key)}</span>
+                </button>
+              ))}
+            </div>
           )}
-          <div role="tablist" aria-label="File types" className="flex flex-wrap gap-1">
-            {FILTERS.filter(f => f.key === 'all' || counts(f.key) > 0).map(f => (
-              <button
-                key={f.key}
-                type="button"
-                role="tab"
-                aria-selected={filter === f.key}
-                className={`rounded-full border px-2 py-0.5 text-xs ${filter === f.key ? 'border-indigo-400 bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300' : 'border-zinc-300 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-900'}`}
-                onClick={() => setFilter(f.key)}
-              >
-                {f.label} <span className="opacity-60">{counts(f.key)}</span>
-              </button>
-            ))}
-          </div>
         </div>
       )}
       <div
@@ -256,13 +307,53 @@ export default function Files({
           <p className="p-2 text-sm text-zinc-500">No files yet. Upload or drop files here; the bot can read them.</p>
         )}
         {files && !!files.length && !shown.length && <p className="p-2 text-sm text-zinc-500">No files match.</p>}
-        {section(own)}
-        {!!shared.length && (
+        {tab === 'files' ? (
           <>
-            <h3 className="px-2 pb-1 pt-3 text-xs font-medium uppercase tracking-wide text-zinc-500">
-              Shared with this chat
-            </h3>
-            {section(shared)}
+            {section(recent)}
+            {!allFiles && !query && (own.length > recent.length || shared.length > 0) && (
+              <button type="button" className="p-2 text-xs text-indigo-600" onClick={() => setAllFiles(true)}>
+                Show all files ({shown.length})
+              </button>
+            )}
+            {!!shared.length && (
+              <>
+                <button
+                  type="button"
+                  className="px-2 pt-3 text-xs text-zinc-500"
+                  aria-expanded={sharedOpen || !!query || allFiles}
+                  onClick={() => setSharedOpen(v => !v)}
+                >
+                  Shared from other chats ({shared.length}) {sharedOpen || query || allFiles ? '▾' : '▸'}
+                </button>
+                {(sharedOpen || query || allFiles) &&
+                  [...new Set(shared.map(f => f.shared_from!.session_id))].map(id => (
+                    <div key={id}>
+                      <h3 className="px-2 pt-2 text-xs text-zinc-500">
+                        {shared.find(f => f.shared_from?.session_id === id)?.shared_from?.label || 'Another chat'}
+                      </h3>
+                      {section(shared.filter(f => f.shared_from?.session_id === id))}
+                    </div>
+                  ))}
+              </>
+            )}
+          </>
+        ) : (
+          <>
+            {!!openPrs.length && <h3 className="p-2 text-xs text-zinc-500">Open / Draft</h3>}
+            {section(openPrs)}
+            {!!closedPrs.length && (
+              <>
+                <button
+                  type="button"
+                  className="p-2 text-xs text-zinc-500"
+                  aria-expanded={closedOpen || !!query}
+                  onClick={() => setClosedOpen(v => !v)}
+                >
+                  Merged &amp; closed ({closedPrs.length}) {closedOpen || query ? '▾' : '▸'}
+                </button>
+                {(closedOpen || query) && section(closedPrs)}
+              </>
+            )}
           </>
         )}
         {archivedCount > 0 && (

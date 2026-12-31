@@ -177,6 +177,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
   const [sentFiles, setSentFiles] = useState<Outgoing[]>([])
   // The chat's files, so the transcript can show the ones a bot made where it made them.
   const [files, setFiles] = useState<AttachmentFile[]>([])
+  const [filesTagKey, setFilesTagKey] = useState('')
   const [uploading, setUploading] = useState(false)
   const [illustration, setIllustration] = useState<IllustrationResult | null>(null)
   // A turn a worker is running: what was sent, and how the calls and messages looked then.
@@ -512,13 +513,18 @@ export function Chat({ onChange }: { onChange: () => void }) {
     if (!messageCount) return
     let current = true
     api
-      .attachments(id)
-      .then(list => current && setFiles(list))
+      .attachments(id, activeTagsKey ? activeTagsKey.split(',') : [])
+      .then(list => {
+        if (current) {
+          setFiles(list)
+          setFilesTagKey(activeTagsKey)
+        }
+      })
       .catch(() => undefined)
     return () => {
       current = false
     }
-  }, [id, messageCount, prKey])
+  }, [id, messageCount, prKey, activeTagsKey])
 
   // A thread's generated title arrives after it starts; show it in the sidebar too.
   const title = detail?.session.title
@@ -1303,7 +1309,7 @@ export function Chat({ onChange }: { onChange: () => void }) {
               calls={detail.calls}
               compactions={detail.compactions}
               sessionId={detail.session.id}
-              files={files}
+              files={filesTagKey === activeTagsKey ? files : []}
               complete={!detail.has_more}
               sent={detail.sent}
               workers={detail.workers}
@@ -1629,6 +1635,8 @@ export function Chat({ onChange }: { onChange: () => void }) {
         <Files
           sessionId={id}
           refreshKey={files}
+          activeTags={activeTags}
+          tagLabels={messageTags.map(t => ({ slug: t.slug, label: t.label }))}
           onPinsChanged={() => setPinsKey(k => k + 1)}
           onClose={() => toggleFiles(false)}
           onView={pin => {

@@ -1153,6 +1153,24 @@ def test_history_of_a_restricted_origin_is_unreadable_to_unrestricted_bots(user)
     sources = {s.session.pk for s in devbox.history_sources(plain)}
     assert tainted.pk not in sources and plain.pk in sources
 
+    # An explicit reference cannot pierce the source session's privacy pool.
+    from django_ergo.bots.messaging import shared_file
+    from django_ergo.conversation.attachments import save_session_file
+    from django_ergo.conversation.models import ThreadMessage
+    from django_ergo.plugins.attachments import AttachmentsPlugin
+
+    row = save_session_file(tainted, "pool.txt", b"private", media_type="text/plain")
+    ThreadMessage.objects.create(
+        sender_session=tainted,
+        recipient_session=plain,
+        text="shared",
+        metadata={"attachments": [shared_file(row)]},
+    )
+    plugin = AttachmentsPlugin(devbox, {})
+    plugin.on_load()
+    with pytest.raises(ValueError, match="No file"):
+        plugin.file_for(devbox.tool_context(plain), str(row.pk))
+
 
 @pytest.mark.django_db
 def test_web_search_refuses_llm_backends_for_restricted_origins(monkeypatch):
