@@ -1,8 +1,5 @@
 """Actual installed voice SDK constructors, without sessions or provider requests."""
 
-from types import SimpleNamespace
-
-import pytest
 from django.test import override_settings
 
 from ergonaut.api import voice
@@ -15,39 +12,6 @@ def test_composer_missing_explicit_key_is_disabled(monkeypatch, settings):
         assert not voice._enabled()
         monkeypatch.setenv("VOICE_ONLY", "voice-fake")
         assert voice._enabled()
-
-
-@pytest.mark.asyncio
-async def test_text_bridge_tts_uses_elevenlabs_key_and_refuses_missing_key(monkeypatch):
-    pytest.importorskip("livekit.plugins.elevenlabs")
-    from ergonaut import realtime_voice_text_bridge as bridge
-
-    monkeypatch.setattr(
-        bridge,
-        "media_scope",
-        lambda *_: (
-            None,
-            {
-                "tts_provider": "elevenlabs",
-                "tts_model": "eleven_flash_v2_5",
-                "tts_voice": "JBFqnCBsd6RMkjVDRZzb",
-            },
-        ),
-    )
-    monkeypatch.setattr(bridge.silero.VAD, "load", lambda **_: None)
-
-    def stop_before_session(**_):
-        raise RuntimeError("offline constructor check")
-
-    monkeypatch.setattr(bridge, "AgentSession", stop_before_session)
-
-    monkeypatch.setenv("ELEVENLABS_API_KEY", "eleven-fake-key")
-    with pytest.raises(RuntimeError, match="offline constructor check"):
-        await bridge.text_voice_session(SimpleNamespace(), "offline", "offline", {})
-
-    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
-    with pytest.raises(ValueError, match="ELEVENLABS_API_KEY"):
-        await bridge.text_voice_session(SimpleNamespace(), "offline", "offline", {})
 
 
 def test_host_services_keep_selected_credentials_but_command_children_do_not(monkeypatch):

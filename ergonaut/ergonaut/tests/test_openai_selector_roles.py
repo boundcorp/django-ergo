@@ -14,7 +14,7 @@ HERE = Path(__file__).resolve().parent
 ERGONAUT = HERE.parents[1]
 SRC = ERGONAUT.parent / "src"
 ORG, OLD = "BOUNDCORP_ORG_OPENAI_KEY", "OPENAI_API_KEY"
-CONSUMER_ROLES = ["web", "celery", "bots", "bot-tasks", "voice-bridge"]
+CONSUMER_ROLES = ["web", "celery", "bots", "bot-tasks"]
 
 
 def probe(env_extra, role, *, prepare_home=None):

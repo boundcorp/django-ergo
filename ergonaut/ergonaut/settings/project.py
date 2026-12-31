@@ -51,28 +51,6 @@ VOICE_TRANSCRIPTION_TIMEOUT = float(os.environ.get("VOICE_TRANSCRIPTION_TIMEOUT"
 VOICE_TRANSCRIPTION_PER_MINUTE = int(os.environ.get("VOICE_TRANSCRIPTION_PER_MINUTE", "5"))
 VOICE_TRANSCRIPTION_PER_DAY = int(os.environ.get("VOICE_TRANSCRIPTION_PER_DAY", "100"))
 
-# Hosted realtime voice is independent of composer transcription and opt-in.
-# REALTIME_VOICE_ENABLED is the kill switch (web and bridge read it at startup);
-# REALTIME_VOICE_USERS lists the usernames (comma-separated, exact) who may use it.
-# An empty list allows nobody.
-REALTIME_VOICE_ENABLED = env_variable_truthy("REALTIME_VOICE_ENABLED")
-REALTIME_VOICE_STANDBY_ENABLED = env_variable_truthy("REALTIME_VOICE_STANDBY_ENABLED")
-REALTIME_VOICE_USERS = {name.strip() for name in os.environ.get("REALTIME_VOICE_USERS", "").split(",") if name.strip()}
-REALTIME_VOICE_ROOM_PREFIX = os.environ.get("REALTIME_VOICE_ROOM_PREFIX", "voice-")
-REALTIME_VOICE_AGENT_NAME = os.environ.get("REALTIME_VOICE_AGENT_NAME", "ergo-voice")
-LIVEKIT_URL = os.environ.get("LIVEKIT_URL", "")
-LIVEKIT_API_KEY = os.environ.get("LIVEKIT_API_KEY", "")
-LIVEKIT_API_SECRET = os.environ.get("LIVEKIT_API_SECRET", "")
-# Mode B TTS provider configuration (defaults to ElevenLabs Flash v2.5 using ELEVENLABS_API_KEY).
-REALTIME_VOICE_TTS_PROVIDER = (
-    os.environ.get("REALTIME_VOICE_TTS_PROVIDER", "elevenlabs").strip().lower() or "elevenlabs"
-)
-REALTIME_VOICE_TTS_MODEL = (
-    os.environ.get("REALTIME_VOICE_TTS_MODEL", "eleven_flash_v2_5").strip() or "eleven_flash_v2_5"
-)
-REALTIME_VOICE_TTS_VOICE = (
-    os.environ.get("REALTIME_VOICE_TTS_VOICE", "JBFqnCBsd6RMkjVDRZzb").strip() or "JBFqnCBsd6RMkjVDRZzb"
-)
 RUNPOD_ACCOUNTS_FILE = os.environ.get("RUNPOD_ACCOUNTS_FILE", "")
 # Authenticated Studio-to-Ergonaut render bridge (docs/studio-render-bridge-contract.md).
 # Fail-closed by default: disabled unless explicitly enabled with digest-only verifiers,

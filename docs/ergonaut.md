@@ -57,54 +57,14 @@ punctuation removed, spaces replaced by hyphens, and duplicate IDs suffixed
 absolute HTTP, HTTPS, and mail links open separately. Downloading always uses
 the original file and the existing attachment access controls.
 
-## Realtime voice calls
+## Thread options
 
-The originating thread's options → **Voice call** opens its dedicated page.
-Opening it does not capture a microphone; Start/Resume are explicit, and an
-active call survives in-tab navigation. End call stops voice, not accepted
-background work. Healthy calls have no fixed application maximum duration.
-The desktop panel and mobile drawer group Conversation (voice/files),
-Model & reasoning, Thread data (export) and Thread lifecycle (resolve).
-Resolve explicitly completes the thread after checking that no workers,
-approvals or messages are pending; stop or finish pending work first. Direct
-user replies reopen it. Bot routing requires `intent=followup` for the same
-outcome or `intent=new_work` with a stable request key for a fresh top-level
-task; delayed reports are recorded without reopening completed work (see
-[bots](bots.md)). Idle archival remains resumable by ordinary messages.
-Resolve is separated and danger-styled. Rename and pins remain in thread details. Keyboard focus enters
-the panel/dialog and Escape returns it.
+The desktop panel and mobile drawer group files, model and reasoning, thread data,
+and thread lifecycle. Resolve completes the thread after checking pending work;
+direct user replies reopen it. See [bots](bots.md) for routing and follow-up behavior.
 
-Before connecting, choose **Native live voice** (default) or **Text assistant +
-speech**. The alternate transcribes finalized utterances into durably identified
-normal originating-thread requests and speaks verified results; each new turn
-submits automatically. Speaking interrupts audio, not accepted work. The mode
-cannot change during a call or manual resume. Alternate Start remains disabled
-with an actionable reason until the existing STT integration, explicit supported
-TTS model/voice and separate exact owner/chat/bot media-cost consent are configured.
-Native interpreter consent does not authorize additional STT/TTS spending.
-See [alternate setup, prices and release gates](realtime-voice.md#optional-text-assistant-speech-pipeline--draft-not-activated).
-
-
-Start call joins voice and requests microphone access. **Enable sound** is
-different: it stays visible while connected until the browser confirms the
-assistant's audio is playing, and unlocks sound on the existing call
-without joining again or changing capture. If the assistant speaks while
-playback is not confirmed, the page shows an alert. Mute/Unmute
-controls the microphone separately. The conversation and actionable failures/
-normal approval links remain upfront; IDs, transport/provider/playback details,
-route settings and runtime events are under **Diagnostics**.
-
-**Collect route diagnostics** is user-triggered and local: it reads existing
-element/capture state and redacted browser capabilities, never device IDs or
-names, and never opens capture/a room. Physical Bluetooth output stays unknown.
-The known handset is Android; browser-specific output restrictions and
-communication-versus-media routing must not be presented as user setup errors.
-
-Normal Boundcorp task execution is separate from the experimental API-only
-read budget. Its successor policy is default-off, exact-chat/owner/bot scoped,
-requires distinct reviewed normal-task-cost authorization, and preserves the
-existing normal action approval UI. Voice speech does not approve actions.
-See [release evidence, limits and policy contract](realtime-voice.md).
+Realtime voice calls have been retired. Historical call records remain in the database;
+composer dictation continues to use the microphone described below.
 
 ## Voice input
 

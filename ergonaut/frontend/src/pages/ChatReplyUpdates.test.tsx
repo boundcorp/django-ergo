@@ -19,6 +19,7 @@ const original = {
   models: api.models,
   pins: api.pins,
   setReplyUpdates: api.setReplyUpdates,
+  voiceConfig: api.voiceConfig,
 }
 
 class FakeObserver {
@@ -255,6 +256,19 @@ test('an update arriving while following keeps following', async () => {
   live(revised)
   expect(bubble().textContent).toContain('Half done')
   expect(scrolls.length).toBeGreaterThan(before)
+})
+
+test('composer dictation remains available without the live voice call option', async () => {
+  api.voiceConfig = async () => ({ enabled: true, max_duration: 60 })
+  api.session = async () => detail('thread', start, false)
+  api.attachments = async () => []
+  await mount()
+  expect(container.querySelector('[aria-label^="Record voice message."]')).not.toBeNull()
+  await act(async () => {
+    ;(container.querySelector('[data-options-button]') as HTMLButtonElement).click()
+  })
+  expect(container.textContent).not.toContain('Voice call')
+  expect(container.querySelector('a[href$="/voice"]')).toBeNull()
 })
 
 test('the thread options switch reply updates for this chat', async () => {

@@ -66,21 +66,6 @@ RUN uv venv /app/.venv \
     && uv pip install --no-cache-dir -r requirements.freeze.txt
 
 #
-# Voice Bridge Dependencies Stage
-# Realtime voice bridge environment: the same pinned packages, except the bridge's
-# LiveKit agents need OpenAI SDK 3 (and newer redis/Pillow), which Ergo's own
-# environment can't take. The voice-bridge Deployment runs
-# /app/.voice-venv/bin/python -m ergonaut.realtime_voice_bridge start; nothing
-# else uses it.
-FROM deps AS voice-deps
-
-COPY ergonaut/realtime-voice-requirements.txt /app/
-RUN grep -vE '^(openai|redis|pillow)==' requirements.freeze.txt > /tmp/voice-base.txt \
-    && uv venv /app/.voice-venv \
-    && uv pip install --python /app/.voice-venv/bin/python --no-cache-dir \
-        -r /tmp/voice-base.txt -r realtime-voice-requirements.txt
-
-#
 # Developer Stage
 FROM base AS dev
 
@@ -226,7 +211,6 @@ WORKDIR /app
 RUN mkdir -p /app/static/uploads && chmod 777 /app/static/uploads
 
 COPY --from=deps /app/.venv /app/.venv
-COPY --from=voice-deps /app/.voice-venv /app/.voice-venv
 COPY --from=frontend /app/ergonaut/frontend/dist /app/frontend/dist
 
 # Ergo, from this repo. Its dependencies are already in the virtualenv except
@@ -234,7 +218,6 @@ COPY --from=frontend /app/ergonaut/frontend/dist /app/frontend/dist
 COPY pyproject.toml setup.py README.md HISTORY.md /ergo/
 COPY src/ /ergo/src/
 RUN uv pip install --no-cache-dir "/ergo[legacy,bots,browser,images,observability,telegram,prometheus]" \
-    && uv pip install --python /app/.voice-venv/bin/python --no-cache-dir --no-deps /ergo \
     && rm -rf /ergo
 
 COPY ergonaut/pyproject.toml ergonaut/README.md ergonaut/manage.py ergonaut/build_frontend.py ergonaut/build_backend.py /app/
@@ -246,9 +229,7 @@ COPY ergonaut/ergonaut/ /app/ergonaut
 # which as root would add a `pgserver` user and take uid 1000.
 RUN useradd --uid 1000 --user-group --home-dir /home/dev --no-create-home --shell /bin/bash dev
 RUN uv pip install --no-cache-dir --no-deps -e . \
-    && uv pip install --python /app/.voice-venv/bin/python --no-cache-dir --no-deps -e . \
-    && DATABASE_URL=postgres://build@localhost/build python manage.py collectstatic --noinput \
-    && DATABASE_URL=postgres://build@localhost/build DJANGO_SETTINGS_MODULE=ergonaut.settings.project /app/.voice-venv/bin/python -c "import django, httpx, openai, redis.asyncio; from livekit import api, rtc; from livekit.plugins import elevenlabs, silero; django.setup(); import ergonaut.realtime_voice_bridge, ergonaut.runtime_report; from django_ergo.conversation.attachments import openai_transcription"
+    && DATABASE_URL=postgres://build@localhost/build python manage.py collectstatic --noinput
 
 # The django-ergo commit this image was built from; `ergonaut upgrade` compares
 # it with the newest release. CI passes the pushed commit.

@@ -29,7 +29,6 @@ api.session = async () => detail
 api.attachments = async () => []
 api.pins = async () => []
 api.models = async () => ({ models: [], default: '', default_engine_type: '' })
-api.realtimeVoiceConfig = async () => ({ enabled: false })
 
 api.voiceConfig = async () => ({ enabled: false, max_duration: 0 })
 api.sessionUsage = async () => ({ until: '', hours: [], thread_tokens: 0, agent_tokens: 0, agent_usage_complete: false, agent_usage_coverage: { status: 'partial', excluded: ['orca', 'native_session', 'legacy'], collection: 'periodic', zero_is_conclusive: false } })
