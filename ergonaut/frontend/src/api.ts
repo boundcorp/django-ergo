@@ -1122,11 +1122,18 @@ function csrfToken(): string {
   return document.cookie.match(/(?:^|; )csrftoken=([^;]+)/)?.[1] ?? ''
 }
 
-async function request<T>(method: string, path: string, body?: unknown, keepalive = false): Promise<T> {
+async function request<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  keepalive = false,
+  signal?: AbortSignal,
+): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method,
     credentials: 'same-origin',
     keepalive,
+    signal,
     headers: {
       'Content-Type': 'application/json',
       ...(method === 'GET' ? {} : { 'X-CSRFToken': csrfToken() }),
@@ -1169,10 +1176,12 @@ async function transcribeVoice(
   id: string,
   audio: Blob,
   signal: AbortSignal,
-  options?: { contextScope?: 'session' | 'bot_only' },
+  options?: { contextScope?: 'session' | 'bot_only'; validDraft?: string; trailingHotword?: string },
 ): Promise<{ text: string }> {
   const form = new FormData()
   form.append('audio', audio, 'recording')
+  if (options?.trailingHotword) form.append('trailing_hotword', options.trailingHotword)
+  if (options?.validDraft !== undefined) form.append('valid_draft', options.validDraft)
   if (options?.contextScope === 'bot_only') form.append('context_scope', 'bot_only')
   const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/voice`, {
     method: 'POST',
@@ -1227,7 +1236,38 @@ export type IllustrationJob = {
 
 export type ApiKey = { id: string; name: string; hint: string; created_at: string; last_used_at: string | null }
 
+export type VoiceHotword = {
+  phrase: string
+  action: 'send' | 'clear' | 'undo' | 'stop' | 'newline' | 'text' | 'prefix'
+  text?: string
+}
+export type VoicePreferences = { corrective_pass_enabled: boolean; hotwords: VoiceHotword[] }
+export type VoicePhrase = {
+  category: 'valid' | 'hotword_command' | 'interruption' | 'irrelevant'
+  confidence: number
+  cleaned_text: string
+  matched_hotword: string | null
+  action: string | null
+  reason: string
+}
+
 export const api = {
+  voicePreferences: () => request<VoicePreferences>('GET', '/voice/preferences'),
+  saveVoicePreferences: (value: VoicePreferences) => request<VoicePreferences>('PUT', '/voice/preferences', value),
+  classifyVoicePhrase: (
+    session_id: string,
+    phrase: string,
+    recent_phrases: string[],
+    hotwords: VoiceHotword[],
+    signal?: AbortSignal,
+  ) =>
+    request<VoicePhrase>(
+      'POST',
+      '/voice/classify-phrase',
+      { session_id, phrase, recent_phrases, hotwords },
+      false,
+      signal,
+    ),
   apiKeys: () => request<ApiKey[]>('GET', '/auth/keys'),
   createApiKey: (name: string) => request<ApiKey & { key: string }>('POST', '/auth/keys', { name }),
   revokeApiKey: (id: string) => request<{ ok: boolean }>('DELETE', `/auth/keys/${id}`),

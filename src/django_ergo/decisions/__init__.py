@@ -107,6 +107,7 @@ from django_ergo.decisions.thread_tagger import aclassify_thread_tags
 from django_ergo.decisions.thread_tagger import build_thread_tag_questions
 from django_ergo.decisions.thread_tagger import classify_thread_tags
 from django_ergo.decisions.thread_tagger import classify_threads_batch
+from django_ergo.decisions.transcript_phrase import TranscriptPhraseClassifierDecision
 from django_ergo.decisions.types import BinaryAnswer
 from django_ergo.decisions.types import BinaryQuestion
 from django_ergo.decisions.types import ChoiceAnswer
@@ -243,6 +244,7 @@ __all__ = [
     "ThreadAutoTaggerDecision",
     "ThreadTagCandidate",
     "ThreadTagPrediction",
+    "TranscriptPhraseClassifierDecision",
     "WorkerLivenessClassifierDecision",
     "WorkerLivenessResult",
     "aclassify_message_tags",

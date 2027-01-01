@@ -96,6 +96,8 @@ class VoiceRateLimit(models.Model):
     """Per-user fixed-window transcription counters; no audio or transcript is stored."""
 
     user = models.OneToOneField(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, primary_key=True)
+    classify_minute = models.BigIntegerField(default=0)
+    classify_count = models.PositiveIntegerField(default=0)
     minute = models.BigIntegerField(default=0)
     minute_count = models.PositiveIntegerField(default=0)
     day = models.BigIntegerField(default=0)

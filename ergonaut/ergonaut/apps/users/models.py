@@ -13,6 +13,7 @@ class User(TimestampMixin, MediumIDMixin, AbstractUser):
     account_type = models.CharField(max_length=50, choices=AccountTypes.choices, default=AccountTypes.STAFF)
     # Read by Ergo bots: the current time in context and Telegram routing.
     timezone = models.CharField(max_length=64, blank=True, default="")
+    voice_preferences = models.JSONField(default=dict, blank=True)
     telegram_id = models.BigIntegerField(null=True, blank=True, unique=True)
 
     def __str__(self):
