@@ -65,6 +65,7 @@ def test_direct_adapters_fenced_after_activation(monkeypatch):
 
     from django_ergo.conversation import video
     from django_ergo.conversation.engines.fireworks_api import FireworksAPIEngine
+    from django_ergo.conversation.inference_policy import PolicyError
     from django_ergo.plugins.web_search import WebSearchError
     from django_ergo.plugins.web_search import WebSearchPlugin
 
@@ -77,8 +78,12 @@ def test_direct_adapters_fenced_after_activation(monkeypatch):
         video.Gemini("fake")._request("GET", "https://example.invalid")
     with pytest.raises(WebSearchError, match="activated"):
         WebSearchPlugin.__new__(WebSearchPlugin)._search_anthropic("test", 1)
-    with pytest.raises(spend_guard.SpendDenied, match="activated"):
-        async_to_sync(FireworksAPIEngine._create_completion)(object(), {})
+    # Private Fireworks dispatch remains available with a valid private grant.
+    # Activation does not authorize an ungranted request.
+    engine = FireworksAPIEngine.__new__(FireworksAPIEngine)
+    engine._grant = None
+    with pytest.raises(PolicyError, match="No valid private-inference grant"):
+        async_to_sync(engine._create_completion)({})
     assert not calls
 
 

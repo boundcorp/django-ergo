@@ -419,7 +419,8 @@ _lock = threading.Lock()
 def get_metrics(prefix=None, registry=None):
     prefix = (prefix or get_metric_prefix()).replace("-", "_")
     registry = REGISTRY if registry is None else registry
-    key = (prefix, id(registry))
+    # Retain the registry itself: a discarded registry's id may be reused.
+    key = (prefix, registry)
     with _lock:
         if key not in _cache:
             _cache[key] = MetricSet(prefix, registry)
