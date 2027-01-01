@@ -1,0 +1,2019 @@
+{
+  "functions": [
+    "page_start",
+    "page_end_around",
+    "calls_in",
+    "calls_at_sequences",
+    "workers_out",
+    "prs_by_url",
+    "thread_summary",
+    "sent_out",
+    "session_prs",
+    "registry",
+    "schedules_out",
+    "tables_out",
+    "bot_table",
+    "_cell",
+    "table_rows",
+    "pages_out",
+    "jobs_out",
+    "get_bot",
+    "require_admin_for_risky_tools",
+    "uuid_or_404",
+    "attach_attention",
+    "_blocking_attention_items",
+    "_attention_waiting_for",
+    "needs_attention",
+    "own_attention",
+    "started_by",
+    "session_out",
+    "waiting_for",
+    "bucket",
+    "threads_by_status",
+    "attach_prs",
+    "resolution",
+    "with_open_counts",
+    "requests_out",
+    "error_out",
+    "_non_bool_int",
+    "_normalize_context_sections",
+    "_normalize_context_native_messages",
+    "_normalize_context_compaction",
+    "_build_context_out",
+    "context_out",
+    "call_out",
+    "visible_sessions",
+    "navigation_sessions",
+    "debug_shortcut_available",
+    "get_session",
+    "report_work",
+    "list_bots",
+    "chats_out",
+    "search_sessions",
+    "list_sessions",
+    "list_active_workers",
+    "open_root",
+    "open_chat",
+    "_tools_and_skills",
+    "skills_out",
+    "bot_detail",
+    "bot_tag_hints",
+    "bot_message_tags",
+    "new_thread",
+    "provisional_title",
+    "_session_message_catalog",
+    "_normalize_message_tag_query",
+    "_serialize_history_message",
+    "session_detail",
+    "list_session_messages",
+    "_message_visibility_predicates",
+    "session_message_tag_inventory",
+    "recurring_wake_session",
+    "list_recurring_wakes",
+    "control_recurring_wake",
+    "debug_shortcut",
+    "worker_log",
+    "_authorized_call",
+    "call_detail",
+    "call_context",
+    "compaction_detail",
+    "latest_turn",
+    "queue_and_report",
+    "request_auth_method",
+    "send_message",
+    "stop_turn",
+    "unsend_message",
+    "retry_model_for",
+    "resume_session",
+    "dismiss_call",
+    "record_authenticated_approval",
+    "answer_approval",
+    "revalidate_approval",
+    "models_out",
+    "pool_models_out",
+    "legacy_models_out",
+    "private_models_out",
+    "check_model",
+    "bot_models",
+    "routing_out",
+    "compile_routing_text",
+    "routing",
+    "refresh_routing",
+    "save_routing",
+    "reset_routing",
+    "set_session_model",
+    "set_session_effort",
+    "close_session",
+    "rename_session",
+    "set_session_permanent",
+    "set_reply_updates",
+    "pin_session",
+    "_session_tag_hints",
+    "set_session_tags",
+    "patch_session_tags",
+    "set_message_tagging",
+    "set_one_message_tags",
+    "patch_one_message_tags",
+    "remove_one_message_tag",
+    "bot_kbs",
+    "list_kbs",
+    "read_kb_article",
+    "has_preview",
+    "thumbnail_url",
+    "attachment_out",
+    "shared_attachments",
+    "_is_uuid",
+    "visible_attachment",
+    "list_attachments",
+    "upload_attachment",
+    "page_response",
+    "render_or_error",
+    "record_page_action",
+    "page_title",
+    "ask_page_action",
+    "run_page_action",
+    "page_action_call",
+    "author_avatar",
+    "ranged_response",
+    "download_attachment",
+    "attachment_thumbnail",
+    "video_frame",
+    "pin_attachment",
+    "delete_attachment",
+    "session_pins",
+    "bot_errors",
+    "all_pins",
+    "bot_file",
+    "bot_asset",
+    "folder_file_response",
+    "bot_root",
+    "hidden",
+    "shown",
+    "proposal_view",
+    "in_folder",
+    "bot_tree",
+    "as_text",
+    "bot_source",
+    "bot_proposals",
+    "change_manager",
+    "require_admin",
+    "bot_changes",
+    "bot_change_diff",
+    "merge_bot_change",
+    "close_bot_change",
+    "discard_bot_draft"
+  ],
+  "classes": [
+    "ChatOut",
+    "MessageTagDefOut",
+    "MessageTagOut",
+    "MessageTagsOut",
+    "BotMessageTagsOut",
+    "SessionMessageTagInventoryOut",
+    "BotOut",
+    "ToolOut",
+    "SkillOut",
+    "TagValueHintOut",
+    "TagKeyHintOut",
+    "TagHintsOut",
+    "ThreadTagOut",
+    "SessionTagsOut",
+    "BotDetailOut",
+    "SessionOut",
+    "SessionSearchOut",
+    "RequestOut",
+    "MessageOut",
+    "CallOut",
+    "CallDetailOut",
+    "SessionDetailOut",
+    "NewThreadIn",
+    "ModelIn",
+    "EffortIn",
+    "MessageIn",
+    "ApprovalIn",
+    "RevalidatePendingIn",
+    "TurnOut",
+    "SpokeReportIn",
+    "RecurringWakeControlIn",
+    "RoutingIn",
+    "RenameSessionIn",
+    "PermanentSessionIn",
+    "ReplyUpdatesIn",
+    "PinSessionIn",
+    "SetTagsIn",
+    "PatchTagsIn",
+    "MessageTaggingIn",
+    "SetMessageTagsIn",
+    "PatchMessageTagsIn",
+    "KBArticleOut",
+    "KBOut",
+    "KBArticleDetailOut",
+    "AttachmentOut",
+    "PageActionIn",
+    "PinIn",
+    "PullRequestOut",
+    "ChangesOut"
+  ],
+  "exports": [
+    "ADMIN_ONLY_PLUGINS",
+    "Any",
+    "ApprovalIn",
+    "AttachmentOut",
+    "Bot",
+    "BotDetailOut",
+    "BotMessageTagsOut",
+    "BotOut",
+    "CARD_STATUS",
+    "CallDetailOut",
+    "CallOut",
+    "Case",
+    "ChangesOut",
+    "CharField",
+    "ChatOut",
+    "Coalesce",
+    "ConversationAttachment",
+    "ConversationSession",
+    "Count",
+    "ERROR_KINDS",
+    "EffortIn",
+    "Exists",
+    "FIREWORKS_KEY_ENV",
+    "File",
+    "FileResponse",
+    "GITHUB_PR",
+    "Greatest",
+    "HttpError",
+    "HttpResponse",
+    "KBArticleDetailOut",
+    "KBArticleOut",
+    "KBOut",
+    "KeyTextTransform",
+    "Literal",
+    "Lower",
+    "MAX_SOURCE_BYTES",
+    "MAX_TABLE_PAGE",
+    "MAX_TOKENS_RESUME_NOTE",
+    "MAX_TREE_FILES",
+    "MessageBlock",
+    "MessageIn",
+    "MessageOut",
+    "MessageTagCatalog",
+    "MessageTagDefOut",
+    "MessageTagOut",
+    "MessageTaggingIn",
+    "MessageTagsOut",
+    "ModelIn",
+    "NewThreadIn",
+    "NullIf",
+    "OPEN_REQUESTS",
+    "OuterRef",
+    "PAGE_MESSAGES",
+    "PageActionIn",
+    "Param",
+    "PatchMessageTagsIn",
+    "PatchTagsIn",
+    "PermanentSessionIn",
+    "PinIn",
+    "PinSessionIn",
+    "PolicyError",
+    "PullRequestOut",
+    "Q",
+    "Query",
+    "RANGE_CHUNK",
+    "RESUMABLE",
+    "RESUME_NOTE",
+    "RecurringWakeControlIn",
+    "RenameSessionIn",
+    "ReplyUpdatesIn",
+    "RequestOut",
+    "RevalidatePendingIn",
+    "Router",
+    "RoutingIn",
+    "SANDBOXED",
+    "Schema",
+    "SessionDetailOut",
+    "SessionMessage",
+    "SessionMessageTagInventoryOut",
+    "SessionOut",
+    "SessionSearchOut",
+    "SessionSource",
+    "SessionTagsOut",
+    "SetMessageTagsIn",
+    "SetTagsIn",
+    "SkillOut",
+    "SpokeReportIn",
+    "StrIndex",
+    "StructuredCall",
+    "Subquery",
+    "Substr",
+    "THUMBNAIL_SIDE",
+    "TREE_SKIP_DIRS",
+    "TagError",
+    "TagHints",
+    "TagHintsOut",
+    "TagKeyHintOut",
+    "TagValueHintOut",
+    "ThreadMessage",
+    "ThreadTagOut",
+    "ToolOut",
+    "TurnOut",
+    "UploadedFile",
+    "VIDEO_DEMUXERS",
+    "Value",
+    "When",
+    "Worker",
+    "_CONTEXT_PREFIXES",
+    "_PYTHON_WHITESPACE",
+    "_attention_waiting_for",
+    "_authorized_call",
+    "_blocking_attention_items",
+    "_build_context_out",
+    "_cell",
+    "_is_uuid",
+    "_message_visibility_predicates",
+    "_non_bool_int",
+    "_normalize_context_compaction",
+    "_normalize_context_native_messages",
+    "_normalize_context_sections",
+    "_normalize_message_tag_query",
+    "_serialize_history_message",
+    "_session_message_catalog",
+    "_session_tag_hints",
+    "_tools_and_skills",
+    "active_message_tag_entries",
+    "active_tag_entries",
+    "aget_object_or_404",
+    "all_pins",
+    "annotations",
+    "answer_approval",
+    "archival",
+    "as_aware",
+    "as_text",
+    "ask_page_action",
+    "asset_urls",
+    "async_to_sync",
+    "asyncio",
+    "attach_attention",
+    "attach_prs",
+    "attachment_out",
+    "attachment_thumbnail",
+    "author_avatar",
+    "bot_asset",
+    "bot_change_diff",
+    "bot_changes",
+    "bot_detail",
+    "bot_errors",
+    "bot_file",
+    "bot_kbs",
+    "bot_message_tags",
+    "bot_models",
+    "bot_proposals",
+    "bot_root",
+    "bot_source",
+    "bot_table",
+    "bot_tag_hints",
+    "bot_tree",
+    "bucket",
+    "call_context",
+    "call_detail",
+    "call_out",
+    "calls_at_sequences",
+    "calls_in",
+    "change_manager",
+    "chats_out",
+    "check_model",
+    "close_bot_change",
+    "close_session",
+    "compaction_detail",
+    "compile_routing_text",
+    "connection",
+    "context_out",
+    "control_recurring_wake",
+    "datetime",
+    "debug_shortcut",
+    "debug_shortcut_available",
+    "delete_attachment",
+    "discard_bot_draft",
+    "dismiss_call",
+    "download_attachment",
+    "error_out",
+    "field_validator",
+    "filter_sessions",
+    "folder_file_response",
+    "get_bot",
+    "get_session",
+    "get_todos",
+    "has_preview",
+    "hidden",
+    "in_folder",
+    "jobs_out",
+    "latest_turn",
+    "legacy_models_out",
+    "list_active_workers",
+    "list_attachments",
+    "list_bots",
+    "list_kbs",
+    "list_recurring_wakes",
+    "list_session_messages",
+    "list_sessions",
+    "logger",
+    "logging",
+    "may_use",
+    "merge_bot_change",
+    "messaging",
+    "models_out",
+    "navigation_sessions",
+    "needs_attention",
+    "new_thread",
+    "notify",
+    "open_chat",
+    "open_root",
+    "os",
+    "own_attention",
+    "page_action_call",
+    "page_end_around",
+    "page_response",
+    "page_start",
+    "page_title",
+    "pages_out",
+    "parse_datetime",
+    "patch_one_message_tags",
+    "patch_session_tags",
+    "peek_inbox",
+    "pending_wakes",
+    "pin_attachment",
+    "pin_session",
+    "pool_models_out",
+    "private_models_out",
+    "proposal_view",
+    "provisional_title",
+    "prs_by_url",
+    "pull_request_out",
+    "pull_request_urls",
+    "queue_and_report",
+    "queue_message",
+    "queue_turn",
+    "ranged_response",
+    "re",
+    "read_kb_article",
+    "record_authenticated_approval",
+    "record_page_action",
+    "recover_stopped_session",
+    "recurring_wake_session",
+    "recurring_wakes",
+    "refresh_routing",
+    "registry",
+    "remove_one_message_tag",
+    "rename_session",
+    "render_or_error",
+    "report_work",
+    "request_auth_method",
+    "request_phase",
+    "request_stop",
+    "requests_out",
+    "require_admin",
+    "require_admin_for_risky_tools",
+    "reset_routing",
+    "resolution",
+    "resume_session",
+    "retry_model_for",
+    "revalidate_approval",
+    "revalidate_pending",
+    "roles",
+    "router",
+    "routing",
+    "routing_out",
+    "run_page_action",
+    "save_routing",
+    "save_session_file",
+    "schedules_out",
+    "scrubbed_env",
+    "search_sessions",
+    "send_message",
+    "sent_out",
+    "session_detail",
+    "session_message_tag_inventory",
+    "session_out",
+    "session_pins",
+    "session_prs",
+    "set_message_tagging",
+    "set_message_tags",
+    "set_one_message_tags",
+    "set_reply_updates",
+    "set_session_effort",
+    "set_session_model",
+    "set_session_permanent",
+    "set_session_tags",
+    "set_tags",
+    "settings",
+    "shared_attachments",
+    "shown",
+    "skills_out",
+    "slugify_tag_value",
+    "started_by",
+    "stop_turn",
+    "sync_to_async",
+    "table_rows",
+    "tables_out",
+    "tag_hints_for",
+    "text_page",
+    "thread_summary",
+    "threads_by_status",
+    "thumbnail_url",
+    "time",
+    "timezone",
+    "transaction",
+    "unicodedata",
+    "unsend",
+    "unsend_message",
+    "upload_attachment",
+    "user_auth",
+    "user_for_token",
+    "uuid",
+    "uuid_or_404",
+    "validate_key",
+    "video_frame",
+    "view_kind",
+    "visible_attachment",
+    "visible_sessions",
+    "waiting_for",
+    "webhooks",
+    "with_open_counts",
+    "worker_log",
+    "workers_out"
+  ],
+  "routes": [
+    {
+      "path": "/bots/{bot_name}/tables/{table}/rows",
+      "methods": [
+        "GET"
+      ],
+      "handler": "table_rows",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Table Rows",
+      "description": "Browse a bot table: one page of rows, sorted by ``order`` (a field, \"-\" for descending),\nfiltered by ``q`` (contained in any text field).",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/spoke/report-work",
+      "methods": [
+        "POST"
+      ],
+      "handler": "report_work",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "[<ergonaut.api.auth.ApiKeyAuth object>, <ninja.security.session.SessionAuth object>]",
+      "operation_id": null,
+      "summary": "Report Work",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots",
+      "methods": [
+        "GET"
+      ],
+      "handler": "list_bots",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "List Bots",
+      "description": "",
+      "response": {
+        "200": "7db3fa108410ded3b87edc194ca3bc0a07e6dedebe934e073808fd31c986e1c5"
+      }
+    },
+    {
+      "path": "/bots/session-search",
+      "methods": [
+        "GET"
+      ],
+      "handler": "search_sessions",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Search Sessions",
+      "description": "Search titles and the latest 100 messages in the 500 newest accessible sessions.",
+      "response": {
+        "200": "9d5c357fd3ad0dc379c90e010da5793f80b3cc8d37bf9a49d6acf6556f7d0ade"
+      }
+    },
+    {
+      "path": "/sessions",
+      "methods": [
+        "GET"
+      ],
+      "handler": "list_sessions",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "List Sessions",
+      "description": "",
+      "response": {
+        "200": "fa27a3336bc5125575a98d26141ea57dd759696b48c58b1ce2b73db4160955a1"
+      }
+    },
+    {
+      "path": "/workers",
+      "methods": [
+        "GET"
+      ],
+      "handler": "list_active_workers",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "List Active Workers",
+      "description": "Every queued or running worker visible to this user, for the shell status control.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot}/root",
+      "methods": [
+        "POST"
+      ],
+      "handler": "open_root",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Open Root",
+      "description": "The user's main chat (the endpoint keeps its old name).",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/bots/{bot}/chats/{name}",
+      "methods": [
+        "POST"
+      ],
+      "handler": "open_chat",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Open Chat",
+      "description": "Open (creating on first use) the main chat or a named chat.",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/bots/{bot}",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_detail",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Detail",
+      "description": "",
+      "response": {
+        "200": "a4818a52fe7a73e37a16c66aabe7ff3ec9959cb9cd00ab439c857412b2b2efc1"
+      }
+    },
+    {
+      "path": "/bots/{bot}/tags",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_tag_hints",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Tag Hints",
+      "description": "Optional tag autocomplete hints from bot.yaml / ergonaut.yaml.",
+      "response": {
+        "200": "f18c48e4e2fec0eafd59ca6d1fb8973c467ad993fafd5ec9788b799775adea04"
+      }
+    },
+    {
+      "path": "/bots/{bot}/message-tags",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_message_tags",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Message Tags",
+      "description": "Closed YAML-defined message tag catalog and default enabled flag for ``bot``.",
+      "response": {
+        "200": "3ab869acf637195fce36a3daad7d020edc884e89c079b2369a9cf18b659a25b8"
+      }
+    },
+    {
+      "path": "/bots/{bot}/threads",
+      "methods": [
+        "POST"
+      ],
+      "handler": "new_thread",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "New Thread",
+      "description": "",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}",
+      "methods": [
+        "GET"
+      ],
+      "handler": "session_detail",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Session Detail",
+      "description": "The session with its newest ``limit`` messages, or the ``limit`` before line ``before``,\nor the ``limit`` around line ``around`` (a message link, /s/<id>#m-<line>).",
+      "response": {
+        "200": "708644f904df1b823beb3632eb402b64468f1859107c311bc794a1118e60052d"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/messages",
+      "methods": [
+        "GET"
+      ],
+      "handler": "list_session_messages",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "List Session Messages",
+      "description": "List messages of ``session_id``, optionally filtered by ``?tag=<slug>``.",
+      "response": {
+        "200": "b3fa824aea5f71c6e3a4fb806c9a30aef6b85a2bb1092d31d800de643037e473"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/messages",
+      "methods": [
+        "POST"
+      ],
+      "handler": "send_message",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Send Message",
+      "description": "",
+      "response": {
+        "200": "2b52fc33b39a036a818ead0e62b232ece92f9b74aeab2317826a06ccbf313116"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/message-tags",
+      "methods": [
+        "GET"
+      ],
+      "handler": "session_message_tag_inventory",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Session Message Tag Inventory",
+      "description": "Catalog tags + active conversational message counts and last-used timestamps for ``session_id``.",
+      "response": {
+        "200": "75debc3db9afb7bc5790f00ad21ea4926042fb2c1f0f0910ac957d4904162a09"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/recurring-wakes",
+      "methods": [
+        "GET"
+      ],
+      "handler": "list_recurring_wakes",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "List Recurring Wakes",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/recurring-wakes/{schedule_id}",
+      "methods": [
+        "POST"
+      ],
+      "handler": "control_recurring_wake",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Control Recurring Wake",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/debug-shortcut",
+      "methods": [
+        "GET"
+      ],
+      "handler": "debug_shortcut",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Debug Shortcut",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/workers/{worker_id}/log",
+      "methods": [
+        "GET"
+      ],
+      "handler": "worker_log",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Worker Log",
+      "description": "A worker's recent output (an Orca agent's transcript or screen), read now when its\nplugin can, else what its last check kept.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/calls/{call_id}",
+      "methods": [
+        "GET"
+      ],
+      "handler": "call_detail",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Call Detail",
+      "description": "",
+      "response": {
+        "200": "925ad62545fc004d3c615cea8bf1137880589a1efba168fc87713dee36fd6144"
+      }
+    },
+    {
+      "path": "/calls/{call_id}/context",
+      "methods": [
+        "GET"
+      ],
+      "handler": "call_context",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Call Context",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/compactions/{compaction_id}",
+      "methods": [
+        "GET"
+      ],
+      "handler": "compaction_detail",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Compaction Detail",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/stop",
+      "methods": [
+        "POST"
+      ],
+      "handler": "stop_turn",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Stop Turn",
+      "description": "Stop the running turn at its next step; a no-op when nothing runs.\n\n``queued`` says a turn was running: follow it over /events until it stops.",
+      "response": {
+        "200": "2b52fc33b39a036a818ead0e62b232ece92f9b74aeab2317826a06ccbf313116"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/inbox/{item_id}",
+      "methods": [
+        "DELETE"
+      ],
+      "handler": "unsend_message",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Unsend Message",
+      "description": "Take back a message the running turn hasn't given the model yet.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/resume",
+      "methods": [
+        "POST"
+      ],
+      "handler": "resume_session",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Resume Session",
+      "description": "Continue a chat whose last turn failed or hit its step limit, as a new turn.\nWith ``model`` (an Auto chat's other tier candidate), the chat moves to it\nfirst: the user's choice after a provider refused the turn at its limit.",
+      "response": {
+        "200": "2b52fc33b39a036a818ead0e62b232ece92f9b74aeab2317826a06ccbf313116"
+      }
+    },
+    {
+      "path": "/calls/{call_id}/dismiss",
+      "methods": [
+        "POST"
+      ],
+      "handler": "dismiss_call",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Dismiss Call",
+      "description": "Hide a failed call's error banner (and its yellow dot) without resuming.",
+      "response": {
+        "200": "de27529cc6651a870c5fea7ce321cd3d99e299b7a456b04cfb4238bdb6b686df"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/approvals",
+      "methods": [
+        "POST"
+      ],
+      "handler": "answer_approval",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Answer Approval",
+      "description": "",
+      "response": {
+        "200": "2b52fc33b39a036a818ead0e62b232ece92f9b74aeab2317826a06ccbf313116"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/approvals/revalidate",
+      "methods": [
+        "POST"
+      ],
+      "handler": "revalidate_approval",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Revalidate Approval",
+      "description": "Ask the current automatic policy to revalidate this exact pending batch.",
+      "response": {
+        "200": "2b52fc33b39a036a818ead0e62b232ece92f9b74aeab2317826a06ccbf313116"
+      }
+    },
+    {
+      "path": "/bots/{bot}/models",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_models",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Models",
+      "description": "``session``: list what that chat may use (its own pool and privacy).",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/routing",
+      "methods": [
+        "GET"
+      ],
+      "handler": "routing",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Routing",
+      "description": "The Routing page: subscriptions against their limits, what each tier\npicks now, the routing text and recent switches (shared by every bot).",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/routing",
+      "methods": [
+        "PUT"
+      ],
+      "handler": "save_routing",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Save Routing",
+      "description": "Save this deployment's routing priorities in plain words (replacing\nrouting.md) and compile them.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/routing",
+      "methods": [
+        "DELETE"
+      ],
+      "handler": "reset_routing",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Reset Routing",
+      "description": "Go back to the bot repo's routing.md.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/routing/refresh",
+      "methods": [
+        "POST"
+      ],
+      "handler": "refresh_routing",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Refresh Routing",
+      "description": "Fetch every subscription's limits now (the Refresh button) and return the\nRouting page. A fetch that is already running isn't started twice; a failed\none is reported in ``capacity.sync``, not as an error here.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/model",
+      "methods": [
+        "POST"
+      ],
+      "handler": "set_session_model",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Set Session Model",
+      "description": "Pick the model this chat's next turns use, on any engine (messages are\nstored engine-neutral). A running turn finishes on the model it started with.",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/effort",
+      "methods": [
+        "POST"
+      ],
+      "handler": "set_session_effort",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Set Session Effort",
+      "description": "Pick the reasoning effort this chat's next turns use, on whichever model\nit is on. Engines without an effort setting ignore it.",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/close",
+      "methods": [
+        "POST"
+      ],
+      "handler": "close_session",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Close Session",
+      "description": "Resolve a non-permanent chat after pending work has finished.",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/title",
+      "methods": [
+        "POST"
+      ],
+      "handler": "rename_session",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Rename Session",
+      "description": "Set the shared user title without overwriting concurrent metadata changes.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/permanent",
+      "methods": [
+        "POST"
+      ],
+      "handler": "set_session_permanent",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Set Session Permanent",
+      "description": "",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/reply-updates",
+      "methods": [
+        "POST"
+      ],
+      "handler": "set_reply_updates",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Set Reply Updates",
+      "description": "Let the bot revise its replies in place in this chat, or turn it off.\n\nIts own column, so stale metadata writers cannot undo the choice. Only the\nchat's owner (or a superuser) changes it, as for permanence.",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/pin",
+      "methods": [
+        "POST"
+      ],
+      "handler": "pin_session",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Pin Session",
+      "description": "Pin a chat to the top of the threads lists, or unpin it. Not activity, so\n``updated_at`` is left alone.",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/tags",
+      "methods": [
+        "POST"
+      ],
+      "handler": "set_session_tags",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Set Session Tags",
+      "description": "Replace this session's active tags as the user (``source='user'``).",
+      "response": {
+        "200": "aa96cadf2335e0e7123dee44d23516c1242ddf43e076699eb525d1e65edd7638"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/tags",
+      "methods": [
+        "PATCH"
+      ],
+      "handler": "patch_session_tags",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Patch Session Tags",
+      "description": "Add and/or remove tags on this session as the user (``source='user'``).",
+      "response": {
+        "200": "aa96cadf2335e0e7123dee44d23516c1242ddf43e076699eb525d1e65edd7638"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/message-tagging",
+      "methods": [
+        "POST"
+      ],
+      "handler": "set_message_tagging",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Set Message Tagging",
+      "description": "Toggle Tier-1 message auto-tagging on this chat (works for every thread including main).",
+      "response": {
+        "200": "a965d1bf54eb40f7e27df0c24914d7563466ad421925b10f50e1bba6e14fc199"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/messages/{line}/tags",
+      "methods": [
+        "POST"
+      ],
+      "handler": "set_one_message_tags",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Set One Message Tags",
+      "description": "Replace active tags on message ``line`` as the user (``source='user'``).",
+      "response": {
+        "200": "926614e7d35f79fdd3f6d8111a7cc6333ffc50724f2a0489897d8056487dddcd"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/messages/{line}/tags",
+      "methods": [
+        "PATCH"
+      ],
+      "handler": "patch_one_message_tags",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Patch One Message Tags",
+      "description": "Add and/or remove catalog tags on message ``line`` as the user (``source='user'``).",
+      "response": {
+        "200": "926614e7d35f79fdd3f6d8111a7cc6333ffc50724f2a0489897d8056487dddcd"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/messages/{line}/tags/{tag}",
+      "methods": [
+        "DELETE"
+      ],
+      "handler": "remove_one_message_tag",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Remove One Message Tag",
+      "description": "Remove one tag from message ``line`` as the user (``source='user'``).",
+      "response": {
+        "200": "926614e7d35f79fdd3f6d8111a7cc6333ffc50724f2a0489897d8056487dddcd"
+      }
+    },
+    {
+      "path": "/bots/{bot}/kbs",
+      "methods": [
+        "GET"
+      ],
+      "handler": "list_kbs",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "List Kbs",
+      "description": "",
+      "response": {
+        "200": "cb1e46f2561fa11be315ebef0ec64d84f9fbf3eccbfdc45d512ba9f6cb3628cf"
+      }
+    },
+    {
+      "path": "/bots/{bot}/kbs/{kb_id}/article",
+      "methods": [
+        "GET"
+      ],
+      "handler": "read_kb_article",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Read Kb Article",
+      "description": "",
+      "response": {
+        "200": "0eb0e22cc4053eedddc202b77ee3e1ceb4bcb0b37bfb9c1a4543187ec46d2c9f"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/attachments",
+      "methods": [
+        "GET"
+      ],
+      "handler": "list_attachments",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "List Attachments",
+      "description": "",
+      "response": {
+        "200": "d89aaa62cb887d30bfde295c831d2c40ab9507d99c7e4fb632300853ddedfffa"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/attachments",
+      "methods": [
+        "POST"
+      ],
+      "handler": "upload_attachment",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Upload Attachment",
+      "description": "",
+      "response": {
+        "200": "1bc8d92507434ab6ddc3d3da34b5829942511228afab376ef5150969706e0bd5"
+      }
+    },
+    {
+      "path": "/bots/{bot}/actions/{name}",
+      "methods": [
+        "POST"
+      ],
+      "handler": "page_action_call",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Page Action Call",
+      "description": "Run one of the bot's page actions (``@page_action``) as the signed-in user, for a page\nshown in the web app. Answers ``{\"result\": {...}}``, or ``{\"needs_approval\": true, \"preview\",\n\"approval\"}`` for an action that wants the viewer's confirmation first: repeat the call with\nthat ``approval`` token. Runs in the request, for at most ``page_actions.TIMEOUT_SECONDS``.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/authors/{kind}/{ref}/avatar",
+      "methods": [
+        "GET"
+      ],
+      "handler": "author_avatar",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Author Avatar",
+      "description": "An external message author's picture (a Telegram user's profile photo).",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/attachments/{attachment_id}/download",
+      "methods": [
+        "GET"
+      ],
+      "handler": "download_attachment",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Download Attachment",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/attachments/{attachment_id}/thumbnail",
+      "methods": [
+        "GET"
+      ],
+      "handler": "attachment_thumbnail",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Attachment Thumbnail",
+      "description": "A small preview of an image (downscaled with Pillow) or a video (a frame, with ffmpeg).",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/attachments/{attachment_id}/pin",
+      "methods": [
+        "POST"
+      ],
+      "handler": "pin_attachment",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Pin Attachment",
+      "description": "",
+      "response": {
+        "200": "1bc8d92507434ab6ddc3d3da34b5829942511228afab376ef5150969706e0bd5"
+      }
+    },
+    {
+      "path": "/attachments/{attachment_id}",
+      "methods": [
+        "DELETE"
+      ],
+      "handler": "delete_attachment",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Delete Attachment",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/sessions/{session_id}/pins",
+      "methods": [
+        "GET"
+      ],
+      "handler": "session_pins",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Session Pins",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bot-errors",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_errors",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Errors",
+      "description": "Bot folders that didn't load, for admins (the others keep running).",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/pins",
+      "methods": [
+        "GET"
+      ],
+      "handler": "all_pins",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "All Pins",
+      "description": "What's pinned in each of your chats, by session id (for the sidebar).",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot_name}/files/{path:path}",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_file",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot File",
+      "description": "A page or asset from the bot folder. A page runs sandboxed, like a chat's pages (reviewed in\nthe bot repo, but still no cookies and no app API); its relative asset references are\nrewritten to ``bot_asset`` URLs, since a sandboxed page can't send its login.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot_name}/assets/{token}/{path:path}",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_asset",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "None",
+      "operation_id": null,
+      "summary": "Bot Asset",
+      "description": "An asset of a sandboxed bot-folder page (see ``page_assets``): the token in the URL stands\nin for the login the sandboxed page can't send. Never a page, which renders with data.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot_name}/tree",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_tree",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Tree",
+      "description": "Every file in the bot folder (sub-bots included), live or in a proposal, with what changed.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot_name}/source/{path:path}",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_source",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Source",
+      "description": "One file of the bot folder: its text, or (for images and other binaries) where to see it.\nFor a proposal, also the diff against the live file.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot_name}/proposals",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_proposals",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Proposals",
+      "description": "Proposed versions of this bot's folder: the unpublished draft and open pull requests\nthat touch it.",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot}/changes",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_changes",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Changes",
+      "description": "",
+      "response": {
+        "200": "5daa1461c27cef07eb663ef411269f049874a99e7cfa45019c385e3d8dd18379"
+      }
+    },
+    {
+      "path": "/bots/{bot}/changes/{number}/diff",
+      "methods": [
+        "GET"
+      ],
+      "handler": "bot_change_diff",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Bot Change Diff",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot}/changes/{number}/merge",
+      "methods": [
+        "POST"
+      ],
+      "handler": "merge_bot_change",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Merge Bot Change",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot}/changes/{number}/close",
+      "methods": [
+        "POST"
+      ],
+      "handler": "close_bot_change",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Close Bot Change",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    },
+    {
+      "path": "/bots/{bot}/changes/draft/discard",
+      "methods": [
+        "POST"
+      ],
+      "handler": "discard_bot_draft",
+      "module": "ergonaut.api.bots",
+      "url_name": null,
+      "auth": "ninja.constants.NOT_SET_TYPE",
+      "operation_id": null,
+      "summary": "Discard Bot Draft",
+      "description": "",
+      "response": {
+        "200": "ca5c842ca4dc8dc2b6cd9a07e3a4758d64be9b6ba9e8715d70ca656cf315e17b"
+      }
+    }
+  ],
+  "registration_order": [
+    {
+      "path": "/bots/{bot_name}/tables/{table}/rows",
+      "method": "GET",
+      "handler": "table_rows"
+    },
+    {
+      "path": "/bots/spoke/report-work",
+      "method": "POST",
+      "handler": "report_work"
+    },
+    {
+      "path": "/bots",
+      "method": "GET",
+      "handler": "list_bots"
+    },
+    {
+      "path": "/bots/session-search",
+      "method": "GET",
+      "handler": "search_sessions"
+    },
+    {
+      "path": "/sessions",
+      "method": "GET",
+      "handler": "list_sessions"
+    },
+    {
+      "path": "/workers",
+      "method": "GET",
+      "handler": "list_active_workers"
+    },
+    {
+      "path": "/bots/{bot}/root",
+      "method": "POST",
+      "handler": "open_root"
+    },
+    {
+      "path": "/bots/{bot}/chats/{name}",
+      "method": "POST",
+      "handler": "open_chat"
+    },
+    {
+      "path": "/bots/{bot}",
+      "method": "GET",
+      "handler": "bot_detail"
+    },
+    {
+      "path": "/bots/{bot}/tags",
+      "method": "GET",
+      "handler": "bot_tag_hints"
+    },
+    {
+      "path": "/bots/{bot}/message-tags",
+      "method": "GET",
+      "handler": "bot_message_tags"
+    },
+    {
+      "path": "/bots/{bot}/threads",
+      "method": "POST",
+      "handler": "new_thread"
+    },
+    {
+      "path": "/sessions/{session_id}",
+      "method": "GET",
+      "handler": "session_detail"
+    },
+    {
+      "path": "/sessions/{session_id}/messages",
+      "method": "GET",
+      "handler": "list_session_messages"
+    },
+    {
+      "path": "/sessions/{session_id}/message-tags",
+      "method": "GET",
+      "handler": "session_message_tag_inventory"
+    },
+    {
+      "path": "/sessions/{session_id}/recurring-wakes",
+      "method": "GET",
+      "handler": "list_recurring_wakes"
+    },
+    {
+      "path": "/sessions/{session_id}/recurring-wakes/{schedule_id}",
+      "method": "POST",
+      "handler": "control_recurring_wake"
+    },
+    {
+      "path": "/sessions/{session_id}/debug-shortcut",
+      "method": "GET",
+      "handler": "debug_shortcut"
+    },
+    {
+      "path": "/sessions/{session_id}/workers/{worker_id}/log",
+      "method": "GET",
+      "handler": "worker_log"
+    },
+    {
+      "path": "/calls/{call_id}",
+      "method": "GET",
+      "handler": "call_detail"
+    },
+    {
+      "path": "/calls/{call_id}/context",
+      "method": "GET",
+      "handler": "call_context"
+    },
+    {
+      "path": "/sessions/{session_id}/compactions/{compaction_id}",
+      "method": "GET",
+      "handler": "compaction_detail"
+    },
+    {
+      "path": "/sessions/{session_id}/messages",
+      "method": "POST",
+      "handler": "send_message"
+    },
+    {
+      "path": "/sessions/{session_id}/stop",
+      "method": "POST",
+      "handler": "stop_turn"
+    },
+    {
+      "path": "/sessions/{session_id}/inbox/{item_id}",
+      "method": "DELETE",
+      "handler": "unsend_message"
+    },
+    {
+      "path": "/sessions/{session_id}/resume",
+      "method": "POST",
+      "handler": "resume_session"
+    },
+    {
+      "path": "/calls/{call_id}/dismiss",
+      "method": "POST",
+      "handler": "dismiss_call"
+    },
+    {
+      "path": "/sessions/{session_id}/approvals",
+      "method": "POST",
+      "handler": "answer_approval"
+    },
+    {
+      "path": "/sessions/{session_id}/approvals/revalidate",
+      "method": "POST",
+      "handler": "revalidate_approval"
+    },
+    {
+      "path": "/bots/{bot}/models",
+      "method": "GET",
+      "handler": "bot_models"
+    },
+    {
+      "path": "/routing",
+      "method": "GET",
+      "handler": "routing"
+    },
+    {
+      "path": "/routing/refresh",
+      "method": "POST",
+      "handler": "refresh_routing"
+    },
+    {
+      "path": "/routing",
+      "method": "PUT",
+      "handler": "save_routing"
+    },
+    {
+      "path": "/routing",
+      "method": "DELETE",
+      "handler": "reset_routing"
+    },
+    {
+      "path": "/sessions/{session_id}/model",
+      "method": "POST",
+      "handler": "set_session_model"
+    },
+    {
+      "path": "/sessions/{session_id}/effort",
+      "method": "POST",
+      "handler": "set_session_effort"
+    },
+    {
+      "path": "/sessions/{session_id}/close",
+      "method": "POST",
+      "handler": "close_session"
+    },
+    {
+      "path": "/sessions/{session_id}/title",
+      "method": "POST",
+      "handler": "rename_session"
+    },
+    {
+      "path": "/sessions/{session_id}/permanent",
+      "method": "POST",
+      "handler": "set_session_permanent"
+    },
+    {
+      "path": "/sessions/{session_id}/reply-updates",
+      "method": "POST",
+      "handler": "set_reply_updates"
+    },
+    {
+      "path": "/sessions/{session_id}/pin",
+      "method": "POST",
+      "handler": "pin_session"
+    },
+    {
+      "path": "/sessions/{session_id}/tags",
+      "method": "POST",
+      "handler": "set_session_tags"
+    },
+    {
+      "path": "/sessions/{session_id}/tags",
+      "method": "PATCH",
+      "handler": "patch_session_tags"
+    },
+    {
+      "path": "/sessions/{session_id}/message-tagging",
+      "method": "POST",
+      "handler": "set_message_tagging"
+    },
+    {
+      "path": "/sessions/{session_id}/messages/{line}/tags",
+      "method": "POST",
+      "handler": "set_one_message_tags"
+    },
+    {
+      "path": "/sessions/{session_id}/messages/{line}/tags",
+      "method": "PATCH",
+      "handler": "patch_one_message_tags"
+    },
+    {
+      "path": "/sessions/{session_id}/messages/{line}/tags/{tag}",
+      "method": "DELETE",
+      "handler": "remove_one_message_tag"
+    },
+    {
+      "path": "/bots/{bot}/kbs",
+      "method": "GET",
+      "handler": "list_kbs"
+    },
+    {
+      "path": "/bots/{bot}/kbs/{kb_id}/article",
+      "method": "GET",
+      "handler": "read_kb_article"
+    },
+    {
+      "path": "/sessions/{session_id}/attachments",
+      "method": "GET",
+      "handler": "list_attachments"
+    },
+    {
+      "path": "/sessions/{session_id}/attachments",
+      "method": "POST",
+      "handler": "upload_attachment"
+    },
+    {
+      "path": "/bots/{bot}/actions/{name}",
+      "method": "POST",
+      "handler": "page_action_call"
+    },
+    {
+      "path": "/authors/{kind}/{ref}/avatar",
+      "method": "GET",
+      "handler": "author_avatar"
+    },
+    {
+      "path": "/attachments/{attachment_id}/download",
+      "method": "GET",
+      "handler": "download_attachment"
+    },
+    {
+      "path": "/attachments/{attachment_id}/thumbnail",
+      "method": "GET",
+      "handler": "attachment_thumbnail"
+    },
+    {
+      "path": "/attachments/{attachment_id}/pin",
+      "method": "POST",
+      "handler": "pin_attachment"
+    },
+    {
+      "path": "/attachments/{attachment_id}",
+      "method": "DELETE",
+      "handler": "delete_attachment"
+    },
+    {
+      "path": "/sessions/{session_id}/pins",
+      "method": "GET",
+      "handler": "session_pins"
+    },
+    {
+      "path": "/bot-errors",
+      "method": "GET",
+      "handler": "bot_errors"
+    },
+    {
+      "path": "/pins",
+      "method": "GET",
+      "handler": "all_pins"
+    },
+    {
+      "path": "/bots/{bot_name}/files/{path:path}",
+      "method": "GET",
+      "handler": "bot_file"
+    },
+    {
+      "path": "/bots/{bot_name}/assets/{token}/{path:path}",
+      "method": "GET",
+      "handler": "bot_asset"
+    },
+    {
+      "path": "/bots/{bot_name}/tree",
+      "method": "GET",
+      "handler": "bot_tree"
+    },
+    {
+      "path": "/bots/{bot_name}/source/{path:path}",
+      "method": "GET",
+      "handler": "bot_source"
+    },
+    {
+      "path": "/bots/{bot_name}/proposals",
+      "method": "GET",
+      "handler": "bot_proposals"
+    },
+    {
+      "path": "/bots/{bot}/changes",
+      "method": "GET",
+      "handler": "bot_changes"
+    },
+    {
+      "path": "/bots/{bot}/changes/{number}/diff",
+      "method": "GET",
+      "handler": "bot_change_diff"
+    },
+    {
+      "path": "/bots/{bot}/changes/{number}/merge",
+      "method": "POST",
+      "handler": "merge_bot_change"
+    },
+    {
+      "path": "/bots/{bot}/changes/{number}/close",
+      "method": "POST",
+      "handler": "close_bot_change"
+    },
+    {
+      "path": "/bots/{bot}/changes/draft/discard",
+      "method": "POST",
+      "handler": "discard_bot_draft"
+    }
+  ]
+}
