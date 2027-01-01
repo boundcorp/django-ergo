@@ -2383,11 +2383,12 @@ def _next_index(snap: Snapshot, index: int, privacy: Privacy) -> int | None:
     return None
 
 
-def _walk(snap: Snapshot, privacy: Privacy, consumer: str, attempt):  # noqa: C901
+def _walk(snap: Snapshot, privacy: Privacy, consumer: str, attempt):  # noqa: C901, PLR0915
     """Try the active pool, rolling over on exhaustion only when all three
     gates permit. Returns the decision."""
     index, mode = _start(snap, privacy, consumer)
     passed: list[str] = []
+    prior_refusals: list[str] = []
     while True:
         view = snap.pools[index]
         if problem := view.problem():
@@ -2405,6 +2406,14 @@ def _walk(snap: Snapshot, privacy: Privacy, consumer: str, attempt):  # noqa: C9
             refusal.consumer = consumer
             refusal.next_choices = next_choices(snap, privacy, view.name)
             if refusal.code != EXHAUSTED:
+                if (
+                    consumer == CODING
+                    and prior_refusals
+                    and refusal.code in (NO_CODING_ROUTE, NO_ROUTE, PIN_OUT_OF_POOL)
+                ):
+                    refusal.args = (
+                        f"{refusal} Earlier pool refusal: {'; '.join(prior_refusals)}",
+                    )
                 raise
             later = _next_index(snap, index, privacy)
             if later is None:
@@ -2430,6 +2439,7 @@ def _walk(snap: Snapshot, privacy: Privacy, consumer: str, attempt):  # noqa: C9
                     consumer=consumer,
                 ) from None
             passed.append(view.name)
+            prior_refusals.append(str(refusal))
             index = later
             continue
         decision.mode = mode
@@ -3417,7 +3427,8 @@ def select_agent(  # noqa: C901, PLR0912, PLR0913, PLR0915
             return None
         try:
             fallback = attempt(origin)
-        except PoolRefusal:
+        except PoolRefusal as origin_refusal:
+            refusal.args = (f"{refusal} Origin pool refusal: {origin_refusal}",)
             return None
         fallback.mode = "auto"
         fallback.rollover = []
