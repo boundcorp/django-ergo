@@ -126,6 +126,7 @@ def test_post_voice_passes_session_context_prompt_and_preserves_empty_behavior(
     response = client.post(f"/api/sessions/{rich.id}/voice", {"audio": audio()})
     assert response.status_code == 200
     assert response.json() == {"text": "retire A, B only"}
+    assert transcribe.call_args.kwargs["model"] == "gpt-transcribe"
     assert "prompt" in transcribe.call_args.kwargs
     passed_prompt = transcribe.call_args.kwargs["prompt"]
     assert "Bot: devbox" in passed_prompt

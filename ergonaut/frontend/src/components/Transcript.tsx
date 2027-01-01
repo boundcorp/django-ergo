@@ -9,7 +9,6 @@ import type {
   Message,
   MessageIdentity,
   MessageTagDef,
-  RealtimeVoiceSession,
   SentCard,
   Worker,
 } from '../api'
@@ -28,7 +27,6 @@ import { eventSummary } from '../eventSummary'
 import { ContextPanel, CompactionDivider } from './ContextPanel'
 import { AttachmentView, MediaGallery, isAudio, resolveFiles } from './MediaGallery'
 import type { MediaItem } from './MediaGallery'
-import { VoiceSessionCard } from './VoiceSessionCard'
 import {
   INTERIM_TOOL,
   REPLY_TOOL,
@@ -1477,7 +1475,6 @@ export function Transcript({
   compactions = EMPTY_ARRAY,
   sessionId = '',
   highlight = null,
-  voiceSessions = EMPTY_ARRAY,
   calm = true,
   now,
   messageTags = EMPTY_ARRAY,
@@ -1492,7 +1489,6 @@ export function Transcript({
   complete?: boolean // every message is loaded (no older page)
   sent?: SentCard[] // requests this chat sent (thread cards)
   workers?: Worker[]
-  voiceSessions?: RealtimeVoiceSession[]
   highlight?: number | null // the line a link points at (#m-<line>)
   calm?: boolean // default true: collapse internal turn work into a single quiet disclosure row
   now?: number
@@ -1522,17 +1518,6 @@ export function Transcript({
   const starts = new Map<number, Call>()
   for (const call of calls) if (call.first_sequence != null) starts.set(call.first_sequence, call)
   const made = placeFiles(messages, files, complete)
-  // Place each session once at its creation time, respecting the loaded transcript window.
-  const voiceBefore = new Map<number, RealtimeVoiceSession[]>()
-  const voiceAfter: RealtimeVoiceSession[] = []
-  const firstTime = messages.find(message => message.timestamp)?.timestamp
-  for (const voice of [...voiceSessions].sort((a, b) => (a.created_at ?? '').localeCompare(b.created_at ?? ''))) {
-    const created = voice.created_at ? Date.parse(voice.created_at) : NaN
-    if (!complete && firstTime && created < Date.parse(firstTime)) continue
-    const next = messages.find(message => message.timestamp && Date.parse(message.timestamp) > created)
-    if (next) voiceBefore.set(next.line, [...(voiceBefore.get(next.line) ?? []), voice])
-    else voiceAfter.push(voice)
-  }
   const delegated: Delegated = {
     cards: new Map(sent.map(c => [c.message_id, c])),
     workers: new Map(workers.map(w => [w.id, w])),
@@ -1577,12 +1562,11 @@ export function Transcript({
             made,
             contexts,
             compactions,
-            voiceBefore,
             known: delegated.known,
             cards: delegated.cards,
           })
         : null,
-    [calm, messages, calls, compactions, files, complete, sent, workers, voiceSessions, sessions],
+    [calm, messages, calls, compactions, files, complete, sent, workers, sessions],
   )
 
   const isWorkOpen = (run: WorkRun): boolean => {
@@ -1613,9 +1597,6 @@ export function Transcript({
       return (
         <Fragment>
           {slots.map((slot, slotIdx) => {
-            if (slot.kind === 'voice') {
-              return slot.voices.map(voice => <VoiceSessionCard key={voice.id} session={voice} />)
-            }
             if (slot.kind === 'work') {
               const open = isWorkOpen(slot.run)
               return (
@@ -1734,9 +1715,6 @@ export function Transcript({
       ) : null
     return (
       <Fragment>
-        {(voiceBefore.get(message.line) ?? []).map(voice => (
-          <VoiceSessionCard key={voice.id} session={voice} />
-        ))}
         <div
           id={messageAnchor(message.line)}
           data-message-role={message.role}
@@ -1792,9 +1770,6 @@ export function Transcript({
               renderPart={renderPart}
               renderMessage={renderMessage}
               header={made.has(-1) ? <BotFiles files={made.get(-1)!} /> : undefined}
-              footer={voiceAfter.map(voice => (
-                <VoiceSessionCard key={voice.id} session={voice} />
-              ))}
             />
           </FoldContext.Provider>
         </DelegatedContext.Provider>

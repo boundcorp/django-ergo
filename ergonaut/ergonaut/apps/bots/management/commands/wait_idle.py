@@ -91,27 +91,6 @@ def running_sessionless_calls() -> list[str]:
     return sorted(str(cid) for cid in ids)
 
 
-def active_voice_sessions(*, draining: bool = False) -> list[str]:
-    """Live realtime voice sessions that a voice-bridge restart would disconnect."""
-    from datetime import timedelta
-
-    from django.utils import timezone
-
-    from ergonaut.api.realtime_voice import BRIDGE_LEASE_SECONDS, bridge_lease_expired
-    from ergonaut.apps.bots.models import RealtimeVoiceSession
-
-    now = timezone.now()
-    found = []
-    rows = RealtimeVoiceSession.objects.filter(status="active").exclude(standby_state="standby")
-    for row in rows:
-        if row.bridge_started_at is not None:
-            if not bridge_lease_expired(row, now):
-                found.append(str(row.id))
-        elif not draining and row.created_at and row.created_at >= now - timedelta(seconds=BRIDGE_LEASE_SECONDS):
-            found.append(str(row.id))
-    return sorted(found)
-
-
 def active_illustrations() -> list[str]:
     """In-flight standalone illustration generation jobs."""
     from ergonaut.apps.bots.models import IllustrationJob
@@ -142,7 +121,6 @@ def busy(*, workers: bool = True, draining: bool = False) -> list[str]:
 
     items = [f"turn {sid}" for sid in running_sessions()]
     items += [f"call {cid}" for cid in running_sessionless_calls()]
-    items += [f"voice {vid}" for vid in active_voice_sessions(draining=draining)]
     items += [f"illustration {iid}" for iid in active_illustrations()]
     if not draining:
         items += [f"queued {qid}" for qid in queued_dispatches()]

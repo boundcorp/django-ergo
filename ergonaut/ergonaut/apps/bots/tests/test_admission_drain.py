@@ -239,127 +239,6 @@ def test_gate_losing_lease_during_observation_preserves_replacement(monkeypatch)
     drain.release(replacement[0])
 
 
-def test_voice_sessions_block_idle_and_refuse_admission_while_draining(session, settings, monkeypatch):
-    from types import SimpleNamespace
-
-    from django.utils import timezone
-    from ninja.errors import HttpError
-
-    from ergonaut.api import realtime_voice
-    from ergonaut.apps.bots.models import RealtimeVoiceSession
-
-    settings.REALTIME_VOICE_ENABLED = True
-    settings.REALTIME_VOICE_STANDBY_ENABLED = True
-    settings.REALTIME_VOICE_USERS = {session.user.get_username()}
-    monkeypatch.setenv("OPENAI_API_KEY", "test-offline-openai")
-    monkeypatch.setenv("ELEVENLABS_API_KEY", "test-offline-elevenlabs")
-    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
-    bot = SimpleNamespace(
-        name="test",
-        definition=SimpleNamespace(private=False, engine_type="openai", engine_config={}),
-        private_pool=None,
-        providers=None,
-    )
-    monkeypatch.setattr(realtime_voice, "get_bot", lambda *a: bot)
-    monkeypatch.setattr("ergonaut.api.bots.get_bot", lambda *a: bot)
-
-    voice = RealtimeVoiceSession.objects.create(chat=session, user=session.user, state={})
-    # Claim before drain: active live bridge must block busy(draining=True).
-    assert realtime_voice.claim_bridge(voice.id, "claim-1") is True
-    assert f"voice {voice.id}" in wait_idle.busy(workers=False, draining=True)
-
-    # Acquire drain lease: existing call remains visible, new claims & API admissions fail closed.
-    token = lease()
-    assert f"voice {voice.id}" in wait_idle.busy(workers=False, draining=True)
-    second = RealtimeVoiceSession.objects.create(chat=session, user=session.user, state={})
-    assert realtime_voice.claim_bridge(second.id, "claim-2") is False
-
-    class FakeRequest:
-        auth = session.user
-
-    # Session creation refused with 503 while draining.
-    with pytest.raises(HttpError) as create_exc:
-        realtime_voice.create_session(FakeRequest(), realtime_voice.CreateIn(chat_id=str(session.id)))
-    assert create_exc.value.status_code == 503
-
-    # Token issuance refused with 503 while draining.
-    with pytest.raises(HttpError) as exc_info:
-        realtime_voice.token(FakeRequest(), str(second.id))
-    assert exc_info.value.status_code == 503
-
-    # Standby voice session does not block drain (no live bridge), and resume is refused while draining.
-    RealtimeVoiceSession.objects.filter(pk=voice.pk).update(standby_state="standby", standby_at=timezone.now())
-    assert f"voice {voice.id}" not in wait_idle.busy(workers=False, draining=True)
-    with pytest.raises(HttpError) as resume_exc:
-        realtime_voice.resume_session(FakeRequest(), str(voice.id))
-    assert resume_exc.value.status_code == 503
-
-    # Expired bridge lease no longer blocks idle.
-    RealtimeVoiceSession.objects.filter(pk=voice.pk).update(
-        standby_state="live",
-        state={
-            "_voice_bridge_lease": {
-                "claim_id": "claim-1",
-                "seen_at": (timezone.now() - timedelta(minutes=5)).isoformat(),
-            }
-        },
-    )
-    assert f"voice {voice.id}" not in wait_idle.busy(workers=False, draining=True)
-
-    # After release, claim_bridge succeeds again.
-    assert drain.release(token)
-    assert realtime_voice.claim_bridge(second.id, "claim-2") is True
-
-
-def test_voice_claim_bridge_serializes_concurrently_with_drain_acquire(session, settings):
-    from concurrent.futures import ThreadPoolExecutor
-
-    from django.db import close_old_connections
-
-    from ergonaut.api import realtime_voice
-    from ergonaut.apps.bots.models import RealtimeVoiceSession
-
-    settings.REALTIME_VOICE_ENABLED = True
-    settings.REALTIME_VOICE_USERS = {session.user.get_username()}
-
-    for idx in range(5):
-        voice = RealtimeVoiceSession.objects.create(chat=session, user=session.user, state={})
-
-        def try_claim(vid=voice.id, cid=f"c-{idx}"):
-            close_old_connections()
-            try:
-                return realtime_voice.claim_bridge(vid, cid)
-            finally:
-                close_old_connections()
-
-        def try_acquire():
-            close_old_connections()
-            try:
-                return drain.acquire(timedelta(seconds=30), timedelta(seconds=60))
-            finally:
-                close_old_connections()
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            f_claim = pool.submit(try_claim)
-            f_acq = pool.submit(try_acquire)
-            claimed = f_claim.result(timeout=5)
-            token = f_acq.result(timeout=5)
-        assert token is not None
-        try:
-            active = wait_idle.active_voice_sessions(draining=True)
-            if claimed:
-                # If claim won before lease acquisition, idle observer MUST see it.
-                assert str(voice.id) in active
-            else:
-                # If lease won first, claim MUST have been refused and bridge_started_at left None.
-                voice.refresh_from_db()
-                assert voice.bridge_started_at is None
-                assert str(voice.id) not in active
-        finally:
-            drain.release(token)
-            RealtimeVoiceSession.objects.filter(pk=voice.pk).update(status="ended")
-
-
 def test_sessionless_call_illustration_and_queued_dispatches_detected_by_wait_idle(session, monkeypatch):
     from django_ergo.conversation.models import StructuredCall
 
@@ -634,7 +513,6 @@ def test_graceful_fenced_skips_idle_for_other_active_work(monkeypatch, session):
     monkeypatch.setattr(wait_idle, "running_sessions", lambda: [str(session.pk)])
     monkeypatch.setattr(wait_idle, "active_workers", lambda **kw: ["bot: worker"])
     monkeypatch.setattr(drain, "executions_active", lambda: True)
-    monkeypatch.setattr(wait_idle, "active_voice_sessions", lambda **kw: [])
     monkeypatch.setattr(wait_idle, "wait_until_idle", lambda **kw: pytest.fail("must skip idle wait"))
     monkeypatch.setattr(upgrades, "_resume_deferred_work", lambda: resumed.append(True))
     assert (
@@ -646,55 +524,11 @@ def test_graceful_fenced_skips_idle_for_other_active_work(monkeypatch, session):
     assert resumed == [True]
 
 
-def test_graceful_fenced_waits_only_for_voice(monkeypatch):
+def test_graceful_fenced_expired_lease_does_not_roll_out(monkeypatch):
     from ergonaut.apps.bots.tests.test_upgrades import RELEASE
 
     upgrader = GracefulFenced()
-    voices = iter([["one"], ["one"], [], []])
-    monkeypatch.setattr(wait_idle, "active_voice_sessions", lambda **kw: next(voices))
-    monkeypatch.setattr(wait_idle, "busy", lambda **kw: pytest.fail("global idle observed"))
-
-    def wait(**kwargs):
-        assert kwargs["observe"](workers=True) == ["voice one"]
-        assert kwargs["observe"](workers=True) == []
-        return True
-
-    monkeypatch.setattr(wait_idle, "wait_until_idle", wait)
-    assert (
-        upgrades.fenced_upgrade(upgrader, RELEASE, wait_timeout=1, quiet_for=0, poll=0, workers=True, log=print)
-        == "rolled out"
-    )
-    assert upgrader.calls == [RELEASE]
-    assert AdmissionDrain.objects.get(pk=1).owner is None
-
-
-def test_graceful_fenced_voice_timeout_releases_lease(monkeypatch):
-    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
-
-    upgrader = GracefulFenced()
-    monkeypatch.setattr(wait_idle, "active_voice_sessions", lambda **kw: ["one"])
-    result = upgrades.fenced_upgrade(upgrader, RELEASE, wait_timeout=0, quiet_for=0, poll=0, workers=True, log=print)
-    assert "timed out" in result
-    assert not upgrader.calls
-    assert AdmissionDrain.objects.get(pk=1).owner is None
-
-
-@pytest.mark.parametrize("fail_at", [1, 2, 3])
-def test_graceful_fenced_lease_expiry(monkeypatch, fail_at):
-    from ergonaut.apps.bots.tests.test_upgrades import RELEASE
-
-    upgrader = GracefulFenced()
-    original_renew = drain.renew
-    count = 0
-
-    def renew(*args):
-        nonlocal count
-        count += 1
-        return False if count == fail_at else original_renew(*args)
-
-    monkeypatch.setattr(drain, "renew", renew)
-    voices = iter([["one"], [], []])
-    monkeypatch.setattr(wait_idle, "active_voice_sessions", lambda **kw: next(voices))
+    monkeypatch.setattr(drain, "renew", lambda *args: False)
     result = upgrades.fenced_upgrade(upgrader, RELEASE, wait_timeout=1, quiet_for=0, poll=0, workers=True, log=print)
     assert "lease expired" in result
     assert not upgrader.calls

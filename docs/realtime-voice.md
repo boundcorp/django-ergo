@@ -1,5 +1,7 @@
 # Realtime Voice (Mode B)
 
+> Historical documentation: realtime voice calls have been retired. Composer dictation remains available; see [Voice input](ergonaut.md#voice-input).
+
 Realtime voice in Ergonaut is an **opt-in, Mode B-only** pipeline, separate from composer dictation. Wake-word detection and a general Stage are out of scope. Django holds session state, finalized text, and task references; LiveKit carries real-time WebRTC audio, not durable memory. No audio recordings are stored by this code.
 
 ## Mode B-only architecture

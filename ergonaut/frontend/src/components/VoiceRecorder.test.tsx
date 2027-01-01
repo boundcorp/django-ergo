@@ -28,8 +28,6 @@ const original = {
   session: api.session,
   attachments: api.attachments,
   pins: api.pins,
-  realtimeVoiceConfig: api.realtimeVoiceConfig,
-  realtimeVoiceSessions: api.realtimeVoiceSessions,
   sessionUsage: api.sessionUsage,
 }
 
@@ -250,8 +248,6 @@ beforeEach(async () => {
   api.send = async () => queuedTurn
   api.voiceConfig = async () => ({ enabled: true, max_duration: 60 })
   api.transcribeVoice = async () => ({ text: 'spoken words' })
-  api.realtimeVoiceConfig = async () => ({ enabled: false })
-  api.realtimeVoiceSessions = async () => []
   api.sessionUsage = async () => ({
     until: '2026-11-13T12:00:00Z',
     hours: [],
@@ -283,8 +279,6 @@ afterEach(() => {
   api.session = original.session
   api.attachments = original.attachments
   api.pins = original.pins
-  api.realtimeVoiceConfig = original.realtimeVoiceConfig
-  api.realtimeVoiceSessions = original.realtimeVoiceSessions
   api.sessionUsage = original.sessionUsage
 })
 

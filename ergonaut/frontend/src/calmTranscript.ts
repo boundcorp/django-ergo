@@ -1,4 +1,4 @@
-import type { AttachmentFile, Block, Call, Compaction, Message, RealtimeVoiceSession, SentCard } from './api'
+import type { AttachmentFile, Block, Call, Compaction, Message, SentCard } from './api'
 import { resultText } from './toolFormat'
 
 export type ToolResult = Extract<Block, { type: 'tool_result' }>
@@ -178,7 +178,6 @@ export type WorkRun = {
 }
 
 export type CalmSlot =
-  | { kind: 'voice'; voices: RealtimeVoiceSession[] }
   | { kind: 'work'; run: WorkRun }
   | {
       kind: 'message'
@@ -291,7 +290,6 @@ export function buildCalmLayout(params: {
   made: Map<number, AttachmentFile[]>
   contexts: Map<number, Call>
   compactions: Compaction[]
-  voiceBefore: Map<number, RealtimeVoiceSession[]>
   known: Map<string, string>
   cards: Map<string, SentCard>
 }): Map<number, CalmSlot[]> {
@@ -306,7 +304,6 @@ export function buildCalmLayout(params: {
     made,
     contexts,
     compactions,
-    voiceBefore,
     known,
     cards,
   } = params
@@ -334,7 +331,6 @@ export function buildCalmLayout(params: {
   const pendingDeferredAfterRun: { line: number; slot: CalmSlot }[] = []
   const placedMadeLines = new Set<number>()
   const placedCompactionIds = new Set<string>()
-  const placedVoiceLines = new Set<number>()
 
   const findOwningCall = (minLine: number, maxLine: number): Call | undefined =>
     calls.find(c => c.first_sequence != null && c.first_sequence <= maxLine && (c.last_sequence ?? Infinity) >= minLine)
@@ -453,12 +449,6 @@ export function buildCalmLayout(params: {
     const message = messages[mi]
     const msgTs = message.timestamp ? Date.parse(message.timestamp) : NaN
     const validMsgTs = Number.isNaN(msgTs) ? null : msgTs
-
-    if (voiceBefore.has(message.line) && !placedVoiceLines.has(message.line)) {
-      placedVoiceLines.add(message.line)
-      if (openRun) finalizeRun(validMsgTs, false)
-      pushSlot(message.line, { kind: 'voice', voices: voiceBefore.get(message.line)! })
-    }
 
     if (starts.has(message.line)) {
       finalizeRun(validMsgTs, false)

@@ -11,7 +11,6 @@ import type {
   Pin,
   PrLink,
   RecurringWake,
-  RealtimeVoiceSession,
   SentCard,
   SessionDetail,
   SessionMessageTagInventory,
@@ -141,32 +140,6 @@ export function PinnedDashboard({
 export function Chat({ onChange }: { onChange: () => void }) {
   const { id = '' } = useParams()
   const [detail, setDetail] = useState<SessionDetail | null>(null)
-  const [voiceSessions, setVoiceSessions] = useState<RealtimeVoiceSession[]>([])
-  useEffect(() => {
-    let alive = true
-    let timer: number | undefined
-    setVoiceSessions([])
-    const refresh = () => {
-      api
-        .realtimeVoiceSessions(id)
-        .then(sessions => {
-          if (alive) setVoiceSessions(sessions)
-        })
-        .catch(() => {})
-    }
-    api
-      .realtimeVoiceConfig()
-      .then(config => {
-        if (!alive || !config.enabled) return
-        refresh()
-        timer = window.setInterval(refresh, 3000)
-      })
-      .catch(() => {})
-    return () => {
-      alive = false
-      if (timer !== undefined) window.clearInterval(timer)
-    }
-  }, [id])
   const [text, saveText] = useDraft(id)
   const [busy, setBusy] = useState(false)
   const [showTodos, setShowTodos] = usePersistedFlag('ergonaut.todos')
@@ -963,12 +936,6 @@ export function Chat({ onChange }: { onChange: () => void }) {
     <div className="thread-option-groups">
       <section aria-label="Conversation">
         <h3>Conversation</h3>
-        <Link to={`/s/${id}/voice`} onClick={closeOptions} className="thread-option-action">
-          <OptionIcon path="M9 5a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0V5Zm-3 6a6 6 0 0 0 12 0M12 17v5m-4 0h8" />
-          <span>
-            Voice call<small>Talk in this thread; start the microphone on the voice page.</small>
-          </span>
-        </Link>
         <button
           type="button"
           className="thread-option-action"
@@ -1314,7 +1281,6 @@ export function Chat({ onChange }: { onChange: () => void }) {
               sent={detail.sent}
               workers={detail.workers}
               highlight={target}
-              voiceSessions={voiceSessions}
               messageTags={messageTags}
               onAddMessageTag={addMessageTag}
               onRemoveMessageTag={removeMessageTag}
