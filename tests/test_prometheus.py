@@ -22,6 +22,20 @@ def test_registry_cache_and_names():
     assert b"test_prefix_http_requests_total" in generate_latest(registry)
 
 
+def test_registry_cache_keeps_distinct_registries(monkeypatch):
+    from django_ergo.prometheus import metrics as metrics_module
+
+    # Simulate object-ID reuse, independently of allocator timing.
+    monkeypatch.setattr(metrics_module, "id", lambda obj: 1, raising=False)
+    first = CollectorRegistry()
+    second = CollectorRegistry()
+    first_metrics = get_metrics("same", first)
+    second_metrics = get_metrics("same", second)
+    assert first_metrics is not second_metrics
+    second_metrics.http_requests_total.labels("all", "GET", "items", "200", "2xx").inc()
+    assert b"same_http_requests_total" in generate_latest(second)
+
+
 @pytest.mark.parametrize(
     ("code", "status"),
     [(200, "2xx"), (302, "3xx"), (404, "4xx"), (500, "5xx"), (700, "other")],

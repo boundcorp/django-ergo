@@ -1,6 +1,7 @@
 """The library's layers import downward only.
 
-core (``django_ergo`` outside ``bots`` and ``plugins``) < ``bots`` < ``plugins``
+core (``django_ergo`` outside ``bots``, ``observability`` and ``plugins``)
+< ``bots`` and ``observability`` < ``plugins``
 < the ``ergonaut`` host. A module may import its own layer or a lower one.
 ``management`` commands sit on top and may import anything in the library.
 
@@ -34,7 +35,7 @@ def layer(module: str) -> str | None:
         return None
     if parts[1:2] == ["plugins"]:
         return "plugins"
-    if parts[1:2] == ["bots"]:
+    if parts[1:2] in (["bots"], ["observability"]):
         return "bots"
     return "core"
 
