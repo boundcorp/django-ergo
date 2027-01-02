@@ -95,7 +95,7 @@ export function ExpandedVoice({
   const stream = useRef<MediaStream | null>(null)
   const recognition = useRef<Recognition | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
-  const pausedAudio = useRef<Promise<Blob | null> | null>(null)
+  const pausedAudio = useRef<Promise<Blob[]> | null>(null)
   const startRecognitionRef = useRef<() => void>(() => {})
   const chunks = useRef(new Map<MediaRecorder, { parts: Blob[]; bytes: number; overflow: boolean }>())
   const audioContext = useRef<AudioContext | null>(null)
@@ -130,11 +130,10 @@ export function ExpandedVoice({
       }
       old.stop()
     })
-  const combineAudio = (a: Promise<Blob | null> | null, b: Promise<Blob | null>) =>
-    Promise.all([a, b]).then(([first, second]) => {
-      const parts = [first, second].filter((blob): blob is Blob => !!blob?.size)
-      return parts.length ? new Blob(parts, { type: parts[0].type }) : null
-    })
+  const appendAudio = (a: Promise<Blob[]> | null, b: Promise<Blob[]>): Promise<Blob[]> =>
+    Promise.all([a || Promise.resolve([]), b]).then(([first, second]) =>
+      [...first, ...second].filter(blob => blob.size > 0),
+    )
   const stop = (preserve = true) => {
     if (restartTimer.current) clearTimeout(restartTimer.current)
     const engine = recognition.current
@@ -143,7 +142,11 @@ export function ExpandedVoice({
     if (recorder.current) {
       const old = recorder.current
       if (old.state !== 'inactive') {
-        if (preserve) pausedAudio.current = combineAudio(pausedAudio.current, finishRecorder(old))
+        if (preserve)
+          pausedAudio.current = appendAudio(
+            pausedAudio.current,
+            finishRecorder(old).then(blob => (blob?.size ? [blob] : [])),
+          )
         else {
           chunks.current.delete(old)
           old.stop()
@@ -186,21 +189,21 @@ export function ExpandedVoice({
     recorder.current = next
     return next
   }
-  const rotate = (): Promise<Blob | null> => {
+  const rotate = (): Promise<Blob[]> => {
     const old = recorder.current
     sliceVersion.current++
     const previous = pausedAudio.current
     pausedAudio.current = null
-    if (!old || !stream.current || old.state === 'inactive') return previous || Promise.resolve(null)
+    if (!old || !stream.current || old.state === 'inactive') return previous || Promise.resolve([])
     try {
       startRecorder(stream.current)
     } catch {
-      chunks.current.delete(old)
       recorder.current = null
-      old.stop()
-      return Promise.resolve(null)
     }
-    return combineAudio(previous, finishRecorder(old))
+    return appendAudio(
+      previous,
+      finishRecorder(old).then(blob => (blob?.size ? [blob] : [])),
+    )
   }
   const discard = () => {
     tainted.current = false
@@ -236,7 +239,7 @@ export function ExpandedVoice({
     setTurns(value => [...value, { id, text: spoken || 'Preparing voice message…', status: 'sending' }])
     sendQueue.current = sendQueue.current.then(async () => {
       let selected: Line[] = []
-      let blob: Blob | null = null
+      let blobs: Blob[] = []
       let draft = ''
       let audioOnlyTranscribed = false
       try {
@@ -250,25 +253,30 @@ export function ExpandedVoice({
         const currentAccount = (await api.me()).id
         if (initialAccount && currentAccount !== initialAccount) throw new Error('Account changed')
         if (!initialAccount) account.current = Promise.resolve(currentAccount)
-        blob = await audio
+        blobs = await audio
         const excluded = hadExcluded || linesRef.current.some(line => ids.has(line.id) && !line.included)
-        if (blob?.size && !excluded && (!draft ? ids.size === 0 : !dirty && corrective)) {
+        if (!draft && ids.size === 0 && !excluded && blobs.length > 0) {
           const controller = new AbortController()
-          const timeout = draft ? window.setTimeout(() => controller.abort(), 8000) : null
+          const texts: string[] = []
+          for (const segment of blobs) {
+            const result = await api.transcribeVoice(sessionId, segment, controller.signal)
+            if (result.text.trim()) texts.push(result.text.trim())
+          }
+          draft = splitHotword(texts.join(' '), prefRef.current.hotwords).text.trim()
+          audioOnlyTranscribed = !!draft
+        } else if (draft && !excluded && !dirty && corrective && blobs.length === 1) {
+          const controller = new AbortController()
+          const timeout = window.setTimeout(() => controller.abort(), 8000)
           try {
-            const result = await api.transcribeVoice(
-              sessionId,
-              blob,
-              controller.signal,
-              draft ? { validDraft: draft, trailingHotword } : undefined,
-            )
-            const wasAudioOnly = !draft
+            const result = await api.transcribeVoice(sessionId, blobs[0], controller.signal, {
+              validDraft: draft,
+              trailingHotword,
+            })
             draft = splitHotword(result.text, prefRef.current.hotwords).text.trim() || draft
-            audioOnlyTranscribed = wasAudioOnly && !!draft
-          } catch (error) {
-            if (!draft) throw error
+          } catch {
+            // Preserve the live draft if the corrective pass fails.
           } finally {
-            if (timeout !== null) clearTimeout(timeout)
+            clearTimeout(timeout)
           }
         }
         if (!draft) {
@@ -285,8 +293,8 @@ export function ExpandedVoice({
         if (alive.current) {
           setTurns(value => value.map(turn => (turn.id === id ? { ...turn, status: 'failed' } : turn)))
           tainted.current = true
-          if (!draft && blob?.size)
-            pausedAudio.current = combineAudio(Promise.resolve(blob), pausedAudio.current || Promise.resolve(null))
+          if (!draft && blobs.length)
+            pausedAudio.current = appendAudio(Promise.resolve(blobs), pausedAudio.current || Promise.resolve([]))
           if (audioOnlyTranscribed && !selected.length && !spoken) {
             setBuffer([{ id: ++sequence.current, text: draft, category: 'valid', included: true }, ...linesRef.current])
           }
