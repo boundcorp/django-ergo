@@ -347,7 +347,7 @@ test('does not send a recording after the signed-in account changes', async () =
   expect(container.textContent).toContain('Send failed')
 })
 
-test('snapshots only classified included lines and does not rotate empty sends', async () => {
+test('renders pending phrases and awaits classification when sending', async () => {
   const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.classifyVoicePhrase>>>()
   const sent: string[] = []
   api.classifyVoicePhrase = () => pending.promise
@@ -372,6 +372,7 @@ test('snapshots only classified included lines and does not rotate empty sends',
     engine.emit('hello')
     await flush()
   })
+  expect(container.textContent).toContain('Classifying…')
   await act(async () => {
     button('Send voice message').click()
     button('Send voice message').click()
@@ -390,14 +391,8 @@ test('snapshots only classified included lines and does not rotate empty sends',
     await flush()
     await flush()
   })
-  expect(sent).toEqual([])
-  expect(recorders.length).toBe(1)
-  await act(async () => {
-    button('Send voice message').click()
-    await flush()
-    await flush()
-  })
   expect(sent).toEqual(['hello'])
+  expect(recorders.length).toBe(2)
 })
 
 test('offline defaults split trailing hotwords before classification and commands cannot be included', async () => {
@@ -536,4 +531,173 @@ test('serializes consecutive sends while recording and preserves newer lines on 
   expect(
     [...container.querySelectorAll('button')].filter(el => ['first', 'third'].includes(el.textContent || '')).length,
   ).toBe(2)
+})
+
+test('sends interim speech and renders a visible markdown reply with a working indicator', async () => {
+  const sent: string[] = []
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply="**Hello**"
+        working
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  expect(container.querySelector('strong')?.textContent).toBe('Hello')
+  expect(container.textContent).toContain('Bot is working…')
+  const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement
+  await act(async () => {
+    toggle.click()
+  })
+  expect(container.querySelector('strong')).toBeNull()
+  await act(async () => {
+    toggle.click()
+  })
+  expect(container.querySelector('strong')?.textContent).toBe('Hello')
+  await act(async () => {
+    engine.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'hello interim' } }] })
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello interim'])
+})
+
+test('transcribes recorder audio without speech recognition and removes a trailing hotword', async () => {
+  const sent: string[] = []
+  Object.defineProperty(win, 'SpeechRecognition', { value: undefined, configurable: true })
+  api.transcribeVoice = async () => ({ text: 'hello fallback Send it!' })
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  expect(container.textContent).toContain('Audio capture mode')
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello fallback'])
+  expect(recorders.length).toBe(2)
+})
+
+test('restarts with a fresh recognition instance and sets its language', async () => {
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async () => {}}
+      />,
+    )
+    await flush()
+  })
+  const first = engine
+  expect((first as any).lang).toBe(win.navigator.language || 'en-US')
+  await act(async () => {
+    first.onend?.()
+    await new Promise(resolve => setTimeout(resolve, 300))
+  })
+  expect(engine).not.toBe(first)
+})
+
+test('send hotword with punctuation waits for the preceding classification', async () => {
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.classifyVoicePhrase>>>()
+  const sent: string[] = []
+  api.classifyVoicePhrase = () => pending.promise
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('hello')
+    engine.emit('Send it!')
+    await flush()
+  })
+  expect(container.textContent).toContain('Classifying…')
+  expect(sent).toEqual([])
+  await act(async () => {
+    pending.resolve({
+      category: 'valid',
+      cleaned_text: 'hello',
+      confidence: 1,
+      matched_hotword: null,
+      action: null,
+      reason: '',
+    })
+    await flush()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello'])
+})
+
+test('selects a supported recorder MIME type', async () => {
+  let selected: MediaRecorderOptions | undefined
+  class TypedRecorder extends FakeRecorder {
+    static isTypeSupported(type: string) {
+      return type === 'audio/mp4'
+    }
+    constructor(_stream: MediaStream, options?: MediaRecorderOptions) {
+      super()
+      selected = options
+    }
+  }
+  Object.assign(globalThis, { MediaRecorder: TypedRecorder })
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async () => {}}
+      />,
+    )
+    await flush()
+  })
+  expect(selected?.mimeType).toBe('audio/mp4')
 })

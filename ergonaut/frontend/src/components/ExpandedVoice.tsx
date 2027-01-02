@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, type VoiceHotword, type VoicePhrase, type VoicePreferences } from '../api'
+import Markdown from './Markdown'
 
 export const DEFAULT_VOICE_HOTWORDS: VoiceHotword[] = [
   { phrase: 'send it', action: 'send' },
@@ -31,6 +32,7 @@ export function splitHotword(text: string, hotwords: VoiceHotword[]) {
 type SpeechResult = { isFinal: boolean; 0: { transcript: string } }
 type SpeechEvent = { resultIndex: number; results: ArrayLike<SpeechResult> }
 type Recognition = {
+  lang: string
   continuous: boolean
   interimResults: boolean
   onresult: ((e: SpeechEvent) => void) | null
@@ -41,7 +43,7 @@ type Recognition = {
   abort(): void
 }
 type RecognitionConstructor = new () => Recognition
-type Line = { id: number; text: string; category: VoicePhrase['category']; included: boolean }
+type Line = { id: number; text: string; category: VoicePhrase['category'] | 'classifying'; included: boolean }
 type Turn = { id: number; text: string; status: 'sending' | 'sent' | 'failed' }
 
 export function ExpandedVoice({
@@ -68,7 +70,18 @@ export function ExpandedVoice({
   const [lines, setLines] = useState<Line[]>([])
   const linesRef = useRef<Line[]>([])
   const [turns, setTurns] = useState<Turn[]>([])
-  const [interim, setInterim] = useState('')
+  const [interim, setInterimState] = useState('')
+  const interimRef = useRef('')
+  const setInterim = (value: string) => {
+    interimRef.current = value
+    setInterimState(value)
+  }
+  const [captureMode, setCaptureMode] = useState(false)
+  const [replyOpen, setReplyOpen] = useState(true)
+  const bottom = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    bottom.current?.scrollIntoView?.({ behavior: 'smooth' })
+  }, [lines, interim, turns])
   const [error, setError] = useState('')
   const [listening, setListening] = useState(false)
   const [settings, setSettings] = useState(false)
@@ -90,6 +103,8 @@ export function ExpandedVoice({
   const queue = useRef<Promise<void>>(Promise.resolve())
   const classifications = useRef(new Set<AbortController>())
   const sendQueue = useRef<Promise<void>>(Promise.resolve())
+  const reserved = useRef(new Set<number>())
+  const sending = useRef(0)
   const tainted = useRef(false)
   const sliceVersion = useRef(0)
   const pendingPhrases = useRef(0)
@@ -123,7 +138,13 @@ export function ExpandedVoice({
     setListening(false)
   }
   const startRecorder = (media: MediaStream) => {
-    const next = new MediaRecorder(media)
+    const mimeType =
+      typeof MediaRecorder.isTypeSupported === 'function'
+        ? ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/mpeg', 'audio/wav'].find(type =>
+            MediaRecorder.isTypeSupported(type),
+          )
+        : undefined
+    const next = new MediaRecorder(media, mimeType ? { mimeType } : undefined)
     chunks.current.set(next, { parts: [], bytes: 0, overflow: false })
     next.ondataavailable = event => {
       const entry = chunks.current.get(next)
@@ -170,57 +191,78 @@ export function ExpandedVoice({
   }
   const submit = (trailingHotword?: string) => {
     if (disabledRef.current || !alive.current) return
-    const selected = linesRef.current.filter(line => line.included && line.category !== 'hotword_command')
-    const draft = selected
-      .map(line => line.text)
-      .join(' ')
-      .replace(/ *\n */g, '\n')
-      .trim()
-    if (!draft) return
-    const dirty = tainted.current || pendingPhrases.current > (trailingHotword ? 1 : 0)
-    const corrective = prefRef.current.corrective_pass_enabled
+    const pending = queue.current
+    const ids = new Set(
+      linesRef.current
+        .filter(line => line.included && line.category !== 'hotword_command' && !reserved.current.has(line.id))
+        .map(line => line.id),
+    )
+    const spoken = interimRef.current.trim()
+    if (!ids.size && !spoken && sending.current) return
+    ids.forEach(id => reserved.current.add(id))
+    sending.current++
+    const hadExcluded = linesRef.current.some(line => !line.included && line.category !== 'hotword_command')
+    setInterim('')
     const audio = rotate()
+    const dirty = tainted.current
     tainted.current = false
-    const selectedIds = new Set(selected.map(line => line.id))
-    setBuffer(linesRef.current.filter(line => !selectedIds.has(line.id)))
+    const corrective = prefRef.current.corrective_pass_enabled
     const id = ++sequence.current
-    setTurns(value => [...value, { id, text: draft, status: 'sending' }])
+    setTurns(value => [...value, { id, text: spoken || 'Preparing voice message…', status: 'sending' }])
     sendQueue.current = sendQueue.current.then(async () => {
-      let text = draft
+      let selected: Line[] = []
       try {
+        await pending
+        selected = linesRef.current.filter(line => ids.has(line.id) && line.included)
+        let draft = [...selected.map(line => line.text), spoken]
+          .join(' ')
+          .replace(/ *\n */g, '\n')
+          .trim()
         const initialAccount = await account.current
         const currentAccount = (await api.me()).id
         if (initialAccount && currentAccount !== initialAccount) throw new Error('Account changed')
         if (!initialAccount) account.current = Promise.resolve(currentAccount)
         const blob = await audio
-        if (!dirty && corrective && blob?.size) {
+        const excluded = hadExcluded || linesRef.current.some(line => ids.has(line.id) && !line.included)
+        if (blob?.size && !excluded && (!draft ? ids.size === 0 : !dirty && corrective)) {
           const controller = new AbortController()
           const timeout = window.setTimeout(() => controller.abort(), 8000)
           try {
-            text =
-              (
-                await api.transcribeVoice(sessionId, blob, controller.signal, {
-                  validDraft: draft,
-                  trailingHotword,
-                })
-              ).text.trim() || draft
-          } catch {
-            /* use filtered draft */
+            const result = await api.transcribeVoice(
+              sessionId,
+              blob,
+              controller.signal,
+              draft ? { validDraft: draft, trailingHotword } : undefined,
+            )
+            draft = splitHotword(result.text, prefRef.current.hotwords).text.trim() || draft
+          } catch (error) {
+            if (!draft) throw error
           } finally {
             clearTimeout(timeout)
           }
         }
+        if (!draft) {
+          setTurns(value => value.filter(turn => turn.id !== id))
+          setError('No speech was captured. Try speaking again.')
+          return
+        }
         if (!alive.current) return
-        await onSend(text)
+        setBuffer(linesRef.current.filter(line => !ids.has(line.id)))
+        await onSend(draft)
         if (alive.current)
-          setTurns(value => value.map(turn => (turn.id === id ? { ...turn, text, status: 'sent' } : turn)))
+          setTurns(value => value.map(turn => (turn.id === id ? { ...turn, text: draft, status: 'sent' } : turn)))
       } catch {
         if (alive.current) {
           setTurns(value => value.map(turn => (turn.id === id ? { ...turn, status: 'failed' } : turn)))
-          tainted.current = true // restored text has no corresponding clean recording
-          setBuffer([...selected, ...linesRef.current])
+          tainted.current = true
+          const currentIds = new Set(linesRef.current.map(line => line.id))
+          setBuffer([...selected.filter(line => !currentIds.has(line.id)), ...linesRef.current])
+          if (spoken) setInterim(spoken)
           setError('Send could not be confirmed. Check the conversation before retrying; your draft was restored.')
         }
+      } finally {
+        ids.forEach(id => reserved.current.delete(id))
+        sending.current--
       }
     })
   }
@@ -285,7 +327,7 @@ export function ExpandedVoice({
         }
       ).SpeechRecognition ||
       (window as unknown as { webkitSpeechRecognition?: RecognitionConstructor }).webkitSpeechRecognition
-    if (!Speech || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       setError('This browser does not support live transcription.')
       return () => {
         cancelled = true
@@ -327,115 +369,132 @@ export function ExpandedVoice({
           } catch {
             /* waveform is optional */
           }
-          const engine = new Speech()
-          recognition.current = engine
-          engine.continuous = true
-          engine.interimResults = true
+          setListening(true)
+          if (!Speech) {
+            setCaptureMode(true)
+            return
+          }
           let retries = 0
           let recognitionError = false
-          engine.onresult = event => {
-            retries = 0
-            recognitionError = false
-            let pending = ''
-            for (let i = event.resultIndex; i < event.results.length; i++) {
-              const result = event.results[i],
-                spoken = result[0].transcript.trim()
-              if (!result.isFinal) {
-                pending += spoken
-                continue
-              }
-              if (!spoken) continue
-              const { text, command } = splitHotword(spoken, prefRef.current.hotwords)
-              if (!text && command && command.action !== 'send') {
-                execute(command)
-                continue
-              }
-              const version = generation.current
-              const audioVersion = sliceVersion.current
-              pendingPhrases.current++
-              queue.current = queue.current.then(async () => {
-                try {
-                  if (version !== generation.current) return
-                  if (text) {
-                    const controller = new AbortController()
-                    classifications.current.add(controller)
-                    const timer = window.setTimeout(() => controller.abort(), 4000)
-                    let result: VoicePhrase
-                    try {
-                      result = await api.classifyVoicePhrase(
-                        sessionId,
-                        text,
-                        linesRef.current.slice(-4).map(line => line.text),
-                        prefRef.current.hotwords,
-                        controller.signal,
-                      )
-                    } catch {
-                      result = {
-                        category: 'valid',
-                        cleaned_text: text,
-                        confidence: 0,
-                        matched_hotword: null,
-                        action: null,
-                        reason: 'Offline',
+          const startRecognition = () => {
+            if (cancelled || !stream.current) return
+            const engine = new Speech()
+            recognition.current = engine
+            engine.lang = navigator.language || 'en-US'
+            engine.continuous = true
+            engine.interimResults = true
+            engine.onresult = event => {
+              retries = 0
+              recognitionError = false
+              setCaptureMode(false)
+              let pending = ''
+              for (let i = event.resultIndex; i < event.results.length; i++) {
+                const result = event.results[i],
+                  spoken = result[0].transcript.trim()
+                if (!result.isFinal) {
+                  pending += spoken
+                  continue
+                }
+                if (!spoken) continue
+                const { text, command } = splitHotword(spoken, prefRef.current.hotwords)
+                if (!text && command && command.action !== 'send') {
+                  execute(command)
+                  continue
+                }
+                const lineId = text ? ++sequence.current : 0
+                if (text)
+                  setBuffer([...linesRef.current, { id: lineId, text, category: 'classifying', included: true }])
+                const version = generation.current
+                const audioVersion = sliceVersion.current
+                pendingPhrases.current++
+                queue.current = queue.current.then(async () => {
+                  try {
+                    if (version !== generation.current) return
+                    if (text) {
+                      const controller = new AbortController()
+                      classifications.current.add(controller)
+                      const timer = window.setTimeout(() => controller.abort(), 4000)
+                      let result: VoicePhrase
+                      try {
+                        result = await api.classifyVoicePhrase(
+                          sessionId,
+                          text,
+                          linesRef.current.slice(-4).map(line => line.text),
+                          prefRef.current.hotwords,
+                          controller.signal,
+                        )
+                      } catch {
+                        result = {
+                          category: 'valid',
+                          cleaned_text: text,
+                          confidence: 0,
+                          matched_hotword: null,
+                          action: null,
+                          reason: 'Offline',
+                        }
+                      } finally {
+                        clearTimeout(timer)
+                        classifications.current.delete(controller)
                       }
-                    } finally {
-                      clearTimeout(timer)
-                      classifications.current.delete(controller)
+                      if (cancelled || !alive.current || version !== generation.current) return
+                      if (result.category !== 'valid' || audioVersion !== sliceVersion.current) tainted.current = true
+                      setBuffer(
+                        linesRef.current.map(line =>
+                          line.id === lineId
+                            ? {
+                                ...line,
+                                text: result.cleaned_text || text,
+                                category: result.category,
+                                included: result.category === 'valid' ? line.included : false,
+                              }
+                            : line,
+                        ),
+                      )
                     }
-                    if (cancelled || !alive.current || version !== generation.current) return
-                    if (result.category !== 'valid' || audioVersion !== sliceVersion.current) tainted.current = true
-                    setBuffer([
-                      ...linesRef.current,
-                      {
-                        id: ++sequence.current,
-                        text: result.cleaned_text || text,
-                        category: result.category,
-                        included: result.category === 'valid',
-                      },
-                    ])
+                    if (command) {
+                      if (command.action === 'send') queueMicrotask(() => execute(command))
+                      else execute(command)
+                    }
+                  } finally {
+                    pendingPhrases.current--
                   }
-                  if (command) execute(command)
-                } finally {
-                  pendingPhrases.current--
-                }
-              })
+                })
+              }
+              setInterim(pending)
             }
-            setInterim(pending)
-          }
-          engine.onerror = event => {
-            if (event.error !== 'aborted') {
-              recognitionError = true
-              setError(`Speech recognition: ${event.error}`)
-              if (['not-allowed', 'service-not-allowed', 'audio-capture'].includes(event.error)) stop()
+            engine.onerror = event => {
+              if (event.error !== 'aborted') {
+                recognitionError = true
+                setCaptureMode(true)
+              }
+            }
+            engine.onend = () => {
+              if (recognition.current !== engine) return
+              if (recognitionError && ++retries > 5) {
+                setCaptureMode(true)
+                return
+              }
+              if (restartTimer.current) clearTimeout(restartTimer.current)
+              restartTimer.current = setTimeout(
+                () => {
+                  if (recognition.current !== engine) return
+                  try {
+                    startRecognition()
+                  } catch {
+                    recognitionError = true
+                    engine.onend?.()
+                  }
+                },
+                recognitionError ? Math.min(1000 * 2 ** (retries - 1), 16000) : 250,
+              )
+            }
+            try {
+              engine.start()
+            } catch {
+              setCaptureMode(true)
             }
           }
-          engine.onend = () => {
-            if (recognition.current !== engine) return
-            if (recognitionError && ++retries > 5) {
-              stop()
-              return
-            }
-            if (restartTimer.current) clearTimeout(restartTimer.current)
-            restartTimer.current = setTimeout(
-              () => {
-                if (recognition.current !== engine) return
-                try {
-                  engine.start()
-                } catch {
-                  recognitionError = true
-                  engine.onend?.()
-                }
-              },
-              recognitionError ? Math.min(1000 * 2 ** (retries - 1), 16000) : 250,
-            )
-          }
-          try {
-            engine.start()
-            setListening(true)
-          } catch {
-            setError('Could not start speech recognition.')
-            stop()
-          }
+          startRecognition()
         })
         .catch(() => {
           if (!cancelled) setError('Microphone permission was denied or unavailable.')
@@ -469,7 +528,9 @@ export function ExpandedVoice({
     >
       <header className="flex items-center gap-3 border-b border-slate-800 p-4">
         <button onClick={onClose} aria-label="Close voice mode">
-          ←
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <path d="M19 12H5m7-7-7 7 7 7" />
+          </svg>
         </button>
         <div className="min-w-0 flex-1">
           <div className="text-xs text-slate-400">{bot}</div>
@@ -477,7 +538,11 @@ export function ExpandedVoice({
           {tags.length > 0 && <span className="text-xs text-sky-300">Tag Lens: {tags.join(', ')}</span>}
         </div>
         <button onClick={() => setSettings(!settings)} aria-label="Voice settings">
-          ⋯
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="5" cy="12" r="1.5" />
+            <circle cx="12" cy="12" r="1.5" />
+            <circle cx="19" cy="12" r="1.5" />
+          </svg>
         </button>
       </header>
       {settings && preferences && (
@@ -566,16 +631,42 @@ export function ExpandedVoice({
           </div>
         </section>
       )}
-      <details className="border-b border-slate-800 p-4">
-        <summary>{working ? 'Bot is working…' : 'Latest reply'}</summary>
-        <p className="mt-2 text-sm text-slate-300">{reply || 'No reply yet.'}</p>
-      </details>
+      <section className="border-b border-slate-800 px-5 py-3">
+        <button
+          aria-expanded={replyOpen}
+          onClick={() => setReplyOpen(!replyOpen)}
+          className="font-semibold text-slate-300"
+        >
+          Latest Bot Reply {replyOpen ? '−' : '+'}
+        </button>
+        {working && (
+          <span role="status" className="ml-3 text-sm text-sky-300">
+            Bot is working…
+          </span>
+        )}
+        {replyOpen && (
+          <div className="mt-2 max-h-40 overflow-y-auto text-sm text-slate-300">
+            <Markdown text={reply || 'No reply yet.'} />
+          </div>
+        )}
+      </section>
       <main className="flex-1 overflow-y-auto p-5 space-y-3">
+        <div className="flex flex-wrap gap-3 text-xs">
+          <span className="text-emerald-300">● Valid</span>
+          <span className="text-purple-400">● Command</span>
+          <span className="text-amber-300">● Interruption</span>
+          <span className="text-slate-500 line-through">Irrelevant</span>
+          <span className="text-slate-400">Tap a phrase to include or exclude</span>
+        </div>
         {turns.map(turn => (
           <div key={turn.id}>
             <p>{turn.text}</p>
             <p className="text-xs text-slate-400">
-              {turn.status === 'sending' ? 'Cleaning & sending…' : turn.status === 'sent' ? '✓ Sent' : 'Send failed'}
+              {turn.status === 'sending'
+                ? 'Transcribing & sending…'
+                : turn.status === 'sent'
+                  ? '✓ Sent'
+                  : 'Send failed'}
             </p>
           </div>
         ))}
@@ -590,14 +681,16 @@ export function ExpandedVoice({
               )
               if (!linesRef.current.some(item => item.included)) discard()
             }}
-            className={`block text-left ${line.category === 'valid' ? 'text-emerald-300' : line.category === 'hotword_command' ? 'text-purple-400' : line.category === 'interruption' ? 'text-amber-300' : 'text-slate-500 line-through'} ${line.included ? '' : 'opacity-60'}`}
+            className={`block rounded-lg px-2 py-1 text-left text-xl leading-relaxed transition-colors hover:bg-slate-800 ${line.category === 'classifying' ? 'text-sky-300 animate-pulse' : line.category === 'valid' ? 'text-emerald-300' : line.category === 'hotword_command' ? 'text-purple-400' : line.category === 'interruption' ? 'text-amber-300' : 'text-slate-500 line-through'} ${line.included ? '' : 'opacity-60'}`}
             title="Tap to include or exclude"
           >
             {line.category === 'hotword_command' && 'ϟ '}
             {line.text}
+            {line.category === 'classifying' && <span className="ml-2 text-xs">Classifying…</span>}
           </button>
         ))}
-        <p className="italic text-slate-500">{interim}</p>
+        <p className="text-xl italic leading-relaxed text-slate-400">{interim}</p>
+        <div ref={bottom} />
         {error && (
           <p role="alert" className="text-amber-300">
             {error}
@@ -609,27 +702,41 @@ export function ExpandedVoice({
           {Array.from({ length: 11 }, (_, i) => (
             <span
               key={i}
-              className="w-1 rounded-full bg-blue-400"
+              className="w-1.5 rounded-full bg-blue-400 transition-all duration-150"
               style={{ height: `${4 + level * (20 + 12 * (1 - Math.abs(i - 5) / 5))}px` }}
             />
           ))}
         </div>
-        <p className="text-xs text-slate-400">Auto-send off · Say “send it” or tap Send</p>
+        <p className="text-xs text-slate-400">
+          {listening ? (captureMode ? 'Audio capture mode (transcribes on Send)' : 'Listening…') : 'Paused'} · Say “send
+          it” or tap Send
+        </p>
         <div className="mt-4 flex justify-center gap-5">
           <button
-            className="h-14 w-14 rounded-full border border-slate-500"
+            className="h-12 px-6 rounded-full border border-slate-500"
             onClick={() => (listening ? stop() : resumeRef.current())}
             aria-label={listening ? 'Stop listening' : 'Resume listening'}
           >
-            ■
+            {listening ? 'Stop' : 'Resume'}
           </button>
           <button
-            className="h-14 w-14 rounded-full bg-blue-500 text-xl"
+            className="h-12 px-7 rounded-full bg-blue-500 font-semibold"
             onClick={() => sendRef.current()}
             aria-label="Send voice message"
             disabled={disabled}
           >
-            ➤
+            Send{' '}
+            <svg
+              className="inline"
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+            >
+              <path d="M5 12h14m-7-7 7 7-7 7" />
+            </svg>
           </button>
         </div>
       </footer>
