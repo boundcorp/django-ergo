@@ -17,6 +17,7 @@ const original = {
 const prefs = { corrective_pass_enabled: true, hotwords: [{ phrase: 'send it', action: 'send' as const }] }
 class FakeRecorder {
   state = 'inactive'
+  segment = `audio-${recorders.length + 1}`
   mimeType = 'audio/webm'
   ondataavailable: ((e: { data: Blob }) => void) | null = null
   onstop: (() => void) | null = null
@@ -28,7 +29,7 @@ class FakeRecorder {
   }
   stop() {
     this.state = 'inactive'
-    this.ondataavailable?.({ data: new Blob(['audio']) })
+    this.ondataavailable?.({ data: new Blob([this.segment]) })
     this.onstop?.()
   }
 }
@@ -347,7 +348,7 @@ test('does not send a recording after the signed-in account changes', async () =
   expect(container.textContent).toContain('Send failed')
 })
 
-test('snapshots only classified included lines and does not rotate empty sends', async () => {
+test('renders pending phrases and awaits classification when sending', async () => {
   const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.classifyVoicePhrase>>>()
   const sent: string[] = []
   api.classifyVoicePhrase = () => pending.promise
@@ -372,6 +373,7 @@ test('snapshots only classified included lines and does not rotate empty sends',
     engine.emit('hello')
     await flush()
   })
+  expect(container.textContent).toContain('Classifying…')
   await act(async () => {
     button('Send voice message').click()
     button('Send voice message').click()
@@ -390,14 +392,8 @@ test('snapshots only classified included lines and does not rotate empty sends',
     await flush()
     await flush()
   })
-  expect(sent).toEqual([])
-  expect(recorders.length).toBe(1)
-  await act(async () => {
-    button('Send voice message').click()
-    await flush()
-    await flush()
-  })
   expect(sent).toEqual(['hello'])
+  expect(recorders.length).toBe(2)
 })
 
 test('offline defaults split trailing hotwords before classification and commands cannot be included', async () => {
@@ -537,3 +533,383 @@ test('serializes consecutive sends while recording and preserves newer lines on 
     [...container.querySelectorAll('button')].filter(el => ['first', 'third'].includes(el.textContent || '')).length,
   ).toBe(2)
 })
+
+test('sends interim speech and renders a visible markdown reply with a working indicator', async () => {
+  const sent: string[] = []
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply="**Hello**"
+        working
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  expect(container.querySelector('strong')?.textContent).toBe('Hello')
+  expect(container.textContent).toContain('Bot is working…')
+  const toggle = container.querySelector('button[aria-expanded]') as HTMLButtonElement
+  await act(async () => {
+    toggle.click()
+  })
+  expect(container.querySelector('strong')).toBeNull()
+  await act(async () => {
+    toggle.click()
+  })
+  expect(container.querySelector('strong')?.textContent).toBe('Hello')
+  await act(async () => {
+    engine.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'hello interim' } }] })
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello interim'])
+})
+
+test('transcribes recorder audio without speech recognition and removes a trailing hotword', async () => {
+  const sent: string[] = []
+  Object.defineProperty(win, 'SpeechRecognition', { value: undefined, configurable: true })
+  api.transcribeVoice = async () => ({ text: 'hello fallback Send it!' })
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  expect(container.textContent).toContain('Audio capture mode')
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello fallback'])
+  expect(recorders.length).toBe(2)
+})
+
+test('restarts with a fresh recognition instance and sets its language', async () => {
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async () => {}}
+      />,
+    )
+    await flush()
+  })
+  const first = engine
+  expect((first as any).lang).toBe(win.navigator.language || 'en-US')
+  await act(async () => {
+    first.onend?.()
+    await new Promise(resolve => setTimeout(resolve, 300))
+  })
+  expect(engine).not.toBe(first)
+})
+
+test('send hotword with punctuation waits for the preceding classification', async () => {
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.classifyVoicePhrase>>>()
+  const sent: string[] = []
+  api.classifyVoicePhrase = () => pending.promise
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    engine.emit('hello')
+    engine.emit('Send it!')
+    await flush()
+  })
+  expect(container.textContent).toContain('Classifying…')
+  expect(sent).toEqual([])
+  await act(async () => {
+    pending.resolve({
+      category: 'valid',
+      cleaned_text: 'hello',
+      confidence: 1,
+      matched_hotword: null,
+      action: null,
+      reason: '',
+    })
+    await flush()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello'])
+})
+
+test('selects a supported recorder MIME type', async () => {
+  let selected: MediaRecorderOptions | undefined
+  class TypedRecorder extends FakeRecorder {
+    static isTypeSupported(type: string) {
+      return type === 'audio/mp4'
+    }
+    constructor(_stream: MediaStream, options?: MediaRecorderOptions) {
+      super()
+      selected = options
+    }
+  }
+  Object.assign(globalThis, { MediaRecorder: TypedRecorder })
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async () => {}}
+      />,
+    )
+    await flush()
+  })
+  expect(selected?.mimeType).toBe('audio/mp4')
+})
+
+const renderVoice = async (sent: string[]) => {
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+}
+
+test('manual interim send ignores results from the detached engine', async () => {
+  const sent: string[] = []
+  await renderVoice(sent)
+  const old = engine
+  await act(async () => {
+    old.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'hello world' } }] })
+    button('Send voice message').click()
+    old.emit('hello world')
+    await flush()
+    await flush()
+  })
+  expect(old.aborted).toBe(true)
+  expect(sent).toEqual(['hello world'])
+  expect([...container.querySelectorAll('button')].some(el => el.textContent === 'hello world')).toBe(false)
+})
+
+test('send hotword snapshots the boundary before later speech', async () => {
+  const sent: string[] = []
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.classifyVoicePhrase>>>()
+  api.classifyVoicePhrase = () => pending.promise
+  await renderVoice(sent)
+  await act(async () => {
+    engine.emit('hello send it')
+    engine.emit('next message')
+    engine.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'and more' } }] })
+    await flush()
+  })
+  await act(async () => {
+    pending.resolve({
+      category: 'valid',
+      cleaned_text: 'hello',
+      confidence: 1,
+      matched_hotword: null,
+      action: null,
+      reason: '',
+    })
+    await flush()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello'])
+  expect(container.textContent).toContain('and more')
+})
+
+test('normal no-speech pauses continue restarting recognition', async () => {
+  await renderVoice([])
+  for (let i = 0; i < 7; i++) {
+    const old = engine
+    await act(async () => {
+      ;(old.onerror as any)?.({ error: 'no-speech' })
+      old.onend?.()
+      await new Promise(resolve => setTimeout(resolve, 270))
+    })
+    expect(engine).not.toBe(old)
+  }
+  expect(container.textContent).not.toContain('Audio capture mode')
+})
+
+test('stop preserves capture audio and failed transcription can be retried', async () => {
+  const sent: string[] = []
+  Object.defineProperty(win, 'SpeechRecognition', { value: undefined, configurable: true })
+  let calls = 0
+  api.transcribeVoice = async (_id, blob, signal) => {
+    expect(blob.size).toBeGreaterThan(0)
+    expect(signal.aborted).toBe(false)
+    if (++calls === 1) throw new Error('offline')
+    return { text: 'recovered' }
+  }
+  await renderVoice(sent)
+  await act(async () => {
+    button('Stop listening').click()
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  expect(container.textContent).toContain('Send failed')
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['recovered'])
+})
+
+test('capture stop and resume transcribes each segment and strips the combined hotword', async () => {
+  const sent: string[] = []
+  const segments: string[] = []
+  Object.defineProperty(win, 'SpeechRecognition', { value: undefined, configurable: true })
+  api.transcribeVoice = async (_id, blob) => {
+    segments.push(await blob.text())
+    return { text: segments.length === 1 ? 'hello send' : 'it' }
+  }
+  await renderVoice(sent)
+  await act(async () => {
+    button('Stop listening').click()
+  })
+  await act(async () => {
+    button('Resume listening').click()
+    await flush()
+  })
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+    await flush()
+  })
+  expect(segments).toEqual(['audio-1', 'audio-2'])
+  expect(sent).toEqual(['hello'])
+})
+
+test('failed capture transcription restores every segment before newly recorded audio', async () => {
+  const sent: string[] = []
+  const segments: string[] = []
+  Object.defineProperty(win, 'SpeechRecognition', { value: undefined, configurable: true })
+  api.transcribeVoice = async (_id, blob) => {
+    const segment = await blob.text()
+    segments.push(segment)
+    if (segments.length === 2) throw new Error('offline')
+    return {
+      text: ({ 'audio-1': 'hello', 'audio-2': 'there', 'audio-3': 'friend' } as Record<string, string>)[segment],
+    }
+  }
+  await renderVoice(sent)
+  await act(async () => {
+    button('Stop listening').click()
+  })
+  await act(async () => {
+    button('Resume listening').click()
+    await flush()
+  })
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+    await flush()
+  })
+  expect(container.textContent).toContain('Send failed')
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+    await flush()
+    await flush()
+  })
+  expect(segments).toEqual(['audio-1', 'audio-2', 'audio-1', 'audio-2', 'audio-3'])
+  expect(sent).toEqual(['hello there friend'])
+})
+
+test('audio-only transcription survives a slow provider and restores text after send failure', async () => {
+  Object.defineProperty(win, 'SpeechRecognition', { value: undefined, configurable: true })
+  const pending = Promise.withResolvers<{ text: string }>()
+  let signal: AbortSignal | undefined
+  api.transcribeVoice = async (_id, _blob, supplied) => {
+    signal = supplied
+    return pending.promise
+  }
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async () => {
+          throw new Error('offline')
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 8100))
+  })
+  expect(signal?.aborted).toBe(false)
+  await act(async () => {
+    pending.resolve({ text: 'recovered draft' })
+    await flush()
+    await flush()
+  })
+  expect([...container.querySelectorAll('button')].some(el => el.textContent === 'recovered draft')).toBe(true)
+}, 12000)
