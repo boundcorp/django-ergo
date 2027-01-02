@@ -95,6 +95,8 @@ export function ExpandedVoice({
   const stream = useRef<MediaStream | null>(null)
   const recognition = useRef<Recognition | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
+  const pausedAudio = useRef<Promise<Blob | null> | null>(null)
+  const startRecognitionRef = useRef<() => void>(() => {})
   const chunks = useRef(new Map<MediaRecorder, { parts: Blob[]; bytes: number; overflow: boolean }>())
   const audioContext = useRef<AudioContext | null>(null)
   const frame = useRef(0)
@@ -119,17 +121,37 @@ export function ExpandedVoice({
     linesRef.current = value
     setLines(value)
   }
-  const stop = () => {
+  const finishRecorder = (old: MediaRecorder): Promise<Blob | null> =>
+    new Promise(resolve => {
+      old.onstop = () => {
+        const entry = chunks.current.get(old)
+        chunks.current.delete(old)
+        resolve(!entry || entry.overflow ? null : new Blob(entry.parts, { type: old.mimeType }))
+      }
+      old.stop()
+    })
+  const combineAudio = (a: Promise<Blob | null> | null, b: Promise<Blob | null>) =>
+    Promise.all([a, b]).then(([first, second]) => {
+      const parts = [first, second].filter((blob): blob is Blob => !!blob?.size)
+      return parts.length ? new Blob(parts, { type: parts[0].type }) : null
+    })
+  const stop = (preserve = true) => {
     if (restartTimer.current) clearTimeout(restartTimer.current)
     const engine = recognition.current
     recognition.current = null
     engine?.abort()
     if (recorder.current) {
       const old = recorder.current
-      chunks.current.delete(old)
-      if (old.state !== 'inactive') old.stop()
+      if (old.state !== 'inactive') {
+        if (preserve) pausedAudio.current = combineAudio(pausedAudio.current, finishRecorder(old))
+        else {
+          chunks.current.delete(old)
+          old.stop()
+        }
+      }
     }
     recorder.current = null
+    if (!preserve) pausedAudio.current = null
     stream.current?.getTracks().forEach(track => track.stop())
     stream.current = null
     cancelAnimationFrame(frame.current)
@@ -167,7 +189,9 @@ export function ExpandedVoice({
   const rotate = (): Promise<Blob | null> => {
     const old = recorder.current
     sliceVersion.current++
-    if (!old || !stream.current || old.state === 'inactive') return Promise.resolve(null)
+    const previous = pausedAudio.current
+    pausedAudio.current = null
+    if (!old || !stream.current || old.state === 'inactive') return previous || Promise.resolve(null)
     try {
       startRecorder(stream.current)
     } catch {
@@ -176,20 +200,14 @@ export function ExpandedVoice({
       old.stop()
       return Promise.resolve(null)
     }
-    return new Promise(resolve => {
-      old.onstop = () => {
-        const entry = chunks.current.get(old)
-        chunks.current.delete(old)
-        resolve(!entry || entry.overflow ? null : new Blob(entry.parts, { type: old.mimeType }))
-      }
-      old.stop()
-    })
+    return combineAudio(previous, finishRecorder(old))
   }
   const discard = () => {
     tainted.current = false
+    pausedAudio.current = null
     void rotate()
   }
-  const submit = (trailingHotword?: string) => {
+  const submit = (trailingHotword?: string, includeInterim = true) => {
     if (disabledRef.current || !alive.current) return
     const pending = queue.current
     const ids = new Set(
@@ -197,12 +215,19 @@ export function ExpandedVoice({
         .filter(line => line.included && line.category !== 'hotword_command' && !reserved.current.has(line.id))
         .map(line => line.id),
     )
-    const spoken = interimRef.current.trim()
+    const spoken = includeInterim ? interimRef.current.trim() : ''
     if (!ids.size && !spoken && sending.current) return
     ids.forEach(id => reserved.current.add(id))
     sending.current++
     const hadExcluded = linesRef.current.some(line => !line.included && line.category !== 'hotword_command')
-    setInterim('')
+    setError('')
+    if (includeInterim) setInterim('')
+    if (spoken) {
+      const old = recognition.current
+      recognition.current = null
+      old?.abort()
+      if (stream.current) startRecognitionRef.current()
+    }
     const audio = rotate()
     const dirty = tainted.current
     tainted.current = false
@@ -211,10 +236,13 @@ export function ExpandedVoice({
     setTurns(value => [...value, { id, text: spoken || 'Preparing voice message…', status: 'sending' }])
     sendQueue.current = sendQueue.current.then(async () => {
       let selected: Line[] = []
+      let blob: Blob | null = null
+      let draft = ''
+      let audioOnlyTranscribed = false
       try {
         await pending
         selected = linesRef.current.filter(line => ids.has(line.id) && line.included)
-        let draft = [...selected.map(line => line.text), spoken]
+        draft = [...selected.map(line => line.text), spoken]
           .join(' ')
           .replace(/ *\n */g, '\n')
           .trim()
@@ -222,11 +250,11 @@ export function ExpandedVoice({
         const currentAccount = (await api.me()).id
         if (initialAccount && currentAccount !== initialAccount) throw new Error('Account changed')
         if (!initialAccount) account.current = Promise.resolve(currentAccount)
-        const blob = await audio
+        blob = await audio
         const excluded = hadExcluded || linesRef.current.some(line => ids.has(line.id) && !line.included)
         if (blob?.size && !excluded && (!draft ? ids.size === 0 : !dirty && corrective)) {
           const controller = new AbortController()
-          const timeout = window.setTimeout(() => controller.abort(), 8000)
+          const timeout = draft ? window.setTimeout(() => controller.abort(), 8000) : null
           try {
             const result = await api.transcribeVoice(
               sessionId,
@@ -234,11 +262,13 @@ export function ExpandedVoice({
               controller.signal,
               draft ? { validDraft: draft, trailingHotword } : undefined,
             )
+            const wasAudioOnly = !draft
             draft = splitHotword(result.text, prefRef.current.hotwords).text.trim() || draft
+            audioOnlyTranscribed = wasAudioOnly && !!draft
           } catch (error) {
             if (!draft) throw error
           } finally {
-            clearTimeout(timeout)
+            if (timeout !== null) clearTimeout(timeout)
           }
         }
         if (!draft) {
@@ -247,7 +277,7 @@ export function ExpandedVoice({
           return
         }
         if (!alive.current) return
-        setBuffer(linesRef.current.filter(line => !ids.has(line.id)))
+        setBuffer(linesRef.current.filter(line => !selected.some(item => item.id === line.id)))
         await onSend(draft)
         if (alive.current)
           setTurns(value => value.map(turn => (turn.id === id ? { ...turn, text: draft, status: 'sent' } : turn)))
@@ -255,6 +285,11 @@ export function ExpandedVoice({
         if (alive.current) {
           setTurns(value => value.map(turn => (turn.id === id ? { ...turn, status: 'failed' } : turn)))
           tainted.current = true
+          if (!draft && blob?.size)
+            pausedAudio.current = combineAudio(Promise.resolve(blob), pausedAudio.current || Promise.resolve(null))
+          if (audioOnlyTranscribed && !selected.length && !spoken) {
+            setBuffer([{ id: ++sequence.current, text: draft, category: 'valid', included: true }, ...linesRef.current])
+          }
           const currentIds = new Set(linesRef.current.map(line => line.id))
           setBuffer([...selected.filter(line => !currentIds.has(line.id)), ...linesRef.current])
           if (spoken) setInterim(spoken)
@@ -332,7 +367,7 @@ export function ExpandedVoice({
       return () => {
         cancelled = true
         alive.current = false
-        stop()
+        stop(false)
       }
     }
     const startListening = () => {
@@ -384,6 +419,8 @@ export function ExpandedVoice({
             engine.continuous = true
             engine.interimResults = true
             engine.onresult = event => {
+              if (recognition.current !== engine) return
+              setError('')
               retries = 0
               recognitionError = false
               setCaptureMode(false)
@@ -451,19 +488,25 @@ export function ExpandedVoice({
                         ),
                       )
                     }
-                    if (command) {
-                      if (command.action === 'send') queueMicrotask(() => execute(command))
-                      else execute(command)
-                    }
+                    if (command && command.action !== 'send') execute(command)
                   } finally {
                     pendingPhrases.current--
                   }
                 })
+                if (command?.action === 'send') {
+                  setBuffer([
+                    ...linesRef.current,
+                    { id: ++sequence.current, text: command.phrase, category: 'hotword_command', included: false },
+                  ])
+                  submit(command.phrase, false)
+                }
               }
               setInterim(pending)
             }
             engine.onerror = event => {
-              if (event.error !== 'aborted') {
+              if (recognition.current !== engine) return
+              if (event.error === 'no-speech') recognitionError = false
+              if (event.error !== 'aborted' && event.error !== 'no-speech') {
                 recognitionError = true
                 setCaptureMode(true)
               }
@@ -494,6 +537,7 @@ export function ExpandedVoice({
               setCaptureMode(true)
             }
           }
+          startRecognitionRef.current = startRecognition
           startRecognition()
         })
         .catch(() => {
@@ -507,7 +551,7 @@ export function ExpandedVoice({
       alive.current = false
       classifications.current.forEach(controller => controller.abort())
       classifications.current.clear()
-      stop()
+      stop(false)
     }
   }, [sessionId])
   const save = async (value: VoicePreferences) => {

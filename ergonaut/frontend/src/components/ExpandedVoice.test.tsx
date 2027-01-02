@@ -701,3 +701,150 @@ test('selects a supported recorder MIME type', async () => {
   })
   expect(selected?.mimeType).toBe('audio/mp4')
 })
+
+const renderVoice = async (sent: string[]) => {
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async text => {
+          sent.push(text)
+        }}
+      />,
+    )
+    await flush()
+  })
+}
+
+test('manual interim send ignores results from the detached engine', async () => {
+  const sent: string[] = []
+  await renderVoice(sent)
+  const old = engine
+  await act(async () => {
+    old.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'hello world' } }] })
+    button('Send voice message').click()
+    old.emit('hello world')
+    await flush()
+    await flush()
+  })
+  expect(old.aborted).toBe(true)
+  expect(sent).toEqual(['hello world'])
+  expect([...container.querySelectorAll('button')].some(el => el.textContent === 'hello world')).toBe(false)
+})
+
+test('send hotword snapshots the boundary before later speech', async () => {
+  const sent: string[] = []
+  const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.classifyVoicePhrase>>>()
+  api.classifyVoicePhrase = () => pending.promise
+  await renderVoice(sent)
+  await act(async () => {
+    engine.emit('hello send it')
+    engine.emit('next message')
+    engine.onresult?.({ resultIndex: 0, results: [{ isFinal: false, 0: { transcript: 'and more' } }] })
+    await flush()
+  })
+  await act(async () => {
+    pending.resolve({
+      category: 'valid',
+      cleaned_text: 'hello',
+      confidence: 1,
+      matched_hotword: null,
+      action: null,
+      reason: '',
+    })
+    await flush()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['hello'])
+  expect(container.textContent).toContain('and more')
+})
+
+test('normal no-speech pauses continue restarting recognition', async () => {
+  await renderVoice([])
+  for (let i = 0; i < 7; i++) {
+    const old = engine
+    await act(async () => {
+      ;(old.onerror as any)?.({ error: 'no-speech' })
+      old.onend?.()
+      await new Promise(resolve => setTimeout(resolve, 270))
+    })
+    expect(engine).not.toBe(old)
+  }
+  expect(container.textContent).not.toContain('Audio capture mode')
+})
+
+test('stop preserves capture audio and failed transcription can be retried', async () => {
+  const sent: string[] = []
+  Object.defineProperty(win, 'SpeechRecognition', { value: undefined, configurable: true })
+  let calls = 0
+  api.transcribeVoice = async (_id, blob, signal) => {
+    expect(blob.size).toBeGreaterThan(0)
+    expect(signal.aborted).toBe(false)
+    if (++calls === 1) throw new Error('offline')
+    return { text: 'recovered' }
+  }
+  await renderVoice(sent)
+  await act(async () => {
+    button('Stop listening').click()
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  expect(container.textContent).toContain('Send failed')
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+    await flush()
+  })
+  expect(sent).toEqual(['recovered'])
+})
+
+test('audio-only transcription survives a slow provider and restores text after send failure', async () => {
+  Object.defineProperty(win, 'SpeechRecognition', { value: undefined, configurable: true })
+  const pending = Promise.withResolvers<{ text: string }>()
+  let signal: AbortSignal | undefined
+  api.transcribeVoice = async (_id, _blob, supplied) => {
+    signal = supplied
+    return pending.promise
+  }
+  await act(async () => {
+    root.render(
+      <ExpandedVoice
+        sessionId="s"
+        title="Thread"
+        bot="Bot"
+        tags={[]}
+        reply=""
+        working={false}
+        onClose={() => {}}
+        onSend={async () => {
+          throw new Error('offline')
+        }}
+      />,
+    )
+    await flush()
+  })
+  await act(async () => {
+    button('Send voice message').click()
+    await flush()
+    await flush()
+  })
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 8100))
+  })
+  expect(signal?.aborted).toBe(false)
+  await act(async () => {
+    pending.resolve({ text: 'recovered draft' })
+    await flush()
+    await flush()
+  })
+  expect([...container.querySelectorAll('button')].some(el => el.textContent === 'recovered draft')).toBe(true)
+}, 12000)

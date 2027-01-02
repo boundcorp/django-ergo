@@ -4,12 +4,13 @@ import { api } from '../src/api'
 import { ExpandedVoice } from '../src/components/ExpandedVoice'
 
 let speech: FakeSpeech
+let speeches: FakeSpeech[]
 let recorders: FakeRecorder[]
 let stopTrack: ReturnType<typeof vi.fn>
 class FakeSpeech {
   continuous = false; interimResults = false; onresult: ((event: any) => void) | null = null; onerror = null; onend: (() => void) | null = null
   abort = vi.fn(); start = vi.fn(); stop = vi.fn()
-  constructor() { speech = this }
+  constructor() { speech = this; speeches.push(this) }
   emit(text: string) { this.onresult?.({ resultIndex: 0, results: [{ isFinal: true, 0: { transcript: text } }] }) }
 }
 class FakeRecorder {
@@ -19,7 +20,7 @@ class FakeRecorder {
   stop() { this.state = 'inactive'; this.ondataavailable?.({ data: new Blob(['audio']) }); this.onstop?.() }
 }
 beforeEach(() => {
-  recorders = []; stopTrack = vi.fn()
+  speeches = []; recorders = []; stopTrack = vi.fn()
   vi.stubGlobal('SpeechRecognition', FakeSpeech); vi.stubGlobal('MediaRecorder', FakeRecorder)
   Object.defineProperty(navigator, 'mediaDevices', { configurable: true, value: { getUserMedia: async () => ({ getTracks: () => [{ stop: stopTrack }] }) } })
   vi.spyOn(api, 'me').mockResolvedValue({ id: 'user', username: 'user', email: '', first_name: '', last_name: '' })
@@ -155,17 +156,18 @@ test('recognition network errors back off exponentially and stop at the retry ca
   await waitFor(() => expect(speech).toBeDefined())
   vi.useFakeTimers()
   try {
-    const engine = speech
     for (let retry = 0; retry < 5; retry++) {
+      const engine = speech
       act(() => { (engine.onerror as any)?.({ error: 'network' }); engine.onend?.() })
-      const starts = engine.start.mock.calls.length
+      const starts = speeches.length
       act(() => { vi.advanceTimersByTime(1000 * 2 ** retry - 1) })
-      expect(engine.start.mock.calls.length).toBe(starts)
+      expect(speeches.length).toBe(starts)
       act(() => { vi.advanceTimersByTime(1) })
-      expect(engine.start.mock.calls.length).toBe(starts + 1)
+      expect(speeches.length).toBe(starts + 1)
     }
-    act(() => { (engine.onerror as any)?.({ error: 'network' }); engine.onend?.() })
-    expect(screen.getByRole('button', { name: 'Resume listening' })).toBeDefined()
+    act(() => { (speech.onerror as any)?.({ error: 'network' }); speech.onend?.(); vi.advanceTimersByTime(32000) })
+    expect(speeches.length).toBe(6)
+    expect(screen.getByText(/Audio capture mode/)).toBeDefined()
   } finally { vi.useRealTimers() }
 })
 
