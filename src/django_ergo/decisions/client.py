@@ -426,10 +426,30 @@ def extract_usage(payload: Mapping[str, Any]) -> tuple[int | None, dict[str, int
     return input_tokens, by_modality, output_tokens
 
 
-def estimate_decision_cost(model: str, input_tokens: int | None) -> Decimal | None:
+def estimate_decision_cost(
+    model: str,
+    input_tokens: int | None,
+    *,
+    output_tokens: int = 0,
+    cached_input_tokens: int = 0,
+) -> Decimal | None:
     """Compute exact USD cost for a Decisions API call via ``django_ergo.pricing``."""
     if input_tokens is None or input_tokens < 0:
         return None
+    if model.startswith("accounts/fireworks/"):
+        exact = exact_price("fireworks", model)
+        if (
+            exact is None
+            or cached_input_tokens < 0
+            or cached_input_tokens > input_tokens
+            or output_tokens < 0
+        ):
+            return None
+        return (
+            (input_tokens - cached_input_tokens) * exact.input
+            + cached_input_tokens * exact.cached
+            + output_tokens * exact.output
+        ) / Decimal(1_000_000)
     exact = exact_price("google", model)
     price = price_for(model)
     if exact is not None:

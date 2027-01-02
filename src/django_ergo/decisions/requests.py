@@ -95,7 +95,21 @@ def estimate_worst_case_cost_usd(
     questions: Mapping[str, DecisionQuestion],
     *,
     model: str = "gemini-decision-2",
+    max_output_tokens: int = 1024,
 ) -> Decimal:
+    if model.startswith("accounts/fireworks/"):
+        from django_ergo.pricing import exact_price
+
+        price = exact_price("fireworks", model)
+        if price is None:
+            msg = f"No Fireworks tariff for {model!r}"
+            raise ValueError(msg)
+        return price.worst_case(
+            4 * estimate_worst_case_input_tokens(input_data, questions, model=model)
+            + 4096,
+            max_output_tokens,
+            cache_write=False,
+        )
     cost = estimate_decision_cost(
         model, estimate_worst_case_input_tokens(input_data, questions, model=model)
     )

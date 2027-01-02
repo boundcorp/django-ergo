@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 from dataclasses import dataclass
+from dataclasses import field
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from typing import Any
@@ -46,7 +47,9 @@ class MessageTagPrediction:
     """Typed multi-label prediction from ``MessageAutoTaggerDecision``."""
 
     tags: tuple[str, ...] = ()
-    confidences: Mapping[str, float] = MappingProxyType({})
+    confidences: Mapping[str, float] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
     used_fallback: bool = False
     fallback_reason: str = ""
     replayed: bool = False

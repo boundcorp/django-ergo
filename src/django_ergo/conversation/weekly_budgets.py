@@ -39,6 +39,7 @@ FAMILIES = {
     "google": "google",
     "claude": "anthropic",
     "fireworks_metered": "fireworks",
+    "fireworks": "fireworks",
 }
 # The first-party API host of each vendor. An OpenAI-compatible endpoint is
 # billed by whoever owns its host, whatever wire type it speaks.
@@ -100,6 +101,12 @@ def account_identity(identity):
     ):
         msg = "A supported named API account identity is required"
         raise ValueError(msg)
+    if parts[0] == "fireworks":
+        from django_ergo.conversation.inference_policy import FIREWORKS_BASE_URL
+
+        if parts[4] != FIREWORKS_BASE_URL:
+            msg = "Fireworks identity requires the fixed private endpoint"
+            raise ValueError(msg)
     return json.dumps(parts[:5], separators=(",", ":"))
 
 
