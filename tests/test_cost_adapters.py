@@ -21,6 +21,7 @@ from django_ergo.costs.ledger import effective_observations
 from django_ergo.costs.ledger import record_observation
 from django_ergo.costs.ledger import summarize_costs
 from django_ergo.costs.models import CostObservation
+from django_ergo.costs.types import SYSTEM_ACTOR
 from django_ergo.costs.types import CostConflictError
 from django_ergo.costs.types import CostKind
 from django_ergo.costs.types import ObservationSpec
@@ -190,6 +191,27 @@ def test_inference_adapter_denies_cross_owner_and_foreign_session(users):
     with pytest.raises(PermissionDenied):
         record_inference_request(actor=a, request=finished(None))
     assert CostObservation.objects.count() == 0
+
+
+def test_inference_system_attribution_requires_unowned_records(users):
+    owner, _ = users
+    with pytest.raises(PermissionDenied):
+        record_inference_request(actor=SYSTEM_ACTOR, request=finished(owner))
+    session = ConversationSession.objects.create(
+        user=owner, bot_name="kitchen", engine_type="openai"
+    )
+    with pytest.raises(PermissionDenied):
+        record_inference_request(
+            actor=SYSTEM_ACTOR, request=finished(None, session=session)
+        )
+    request = finished(None)
+    rows = record_inference_request(actor=SYSTEM_ACTOR, request=request)
+    assert [row.kind for row, _ in rows] == ["reservation", "estimate"]
+    assert all(row.operation.owner_id is None for row, _ in rows)
+    assert not any(
+        created
+        for _, created in record_inference_request(actor=SYSTEM_ACTOR, request=request)
+    )
 
 
 @pytest.fixture

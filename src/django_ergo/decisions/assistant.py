@@ -113,6 +113,12 @@ class DecisionSpec:
 
 
 def _build_default_client(spec):
+    from django_ergo.conversation.inference_policy import PolicyError
+    from django_ergo.conversation.inference_policy import names_private_model
+
+    if names_private_model(spec.model):
+        msg = "Private models require an explicit private client"
+        raise PolicyError(msg)
     return GeminiDecision2Client(
         credential_resolver=spec.credential_resolver,
         model=spec.model,
@@ -280,8 +286,18 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
             user,
             metadata,
         )
+    from django_ergo.decisions.fireworks_client import FireworksDecisionClient
+
+    grant = None
+    if paid and isinstance(client, FireworksDecisionClient):
+        grant = client._authorize(spec.model)  # noqa: SLF001 -- repeat immediately before send
     amount = (
-        estimate_worst_case_cost_usd(input_data, spec.questions, model=spec.model)
+        estimate_worst_case_cost_usd(
+            input_data,
+            spec.questions,
+            model=spec.model,
+            max_output_tokens=getattr(client, "max_output_tokens", 0),
+        )
         if paid
         else Decimal(0)
     )
@@ -320,6 +336,8 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
             persist=spec.persist,
             paid=paid,
             guard=spec.spend_guard,
+            grant=grant,
+            max_output_tokens=getattr(client, "max_output_tokens", 0),
             identity=getattr(client, "get_transport_identity", lambda **kw: "")(
                 model=spec.model
             ),
@@ -333,12 +351,18 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
             await invoke_async_hook(hook, "on_error", ctx, exc)
         raise
     try:
+        dispatch_kwargs = (
+            {"_after_ledger": True}
+            if isinstance(client, FireworksDecisionClient)
+            else {}
+        )
         if sync_dispatch:
             result = await sync_to_async(client.decide)(
                 input_data,
                 spec.questions,
                 model=spec.model,
                 timeout_seconds=spec.timeout_seconds,
+                **dispatch_kwargs,
             )
         else:
             result = await client.adecide(
@@ -346,6 +370,7 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
                 spec.questions,
                 model=spec.model,
                 timeout_seconds=spec.timeout_seconds,
+                **dispatch_kwargs,
             )
     except BaseException as exc:
         failure = DecisionResult(
@@ -376,6 +401,8 @@ async def _run_chunk(spec, input_data, *, user, client, metadata, sync_dispatch)
     cost = (
         Decimal(0)
         if not paid or safe_refusal
+        else result.cost_usd
+        if spec.model.startswith("accounts/fireworks/")
         else estimate_decision_cost(spec.model, result.input_tokens)
     )
     result = replace(
@@ -477,6 +504,13 @@ async def arun_decision_call(  # noqa: PLR0913
     }
     spec = replace(spec, **overrides)
     active = client if client is not None else _build_default_client(spec)
+    if spec.model.startswith("accounts/fireworks/"):
+        from django_ergo.conversation.inference_policy import PolicyError
+        from django_ergo.decisions.fireworks_client import FireworksDecisionClient
+
+        if not isinstance(active, FireworksDecisionClient | FakeDecisionClient):
+            msg = "Private Fireworks models require a FireworksDecisionClient"
+            raise PolicyError(msg)
     merged = {**dict(spec.metadata), **dict(metadata or {})}
     items = list(spec.questions.items())
     results = []
@@ -545,6 +579,15 @@ class DecisionAssistant:
             msg = f"Unknown DecisionAssistant options: {sorted(unknown)}"
             raise TypeError(msg)
         values = {name: options.get(name, getattr(cls, name)) for name in known}
+        from django_ergo.decisions.fireworks_client import FireworksDecisionClient
+
+        active_client = cls.client if client is None else client
+        if (
+            isinstance(active_client, FireworksDecisionClient)
+            and "model" not in options
+            and cls.model == DEFAULT_DECISIONS_MODEL
+        ):
+            values["model"] = active_client.model
         values["metadata"] = {
             **dict(cls.metadata),
             **dict(options.get("metadata") or {}),

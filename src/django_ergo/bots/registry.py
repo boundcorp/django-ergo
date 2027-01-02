@@ -20,17 +20,38 @@ to other chats of the starter's bot::
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from django_ergo.bots.definition import CONFIG_FILE
 from django_ergo.bots.providers import Providers
+from django_ergo.bots.providers import load_providers
 from django_ergo.bots.runtime import Bot
 from django_ergo.bots.tags import TagHints
 from django_ergo.conversation.tag_syntax import MessageTagCatalog
+from django_ergo.decisions.fireworks_client import set_private_pools_resolver
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
+
+
+def _resolve_private_pools():
+    from django.conf import settings
+
+    configured = (
+        getattr(settings, "ERGO_BOTS_DIRS", None) if settings.configured else None
+    )
+    if configured is None:
+        configured = os.environ.get("ERGONAUT_BOTS", "")
+    if isinstance(configured, str | Path):
+        configured = str(configured).split(":")
+    paths = [Path(value).expanduser() for value in configured or [] if value]
+    return load_providers(paths).private_pools
+
+
+set_private_pools_resolver(_resolve_private_pools)
+
 
 # Folders never searched for bots.
 SKIP_DIRS = {"node_modules", "__pycache__", "skills", "tools", "kb"}

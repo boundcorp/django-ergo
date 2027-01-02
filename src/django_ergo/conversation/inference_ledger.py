@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING
 from asgiref.sync import sync_to_async
 from django.db import connection
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from django_ergo.conversation.inference_policy import FIREWORKS_KEY_ENV
@@ -45,13 +46,16 @@ def reconcile_cost_ledger(pk) -> bool:
     """Process only durable accounting work; never repeat provider dispatch."""
     from django_ergo.conversation.models import InferenceRequest
     from django_ergo.costs.adapters import record_inference_request
+    from django_ergo.costs.types import SYSTEM_ACTOR
 
     try:
         with transaction.atomic():
             request = InferenceRequest.objects.select_for_update().get(pk=pk)
             if request.cost_ledger_state != "pending":
                 return True
-            record_inference_request(actor=request.user, request=request)
+            record_inference_request(
+                actor=request.user or SYSTEM_ACTOR, request=request
+            )
             request.cost_ledger_state = "recorded"
             request.save(update_fields=["cost_ledger_state"])
         return True
@@ -105,7 +109,10 @@ def spent_today(pool: str) -> Decimal:
 
     start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
     total = Decimal(0)
-    rows = InferenceRequest.objects.filter(pool=pool, created_at__gte=start)
+    rows = InferenceRequest.objects.filter(
+        Q(pool=pool) | Q(provider="fireworks", selector__startswith=f"{pool}/"),
+        created_at__gte=start,
+    )
     for outcome, status, cost, reserved in rows.values_list(
         "outcome", "cost_status", "cost_usd", "reserved_usd"
     ):

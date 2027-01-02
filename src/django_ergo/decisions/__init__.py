@@ -40,6 +40,8 @@ from django_ergo.decisions.constants import VALID_IMAGE_MIME_TYPES
 from django_ergo.decisions.constants import VALID_IMAGE_RESOLUTIONS
 from django_ergo.decisions.constants import VALID_VIDEO_MIME_TYPES
 from django_ergo.decisions.constants import VIDEO_TOKEN_UPPER_BOUND
+from django_ergo.decisions.fireworks_client import DEFAULT_FIREWORKS_DECISIONS_MODEL
+from django_ergo.decisions.fireworks_client import FireworksDecisionClient
 from django_ergo.decisions.memory_gate import DEFAULT_RETENTION_CONFIDENCE_THRESHOLD
 from django_ergo.decisions.memory_gate import RETENTION_DURABLE
 from django_ergo.decisions.memory_gate import RETENTION_NOISE
@@ -148,6 +150,7 @@ __all__ = [
     "DECISIONS_PRICE_PER_MILLION_INPUT_TOKENS_USD",
     "DEFAULT_AUTO_THRESHOLD",
     "DEFAULT_DECISIONS_MODEL",
+    "DEFAULT_FIREWORKS_DECISIONS_MODEL",
     "DEFAULT_IDLE_TURNS",
     "DEFAULT_MAX_ACTIVE_TOOLS",
     "DEFAULT_MAX_AUTO_SKILLS_PER_TURN",
@@ -214,6 +217,7 @@ __all__ = [
     "DecisionVideoInput",
     "ExactEntry",
     "FakeDecisionClient",
+    "FireworksDecisionClient",
     "GeminiDecision2Client",
     "MemoryRetentionGateDecision",
     "MessageAutoTaggerDecision",

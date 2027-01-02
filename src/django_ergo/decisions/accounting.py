@@ -45,7 +45,9 @@ def _ledger(reservation, spec, user, metadata, **kwargs):
 
     return record_standalone_cost(
         operation_key=reservation.operation_key,
-        provider="google",
+        provider="fireworks"
+        if spec.model.startswith("accounts/fireworks/")
+        else "google",
         model=spec.model,
         actor=user,
         owner=user,
@@ -121,12 +123,123 @@ def _shared_budget_context(amount, identity):
     return context
 
 
-def _reserve_inference(spec, amount, user, guard, identity):
+def _reserve_fireworks(spec, amount, user, guard, identity, max_output_tokens, grant):  # noqa: C901, PLR0913, PLR0915
+    from django_ergo.conversation import inference_ledger
+    from django_ergo.conversation import weekly_budgets as weekly
+    from django_ergo.conversation.models import InferenceRequest
+    from django_ergo.conversation.spend_guard import authorize
+    from django_ergo.conversation.spend_guard import paid_dispatch_problem
+    from django_ergo.conversation.spend_guard import provider_switched_off
+    from django_ergo.conversation.spend_guard import reserve
+
+    price = exact_price("fireworks", spec.model)
+    if price is None:
+        msg = "Missing Fireworks tariff"
+        raise SpendDeniedError(msg)
+
+    def budget_check():
+        if provider_switched_off("fireworks"):
+            msg = "Fireworks provider is switched off"
+            raise SpendDeniedError(msg)
+        if problem := paid_dispatch_problem(legacy=False):
+            raise SpendDeniedError(problem)
+        pool = grant.pool
+        inference_ledger._lock(pool.name)  # noqa: SLF001 -- shared pool lock
+        context = weekly.reservation_context(identity, amount, required=False)
+        if (
+            pool.daily_usd_cap is not None
+            and inference_ledger.spent_today(pool.name) + amount > pool.daily_usd_cap
+        ):
+            msg = "Private pool daily cap exceeded"
+            raise SpendDeniedError(msg)
+        if context and context["provider_family"].pk != "fireworks":
+            msg = "Fireworks provider account required"
+            raise SpendDeniedError(msg)
+        return context
+
+    fields = {
+        "purpose": spec.kind[:32],
+        "selector": grant.selector,
+        "rates": price.snapshot(),
+    }
+    if guard is None:
+        with transaction.atomic():
+            weekly.lock_family("fireworks")
+            context = budget_check()
+            return InferenceRequest.objects.create(
+                provider="fireworks",
+                vendor="fireworks",
+                model=spec.model,
+                pool=grant.pool.name,
+                bot_name=grant.bot,
+                cost_status="pending",
+                billing_mode="api",
+                reserved_usd=amount,
+                user=user,
+                **fields,
+                **context,
+            ).pk
+    if guard.deny_reason:
+        raise SpendDeniedError(guard.deny_reason)
+    if guard.user_id is not None and (user is None or user.pk != guard.user_id):
+        msg = "Decisions spend guard belongs to another user"
+        raise SpendDeniedError(msg)
+    captured = getattr(guard.current, "identity", "") or guard.transport_identity
+    try:
+        family = weekly.family_of(captured) if captured else ""
+    except (ValueError, TypeError, json.JSONDecodeError) as exc:
+        msg = "Invalid Decisions spend guard identity"
+        raise SpendDeniedError(msg) from exc
+    if (
+        guard.model != spec.model
+        or guard.pool != grant.pool.name
+        or guard.provider != "fireworks"
+        or family != "fireworks"
+    ):
+        msg = "Decisions spend guard provider/model mismatch"
+        raise SpendDeniedError(msg)
+    terms = authorize(
+        grant_id=guard.grant_id, user_id=guard.user_id, current=guard.current
+    )
+    authorized_price = (
+        terms.prices.get(f"{guard.provider}/{spec.model}")
+        if terms.prices is not None
+        else guard.price or price
+    )
+    if authorized_price != price:
+        msg = "Fireworks tariff mismatch"
+        raise SpendDeniedError(msg)
+    guard.attempts += 1
+    return reserve(
+        grant_id=guard.grant_id,
+        provider=guard.provider,
+        model=spec.model,
+        amount=amount,
+        user_id=guard.user_id,
+        fields={
+            **fields,
+            "user_id": guard.user_id,
+            "bot_name": (guard.bot or "")[:100],
+            "attempt": guard.attempts,
+        },
+        current=guard.current,
+        output_tokens=max_output_tokens,
+        price=price,
+        provider_families=("fireworks",),
+        reservation_check=budget_check,
+    )
+
+
+def _reserve_inference(spec, amount, user, guard, identity, max_output_tokens, grant):  # noqa: PLR0913
     from django_ergo.conversation import weekly_budgets as weekly
     from django_ergo.conversation.models import InferenceRequest
     from django_ergo.conversation.spend_guard import authorize
     from django_ergo.conversation.spend_guard import reserve
 
+    if spec.model.startswith("accounts/fireworks/"):
+        return _reserve_fireworks(
+            spec, amount, user, guard, identity, max_output_tokens, grant
+        )
     price = exact_price("google", spec.model)
     _check_price(price)
     fields = {
@@ -204,7 +317,18 @@ def _reserve_inference(spec, amount, user, guard, identity):
 
 
 def begin(  # noqa: PLR0913
-    spec, fingerprint, amount, *, user, metadata, persist, paid, guard=None, identity=""
+    spec,
+    fingerprint,
+    amount,
+    *,
+    user,
+    metadata,
+    persist,
+    paid,
+    guard=None,
+    identity="",
+    max_output_tokens=0,
+    grant=None,
 ):
     reservation = Reservation(
         f"decision:{uuid.uuid4()}", amount if paid else Decimal(0), paid=paid
@@ -220,7 +344,7 @@ def begin(  # noqa: PLR0913
 
         assert_dispatch_outside_atomic()
         reservation.inference_id = _reserve_inference(
-            spec, amount, user, guard, identity
+            spec, amount, user, guard, identity, max_output_tokens, grant
         )
     try:
         with transaction.atomic():
@@ -255,7 +379,14 @@ def finish(reservation, spec, result, *, user, metadata):
     if reservation.inference_id is None and reservation.row is None:
         return
 
-    known = result.cost_usd is not None
+    from django_ergo.decisions.types import DecisionErrorCode
+
+    not_sent = result.error_code in {
+        DecisionErrorCode.MISSING_CREDENTIALS,
+        DecisionErrorCode.INVALID_INPUT,
+    }
+    cost = Decimal(0) if not_sent else result.cost_usd
+    known = cost is not None
     with transaction.atomic():
         if reservation.inference_id:
             from django_ergo.conversation.models import InferenceOutcome
@@ -263,10 +394,15 @@ def finish(reservation, spec, result, *, user, metadata):
 
             _finish(
                 reservation.inference_id,
-                outcome=InferenceOutcome.OK if result.ok else InferenceOutcome.ERROR,
-                cost_usd=result.cost_usd,
-                cost_status="priced" if known else "unknown",
+                outcome=InferenceOutcome.NOT_SENT
+                if not_sent
+                else (InferenceOutcome.OK if result.ok else InferenceOutcome.ERROR),
+                cost_usd=cost,
+                cost_status="not_sent"
+                if not_sent
+                else ("priced" if known else "unknown"),
                 prompt_tokens=result.input_tokens,
+                cached_tokens=result.input_tokens_by_modality.get("cached_input"),
                 output_tokens=result.output_tokens,
                 error=result.error_message,
             )
@@ -276,7 +412,7 @@ def finish(reservation, spec, result, *, user, metadata):
                 user,
                 metadata,
                 released=known,
-                cost_usd=result.cost_usd,
+                cost_usd=cost,
                 cost_status="priced" if known else "unknown",
                 input_tokens=result.input_tokens,
                 output_tokens=result.output_tokens,
