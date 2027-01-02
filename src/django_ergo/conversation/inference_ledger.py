@@ -46,13 +46,16 @@ def reconcile_cost_ledger(pk) -> bool:
     """Process only durable accounting work; never repeat provider dispatch."""
     from django_ergo.conversation.models import InferenceRequest
     from django_ergo.costs.adapters import record_inference_request
+    from django_ergo.costs.types import SYSTEM_ACTOR
 
     try:
         with transaction.atomic():
             request = InferenceRequest.objects.select_for_update().get(pk=pk)
             if request.cost_ledger_state != "pending":
                 return True
-            record_inference_request(actor=request.user, request=request)
+            record_inference_request(
+                actor=request.user or SYSTEM_ACTOR, request=request
+            )
             request.cost_ledger_state = "recorded"
             request.save(update_fields=["cost_ledger_state"])
         return True

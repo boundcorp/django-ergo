@@ -64,6 +64,7 @@ def response(answer=ANSWER):
     )
 
 
+@pytest.mark.django_db(transaction=True)
 def test_sync_schema_media_and_usage():
     def handler(request):
         assert (
@@ -103,6 +104,7 @@ def test_sync_schema_media_and_usage():
     )
 
 
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.asyncio
 async def test_async():
     result = await make_client(lambda _: response()).adecide("hello", QUESTIONS)
@@ -112,6 +114,7 @@ async def test_async():
 @pytest.mark.parametrize(
     "bad", ["{", "{}", '{"binary":{"answer":true,"confidence":NaN}}']
 )
+@pytest.mark.django_db(transaction=True)
 def test_malformed(bad):
     result = make_client(
         lambda _: httpx.Response(200, json={"choices": [{"message": {"content": bad}}]})
@@ -128,6 +131,7 @@ def test_malformed(bad):
         (500, DecisionErrorCode.UPSTREAM_ERROR),
     ],
 )
+@pytest.mark.django_db(transaction=True)
 def test_errors(status, code):
     client = make_client(
         lambda _: httpx.Response(status, json={"error": {"message": "secret-key"}})
@@ -250,6 +254,7 @@ def test_assistant_persistence_cache_and_guard(monkeypatch):
         ("binary", {"answer": True, "confidence": float("inf")}),
     ],
 )
+@pytest.mark.django_db(transaction=True)
 def test_invalid_answer(field, value):
     answer = {**ANSWER, field: value}
     result = make_client(lambda _: response(answer)).decide("hello", QUESTIONS)
@@ -285,6 +290,7 @@ def test_private_policy(pool, bot, model):
         client.decide("hello", QUESTIONS, model=model)
 
 
+@pytest.mark.django_db(transaction=True)
 def test_missing_credentials_and_transport_errors(monkeypatch):
     monkeypatch.delenv("FIREWORKS_API_KEY", raising=False)
     client = FireworksDecisionClient(
@@ -426,7 +432,13 @@ async def test_capped_async_direct():
     assert row.cost_usd == Decimal("0.00004224") and row.cached_tokens == 40
 
 
-def test_private_pool_discovery(settings, tmp_path):
+def test_private_pool_discovery(settings, tmp_path, monkeypatch):
+    from django_ergo.bots.registry import _resolve_private_pools
+    from django_ergo.decisions import fireworks_client
+
+    monkeypatch.setattr(
+        fireworks_client, "_private_pools_resolver", _resolve_private_pools
+    )
     (tmp_path / "providers.yaml").write_text(
         f"""private_pools:
   personal:
@@ -471,3 +483,57 @@ def test_immutable_mapping_defaults():
     assert dict(DecisionAssistant.metadata) == {}
     assert dict(DecisionAssistant.questions) == {}
     assert dict(Assistant(kind="test").metadata) == {}
+
+
+def test_resolver_fails_closed_and_authorizes(settings, monkeypatch):
+    from django_ergo.decisions import fireworks_client
+
+    settings.DJANGO_ERGO = {}
+    monkeypatch.setattr(fireworks_client, "_private_pools_resolver", None)
+    client = FireworksDecisionClient()
+    with pytest.raises(PolicyError):
+        client._authorize(MODEL)
+    fireworks_client.set_private_pools_resolver(lambda: {"personal": POOL})
+    assert client._authorize(MODEL).pool == POOL
+    fireworks_client.set_private_pools_resolver(lambda: {"personal": object()})
+    with pytest.raises(PolicyError):
+        client._authorize(MODEL)
+
+
+@pytest.mark.django_db(transaction=True)
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_uncapped_direct_records_and_reconciles(settings, monkeypatch, asynchronous):
+    from asgiref.sync import async_to_sync
+
+    from django_ergo.conversation import inference_ledger
+    from django_ergo.conversation.models import InferenceOutcome
+    from django_ergo.conversation.models import InferenceRequest
+
+    settings.DJANGO_ERGO = {"INFERENCE_COST_LEDGER_ENABLED": True}
+    reconciled = []
+    original = inference_ledger.reconcile_cost_ledger
+
+    def reconcile(pk):
+        reconciled.append(pk)
+        return original(pk)
+
+    monkeypatch.setattr(inference_ledger, "reconcile_cost_ledger", reconcile)
+    client = make_client(lambda _: response())
+    assert POOL.daily_usd_cap is None
+    result = (async_to_sync(client.adecide) if asynchronous else client.decide)(
+        "hello", QUESTIONS
+    )
+    assert result.ok
+    row = InferenceRequest.objects.get()
+    assert row.outcome == InferenceOutcome.OK
+    assert row.cost_status == "priced"
+    assert row.cost_usd == Decimal("0.00004224")
+    assert (row.prompt_tokens, row.cached_tokens, row.output_tokens) == (100, 40, 20)
+    assert row.finished_at is not None
+    assert row.cost_ledger_state == "recorded"
+    assert reconciled == [row.pk, row.pk]
+    from django_ergo.costs.models import CostObservation
+
+    estimate = CostObservation.objects.get(kind="estimate")
+    assert estimate.amount == Decimal("0.00004224")
+    assert estimate.operation.owner_id is None

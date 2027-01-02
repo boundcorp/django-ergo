@@ -38,6 +38,40 @@ def require_owned(owner, *records):
             raise PermissionDenied(msg)
 
 
+def _inference_owner(actor, request):
+    owner = request.user
+    is_system = actor is SYSTEM_ACTOR
+    if owner is None and not is_system:
+        msg = "A request without an owner requires explicit system attribution"
+        raise PermissionDenied(msg)
+    if owner is not None and is_system:
+        msg = "User-owned request cannot be recorded as system-owned"
+        raise PermissionDenied(msg)
+    persisted = (
+        request.__class__.objects.select_for_update()
+        .filter(pk=request.pk)
+        .values("user_id", "session_id", "structured_call_id")
+        .first()
+    )
+    if persisted != {
+        "user_id": request.user_id,
+        "session_id": request.session_id,
+        "structured_call_id": request.structured_call_id,
+    }:
+        msg = "Request ownership changed"
+        raise PermissionDenied(msg)
+    if is_system:
+        if any(
+            record is not None and record.user_id is not None
+            for record in (request.session, request.structured_call)
+        ):
+            msg = "Unowned request attached to a user-owned record"
+            raise PermissionDenied(msg)
+    else:
+        require_owned(owner, request.session, request.structured_call)
+    return owner, is_system
+
+
 @transaction.atomic
 def record_inference_request(*, actor, request):
     """Record one `InferenceRequest` as per-request observations.
@@ -52,24 +86,7 @@ def record_inference_request(*, actor, request):
     """
     from django_ergo.conversation.models import InferenceOutcome
 
-    owner = request.user
-    if owner is None:
-        msg = "A request without an owner cannot be attributed"
-        raise PermissionDenied(msg)
-    persisted = (
-        request.__class__.objects.select_for_update()
-        .filter(pk=request.pk)
-        .values("user_id", "session_id", "structured_call_id")
-        .first()
-    )
-    if persisted != {
-        "user_id": owner.pk,
-        "session_id": request.session_id,
-        "structured_call_id": request.structured_call_id,
-    }:
-        msg = "Request ownership changed"
-        raise PermissionDenied(msg)
-    require_owned(owner, request.session, request.structured_call)
+    owner, is_system = _inference_owner(actor, request)
     if request.billing_mode != "api":
         return []
     operation = OperationSpec(
@@ -140,7 +157,11 @@ def record_inference_request(*, actor, request):
     with transaction.atomic():
         return [
             record_observation(
-                actor=actor, owner=owner, operation=operation, observation=s
+                actor=actor,
+                owner=owner,
+                system=is_system,
+                operation=operation,
+                observation=s,
             )
             for s in specs
         ]

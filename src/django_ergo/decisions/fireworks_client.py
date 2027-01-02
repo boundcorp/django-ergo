@@ -43,6 +43,13 @@ from django_ergo.pricing import exact_price
 
 DEFAULT_FIREWORKS_DECISIONS_MODEL = "accounts/fireworks/models/deepseek-v4p1-flash-1017"
 _ENDPOINT = FIREWORKS_BASE_URL + "/chat/completions"
+_private_pools_resolver = None
+
+
+def set_private_pools_resolver(resolver):
+    """Register a callable returning the current private-pool mapping, or None."""
+    global _private_pools_resolver  # noqa: PLW0603
+    _private_pools_resolver = resolver
 
 
 def _schema(questions):
@@ -219,11 +226,8 @@ class FireworksDecisionClient:
 
             config = getattr(settings, "DJANGO_ERGO", {}) if settings.configured else {}
             pools = config.get("PRIVATE_POOLS")
-            if not pools:
-                from django_ergo.bots.providers import load_providers
-                from django_ergo.observability.usage_report import _bot_paths
-
-                pools = load_providers(_bot_paths(None)).private_pools
+            if not pools and _private_pools_resolver is not None:
+                pools = _private_pools_resolver()
         pool = pools.get(self.pool_name) if isinstance(pools, Mapping) else None
         if (
             not isinstance(pool, PrivatePool)
@@ -358,7 +362,7 @@ class FireworksDecisionClient:
             error_message=message,
         )
 
-    def decide(  # noqa: C901
+    def decide(
         self,
         input_data,
         questions,
@@ -391,10 +395,9 @@ class FireworksDecisionClient:
 
             if problem := paid_dispatch_problem(legacy=False):
                 raise SpendDeniedError(problem)
-            if grant.pool.daily_usd_cap is not None:
-                from django_ergo.conversation.inference_ledger import _open
+            from django_ergo.conversation.inference_ledger import _open
 
-                entry = _open(grant, payload, 1, None)
+            entry = _open(grant, payload, 1, None)
         start = time.monotonic()
         try:
             with httpx.Client(
@@ -449,7 +452,7 @@ class FireworksDecisionClient:
             finished_at=timezone.now(),
         )
 
-    async def adecide(  # noqa: C901
+    async def adecide(
         self,
         input_data,
         questions,
@@ -484,10 +487,11 @@ class FireworksDecisionClient:
 
             if problem := await sync_to_async(paid_dispatch_problem)(legacy=False):
                 raise SpendDeniedError(problem)
-            if grant.pool.daily_usd_cap is not None:
-                from django_ergo.conversation.inference_ledger import _open
+            from django_ergo.conversation.inference_ledger import _open
 
-                entry = await sync_to_async(_open)(grant, payload, 1, None)
+            entry = await sync_to_async(_open, thread_sensitive=True)(
+                grant, payload, 1, None
+            )
         start = time.monotonic()
         try:
             async with httpx.AsyncClient(
@@ -513,8 +517,8 @@ class FireworksDecisionClient:
             )
         except BaseException:
             if entry:
-                await sync_to_async(self._settle)(entry, None)
+                await sync_to_async(self._settle, thread_sensitive=True)(entry, None)
             raise
         if entry:
-            await sync_to_async(self._settle)(entry, result)
+            await sync_to_async(self._settle, thread_sensitive=True)(entry, result)
         return result
